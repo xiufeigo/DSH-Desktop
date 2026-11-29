@@ -166,3 +166,9 @@
 - 会话 snapshot `projections.values.modelSelection` wire view = `{lastUsed: {provider,model,reasoningEffort?}|null, next: {...}|null}`——**next = 待生效/已选意图，lastUsed = 最近 request/header 实际使用**；当前值读取优先级 next ?? lastUsed，皆 null = 继承 catalog default（host dsh-api-session-controller modelSelectionProjection）
 - `session/selectModel` 写 `model/selection` 事件（data `{provider,model,reasoningEffort?}`）进会话日志——follow 流增量到达即选择成功的被动确认，无独立回显 RPC
 - `model/selection` 事件是 durable intent：projection 状态机 pending→lastUsed 的迁移由下一条 request/header 驱动（换模型后首个请求才真正生效）
+
+## 会话管理端点（2026-11-29 host typert 描述符，未实证）
+
+- `session/rename` 请求 `{args:{request:{sessionId,title}}}`（request 包装层，strict codec）→ 返回 `{title, seq}`——seq 是写入的标题事件序号
+- `session/remove`：client.js 内部引用存在但 typert.host.js 描述符未直接命中（可能动态注册或别名）——**实现前需 live 探针实证形状**；删除后 host 广播 `api-session/removed(sessionId)` 事件
+- 备录：round-4 会话管理工单（删除/重命名 UI）的 wire 起点；删除 UI 建议行内二段确认（✕ → 行内确认态）避免 overlay dialog 成本
