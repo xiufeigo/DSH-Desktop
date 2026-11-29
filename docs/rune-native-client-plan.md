@@ -428,3 +428,22 @@ dogfood 成功 → 进入 Phase 3 持续扩展 + 并行启动 Phase 5 产品化�
 - 仓库形态：独立 `dsh-rune` 仓库（推荐，技术栈与发布节奏不同）vs 本仓库 monorepo 化
 - Rune pin 的初始 rev 与 vendor 策略
 - 是否首日起引入 Luau（建议否，二期再入）
+
+
+### net.rs 入 crate 架构评估结论（2026-11-29，round-6）：不抽取
+
+量化事实：net.rs 1384 行 29 函数——其中 ~20 个是 5-15 行的薄 RPC 包装（payload 拼形 +
+响应解析，host 契约知识），~770 行是 net 线程编排（spawn/重连/follow 管理 + smoke 调度，
+与 UI channel/waker 深度交织）。
+
+**判定：当前不抽取，理由三条**：
+
+1. wire 契约知识已正确分层——dsh-wire（传输/mux）+ dsh-session（reducer 折叠）各就其位；
+   net.rs 剩下的薄包装层单独成 crate 收益边际（复用者不存在，测试性收益小——函数本来就纯）。
+2. net 线程编排本质是 app wiring（smoke 钩子、UI 事件类型、waker），强抽会制造
+  crate 边界处的尴尬配置对象，复杂度不降反升。
+3. 真正的规模压力在 main.rs（2682 行 UI）——但正解是 app crate 内模块拆分
+  （sidebar/timeline/composer 子模块），不是 lib 抽取。
+
+**触发重估的条件**：出现第二个客户端消费者时，RPC 拼形层（net.rs 328-567 行 ~240 行纯函数）
+是自然抽取单元，彼时成本低廉（纯函数、无线程牵涉）。
