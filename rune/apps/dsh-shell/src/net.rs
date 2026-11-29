@@ -38,8 +38,20 @@
 use dsh_host::{HostProcess, SpawnOptions};
 use dsh_wire::{Mux, StreamKind, authenticate, rpc};
 use serde_json::{Value, json};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+/// host 进程的共享所有权槽：net 线程（spawn/重生/崩溃检测/smoke 退出杀）与 UI
+/// （窗口关闭时同步杀）共持。Slot 语义——`None` 只在 boot 进行中或已被杀时短暂出现。
+/// 锁只做 take/replace/瞬态检查，跨锁无阻塞调用，无死锁面。
+pub type SharedHost = Arc<Mutex<Option<HostProcess>>>;
+
+/// 从共享槽取出 host 并在锁外 drop（杀子进程树 + reap）。幂等：谁先取到谁杀，
+/// 后到者拿到 None 空转。UI on_close 与 net 的 shutdown/smoke-exit 共用此原语。
+pub fn kill_shared_host(host: &SharedHost) {
+    let taken = host.lock().ok().and_then(|mut g| g.take());
+    drop(taken);
+}
 
 pub const DSH_BIN: &str =
     "C:/sensorsdata/main/program/DSH-Desktop/node_modules/@deepseek-ai/dsh/lib/bin.js";
@@ -61,8 +73,8 @@ pub enum Cmd {
 
 /// net → UI 事件。
 pub enum NetEvent {
-    /// 认证完成；host 进程所有权移交给 UI（close 时 Drop 杀子进程）。
-    Booted { port: u16, host: HostProcess },
+    /// 认证完成；host 进程在共享槽里（UI close 时经 `kill_shared_host` 同步杀）。
+    Booted { port: u16, host: SharedHost },
     BootFailed(String),
     MuxReady,
     Sessions(Vec<SessionInfo>),
@@ -238,55 +250,68 @@ fn select_model(port: u16, cookie: &str, session_id: &str, provider: &str, model
         .map_err(|e| format!("session/selectModel: {e}"))
 }
 
+/// smoke 的进程级退出：flush capture → 杀 host 子进程 → `process::exit`。
+/// 退出码约定：0 = turn completed；1 = turn error/abort/未知 reason；
+/// 2 = 硬超时（DSH_SHELL_SMOKE_TIMEOUT）；3 = 引导链路失败（boot/auth/mux/建会话/发 prompt）。
+/// host 在共享槽里，谁先取到谁杀——UI 若已先杀（用户关窗）这里空转，幂等。
+fn smoke_exit(host: &SharedHost, capture: &mut Option<std::fs::File>, code: i32, why: &str) -> ! {
+    eprintln!("[dsh-shell] smoke: exiting code={code} — {why}");
+    if let Some(cap) = capture.as_mut() {
+        use std::io::Write;
+        let _ = cap.flush();
+    }
+    kill_shared_host(host);
+    eprintln!("[dsh-shell] smoke: host reaped, process::exit({code})");
+    std::process::exit(code);
+}
+
+/// smoke 自动退出扫描：在一帧 follow item 的内层 payload 里找 `turn/end`，返回 reason.kind。
+/// 覆盖两种到达形态：增量 `event` 帧，以及 opening snapshot 的 records——快速 turn
+/// 可能在快照生成时已完结（窗口小但存在）。smoke 每次建的是全新会话，
+/// 会话内任何 turn/end 都是本 prompt 的，首见即结。
+fn turn_end_kind(inner: &Value) -> Option<String> {
+    fn kind_of(ev: &Value) -> Option<String> {
+        if ev.get("type").and_then(Value::as_str) != Some("turn/end") {
+            return None;
+        }
+        Some(
+            ev.get("data")
+                .and_then(|d| d.get("reason"))
+                .and_then(|r| r.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+        )
+    }
+    match inner.get("type").and_then(Value::as_str) {
+        Some("event") => kind_of(&inner["event"]),
+        Some("snapshot") => inner
+            .get("records")
+            .and_then(Value::as_array)
+            .and_then(|recs| recs.iter().find_map(|r| kind_of(&r["event"]))),
+        _ => None,
+    }
+}
+
 pub fn run(
     ui: mpsc::Sender<NetEvent>,
     cmd: mpsc::Receiver<Cmd>,
     waker: rune::Waker,
     smoke: bool,
 ) {
-    eprintln!("[dsh-shell] net: spawning host (real home)…");
-    let host = match HostProcess::spawn(&SpawnOptions {
-        bin_js: DSH_BIN,
-        node: "node",
-        dsh_home: None,
-        profile: None,
-        boot_timeout: Duration::from_secs(90),
-    }) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("[dsh-shell] net: host boot FAILED: {e}");
-            send(&ui, &waker, NetEvent::BootFailed(format!("{e}")));
-            return;
-        }
-    };
-    eprintln!("[dsh-shell] lifecycle: host-ready port={}", host.port);
-
-    let cookie = match authenticate(host.port, &host.token) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("[dsh-shell] net: auth FAILED: {e}");
-            send(&ui, &waker, NetEvent::BootFailed(format!("auth: {e}")));
-            return;
-        }
-    };
-    eprintln!("[dsh-shell] lifecycle: auth-ok");
-
-    let port = host.port;
-    send(&ui, &waker, NetEvent::Booted { port, host });
-
-    let mux = match Mux::connect(port, &cookie) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("[dsh-shell] net: mux connect FAILED: {e}");
-            send(&ui, &waker, NetEvent::Error(format!("mux: {e}")));
-            return;
-        }
-    };
-    let events_sid = mux.open_stream("$events", dsh_wire::mux::events_payload());
-    eprintln!("[dsh-shell] lifecycle: mux-ready $events={events_sid}");
-    send(&ui, &waker, NetEvent::MuxReady);
+    // smoke 硬性超时：DSH_SHELL_SMOKE_TIMEOUT 秒（默认 120），从 net 启动计时，
+    // 覆盖 boot 卡死、turn 永不结束、follow 流静默等一切「不出结果」形态。
+    let smoke_deadline = smoke.then(|| {
+        let secs = std::env::var("DSH_SHELL_SMOKE_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(120);
+        eprintln!("[dsh-shell] smoke: hard timeout {secs}s");
+        Instant::now() + Duration::from_secs(secs)
+    });
 
     // smoke/follow 模式：把所有 mux item 帧原文落到临时文件，供事件形状分析与回放验证。
+    // 提到 boot 前创建：smoke_exit 的任何早期路径（boot/auth 失败）都能 flush。
     let capture_enabled = smoke || std::env::var("DSH_SHELL_FOLLOW").is_ok();
     let mut capture = if capture_enabled {
         let path = std::env::temp_dir().join("dsh-shell-capture.jsonl");
@@ -303,6 +328,62 @@ pub fn run(
     } else {
         None
     };
+
+    eprintln!("[dsh-shell] net: spawning host (real home)…");
+    let host: SharedHost = Arc::new(Mutex::new(None));
+    let booted = match HostProcess::spawn(&SpawnOptions {
+        bin_js: DSH_BIN,
+        node: "node",
+        dsh_home: None,
+        profile: None,
+        boot_timeout: Duration::from_secs(90),
+    }) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("[dsh-shell] net: host boot FAILED: {e}");
+            send(&ui, &waker, NetEvent::BootFailed(format!("{e}")));
+            if smoke {
+                smoke_exit(&host, &mut capture, 3, "host boot failed");
+            }
+            return;
+        }
+    };
+    let port = booted.port;
+    let token = booted.token.clone();
+    if let Ok(mut g) = host.lock() {
+        *g = Some(booted);
+    }
+    eprintln!("[dsh-shell] lifecycle: host-ready port={port}");
+
+    let cookie = match authenticate(port, &token) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[dsh-shell] net: auth FAILED: {e}");
+            send(&ui, &waker, NetEvent::BootFailed(format!("auth: {e}")));
+            if smoke {
+                smoke_exit(&host, &mut capture, 3, "auth failed");
+            }
+            return;
+        }
+    };
+    eprintln!("[dsh-shell] lifecycle: auth-ok");
+
+    send(&ui, &waker, NetEvent::Booted { port, host: Arc::clone(&host) });
+
+    let mux = match Mux::connect(port, &cookie) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("[dsh-shell] net: mux connect FAILED: {e}");
+            send(&ui, &waker, NetEvent::Error(format!("mux: {e}")));
+            if smoke {
+                smoke_exit(&host, &mut capture, 3, "mux connect failed");
+            }
+            return;
+        }
+    };
+    let events_sid = mux.open_stream("$events", dsh_wire::mux::events_payload());
+    eprintln!("[dsh-shell] lifecycle: mux-ready $events={events_sid}");
+    send(&ui, &waker, NetEvent::MuxReady);
 
     match list_sessions(port, &cookie) {
         Ok(list) => {
@@ -356,10 +437,16 @@ pub fn run(
                 }
                 match send_prompt(port, &cookie, &id, &smoke_prompt) {
                     Ok(v) => eprintln!("[dsh-shell] smoke: prompt accepted: {}", preview(&v, 200)),
-                    Err(e) => eprintln!("[dsh-shell] smoke: prompt FAILED: {e}"),
+                    Err(e) => {
+                        eprintln!("[dsh-shell] smoke: prompt FAILED: {e}");
+                        smoke_exit(&host, &mut capture, 3, "prompt rejected");
+                    }
                 }
             }
-            Err(e) => eprintln!("[dsh-shell] smoke: create FAILED: {e}"),
+            Err(e) => {
+                eprintln!("[dsh-shell] smoke: create FAILED: {e}");
+                smoke_exit(&host, &mut capture, 3, "session/create failed");
+            }
         }
     }
 
