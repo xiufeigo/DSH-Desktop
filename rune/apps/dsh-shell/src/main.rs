@@ -124,10 +124,11 @@ fn poll(s: &mut State, _clock: f64, _tx: &mut Tx) -> bool {
             NetEvent::Sessions(list) => {
                 s.sessions = list;
                 // 还没选中任何会话时自动选第一个，让首屏有内容。
-                // smoke 模式下不自动选：smoke 流程自己建会话并 follow，
-                // 自动选会触发 Follow 命令把 smoke 的 follow 流 cancel 掉（实证竞态）。
+                // smoke/follow 模式下不自动选：脚本化选择有自己的 follow 流，
+                // 自动选会触发 Follow 命令把它 cancel 掉（实证竞态 ×2）。
+                let scripted = s.smoke || std::env::var("DSH_SHELL_FOLLOW").is_ok();
                 if s.selected.is_none()
-                    && !s.smoke
+                    && !scripted
                     && let Some(first) = s.sessions.first()
                 {
                     let id = first.id.clone();
@@ -301,7 +302,7 @@ fn timeline_row(i: usize, r: &reduce::Row) -> El {
                 .px(10.0)
                 .py(6.0)
                 .fill(fill)
-                .child(text(body).font(font).color(color).selectable(true)),
+                .child(text(body).font(font).color(color).selectable(true).w_full().wrap()),
         )
 }
 

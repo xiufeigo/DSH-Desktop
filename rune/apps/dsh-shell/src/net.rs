@@ -167,8 +167,9 @@ pub fn run(
     eprintln!("[dsh-shell] lifecycle: mux-ready $events={events_sid}");
     send(&ui, &waker, NetEvent::MuxReady);
 
-    // smoke 模式：把所有 mux item 帧原文落到临时文件，供事件形状分析。
-    let mut capture = if smoke {
+    // smoke/follow 模式：把所有 mux item 帧原文落到临时文件，供事件形状分析与回放验证。
+    let capture_enabled = smoke || std::env::var("DSH_SHELL_FOLLOW").is_ok();
+    let mut capture = if capture_enabled {
         let path = std::env::temp_dir().join("dsh-shell-capture.jsonl");
         match std::fs::File::create(&path) {
             Ok(f) => {
@@ -198,8 +199,17 @@ pub fn run(
     let mut follow_sid: Option<String> = None;
     let mut follow_session: Option<String> = None;
 
-    // smoke：自动建会话 + 一条罐头 prompt，验证流式链路。
-    if smoke {
+    // DSH_SHELL_FOLLOW=<session-id>：直接 follow 一个既有会话（不建不发），
+    // 用真实历史验证 snapshot 折叠与渲染，无需可用模型。
+    if let Ok(follow_id) = std::env::var("DSH_SHELL_FOLLOW") {
+        if !follow_id.is_empty() {
+            follow_sid = Some(mux.open_stream("session/follow", dsh_wire::mux::follow_payload(&follow_id)));
+            follow_session = Some(follow_id.clone());
+            eprintln!("[dsh-shell] follow-mode: following {follow_id} as {:?}", follow_sid);
+            send(&ui, &waker, NetEvent::SessionCreated(follow_id));
+        }
+    } else if smoke {
+        // smoke：自动建会话 + 一条罐头 prompt，验证流式链路。
         match create_session(port, &cookie) {
             Ok(id) => {
                 eprintln!("[dsh-shell] smoke: session created {id}");

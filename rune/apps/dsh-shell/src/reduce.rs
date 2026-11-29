@@ -44,6 +44,9 @@ pub struct Timeline {
     /// 同 step 重发时整段替换（流式增长的完整快照语义）。
     open_step: Option<(u64, u64, usize, usize)>,
     seen_once: std::collections::BTreeSet<String>,
+    /// 已渲染的工具调用 id：assistant/message 的 tool-call 块与独立 tool/call
+    /// 事件描述同一次调用（实证 seq 15/16 同 id），按 id 去重。
+    seen_tool_calls: std::collections::BTreeSet<String>,
     pub title: String,
 }
 
@@ -56,30 +59,6 @@ fn blocks_text(content: Option<&Value>, want: &str) -> String {
             && let Some(t) = b.get("text").and_then(Value::as_str)
         {
             out.push_str(t);
-        }
-    }
-    out
-}
-
-/// content 数组里 tool-call 块的 (name, 简要参数) 列表。
-fn blocks_tool_calls(content: Option<&Value>) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if let Some(Value::Array(blocks)) = content {
-        for b in blocks {
-            let ty = b.get("type").and_then(Value::as_str).unwrap_or("");
-            if ty == "tool-call" || ty == "tool_call" {
-                let name = b
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("?")
-                    .to_string();
-                let args = b
-                    .get("arguments")
-                    .or_else(|| b.get("args"))
-                    .map(|a| if a.is_string() { a.as_str().unwrap_or("").to_string() } else { a.to_string() })
-                    .unwrap_or_default();
-                out.push((name, args));
-            }
         }
     }
     out
@@ -109,6 +88,7 @@ impl Timeline {
         self.rows.clear();
         self.open_step = None;
         self.seen_once.clear();
+        self.seen_tool_calls.clear();
         self.title.clear();
     }
 
@@ -213,6 +193,14 @@ impl Timeline {
             "assistant/message" => self.fold_assistant(data),
             "tool/call" => {
                 self.close_step();
+                let call_id = data.get("callId").and_then(Value::as_str).unwrap_or("");
+                // 与 assistant/message 的 tool-call 块同 id 重复（实证）：已渲染则跳过。
+                if !call_id.is_empty() && self.seen_tool_calls.contains(call_id) {
+                    return;
+                }
+                if !call_id.is_empty() {
+                    self.seen_tool_calls.insert(call_id.to_string());
+                }
                 let name = data.get("name").and_then(Value::as_str).unwrap_or("?");
                 let args = data
                     .get("arguments")
@@ -309,7 +297,7 @@ impl Timeline {
             "session/title-llm-request" => {}
             "permission/preset" | "sandbox/mode" | "approval/policy" | "request/header"
             | "request/context" | "session-log-deepseek/delivery-accepted" | "session/end-seed"
-            | "agent/inbox/spliced" | "workspace/changes" | "assistant/attempt" | "snapshot" => {
+            | "agent/inbox/spliced" | "workspace/changes" | "snapshot" => {
                 self.log_once(ety.to_string(), format!("{ety}: {}", compact(data, 140)));
             }
             other => {
@@ -336,18 +324,46 @@ impl Timeline {
         let step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
         let content = data.get("message").and_then(|m| m.get("content"));
 
-        // 组装这一 step 的渲染行。
+        // 组装这一 step 的渲染行：按 content 块的原始顺序（实证 [text, tool-call]）。
         let mut out: Vec<Row> = Vec::new();
-        let reasoning = blocks_text(content, "reasoning");
-        if !reasoning.is_empty() {
-            out.push(Row::new(RowKind::Reasoning, reasoning));
-        }
-        for (name, args) in blocks_tool_calls(content) {
-            out.push(Row::new(RowKind::Tool, format!("→ {name}  {}", args_brief(&args))));
-        }
-        let text = blocks_text(content, "text");
-        if !text.is_empty() {
-            out.push(Row::new(RowKind::Assistant, text));
+        if let Some(Value::Array(blocks)) = content {
+            for b in blocks {
+                let ty = b.get("type").and_then(Value::as_str).unwrap_or("");
+                match ty {
+                    "text" => {
+                        if let Some(t) = b.get("text").and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            out.push(Row::new(RowKind::Assistant, t));
+                        }
+                    }
+                    "reasoning" => {
+                        if let Some(t) = b.get("text").and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            out.push(Row::new(RowKind::Reasoning, t));
+                        }
+                    }
+                    "tool-call" | "tool_call" => {
+                        let id = b
+                            .get("id")
+                            .or_else(|| b.get("callId"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !id.is_empty() {
+                            self.seen_tool_calls.insert(id.to_string());
+                        }
+                        let name = b.get("name").and_then(Value::as_str).unwrap_or("?");
+                        let args = b
+                            .get("arguments")
+                            .or_else(|| b.get("args"))
+                            .map(|a| if a.is_string() { a.as_str().unwrap_or("").to_string() } else { a.to_string() })
+                            .unwrap_or_default();
+                        out.push(Row::new(RowKind::Tool, format!("→ {name}  {}", args_brief(&args))));
+                    }
+                    _ => {}
+                }
+            }
         }
         if out.is_empty() {
             return;
@@ -487,6 +503,26 @@ mod tests {
         assert_eq!(tl.title, "Ocean essay");
         assert!(kinds(&tl).contains(&RowKind::User));
         assert_eq!(kinds(&tl).iter().filter(|k| **k == RowKind::Boundary).count(), 2);
+    }
+
+    #[test]
+    fn tool_call_dedupes_against_message_blocks() {
+        // 实证（stepfun run）：seq 15 assistant/message 带 tool-call 块（id 键），
+        // seq 16 独立 tool/call 事件同 id —— 只应渲染一行。
+        let mut tl = Timeline::default();
+        tl.fold(&event("assistant/message", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"assistant","content":[
+                {"type":"text","text":"I'll read the file."},
+                {"type":"tool-call","id":"call-1","name":"read","arguments":"{\"file_path\":\"a.md\"}"},
+            ]},
+        })));
+        tl.fold(&event("tool/call", json!({
+            "turn": 1, "step": 1, "callId": "call-1", "name": "read",
+            "arguments": "{\"file_path\":\"a.md\"}",
+        })));
+        let tools: Vec<_> = tl.rows.iter().filter(|r| r.kind == RowKind::Tool).collect();
+        assert_eq!(tools.len(), 1, "同 id 的 tool-call 块与 tool/call 事件应去重: {:?}", tools.iter().map(|r| &r.text).collect::<Vec<_>>());
     }
 
     #[test]
