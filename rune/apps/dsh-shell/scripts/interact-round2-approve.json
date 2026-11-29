@@ -1,0 +1,4 @@
+[
+  {"t": 0.3, "type": "click", "key": "approve-demo-event-1"},
+  {"t": 0.9, "type": "mark", "name": "end"}
+]

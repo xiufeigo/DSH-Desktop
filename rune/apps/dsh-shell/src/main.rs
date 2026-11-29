@@ -183,7 +183,8 @@ impl State {
 }
 
 /// waterfall ↔ 审批卡片关联：优先 callId 精确匹配（审批问到的工具调用），
-/// 降级为会话内唯一未答 waterfall（覆盖无 callId 的审批类型）。
+/// 降级为会话内唯一未答 waterfall（覆盖无 callId 的审批类型——但只匹配待决卡，
+/// 已决卡不能借别的 waterfall 的文案/句柄）。
 fn waterfall_for<'a>(s: &'a State, info: &ApprovalInfo) -> Option<&'a Waterfall> {
     let session = s.selected.as_deref().unwrap_or("");
     for w in &s.waterfalls {
@@ -195,6 +196,9 @@ fn waterfall_for<'a>(s: &'a State, info: &ApprovalInfo) -> Option<&'a Waterfall>
         {
             return Some(w);
         }
+    }
+    if info.outcome.is_some() {
+        return None;
     }
     let unans: Vec<&Waterfall> = s
         .waterfalls
