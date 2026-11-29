@@ -614,11 +614,14 @@ impl Timeline {
                     self.context_window = cw;
                 }
             }
+            // 机械会话配置事件：静默折叠。round-2 时代它们落日志行做协议透明度，
+            // 但它们是每会话恒定的静态事实（权限/沙箱/审批策略/请求头），捕获文件
+            // 才是调试真相源——时间线里 7-8 行灰字噪声挤占对话主体。
+            // agent/inbox/spliced 额外是 user/message 的队列回声（内容重复）。
+            // 注意必须显式静默而非删臂——删了会落进 other 兜底重新成日志行。
             "permission/preset" | "sandbox/mode" | "approval/policy" | "request/header"
             | "session-log-deepseek/delivery-accepted" | "session/end-seed"
-            | "agent/inbox/spliced" | "workspace/changes" | "snapshot" => {
-                self.log_once(ety.to_string(), format!("{ety}: {}", compact(data, 140)));
-            }
+            | "agent/inbox/spliced" | "workspace/changes" | "snapshot" => {}
             "model/selection" => {
                 // data = {provider, model, reasoningEffort?}（host projection apply 同款读取）。
                 let spec = data.get("provider").and_then(Value::as_str).and_then(|p| {
