@@ -132,4 +132,5 @@
 ### Round-2 集成验证（smoke live，2026-11-29 18:01）
 
 - 启动链全绿：host-ready→auth→booted→mux-ready→48 会话列表→建会话→prompt accepted→snapshot→**完整 turn 生命周期事件全部到达**（tool/result、step/start+end、assistant/message、turn/end）。
-- **已知问题（round-3 工单）**：turn 完成后长时间空闲，mux 被对端 reset（os error 10054）。wire 层实证过 100s 裸连接无超时，但挂 stream 的连接在 60s+ 空闲后被重置——需查证 host 侧 stream 空闲回收策略；smoke 进程未自行退出（writer 线程阻塞已知问题）。 reconnect/keepalive/退出卫生是 round-3 核心工单。
+- **初判误报，已纠正**：日志尾部的 `transport-error os error 10054` 不是空闲重置——smoke 模式本无自动退出（源码确认无 exit 逻辑），90s timeout 强杀进程树 → host 被 drop 杀掉 → mux 在 teardown 中报 reset，属正常关闭时序。**完整 turn 生命周期在 kill 前早已全部到达，集成无缺陷**。
+- round-3 真实工单（不变）：mux 断连重连+会话重同步（真实网络/host 故障场景）、writer 线程退出卫生（wire agent 已记录阻塞形态）、host 崩溃 UX。
