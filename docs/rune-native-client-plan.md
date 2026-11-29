@@ -107,7 +107,8 @@
 > - **Phase 1 垂直切片完成** ✅ —— dsh-shell 端到端可用（e067eea）
 > - **Phase 2 round-2 完成**（2026-11-29）—— wire/host 硬化轨道（typed client、waterfall 词汇表纠正、session/page 语义、codegen 可行性结论、mux/host 强化）+ shell UX 轨道（审批卡全链路、working 指示、去重、稳定行键、分页、22/22 测试）。详见 parity-ledger.md round-2 节
 > - **round-3 完成**（2026-11-29 深夜）—— markdown 渲染 + 五工单全实证：smoke 自动退出（验证基建）、writer 线程退出卫生（含读线程僵尸对称修复）、mux 断连重连+会话重同步（snapshot 权威语义）、host 崩溃检测重生（真实 taskkill 实证 + interrupted 终局发现）、user-questions waterfall UI（问答卡全链路 isError:false）。详见 parity-ledger.md round-3 节
-> - **round-4 候选**：dsh-session crate 抽取（headless 状态机与 UI 分离——round-3 唯一未做项）、交互式 UI 人工验收（问题卡点击路径协议层已实证、视觉层待人工）、Phase 2 收尾对照
+> - **round-4 完成**（2026-11-29）—— 七项全实证：模型选择 UI（catalog RPC + 投影优先级）、会话归档（workspace/follow 全集 + 行内二段确认）、中断生成（cancel RPC + aborted 终局 + UTF-8 切片 panic 根因修复）、会话列表实时化（$events emit 帧消费 + running 指示）、工具行展开（args/result 全文负载 + replay 流甄别修复）、会话重命名（行内编辑 + authoritative title 回写）、composer 历史（输入框安全版 shell 语义）。详见 parity-ledger.md round-4 节
+> - **round-5 候选**：dsh-session crate 抽取（headless 状态机与 UI 分离——round-3 唯一未做项，规模随功能增长持续上升）、交互式 UI 人工验收、prompt 队列显式化（`session/updateQueue`——host inbox/spliced 已隐式排队，是否需 UI 层可见可控待评估）、Phase 2 收尾对照
 
 > - **Phase 0 全部通过** ✅ —— 0.1 协议（72/72 端点可达、双认证、mux、waterfall 闭环）、0.2 IME（一票否决解除，微信/微软拼音双验证）、0.3 sidecar（Rust 探针实证生命周期）
 > - **Phase 1 垂直切片完成** ✅ —— `rune/apps/dsh-shell` 端到端跑通：真实 home、stepfun/step-5-preview、工具调用渲染、9/9 reducer 单测、headless 快照验证
