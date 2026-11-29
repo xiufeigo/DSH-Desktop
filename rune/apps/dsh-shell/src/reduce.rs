@@ -1,5 +1,5 @@
 //! reduce：session/follow 流帧 → 时间线行，数据驱动。
-//! 形状实证（真实 home 157KB snapshot + live 流）：
+//! 形状实证（真实 home 157KB snapshot + live 流 + wire-probe 审批捕获）：
 //! - snapshot = { type, header, cursor, records[], hasMore, projections }
 //!   records 每项与增量帧同形：{ type:"event", event:{ type, seq, time, data } }
 //! - user/message:      data.content = [{type:"text",text}]，data.role="user"
@@ -7,9 +7,20 @@
 //!   每个 step 一条完整消息；同 (turn,step) 重发时**替换**而非追加（流式增长语义）
 //! - system/message:    data.message.content = [{type:"text",text}]
 //! - tool/call:         data.{turn,step,callId,name,arguments(JSON 字符串)}
-//! - tool/result:       data.message.{content:[{type,text}],isError}
+//! - tool/result:       data.message.{content:[{type,text}],isError,toolCallId,source:{callId}}
 //! - turn/start {turn}  turn/end {turn,reason:{kind}}  step/start|end {turn,step}
+//! - approval/asked:    data.{id,toolName,callId?,reason?}（无 displayReason）
+//! - approval/decided:  data.{id,outcome}，outcome ∈ allowed-once|rejected|cancelled|unavailable
 //! - session/title:     data.title 或 projections.values.title（snapshot）
+//!
+//! Round-2 设计：
+//! - 每行带稳定单调 `id`（fold 时分配），view 用它做 key——同 step 替换不再重挂元素。
+//! - 工具调用按 callId 全生命周期跟踪：tool-call 块 / tool/call 事件先到的渲染行，
+//!   后到的去重；tool/result 并入同一行（`tool_results` 表跨 step 重发存活）。
+//! - `working` 是派生状态而不是行：step/start 置 Generating，assistant/message 带
+//!   tool-call 块转 Tool，step/end 清除；view 在时间线尾部画动画行。
+//! - 审批卡片行由 approval/asked|decided 会话事件折叠（历史回放也正确）；
+//!   交互所需的 eventId 在 UI 层的 waterfall 表里（events 流，不进 reducer）。
 
 use serde_json::Value;
 
@@ -18,22 +29,56 @@ pub enum RowKind {
     User,
     Assistant,
     Reasoning,
-    System,
     Tool,
     Error,
     Boundary,
     Log,
+    Approval,
+}
+
+/// 审批卡片行的结构化负载。outcome 语义（host 源码 dsh-user-approval）：
+/// `allowed-once` 批准 / `rejected` 拒绝 / `cancelled` 取消 / `unavailable` 无应答通道。
+#[derive(Debug, Clone)]
+pub struct ApprovalInfo {
+    /// approval/asked 的审批 id（与 approval/decided 关联的唯一键）。
+    pub approval_id: String,
+    pub tool_name: String,
+    pub call_id: Option<String>,
+    pub reason: String,
+    /// None = 待决；Some(outcome) = 已决（host 规范化后的四态之一）。
+    pub outcome: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Row {
+    /// 稳定单调行 id：fold 时分配，同 step 重发按位复用（见 fold_assistant）。
+    pub id: u64,
     pub kind: RowKind,
     pub text: String,
+    pub approval: Option<Box<ApprovalInfo>>,
 }
 
 impl Row {
     pub fn new(kind: RowKind, text: impl Into<String>) -> Row {
-        Row { kind, text: text.into() }
+        Row { id: 0, kind, text: text.into(), approval: None }
+    }
+}
+
+/// 工作指示相位（派生状态，不落行）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Working {
+    /// step/start 后、assistant/message 前：模型生成中。
+    Generating { turn: u64, step: u64 },
+    /// assistant/message 带 tool-call 块或 tool/call 到达：工具执行中（含等审批）。
+    Tool { turn: u64, step: u64, name: String },
+}
+
+impl Working {
+    pub fn label(&self) -> String {
+        match self {
+            Working::Generating { .. } => "正在思考".to_string(),
+            Working::Tool { name, .. } => format!("正在执行 {name}"),
+        }
     }
 }
 
@@ -47,7 +92,21 @@ pub struct Timeline {
     /// 已渲染的工具调用 id：assistant/message 的 tool-call 块与独立 tool/call
     /// 事件描述同一次调用（实证 seq 15/16 同 id），按 id 去重。
     seen_tool_calls: std::collections::BTreeSet<String>,
+    /// callId → 工具行 id：tool/result 到达时原位合并结果。
+    tool_rows: std::collections::BTreeMap<String, u64>,
+    /// callId → (结果摘要, is_error)：结果先存表，行重建（同 step 替换）时带出，
+    /// 这样合并不因 assistant 重发丢失。
+    tool_results: std::collections::BTreeMap<String, (String, bool)>,
+    /// 审批 id → outcome 的暂存：decided 先于 asked 折叠（跨页边界）时存这里，
+    /// asked 到达时取出——避免跨页断链的卡片永远 pending。
+    decided_outcomes: std::collections::BTreeMap<String, String>,
+    /// 工作指示相位：派生状态，view 在尾部画行。
+    pub working: Option<Working>,
+    /// snapshot/page 分页状态：最老已加载 seq 与是否还有更早页。
+    pub oldest_seq: Option<u64>,
+    pub has_more: bool,
     pub title: String,
+    next_id: u64,
 }
 
 /// 抠 content 块数组里某 type 的全部文本。
@@ -89,16 +148,29 @@ impl Timeline {
         self.open_step = None;
         self.seen_once.clear();
         self.seen_tool_calls.clear();
+        self.tool_rows.clear();
+        self.tool_results.clear();
+        self.decided_outcomes.clear();
+        self.working = None;
+        self.oldest_seq = None;
+        self.has_more = false;
         self.title.clear();
+        // next_id 不清零：id 只需稳定唯一，跨会话单调无妨。
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
     }
 
     fn push(&mut self, kind: RowKind, text: impl Into<String>) {
-        self.rows.push(Row::new(kind, text));
+        let id = self.alloc_id();
+        self.rows.push(Row { id, ..Row::new(kind, text) });
     }
 
     fn log_once(&mut self, key: String, text: String) {
         if self.seen_once.insert(key) {
-            self.rows.push(Row::new(RowKind::Log, text));
+            self.push(RowKind::Log, text);
         }
     }
 
@@ -120,7 +192,7 @@ impl Timeline {
     }
 
     /// 单条 `{type:"event",event:{…}}` 记录（增量帧与 snapshot.records 项同形）。
-    fn fold_record(&mut self, record: &Value) {
+    pub fn fold_record(&mut self, record: &Value) {
         let ev = &record["event"];
         let ety = ev.get("type").and_then(Value::as_str).unwrap_or("?");
         let data = ev.get("data").cloned().unwrap_or(Value::Null);
@@ -148,18 +220,67 @@ impl Timeline {
             return;
         };
         eprintln!("[dsh-shell] snapshot: {} records", records.len());
+        // 分页锚点：首条记录的 seq 即本页窗口下界（host paginate 的 cut）。
+        self.oldest_seq = records
+            .first()
+            .and_then(|r| r.get("event"))
+            .and_then(|e| e.get("seq"))
+            .and_then(Value::as_u64);
+        self.has_more = value.get("hasMore").and_then(Value::as_bool) == Some(true);
         for r in records {
             self.fold_record(r);
         }
-        if value.get("hasMore").and_then(Value::as_bool) == Some(true) {
-            self.push(RowKind::Log, "（历史还有更早的页，hasMore=true — 切片未实现分页）");
-        }
     }
 
-    fn fold_event(&mut self, ety: &str, data: &Value, seq: u64) {
+    /// session/page 返回的更早一页：折叠后**前插**到现有行之前。
+    /// host paginate 语义（源码实证）：end = throughSeq+1，反向按 message 组切 cut，
+    /// 返回 [cut, end)——严格更老且与已加载窗口相接，无重叠。
+    pub fn prepend_page(&mut self, records: &[Value], has_more: bool) {
+        if records.is_empty() {
+            self.has_more = has_more;
+            return;
+        }
+        // 子时间线隔离折叠：log_once 键预播种，避免与主时间线重复记事。
+        let mut sub = Timeline::default();
+        sub.seen_once = self.seen_once.clone();
+        for r in records {
+            sub.fold_record(r);
+        }
+        // 子行全部重发主时间线的 id（保持全局唯一稳定）。
+        for row in &mut sub.rows {
+            row.id = self.alloc_id();
+        }
+        let n = sub.rows.len();
+        // 状态归并：工具结果/调用去重表、一次性日志键、审批 outcome 暂存。
+        self.seen_tool_calls.extend(sub.seen_tool_calls.iter().cloned());
+        self.seen_once.extend(sub.seen_once.iter().cloned());
+        for (k, v) in sub.tool_results {
+            self.tool_results.entry(k).or_insert(v);
+        }
+        for (k, v) in sub.decided_outcomes {
+            self.decided_outcomes.entry(k).or_insert(v);
+        }
+        // 前插行，open_step 行区间整体上移 n。
+        let mut rows = sub.rows;
+        rows.append(&mut self.rows);
+        self.rows = rows;
+        if let Some((t, s, start, end)) = self.open_step {
+            self.open_step = Some((t, s, start + n, end + n));
+        }
+        self.oldest_seq = records
+            .first()
+            .and_then(|r| r.get("event"))
+            .and_then(|e| e.get("seq"))
+            .and_then(Value::as_u64)
+            .or(self.oldest_seq);
+        self.has_more = has_more;
+    }
+
+    fn fold_event(&mut self, ety: &str, data: &Value, _seq: u64) {
         match ety {
             "user/message" => {
                 self.close_step();
+                self.working = None;
                 // source.kind 实证：user（真人，带 rpcId）/ runtime-context / skill-catalog。
                 // 后两种是 host 注入的上下文，不是用户打字——落成一次性日志行。
                 let kind = data
@@ -194,19 +315,21 @@ impl Timeline {
             "tool/call" => {
                 self.close_step();
                 let call_id = data.get("callId").and_then(Value::as_str).unwrap_or("");
+                let name = data.get("name").and_then(Value::as_str).unwrap_or("?");
+                self.working = Some(Working::Tool {
+                    turn: data.get("turn").and_then(Value::as_u64).unwrap_or(0),
+                    step: data.get("step").and_then(Value::as_u64).unwrap_or(0),
+                    name: name.to_string(),
+                });
                 // 与 assistant/message 的 tool-call 块同 id 重复（实证）：已渲染则跳过。
                 if !call_id.is_empty() && self.seen_tool_calls.contains(call_id) {
                     return;
                 }
-                if !call_id.is_empty() {
-                    self.seen_tool_calls.insert(call_id.to_string());
-                }
-                let name = data.get("name").and_then(Value::as_str).unwrap_or("?");
                 let args = data
                     .get("arguments")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                self.push(RowKind::Tool, format!("→ {name}  {}", args_brief(args)));
+                self.push_tool_row(call_id, name, args);
             }
             "tool/result" => {
                 self.close_step();
@@ -214,6 +337,25 @@ impl Timeline {
                 let is_error = msg.get("isError").and_then(Value::as_bool) == Some(true);
                 let text = blocks_text(msg.get("content"), "text");
                 let brief = compact(&Value::String(text), 160);
+                // 实证：关联 id 在 message.toolCallId（source.callId 同值）。
+                let call_id = msg
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .or_else(|| msg.get("source").and_then(|s| s.get("callId")).and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_string();
+                if !call_id.is_empty() {
+                    self.tool_results.insert(call_id.clone(), (brief.clone(), is_error));
+                    // 已有渲染行则原位合并（行文本重算，id 不变——view 不重挂）。
+                    if let Some(row_id) = self.tool_rows.get(&call_id).copied() {
+                        if let Some(row) = self.rows.iter_mut().find(|r| r.id == row_id) {
+                            row.text = Self::tool_row_text(&row.text, &brief, is_error);
+                            row.kind = if is_error { RowKind::Error } else { RowKind::Tool };
+                        }
+                        return;
+                    }
+                }
+                // 无对应调用行（如调用行在上层窗口之外）：独立结果行兜底。
                 if is_error {
                     self.push(RowKind::Error, format!("工具错误: {brief}"));
                 } else {
@@ -227,6 +369,7 @@ impl Timeline {
             }
             "turn/end" => {
                 self.close_step();
+                self.working = None;
                 let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
                 let reason = data
                     .get("reason")
@@ -244,6 +387,43 @@ impl Timeline {
                     self.push(RowKind::Error, format!("turn {turn} 失败: {msg}"));
                 } else {
                     self.push(RowKind::Boundary, format!("turn {turn} 结束 · {reason}"));
+                }
+            }
+            "approval/asked" => {
+                self.close_step();
+                let id = data.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                let tool_name = data.get("toolName").and_then(Value::as_str).unwrap_or("?").to_string();
+                let call_id = data.get("callId").and_then(Value::as_str).map(str::to_string);
+                let reason = data.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
+                // decided 可能先折叠（跨页边界）：取回暂存 outcome。
+                let outcome = self.decided_outcomes.remove(&id);
+                let row_id = self.alloc_id();
+                let info = ApprovalInfo { approval_id: id, tool_name, call_id, reason, outcome };
+                self.rows.push(Row {
+                    id: row_id,
+                    kind: RowKind::Approval,
+                    text: String::new(),
+                    approval: Some(Box::new(info)),
+                });
+            }
+            "approval/decided" => {
+                self.close_step();
+                let id = data.get("id").and_then(Value::as_str).unwrap_or("");
+                let outcome = data.get("outcome").and_then(Value::as_str).unwrap_or("?").to_string();
+                let mut resolved = false;
+                for row in &mut self.rows {
+                    if row.kind == RowKind::Approval
+                        && let Some(info) = row.approval.as_mut()
+                        && info.approval_id == id
+                    {
+                        info.outcome = Some(outcome.clone());
+                        resolved = true;
+                        break;
+                    }
+                }
+                if !resolved {
+                    // asked 还没折叠（跨页或竞态）：暂存，asked 到达时取回。
+                    self.decided_outcomes.insert(id.to_string(), outcome);
                 }
             }
             "assistant/attempt" => {
@@ -282,12 +462,13 @@ impl Timeline {
                     );
                 }
             }
-            "step/start" | "step/end" => {
-                // 太碎，不渲染（turn 边界已经够读）；留一行便于排查时对照 seq。
-                self.log_once(
-                    format!("{ety}-note"),
-                    format!("（{ety} 事件存在，切片不逐条渲染；seq {seq}）"),
-                );
+            "step/start" => {
+                let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
+                let step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
+                self.working = Some(Working::Generating { turn, step });
+            }
+            "step/end" => {
+                self.working = None;
             }
             "session/title" => {
                 if let Some(t) = data.get("title").and_then(Value::as_str).or_else(|| data.as_str()) {
@@ -297,7 +478,7 @@ impl Timeline {
             "session/title-llm-request" => {}
             "permission/preset" | "sandbox/mode" | "approval/policy" | "request/header"
             | "request/context" | "session-log-deepseek/delivery-accepted" | "session/end-seed"
-            | "agent/inbox/spliced" | "workspace/changes" | "snapshot" => {
+            | "agent/inbox/spliced" | "workspace/changes" | "model/selection" | "snapshot" => {
                 self.log_once(ety.to_string(), format!("{ety}: {}", compact(data, 140)));
             }
             other => {
@@ -317,6 +498,38 @@ impl Timeline {
         }
     }
 
+    /// 工具调用行文本：调用行 + 可选结果行（合并展示）。
+    /// `existing` 是行里已有文本（含工具名/参数），结果追加为第二行。
+    fn tool_row_text(call_line: &str, result_brief: &str, is_error: bool) -> String {
+        // 重算幂等：调用行可能已含旧结果——取第一行（调用行）重拼。
+        let head = call_line.lines().next().unwrap_or(call_line);
+        if result_brief.is_empty() {
+            head.to_string()
+        } else {
+            let arrow = if is_error { "✗" } else { "←" };
+            format!("{head}\n{arrow} {result_brief}")
+        }
+    }
+
+    /// 渲染一行工具调用并登记全生命周期表（去重 + 结果合并 + 稳定 id）。
+    fn push_tool_row(&mut self, call_id: &str, name: &str, args: &str) -> u64 {
+        if !call_id.is_empty() {
+            self.seen_tool_calls.insert(call_id.to_string());
+        }
+        let call_line = format!("→ {name}  {}", args_brief(args));
+        // 结果可能先到（跨 step 重发存活于 tool_results）：直接带出合并态。
+        let (text, is_error) = match self.tool_results.get(call_id) {
+            Some((brief, err)) => (Self::tool_row_text(&call_line, brief, *err), *err),
+            None => (call_line, false),
+        };
+        let id = self.alloc_id();
+        self.rows.push(Row { id, kind: if is_error { RowKind::Error } else { RowKind::Tool }, text, approval: None });
+        if !call_id.is_empty() {
+            self.tool_rows.insert(call_id.to_string(), id);
+        }
+        id
+    }
+
     /// assistant/message：同一 (turn,step) 重发整段替换；新 step 追加。
     /// content 分块：reasoning → Reasoning 行，text → Assistant 行，tool-call → Tool 行。
     fn fold_assistant(&mut self, data: &Value) {
@@ -325,7 +538,12 @@ impl Timeline {
         let content = data.get("message").and_then(|m| m.get("content"));
 
         // 组装这一 step 的渲染行：按 content 块的原始顺序（实证 [text, tool-call]）。
+        // 行 id 先置 0，替换/追加时统一分配（替换路径按位复用旧 id 保稳定）。
         let mut out: Vec<Row> = Vec::new();
+        // (out 内位置, callId)：行落位后补登 tool_rows，tool/result 才能原位合并。
+        let mut tool_regs: Vec<(usize, String)> = Vec::new();
+        let mut has_tool_calls = false;
+        let mut first_tool_name = String::new();
         if let Some(Value::Array(blocks)) = content {
             for b in blocks {
                 let ty = b.get("type").and_then(Value::as_str).unwrap_or("");
@@ -345,21 +563,34 @@ impl Timeline {
                         }
                     }
                     "tool-call" | "tool_call" => {
-                        let id = b
+                        has_tool_calls = true;
+                        let id_key = b
                             .get("id")
                             .or_else(|| b.get("callId"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        if !id.is_empty() {
-                            self.seen_tool_calls.insert(id.to_string());
-                        }
                         let name = b.get("name").and_then(Value::as_str).unwrap_or("?");
+                        if first_tool_name.is_empty() {
+                            first_tool_name = name.to_string();
+                        }
                         let args = b
                             .get("arguments")
                             .or_else(|| b.get("args"))
                             .map(|a| if a.is_string() { a.as_str().unwrap_or("").to_string() } else { a.to_string() })
                             .unwrap_or_default();
-                        out.push(Row::new(RowKind::Tool, format!("→ {name}  {}", args_brief(&args))));
+                        if !id_key.is_empty() {
+                            self.seen_tool_calls.insert(id_key.to_string());
+                        }
+                        let call_line = format!("→ {name}  {}", args_brief(&args));
+                        let (text, is_error) = match self.tool_results.get(id_key) {
+                            Some((brief, err)) => (Self::tool_row_text(&call_line, brief, *err), *err),
+                            None => (call_line, false),
+                        };
+                        let row = Row::new(if is_error { RowKind::Error } else { RowKind::Tool }, text);
+                        out.push(row);
+                        if !id_key.is_empty() {
+                            tool_regs.push((out.len() - 1, id_key.to_string()));
+                        }
                     }
                     _ => {}
                 }
@@ -369,17 +600,50 @@ impl Timeline {
             return;
         }
 
-        match self.open_step {
+        // 工作相位：assistant 消息到达，生成结束；有工具调用则转入执行相位。
+        if let Some(w) = &self.working {
+            let (wt, ws) = match w {
+                Working::Generating { turn: t, step: s } => (*t, *s),
+                Working::Tool { turn: t, step: s, .. } => (*t, *s),
+            };
+            if wt == turn && ws == step {
+                self.working = if has_tool_calls {
+                    Some(Working::Tool { turn, step, name: first_tool_name.clone() })
+                } else {
+                    None
+                };
+            }
+        }
+
+        let start = match self.open_step {
             Some((t, s, start, end)) if t == turn && s == step => {
-                // 同 step 重发：整段替换 [start,end)。
+                // 同 step 重发：整段替换 [start,end)，行 id 按位复用旧的（位数对齐），
+                // 超出的新行分配新 id——key 稳定，元素不重挂。
+                let old_len = end - start;
+                let old_ids: Vec<u64> = self.rows[start..end].iter().map(|r| r.id).collect();
+                for (i, row) in out.iter_mut().enumerate() {
+                    row.id = if i < old_len { old_ids[i] } else { self.alloc_id() };
+                }
                 let n = out.len();
                 self.rows.splice(start..end, out);
                 self.open_step = Some((turn, step, start, start + n));
+                start
             }
             _ => {
+                for row in &mut out {
+                    row.id = self.alloc_id();
+                }
                 let start = self.rows.len();
                 self.rows.extend(out);
                 self.open_step = Some((turn, step, start, self.rows.len()));
+                start
+            }
+        };
+        // 落位后补登 tool_rows：callId → 行 id，tool/result 到达时原位合并。
+        // 替换路径行 id 按位复用，指向自然跟随；追加路径指向新 id。
+        for (idx, call_id) in tool_regs {
+            if let Some(row) = self.rows.get(start + idx) {
+                self.tool_rows.insert(call_id, row.id);
             }
         }
     }
@@ -533,5 +797,252 @@ mod tests {
         }
         let logs: Vec<_> = tl.rows.iter().filter(|r| r.kind == RowKind::Log).collect();
         assert_eq!(logs.len(), 1, "未知类型每种只记一行");
+    }
+
+    // ---------- round-2：稳定 id / 工具合并 / working / 审批 / 分页 ----------
+
+    #[test]
+    fn row_ids_are_stable_across_same_step_replacement() {
+        // round-2 task 4：同 step 重发按位复用行 id，view 的 key 不重挂。
+        let mut tl = Timeline::default();
+        tl.fold(&event("assistant/message", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"assistant","content":[{"type":"text","text":"Hel"}]},
+        })));
+        let first_id = tl.rows.iter().find(|r| r.kind == RowKind::Assistant).unwrap().id;
+        tl.fold(&event("assistant/message", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"assistant","content":[{"type":"text","text":"Hello."}]},
+        })));
+        let second_id = tl.rows.iter().find(|r| r.kind == RowKind::Assistant).unwrap().id;
+        assert_eq!(first_id, second_id, "同 step 重发应复用行 id");
+        assert!(first_id != 0, "行 id 必须已分配");
+    }
+
+    #[test]
+    fn row_ids_unique_across_rows() {
+        let mut tl = Timeline::default();
+        tl.fold(&event("user/message", json!({
+            "content":[{"type":"text","text":"hi"}],"source":{"kind":"user"},"role":"user"})));
+        tl.fold(&event("assistant/message", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"assistant","content":[{"type":"text","text":"hello"}]},
+        })));
+        let ids: Vec<u64> = tl.rows.iter().map(|r| r.id).collect();
+        let mut dedup = ids.clone();
+        dedup.sort_unstable();
+        dedup.dedup();
+        assert_eq!(ids.len(), dedup.len(), "行 id 全局唯一: {ids:?}");
+        assert!(ids.iter().all(|i| *i != 0));
+    }
+
+    #[test]
+    fn tool_result_merges_into_call_row() {
+        // round-2 task 3：tool/result 并入既有调用行，行 id 不变。
+        let mut tl = Timeline::default();
+        tl.fold(&event("tool/call", json!({
+            "turn": 1, "step": 1, "callId": "call-9", "name": "read",
+            "arguments": "{\"file_path\":\"a.md\"}",
+        })));
+        let row_id = tl.rows.iter().find(|r| r.kind == RowKind::Tool).unwrap().id;
+        tl.fold(&event("tool/result", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"tool","toolCallId":"call-9",
+                "content":[{"type":"text","text":"file contents here"}],"isError":false},
+        })));
+        let rows: Vec<_> = tl.rows.iter().filter(|r| r.kind == RowKind::Tool).collect();
+        assert_eq!(rows.len(), 1, "结果应合并而非新增行: {:?}", tl.rows.iter().map(|r| &r.text).collect::<Vec<_>>());
+        assert_eq!(rows[0].id, row_id, "合并原位更新，行 id 不变");
+        assert!(rows[0].text.contains("file contents here"), "合并行含结果: {}", rows[0].text);
+        assert!(rows[0].text.contains('→'), "合并行保留调用行: {}", rows[0].text);
+        assert!(rows[0].text.contains('←'), "合并行有结果箭头: {}", rows[0].text);
+    }
+
+    #[test]
+    fn tool_result_merges_into_assistant_block_row() {
+        // assistant/message 的 tool-call 块渲染的行同样要被 tool/result 合并（实证主路径）。
+        let mut tl = Timeline::default();
+        tl.fold(&event("assistant/message", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"assistant","content":[
+                {"type":"tool-call","id":"call-7","name":"write","arguments":"{\"file_path\":\"b.md\"}"},
+            ]},
+        })));
+        tl.fold(&event("tool/result", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"tool","toolCallId":"call-7",
+                "content":[{"type":"text","text":"written ok"}],"isError":false},
+        })));
+        let rows: Vec<_> = tl.rows.iter().filter(|r| r.kind == RowKind::Tool).collect();
+        assert_eq!(rows.len(), 1, "结果应并入 assistant 块渲染的调用行: {:?}", tl.rows.iter().map(|r| (&r.kind, &r.text)).collect::<Vec<_>>());
+        assert!(rows[0].text.contains("written ok"));
+    }
+
+    #[test]
+    fn tool_error_result_recolors_row_not_duplicates() {
+        let mut tl = Timeline::default();
+        tl.fold(&event("tool/call", json!({
+            "turn": 1, "step": 1, "callId": "call-e", "name": "bash", "arguments": "{\"command\":\"x\"}",
+        })));
+        tl.fold(&event("tool/result", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"tool","toolCallId":"call-e",
+                "content":[{"type":"text","text":"permission denied"}],"isError":true},
+        })));
+        assert_eq!(tl.rows.len(), 1, "错误结果并入同一行");
+        assert_eq!(tl.rows[0].kind, RowKind::Error, "错误结果把行染成 Error");
+        assert!(tl.rows[0].text.contains('✗'));
+    }
+
+    #[test]
+    fn result_merge_survives_same_step_replacement() {
+        // 结果合并后 assistant 同 step 重发：新行仍带出已合并结果（tool_results 表存活）。
+        let mut tl = Timeline::default();
+        let msg = |texts: &str| event("assistant/message", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"assistant","content":[
+                {"type":"text","text": texts},
+                {"type":"tool-call","id":"call-r","name":"read","arguments":"{\"file_path\":\"a.md\"}"},
+            ]},
+        }));
+        tl.fold(&msg("reading"));
+        tl.fold(&event("tool/result", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"tool","toolCallId":"call-r",
+                "content":[{"type":"text","text":"merged result"}],"isError":false},
+        })));
+        tl.fold(&msg("reading."));
+        let tool = tl.rows.iter().find(|r| r.kind == RowKind::Tool).unwrap();
+        assert!(tool.text.contains("merged result"), "step 重发后结果仍在: {}", tool.text);
+    }
+
+    #[test]
+    fn working_follows_step_lifecycle() {
+        let mut tl = Timeline::default();
+        assert!(tl.working.is_none());
+        tl.fold(&event("step/start", json!({"turn": 1, "step": 1})));
+        assert!(matches!(tl.working, Some(Working::Generating { turn: 1, step: 1 })));
+        // 无工具调用的 assistant 消息：生成结束，working 清除。
+        tl.fold(&event("assistant/message", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"assistant","content":[{"type":"text","text":"done"}]},
+        })));
+        assert!(tl.working.is_none(), "纯文本消息到达后无工作指示");
+    }
+
+    #[test]
+    fn working_switches_to_tool_phase() {
+        let mut tl = Timeline::default();
+        tl.fold(&event("step/start", json!({"turn": 1, "step": 1})));
+        tl.fold(&event("assistant/message", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"assistant","content":[
+                {"type":"tool-call","id":"c1","name":"pwsh","arguments":"{\"command\":\"x\"}"},
+            ]},
+        })));
+        match &tl.working {
+            Some(Working::Tool { name, .. }) => assert_eq!(name, "pwsh"),
+            other => panic!("带 tool-call 的消息后应转 Tool 相位: {other:?}"),
+        }
+        tl.fold(&event("step/end", json!({"turn": 1, "step": 1})));
+        assert!(tl.working.is_none());
+    }
+
+    #[test]
+    fn approval_asked_then_decided_resolves_in_place() {
+        // 实证形状：wire-probe capture seq 33/34。
+        let mut tl = Timeline::default();
+        tl.fold(&event("approval/asked", json!({
+            "id": "appr-1", "toolName": "pwsh", "callId": "call-1",
+            "reason": "escalate sandbox to danger-full-access: run script",
+        })));
+        assert_eq!(kinds(&tl), vec![RowKind::Approval]);
+        let info = tl.rows[0].approval.as_ref().unwrap();
+        assert_eq!(info.tool_name, "pwsh");
+        assert!(info.outcome.is_none(), "asked 后应 pending");
+        let row_id = tl.rows[0].id;
+        tl.fold(&event("approval/decided", json!({"id": "appr-1", "outcome": "allowed-once"})));
+        let info = tl.rows[0].approval.as_ref().unwrap();
+        assert_eq!(info.outcome.as_deref(), Some("allowed-once"));
+        assert_eq!(tl.rows[0].id, row_id, "决议原位更新，行 id 不变");
+        assert_eq!(tl.rows.len(), 1, "decided 不新增行");
+    }
+
+    #[test]
+    fn approval_decided_before_asked_still_resolves() {
+        // 跨页边界：decided 先折叠（在主窗口），asked 后随更早页到达。
+        let mut tl = Timeline::default();
+        tl.fold(&event("approval/decided", json!({"id": "appr-2", "outcome": "rejected"})));
+        assert!(tl.rows.is_empty(), "孤儿 decided 不落行");
+        tl.fold(&event("approval/asked", json!({
+            "id": "appr-2", "toolName": "bash", "reason": "x",
+        })));
+        let info = tl.rows[0].approval.as_ref().unwrap();
+        assert_eq!(info.outcome.as_deref(), Some("rejected"), "暂存 outcome 应在 asked 时取回");
+    }
+
+    #[test]
+    fn prepend_page_puts_older_rows_first() {
+        let mut tl = Timeline::default();
+        tl.fold(&json!({
+            "type": "snapshot", "header": {}, "cursor": 5, "hasMore": true,
+            "projections": {"values": {"title": "t"}},
+            "records": [
+                {"type":"event","event":{"type":"user/message","seq":4,"time":0,"data":{
+                    "content":[{"type":"text","text":"newer"}],"source":{"kind":"user"},"role":"user"}}},
+                {"type":"event","event":{"type":"assistant/message","seq":5,"time":0,"data":{
+                    "turn":1,"step":1,"message":{"role":"assistant","content":[{"type":"text","text":"newer answer"}]}}}},
+            ],
+        }));
+        assert_eq!(tl.oldest_seq, Some(4));
+        assert!(tl.has_more);
+        let newer_id = tl.rows.iter().find(|r| r.kind == RowKind::User).unwrap().id;
+        // 翻页：seq 1..3 的更老事件。
+        tl.prepend_page(&[
+            json!({"type":"event","event":{"type":"user/message","seq":1,"time":0,"data":{
+                "content":[{"type":"text","text":"older"}],"source":{"kind":"user"},"role":"user"}}}),
+            json!({"type":"event","event":{"type":"assistant/message","seq":2,"time":0,"data":{
+                "turn":0,"step":1,"message":{"role":"assistant","content":[{"type":"text","text":"older answer"}]}}}}),
+        ], false);
+        let texts: Vec<&str> = tl.rows.iter().filter(|r| r.kind == RowKind::User).map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, vec!["older", "newer"], "更老页应前插: {texts:?}");
+        assert!(!tl.has_more);
+        assert_eq!(tl.oldest_seq, Some(1));
+        // 原有行 id 不变（key 稳定——前插不重挂既有行）。
+        let still = tl.rows.iter().find(|r| r.text == "newer").unwrap().id;
+        assert_eq!(still, newer_id);
+        // 全部行 id 唯一。
+        let mut ids: Vec<u64> = tl.rows.iter().map(|r| r.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), tl.rows.len());
+    }
+
+    #[test]
+    fn prepend_page_does_not_duplicate_system_log_rows() {
+        let mut tl = Timeline::default();
+        tl.fold(&json!({
+            "type": "snapshot", "header": {}, "cursor": 3, "hasMore": true,
+            "projections": {"values": {}},
+            "records": [
+                {"type":"event","event":{"type":"system/message","seq":3,"time":0,"data":{
+                    "message":{"role":"system","content":[{"type":"text","text":"sys"}]}}}},
+            ],
+        }));
+        tl.prepend_page(&[
+            json!({"type":"event","event":{"type":"system/message","seq":1,"time":0,"data":{
+                "message":{"role":"system","content":[{"type":"text","text":"sys"}]}}}}),
+        ], false);
+        let logs = tl.rows.iter().filter(|r| r.kind == RowKind::Log).count();
+        assert!(logs <= 1, "system/message 折叠日志不应跨页重复: {logs}");
+    }
+
+    #[test]
+    fn step_events_no_longer_emit_log_rows() {
+        // round-2：step/start|end 驱动 working 指示，不再落日志行。
+        let mut tl = Timeline::default();
+        tl.fold(&event("step/start", json!({"turn": 1, "step": 1})));
+        tl.fold(&event("step/end", json!({"turn": 1, "step": 1})));
+        assert!(tl.rows.is_empty(), "step 事件不落行: {:?}", tl.rows);
     }
 }

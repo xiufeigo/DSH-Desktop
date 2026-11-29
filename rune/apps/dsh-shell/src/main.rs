@@ -1,8 +1,12 @@
-//! dsh-shell — DeepSeek Harness 的 Rune 原生桌面客户端，Phase-1 垂直切片。
+//! dsh-shell — DeepSeek Harness 的 Rune 原生桌面客户端，round-2 UX。
 //! 后台线程起 host sidecar（真实 home）→ 认证 → mux + $events → session/list；
 //! 会话时间线由 session/follow 事件流折叠而成；底部 composer 回车提交 prompt。
+//! round-2：审批 waterfall 交互卡片、工作指示动画、工具结果合并、稳定行 key、
+//! 顶部自动/手动分页（session/page）。
 //! 运行：cargo run -p dsh-shell；快照：-- --snap slice.png [--scene demo]；
-//! 冒烟：DSH_SHELL_SMOKE=1 或 -- --smoke（自动建会话 + 一条罐头 prompt）。
+//! 冒烟：DSH_SHELL_SMOKE=1 或 -- --smoke（自动建会话 + 罐头 prompt）。
+//! 冒烟覆盖：DSH_SHELL_SMOKE_PROMPT / DSH_SHELL_SMOKE_MODEL=provider/model /
+//! DSH_SHELL_SMOKE_ANSWER=approve|deny（waterfall 到达即按按钮同路径自动应答）。
 
 #![forbid(unsafe_code)]
 
@@ -10,20 +14,39 @@ mod net;
 mod reduce;
 
 use net::{Cmd, NetEvent, SessionInfo};
-use reduce::{RowKind, Timeline};
+use reduce::{ApprovalInfo, RowKind, Timeline};
 use rune::tok::{self, type_};
 use rune::{
     App, AppSpec, Color, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col, el, row, spacer, text,
     text_input,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Conn {
     Booting,
     Ready(u16),
     Failed(String),
+}
+
+/// 一个进行中的 waterfall 审批请求（$events 流下行帧的 UI 侧投影）。
+/// 交互回答需要 eventId + clientId（后者留在 net 层）；卡片展示数据全在这里。
+#[derive(Debug, Clone)]
+struct Waterfall {
+    event_id: String,
+    /// waterfall 帧的 agentId——实证等于 session id。
+    session_id: String,
+    call_id: Option<String>,
+    /// 卡片正文：displayReason.zh → displayReason.en → reason（实证三键链）。
+    display: String,
+    /// 我们已发送的回答：Some(true)=批准 / Some(false)=拒绝；None=未答。
+    answered: Option<bool>,
+    /// 应答 RPC 失败时的原因（按钮恢复可用，卡片提示）。
+    answer_error: Option<String>,
 }
 
 struct State {
@@ -39,11 +62,34 @@ struct State {
     ui_tx: mpsc::Sender<NetEvent>,
     cmd_tx: mpsc::Sender<Cmd>,
     cmd_rx: Option<mpsc::Receiver<Cmd>>,
+    /// 进行中的 waterfall（eventId 索引扫描即可，同时挂起的审批个位数）。
+    waterfalls: Vec<Waterfall>,
+    /// smoke 自动应答：approve=true / deny=false（DSH_SHELL_SMOKE_ANSWER）。
+    smoke_answer: Option<bool>,
+    /// 工作指示动画节拍（poll 按 clock 推进）。
+    tick: u64,
+    /// 时间线滚动位置（on_scroll_offset 只能写 live/Cell，poll 读它驱动分页）。
+    scroll_off: Rc<Cell<f32>>,
+    /// 内容滚动上限：0 表示内容未溢出——此时不自动分页（避免无意义全量加载）。
+    scroll_max: Rc<Cell<f32>>,
+    /// 分页状态机：loading 防重入，anchor 用于 prepend 后保持视口，exhausted 防空页死循环。
+    page_loading: bool,
+    page_anchor: Option<u64>,
+    page_exhausted: bool,
 }
 
 fn smoke_enabled() -> bool {
     std::env::var("DSH_SHELL_SMOKE").is_ok_and(|v| v != "0")
         || rune::extra_args().iter().any(|a| a == "--smoke")
+}
+
+fn smoke_answer() -> Option<bool> {
+    let v = std::env::var("DSH_SHELL_SMOKE_ANSWER").ok()?;
+    match v.as_str() {
+        "approve" | "yes" | "allow" | "1" => Some(true),
+        "deny" | "no" | "reject" | "0" => Some(false),
+        _ => None,
+    }
 }
 
 impl State {
@@ -63,6 +109,14 @@ impl State {
             ui_tx,
             cmd_tx,
             cmd_rx: Some(cmd_rx),
+            waterfalls: Vec::new(),
+            smoke_answer: smoke_answer(),
+            tick: 0,
+            scroll_off: Rc::new(Cell::new(0.0)),
+            scroll_max: Rc::new(Cell::new(0.0)),
+            page_loading: false,
+            page_anchor: None,
+            page_exhausted: false,
         }
     }
 
@@ -76,6 +130,9 @@ impl State {
         }
         self.selected = Some(id.clone());
         self.timeline.clear();
+        self.page_loading = false;
+        self.page_anchor = None;
+        self.page_exhausted = false;
         self.send(Cmd::Follow(id));
     }
 
@@ -94,6 +151,57 @@ impl State {
         self.input.clear();
         self.send(Cmd::Prompt { session_id, text });
     }
+
+    /// 回答审批——按钮处理器与 smoke 自动应答共用同一入口（wire 路径完全一致）。
+    fn answer_waterfall(&mut self, event_id: &str, approve: bool) {
+        if let Some(w) = self.waterfalls.iter_mut().find(|w| w.event_id == event_id) {
+            if w.answered.is_some() {
+                return;
+            }
+            w.answered = Some(approve);
+            w.answer_error = None;
+        }
+        self.send(Cmd::AnswerWaterfall { event_id: event_id.to_string(), approve });
+    }
+
+    /// 顶部分页触发（手动按钮与滚到顶自动都走这里）。
+    fn load_older(&mut self) {
+        if self.page_loading || self.page_exhausted || !self.timeline.has_more {
+            return;
+        }
+        let Some(session_id) = self.selected.clone() else { return };
+        let Some(oldest) = self.timeline.oldest_seq else { return };
+        if oldest == 0 {
+            self.timeline.has_more = false;
+            return;
+        }
+        self.page_loading = true;
+        // 锚定当前首行：prepend 后 keep_on_screen 把它留在原视口位置。
+        self.page_anchor = self.timeline.rows.first().map(|r| r.id);
+        self.send(Cmd::LoadOlder { session_id, through_seq: oldest as i64 - 1 });
+    }
+}
+
+/// waterfall ↔ 审批卡片关联：优先 callId 精确匹配（审批问到的工具调用），
+/// 降级为会话内唯一未答 waterfall（覆盖无 callId 的审批类型）。
+fn waterfall_for<'a>(s: &'a State, info: &ApprovalInfo) -> Option<&'a Waterfall> {
+    let session = s.selected.as_deref().unwrap_or("");
+    for w in &s.waterfalls {
+        if w.session_id != session {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (&w.call_id, &info.call_id)
+            && a == b
+        {
+            return Some(w);
+        }
+    }
+    let unans: Vec<&Waterfall> = s
+        .waterfalls
+        .iter()
+        .filter(|w| w.session_id == session && w.answered.is_none())
+        .collect();
+    if unans.len() == 1 { Some(unans[0]) } else { None }
 }
 
 fn setup(s: &mut State, waker: Waker) {
@@ -107,7 +215,34 @@ fn setup(s: &mut State, waker: Waker) {
     thread::spawn(move || net::run(ui_tx, cmd_rx, waker, smoke));
 }
 
-fn poll(s: &mut State, _clock: f64, _tx: &mut Tx) -> bool {
+/// 瀑布帧原文 → Waterfall 投影。形状实证见 net.rs 模块文档；
+/// （wire-probe capture）`request.displayReason` 同时带 en/zh。
+fn parse_waterfall(v: &serde_json::Value) -> Option<Waterfall> {
+    // net 层已过滤：到达这里的只有 event=="approval/request" 的帧
+    //（其余 waterfall 类型在 net 自动答 next 传递，不进 UI）。
+    let event_id = v.get("eventId").and_then(serde_json::Value::as_str)?.to_string();
+    let session_id = v.get("agentId").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+    let req = v.get("request").cloned().unwrap_or(serde_json::Value::Null);
+    let call_id = req.get("callId").and_then(serde_json::Value::as_str).map(str::to_string);
+    let reason = req.get("reason").and_then(serde_json::Value::as_str).unwrap_or("");
+    let display = req
+        .get("displayReason")
+        .and_then(|d| {
+            d.get("zh").and_then(serde_json::Value::as_str).or_else(|| d.get("en").and_then(serde_json::Value::as_str))
+        })
+        .unwrap_or(reason)
+        .to_string();
+    Some(Waterfall {
+        event_id,
+        session_id,
+        call_id,
+        display,
+        answered: None,
+        answer_error: None,
+    })
+}
+
+fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     while let Ok(ev) = s.ui_rx.try_recv() {
         changed = true;
@@ -139,6 +274,8 @@ fn poll(s: &mut State, _clock: f64, _tx: &mut Tx) -> bool {
                 eprintln!("[dsh-shell] ui: session created {id}");
                 s.selected = Some(id.clone());
                 s.timeline.clear();
+                s.page_loading = false;
+                s.page_exhausted = false;
                 s.send(Cmd::RefreshSessions);
             }
             NetEvent::FollowItem { session_id, value } => {
@@ -165,15 +302,62 @@ fn poll(s: &mut State, _clock: f64, _tx: &mut Tx) -> bool {
                     eprintln!("[dsh-shell] lifecycle: events-ready {}", net::preview(&value, 160));
                 }
             }
-            NetEvent::PromptResult { session_id, result } => {
-                if s.selected.as_deref() == Some(session_id.as_str()) {
-                    match result {
-                        Ok(_) => {}
-                        Err(e) => s
-                            .timeline
-                            .rows
-                            .push(reduce::Row::new(RowKind::Error, format!("prompt 被拒: {e}"))),
+            NetEvent::Waterfall(value) => {
+                eprintln!("[dsh-shell] ui: waterfall frame {}", net::preview(&value, 200));
+                if let Some(w) = parse_waterfall(&value) {
+                    // 去重：同 eventId 重投（重连重建）覆盖而不是堆积。
+                    s.waterfalls.retain(|x| x.event_id != w.event_id);
+                    let eid = w.event_id.clone();
+                    let auto = s.smoke_answer;
+                    s.waterfalls.push(w);
+                    if let Some(approve) = auto {
+                        eprintln!("[dsh-shell] smoke: auto-answering waterfall {eid} approve={approve}");
+                        s.answer_waterfall(&eid, approve);
                     }
+                }
+            }
+            NetEvent::WaterfallCancel { event_id } => {
+                s.waterfalls.retain(|w| w.event_id != event_id);
+            }
+            NetEvent::WaterfallAnswered { event_id, result } => {
+                if let Err(e) = result {
+                    eprintln!("[dsh-shell] ui: waterfall answer failed: {e}");
+                    if let Some(w) = s.waterfalls.iter_mut().find(|w| w.event_id == event_id) {
+                        w.answer_error = Some(e);
+                        w.answered = None; // 失败则恢复可答状态，允许重试
+                    }
+                }
+            }
+            NetEvent::PromptResult { session_id, result } => {
+                if s.selected.as_deref() == Some(session_id.as_str())
+                    && let Err(e) = result
+                {
+                    s.timeline
+                        .rows
+                        .push(reduce::Row::new(RowKind::Error, format!("prompt 被拒: {e}")));
+                }
+            }
+            NetEvent::PageLoaded { session_id, records, has_more } => {
+                if s.selected.as_deref() == Some(session_id.as_str()) {
+                    if records.is_empty() {
+                        // 空页防死循环：视为没有更多。
+                        eprintln!("[dsh-shell] ui: page empty — pagination exhausted");
+                        s.page_exhausted = true;
+                        s.timeline.has_more = false;
+                    } else {
+                        s.timeline.prepend_page(&records, has_more);
+                        if let Some(anchor) = s.page_anchor.take() {
+                            tx.keep_on_screen(format!("tl-{anchor}"));
+                        }
+                    }
+                    s.page_loading = false;
+                }
+            }
+            NetEvent::PageError { session_id, error } => {
+                if s.selected.as_deref() == Some(session_id.as_str()) {
+                    eprintln!("[dsh-shell] ui: page error: {error}");
+                    s.page_loading = false;
+                    s.page_exhausted = true; // 错了就停自动重试，手动按钮仍会因 exhausted 挡住——保守
                 }
             }
             NetEvent::Error(e) => {
@@ -184,6 +368,49 @@ fn poll(s: &mut State, _clock: f64, _tx: &mut Tx) -> bool {
             }
         }
     }
+
+    // 审批决议到达后清理 waterfall 投影：会话内已决的审批行对应的 waterfall 不再需要。
+    // （决议本身由 follow 流 approval/decided 折叠进 reducer，卡片状态以 reducer 为准。）
+    let before = s.waterfalls.len();
+    s.waterfalls.retain(|w| {
+        // 已答且时间线里对应卡片已决：清掉。
+        let decided = s.timeline.rows.iter().any(|r| {
+            r.kind == RowKind::Approval
+                && r.approval.as_ref().is_some_and(|i| {
+                    i.outcome.is_some()
+                        && match (&i.call_id, &w.call_id) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => false,
+                        }
+                })
+        });
+        !(w.answered.is_some() && decided)
+    });
+    if s.waterfalls.len() != before {
+        changed = true;
+    }
+
+    // 工作指示动画：生成/执行期间 ~3fps 走点；结束后自然停摆（idle 不出帧）。
+    if s.timeline.working.is_some() {
+        let tick = (clock * 3.0) as u64;
+        if tick != s.tick {
+            s.tick = tick;
+            changed = true;
+        }
+        tx.wake_after(Duration::from_millis(340));
+    }
+
+    // 滚到顶自动分页：内容溢出（max>0）且接近顶部时触发；按钮路径见 load-older 行。
+    if !s.page_loading
+        && !s.page_exhausted
+        && s.timeline.has_more
+        && s.scroll_max.get() > 1.0
+        && s.scroll_off.get() < 80.0
+    {
+        s.load_older();
+        changed = true;
+    }
+
     changed
 }
 
@@ -250,22 +477,149 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
         .on_press(move |s: &mut State| s.select_session(id.clone()))
 }
 
-fn timeline_row(i: usize, r: &reduce::Row) -> El {
+/// 审批卡片：strip（状态色）+ 原因正文 + 交互按钮。
+/// 状态机：pending + waterfall 在 → 可答；answered → 已发送等待决议；
+/// outcome 到 → 决议态定色。无 waterfall 的 pending（历史/竞态）：只读提示。
+fn approval_card(s: &State, r: &reduce::Row, info: &ApprovalInfo) -> El {
+    let t = tok::theme(true);
+    let warn = tok::accent(3, true);
+    let ok = tok::accent(4, true);
+    let err = tok::accent(2, true);
+    let wf = waterfall_for(s, info);
+
+    let (strip, strip_color) = match &info.outcome {
+        None => ("等待审批".to_string(), warn),
+        Some(o) => match o.as_str() {
+            "allowed-once" => ("已批准 · 允许一次".to_string(), ok),
+            "rejected" => ("已拒绝".to_string(), err),
+            "cancelled" => ("已取消".to_string(), t.text_secondary),
+            "unavailable" => ("审批通道不可用（未批准）".to_string(), err),
+            other => (format!("审批结果 {other}"), t.text_secondary),
+        },
+    };
+
+    // 正文：waterfall 的 displayReason（zh 优先）优于会话事件的 reason。
+    let body = wf.map(|w| w.display.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| {
+        if info.reason.is_empty() { format!("工具 {} 请求越权执行", info.tool_name) } else { info.reason.clone() }
+    });
+
+    let mut card = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .radius(8.0)
+        .fill(t.card)
+        .child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .gap(6.0)
+                .center_y()
+                .fill(strip_color.alpha(0.22))
+                .child(text(format!("⚠ {strip} · {}", info.tool_name)).font(type_::LABEL).color(strip_color)),
+        )
+        .child(
+            text(body)
+                .font(type_::BODY.lh(19.0))
+                .color(t.text)
+                .selectable(true)
+                .w_full()
+                .wrap()
+                .px(10.0)
+                .py(6.0),
+        );
+
+    // 按钮区：仅 pending 渲染；答过显状态，未答且有 waterfall 才可点。
+    if info.outcome.is_none() {
+        let mut actions = row().w_full().px(10.0).py(6.0).gap(8.0).center_y();
+        match wf {
+            Some(w) if w.answered.is_some() => {
+                actions = actions.child(
+                    text(if w.answered == Some(true) { "已发送批准，等待生效…" } else { "已发送拒绝，等待生效…" })
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                );
+            }
+            Some(w) => {
+                if let Some(e) = &w.answer_error {
+                    actions = actions.child(
+                        text(format!("应答失败: {e}")).font(type_::LABEL).color(err),
+                    );
+                }
+                let eid_deny = w.event_id.clone();
+                let eid_allow = w.event_id.clone();
+                actions = actions
+                    .child(
+                        row()
+                            .key(format!("deny-{}", w.event_id))
+                            .role("button")
+                            .label("拒绝")
+                            .focusable(true)
+                            .h(26.0)
+                            .px(12.0)
+                            .radius(6.0)
+                            .center_y()
+                            .fill(err.alpha(0.75))
+                            .child(text("拒绝").font(type_::LABEL).color(Color::WHITE))
+                            .on_press(move |s: &mut State| s.answer_waterfall(&eid_deny, false)),
+                    )
+                    .child(
+                        row()
+                            .key(format!("approve-{}", w.event_id))
+                            .role("button")
+                            .label("允许一次")
+                            .focusable(true)
+                            .h(26.0)
+                            .px(12.0)
+                            .radius(6.0)
+                            .center_y()
+                            .fill(ok.alpha(0.85))
+                            .child(text("允许一次").font(type_::LABEL).color(Color::WHITE))
+                            .on_press(move |s: &mut State| s.answer_waterfall(&eid_allow, true)),
+                    );
+            }
+            None => {
+                actions = actions.child(
+                    text("（此客户端未持有该审批的应答句柄——可能已被其他客户端回答或句柄未到达）")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                );
+            }
+        }
+        card = card.child(actions);
+    }
+
+    row()
+        .key(format!("tl-{}", r.id))
+        .w_full()
+        .py(3.0)
+        .gap(8.0)
+        .child(text("审批").font(type_::LABEL).color(warn).w(28.0))
+        .child(card)
+}
+
+fn timeline_row(s: &State, r: &reduce::Row) -> El {
     let t = tok::theme(true);
     let accent = tok::accent(0, true);
+    // 审批卡片是完全自定义行，提前分叉。
+    if r.kind == RowKind::Approval
+        && let Some(info) = r.approval.as_ref()
+    {
+        return approval_card(s, r, info);
+    }
     let (label, color, fill) = match r.kind {
         RowKind::User => ("你", t.text, accent.alpha(0.18)),
         RowKind::Assistant => ("dsh", t.text, t.control_off.alpha(0.35)),
         RowKind::Reasoning => ("思考", t.text_secondary, Color::TRANSPARENT),
-        RowKind::System => ("系统", t.text_secondary, Color::TRANSPARENT),
         RowKind::Tool => ("工具", tok::accent(4, true), Color::TRANSPARENT),
         RowKind::Error => ("错误", tok::accent(2, true), Color::TRANSPARENT),
         RowKind::Boundary => ("", t.text_secondary.alpha(0.8), Color::TRANSPARENT),
         RowKind::Log => ("·", t.text_secondary.alpha(0.75), Color::TRANSPARENT),
+        RowKind::Approval => unreachable!(),
     };
     if r.kind == RowKind::Boundary {
         return row()
-            .key(format!("tl-{i}"))
+            .key(format!("tl-{}", r.id))
             .w_full()
             .py(4.0)
             .center_y()
@@ -284,7 +638,7 @@ fn timeline_row(i: usize, r: &reduce::Row) -> El {
         r.text.clone()
     };
     row()
-        .key(format!("tl-{i}"))
+        .key(format!("tl-{}", r.id))
         .w_full()
         .py(3.0)
         .gap(8.0)
@@ -303,6 +657,38 @@ fn timeline_row(i: usize, r: &reduce::Row) -> El {
                 .py(6.0)
                 .fill(fill)
                 .child(text(body).font(font).color(color).selectable(true).w_full().wrap()),
+        )
+}
+
+/// 工作指示行（尾部）：相位文案 + 三拍走点动画（tick 由 poll 按 clock 推进）。
+fn working_row(s: &State) -> El {
+    let t = tok::theme(true);
+    let label = s.timeline.working.as_ref().map(|w| w.label()).unwrap_or_else(|| "正在工作".to_string());
+    let dots = match s.tick % 4 {
+        0 => "   ",
+        1 => "·  ",
+        2 => "·· ",
+        _ => "···",
+    };
+    row()
+        .key("working")
+        .w_full()
+        .py(3.0)
+        .gap(8.0)
+        .child(text("·").font(type_::LABEL).color(t.text_secondary).w(28.0))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .radius(8.0)
+                .px(10.0)
+                .py(6.0)
+                .fill(t.control_off.alpha(0.3))
+                .child(
+                    text(format!("{label}{dots}"))
+                        .font(type_::LABEL.lh(17.0))
+                        .color(t.text_secondary),
+                ),
         )
 }
 
@@ -366,8 +752,33 @@ fn main_area(s: &State) -> El {
     };
 
     let mut rows_el = col().w_full().px(12.0).py(10.0).gap(4.0);
-    for (i, r) in s.timeline.rows.iter().enumerate() {
-        rows_el = rows_el.child(timeline_row(i, r));
+
+    // 顶部「加载更早」行：hasMore 时常驻（手动兜底），加载中禁用态。
+    if s.timeline.has_more {
+        let label = if s.page_loading { "加载更早消息中…" } else { "↑ 加载更早消息" };
+        let mut r = row()
+            .key("load-older")
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .w_full()
+            .h(28.0)
+            .radius(6.0)
+            .center()
+            .fill(t.control_off.alpha(0.5))
+            .child(text(label).font(type_::LABEL).color(t.text_secondary));
+        if !s.page_loading {
+            r = r.on_press(|s: &mut State| s.load_older());
+        }
+        rows_el = rows_el.child(r);
+    }
+
+    for r in s.timeline.rows.iter() {
+        rows_el = rows_el.child(timeline_row(s, r));
+    }
+    // 工作指示行：tail 派生行（不占 reducer 行——它不是历史的一部分）。
+    if s.timeline.working.is_some() {
+        rows_el = rows_el.child(working_row(s));
     }
     if s.timeline.rows.is_empty() {
         rows_el = rows_el.child(
@@ -382,12 +793,18 @@ fn main_area(s: &State) -> El {
         );
     }
 
+    let off = Rc::clone(&s.scroll_off);
+    let max = Rc::clone(&s.scroll_max);
     let timeline = col()
         .key("timeline-scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: true })
+        .on_scroll_offset(move |pos: rune::ScrollPos| {
+            off.set(pos.offset[1]);
+            max.set(pos.max[1]);
+        })
         .child(rows_el);
 
     let field = text_input(&s.input, type_::BODY.lh(22.0))
@@ -408,10 +825,16 @@ fn main_area(s: &State) -> El {
         .child(field)
         .child(chip("send", "发送", true).on_press(|s: &mut State| s.submit_prompt()));
 
+    let pending_approvals = s
+        .waterfalls
+        .iter()
+        .filter(|w| w.answered.is_none())
+        .count();
     let status = format!(
-        "{} · {} 个全局事件{}",
+        "{} · {} 个全局事件{}{}",
         conn_label(s),
         s.global_events,
+        if pending_approvals > 0 { format!(" · {pending_approvals} 待审批") } else { String::new() },
         if s.smoke { " · smoke" } else { "" },
     );
 
@@ -475,13 +898,16 @@ fn replay_scene(s: &mut State) {
         if frame.get("type").and_then(serde_json::Value::as_str) != Some("item") {
             continue;
         }
-        if let Some(value) = frame.get("value") {
-            s.timeline.fold(value);
-        }
+        // 与 net 层同一解包助手：内外层形状都容忍。
+        let inner = net::payload(&frame);
+        s.timeline.fold(&inner);
     }
 }
 
+/// demo 场景：fold 合成事件走真实 reducer 路径，覆盖 round-2 全部视觉要素——
+/// 用户/助手/思考/工具合并行、待决+已决审批卡片、工作指示行。
 fn demo_scene(s: &mut State) {
+    use serde_json::json;
     s.conn = Conn::Ready(57760);
     s.sessions = vec![
         SessionInfo { id: "01JZX4A1demo0001".into(), title: "重构 wire 客户端".into() },
@@ -489,24 +915,67 @@ fn demo_scene(s: &mut State) {
         SessionInfo { id: "01JZX4A1demo0003".into(), title: String::new() },
     ];
     s.selected = Some("01JZX4A1demo0001".into());
-    s.timeline.title = "重构 wire 客户端".into();
-    let r = &mut s.timeline.rows;
-    r.push(reduce::Row::new(RowKind::System, "会话已创建，模型 deepseek-chat"));
-    r.push(reduce::Row::new(RowKind::User, "帮我把这个 RPC 客户端改成复用连接"));
-    r.push(reduce::Row::new(
-        RowKind::Assistant,
-        "好的。当前 `rpc` 每次新建 TCP 连接，开销在 loopback 上大约 1-2ms。\n\n建议改成 keep-alive 复用：",
-    ));
-    r.push(reduce::Row::new(RowKind::Boundary, "— turn 结束 (seq 12) —"));
-    r.push(reduce::Row::new(RowKind::Reasoning, "用户想要复用连接。先看看 http.rs 里现在怎么写的……"));
-    r.push(reduce::Row::new(RowKind::Tool, "→ read  src/http.rs"));
-    r.push(reduce::Row::new(RowKind::Tool, "← pub fn get(port: u16, path: &str) -> …"));
-    r.push(reduce::Row::new(RowKind::User, "先别改，列出要动的文件就行"));
-    r.push(reduce::Row::new(
-        RowKind::Assistant,
-        "涉及三个文件：\n1. `src/http.rs` — 连接池\n2. `src/lib.rs` — rpc 签名\n3. `src/mux.rs` — 复用同一 Connector",
-    ));
-    r.push(reduce::Row::new(RowKind::Error, "api-session/error: rate limited, retrying"));
+    let ev = |ety: &str, data: serde_json::Value| {
+        json!({"type":"event","event":{"type":ety,"seq":1,"time":0,"data":data}})
+    };
+    s.timeline.fold(&json!({
+        "type": "snapshot", "header": {"version": 4}, "cursor": 4, "hasMore": true,
+        "projections": {"values": {"title": "重构 wire 客户端"}},
+        "records": [
+            {"type":"event","event":{"type":"turn/start","seq":0,"time":0,"data":{"turn":1}}},
+            {"type":"event","event":{"type":"user/message","seq":1,"time":0,"data":{
+                "content":[{"type":"text","text":"帮我把这个 RPC 客户端改成复用连接"}],
+                "source":{"kind":"user","rpcId":"r1"},"role":"user"}}},
+        ],
+    }));
+    s.timeline.fold(&ev("assistant/message", json!({
+        "turn": 1, "step": 1,
+        "message": {"role": "assistant", "content": [
+            {"type": "reasoning", "text": "用户想要复用连接。先看看 http.rs 里现在怎么写的……"},
+            {"type": "text", "text": "好的。当前 `rpc` 每次新建 TCP 连接，开销在 loopback 上大约 1-2ms。\n\n建议改成 keep-alive 复用："},
+            {"type": "tool-call", "id": "call-demo-1", "name": "read", "arguments": "{\"file_path\":\"src/http.rs\"}"},
+        ]},
+    })));
+    // 已决审批（历史）：展示决议态。
+    s.timeline.fold(&ev("approval/asked", json!({
+        "id": "appr-demo-old", "toolName": "pwsh", "callId": "call-demo-old",
+        "reason": "escalate sandbox to danger-full-access: 读取系统时钟",
+    })));
+    s.timeline.fold(&ev("approval/decided", json!({"id": "appr-demo-old", "outcome": "allowed-once"})));
+    // 工具结果并入调用行（实证主路径）。
+    s.timeline.fold(&ev("tool/result", json!({
+        "turn": 1, "step": 1,
+        "message": {"role": "tool", "toolCallId": "call-demo-1",
+            "content": [{"type": "text", "text": "pub fn get(port: u16, path: &str) -> …"}], "isError": false},
+    })));
+    s.timeline.fold(&ev("step/end", json!({"turn": 1, "step": 1})));
+    // 待决审批（live 交互）：seed 对应 waterfall 句柄，按钮可点。
+    s.timeline.fold(&ev("turn/start", json!({"turn": 2})));
+    s.timeline.fold(&ev("user/message", json!({
+        "content": [{"type": "text", "text": "用 pwsh 跑一下 Get-Date"}],
+        "source": {"kind": "user", "rpcId": "r2"}, "role": "user",
+    })));
+    s.timeline.fold(&ev("step/start", json!({"turn": 2, "step": 1})));
+    s.timeline.fold(&ev("assistant/message", json!({
+        "turn": 2, "step": 1,
+        "message": {"role": "assistant", "content": [
+            {"type": "tool-call", "id": "call-demo-2", "name": "pwsh", "arguments": "{\"command\":\"Get-Date\",\"sandbox_permissions\":\"danger-full-access\"}"},
+        ]},
+    })));
+    s.timeline.fold(&ev("approval/asked", json!({
+        "id": "appr-demo-live", "toolName": "pwsh", "callId": "call-demo-2",
+        "reason": "escalate sandbox to danger-full-access: 需要提升权限执行 shell 命令",
+    })));
+    s.waterfalls.push(Waterfall {
+        event_id: "demo-event-1".into(),
+        session_id: "01JZX4A1demo0001".into(),
+        call_id: Some("call-demo-2".into()),
+        display: "允许本次操作使用 danger-full-access 权限：需要提升权限执行 shell 命令 Get-Date".into(),
+        answered: None,
+        answer_error: None,
+    });
+    // 工作指示保持在 Tool 相位：assistant 已交付 tool-call，审批未决、工具未执行——
+    // 这正是 live 审批等待时的真实相位（step/end 未到，working 不清除）。
 }
 
 fn main() {

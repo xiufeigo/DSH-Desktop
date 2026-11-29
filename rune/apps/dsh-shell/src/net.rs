@@ -1,6 +1,31 @@
 //! net：dsh-shell 的后台网络线程。
 //! 拥有 HostProcess 启动、认证、mux 连接与全部 RPC；UI 经命令通道驱动，
 //! 事件经 NetEvent 通道回流（每推一条唤醒一次 waker，poll 里排空）。
+//!
+//! ## waterfall 审批应答形状（2026-11-29 实证 + host 源码核对）
+//!
+//! - `$events` 流下行帧：`{type:"waterfall",event:"approval/request",eventId,agentId,
+//!   request:{toolName,callId,reason,displayReason{en,zh}}}`（exactKeys 校验，见
+//!   host `dsh-api-gateway` parseRemoteEventFrame）。同流还可能有 `{type:"cancel",eventId}`。
+//! - 应答：unary RPC `$events/result`，payload `{args:{clientId,eventId,outcome}}`——
+//!   没有 request 包装层，envelope 严格校验 exactKeys[clientId,eventId,outcome]。
+//! - outcome 三态（host parseRemoteEventResult）：`{kind:"result",value?}` /
+//!   `{kind:"next"}`（传给下一个 listener）/ `{kind:"rejected",error:{name,message,code?,details?}}`。
+//! - **关键**：approval 场景下 value 必须是审批四态字符串之一——
+//!   批准 `{"kind":"result","value":"allowed-once"}`，拒绝 `{"kind":"result","value":"rejected"}`。
+//!   host ApprovalService.decide 把 waterfall 返回值对 `["allowed-once","rejected",
+//!   "cancelled","unavailable"]` 词汇表归一化，**任何其他值（含 boolean true）一律落到
+//!   "unavailable"（fail closed，等于拒绝）**。wire-facts 早期记录的 `value:true` 批准
+//!   是误读：turn 照样 completed（模型收到工具错误继续走），但 approval/decided 的
+//!   outcome 实为 "unavailable"，工具并未执行——本文件实证矫正（见 capture 与 stderr 日志）。
+//! - clientId 来自 `$events` 流首帧 `{type:"ready",clientId,host:{home}}`。
+//!
+//! ## 分页（session/page，host 源码语义）
+//!
+//! - 请求 `{args:{request:{address:{kind:"session",sessionId},throughSeq}}}`；
+//!   throughSeq 是**含头**的最新 seq——页 = [cut, throughSeq+1) 内反向数 maxMessages
+//!   个 user/assistant message（默认 50）切出，hasMore = cut > 0。
+//! - 翻更老页：throughSeq = 已加载最老 seq - 1；返回与现有窗口严格相接、无重叠。
 
 use dsh_host::{HostProcess, SpawnOptions};
 use dsh_wire::{Mux, StreamKind, authenticate, rpc};
@@ -18,6 +43,10 @@ pub enum Cmd {
     CreateSession,
     Follow(String),
     Prompt { session_id: String, text: String },
+    /// 回答 waterfall 审批：approve=true 批准（value:"allowed-once"），false 拒绝（"rejected"）。
+    AnswerWaterfall { event_id: String, approve: bool },
+    /// 翻更老一页历史：through_seq = 已加载最老 seq - 1（含头语义）。
+    LoadOlder { session_id: String, through_seq: i64 },
     Shutdown,
 }
 
@@ -33,7 +62,16 @@ pub enum NetEvent {
     FollowEnd { session_id: String },
     FollowError { session_id: String, error: String },
     Global(Value),
+    /// waterfall 下行帧原文（`{type:"waterfall",event,eventId,agentId,request}`）。
+    Waterfall(Value),
+    /// host 取消了一个进行中的 waterfall（`{type:"cancel",eventId}`）。
+    WaterfallCancel { event_id: String },
+    /// 我们的 $events/result 应答的 RPC 结果。
+    WaterfallAnswered { event_id: String, result: Result<(), String> },
     PromptResult { session_id: String, result: Result<Value, String> },
+    /// session/page 成功：records 与增量帧同形（`{type:"event",event}`）。
+    PageLoaded { session_id: String, records: Vec<Value>, has_more: bool },
+    PageError { session_id: String, error: String },
     Error(String),
     MuxDied,
 }
@@ -42,6 +80,18 @@ pub enum NetEvent {
 pub struct SessionInfo {
     pub id: String,
     pub title: String,
+}
+
+/// mux item 帧 payload 解包，容忍两种 wire 形状：
+/// 现行 wire 的 MuxEvent.value 是整帧 `{type:"item",streamId,value:{…}}`（取内层 value），
+/// wire 重构后可能直接给内层 payload（原样返回）。判别：同时有 streamId 与 value 键
+/// 且 type 是 item/end/error 的，视为外层帧。内层 payload（snapshot/event/emit/
+/// waterfall/ready/cancel）不同时具备这三个特征，不会误判。
+pub fn payload(frame: &Value) -> Value {
+    let looks_outer = frame.get("streamId").is_some()
+        && frame.get("value").is_some()
+        && matches!(frame.get("type").and_then(Value::as_str), Some("item" | "end" | "error"));
+    if looks_outer { frame.get("value").cloned().unwrap_or(Value::Null) } else { frame.clone() }
 }
 
 /// 从 session/list 的返回里防御式抠出会话数组。
@@ -117,6 +167,46 @@ fn send_prompt(port: u16, cookie: &str, session_id: &str, text: &str) -> Result<
         "content": [{"type":"text","text": text}],
     }}});
     rpc(port, cookie, "session/prompt", payload).map_err(|e| format!("session/prompt: {e}"))
+}
+
+/// `$events/result`：回答 waterfall 审批。
+/// approve → outcome `{kind:"result",value:"allowed-once"}`；
+/// deny    → outcome `{kind:"result",value:"rejected"}`。
+/// （词汇表之外的值会被 host 归一化成 "unavailable"=fail closed，见模块文档。）
+fn answer_waterfall(port: u16, cookie: &str, client_id: &str, event_id: &str, approve: bool) -> Result<(), String> {
+    let outcome_value = if approve { "allowed-once" } else { "rejected" };
+    let payload = json!({"args":{
+        "clientId": client_id,
+        "eventId": event_id,
+        "outcome": {"kind": "result", "value": outcome_value},
+    }});
+    eprintln!("[dsh-shell] approval: answering eventId={event_id} outcome={outcome_value}");
+    rpc(port, cookie, "$events/result", payload)
+        .map(|v| eprintln!("[dsh-shell] approval: answer accepted, response {}", preview(&v, 160)))
+        .map_err(|e| format!("$events/result: {e}"))
+}
+
+/// session/page：翻更老一页。through_seq 含头（页覆盖 ≤ through_seq 的事件）。
+fn load_page(port: u16, cookie: &str, session_id: &str, through_seq: i64) -> Result<(Vec<Value>, bool), String> {
+    let payload = json!({"args":{"request":{
+        "address": {"kind": "session", "sessionId": session_id},
+        "throughSeq": through_seq,
+    }}});
+    let v = rpc(port, cookie, "session/page", payload).map_err(|e| format!("session/page: {e}"))?;
+    let records = v.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
+    let has_more = v.get("hasMore").and_then(Value::as_bool) == Some(true);
+    Ok((records, has_more))
+}
+
+fn select_model(port: u16, cookie: &str, session_id: &str, provider: &str, model: &str) -> Result<(), String> {
+    let payload = json!({"args":{"request":{
+        "sessionId": session_id,
+        "provider": provider,
+        "model": model,
+    }}});
+    rpc(port, cookie, "session/selectModel", payload)
+        .map(|_| ())
+        .map_err(|e| format!("session/selectModel: {e}"))
 }
 
 pub fn run(
@@ -198,6 +288,15 @@ pub fn run(
 
     let mut follow_sid: Option<String> = None;
     let mut follow_session: Option<String> = None;
+    // $events ready 帧的 clientId——waterfall 应答的必填键。
+    let mut client_id = String::new();
+
+    // smoke 的可选覆盖：prompt 文本、模型选择（provider/model）。
+    let smoke_prompt = std::env::var("DSH_SHELL_SMOKE_PROMPT").unwrap_or_else(|_| {
+        "Read the file Cargo.toml in the current workspace root and reply with just the workspace member list, one line.".to_string()
+    });
+    // DSH_SHELL_SMOKE_MODEL 优先，回落 DSH_SHELL_MODEL（provider/model）。
+    let smoke_model = std::env::var("DSH_SHELL_SMOKE_MODEL").ok().or_else(|| std::env::var("DSH_SHELL_MODEL").ok());
 
     // DSH_SHELL_FOLLOW=<session-id>：直接 follow 一个既有会话（不建不发），
     // 用真实历史验证 snapshot 折叠与渲染，无需可用模型。
@@ -217,8 +316,16 @@ pub fn run(
                 follow_session = Some(id.clone());
                 eprintln!("[dsh-shell] smoke: following {} as {:?}", id, follow_sid);
                 send(&ui, &waker, NetEvent::SessionCreated(id.clone()));
-                // 触发工具调用的 prompt：覆盖 tool/call、tool/result、多 step 的完整链路。
-                match send_prompt(port, &cookie, &id, "Read the file Cargo.toml in the current workspace root and reply with just the workspace member list, one line.") {
+                // 可选：先切模型（实证模型 stepfun/step-5-preview）。
+                if let Some(spec) = smoke_model.as_deref()
+                    && let Some((provider, model)) = spec.split_once('/')
+                {
+                    match select_model(port, &cookie, &id, provider, model) {
+                        Ok(()) => eprintln!("[dsh-shell] smoke: model selected {spec}"),
+                        Err(e) => eprintln!("[dsh-shell] smoke: selectModel FAILED: {e}"),
+                    }
+                }
+                match send_prompt(port, &cookie, &id, &smoke_prompt) {
                     Ok(v) => eprintln!("[dsh-shell] smoke: prompt accepted: {}", preview(&v, 200)),
                     Err(e) => eprintln!("[dsh-shell] smoke: prompt FAILED: {e}"),
                 }
@@ -246,6 +353,17 @@ pub fn run(
                         follow_sid =
                             Some(mux.open_stream("session/follow", dsh_wire::mux::follow_payload(&id)));
                         follow_session = Some(id.clone());
+                        // DSH_SHELL_MODEL=provider/model：新会话创建后切模型（实证流程用
+                        // stepfun/step-5-preview；不设则沿用 host/profile 默认）。
+                        if let Ok(spec) = std::env::var("DSH_SHELL_MODEL")
+                            && let Some((provider, model)) = spec.split_once('/')
+                            && !provider.is_empty() && !model.is_empty()
+                        {
+                            match select_model(port, &cookie, &id, provider, model) {
+                                Ok(()) => eprintln!("[dsh-shell] net: model selected {spec} on {id}"),
+                                Err(e) => eprintln!("[dsh-shell] net: selectModel FAILED: {e}"),
+                            }
+                        }
                         send(&ui, &waker, NetEvent::SessionCreated(id));
                     }
                     Err(e) => send(&ui, &waker, NetEvent::Error(e)),
@@ -267,6 +385,31 @@ pub fn run(
                     }
                     send(&ui, &waker, NetEvent::PromptResult { session_id, result });
                 }
+                Cmd::AnswerWaterfall { event_id, approve } => {
+                    if client_id.is_empty() {
+                        eprintln!("[dsh-shell] approval: no clientId yet（events ready 未到），拒答");
+                        send(&ui, &waker, NetEvent::WaterfallAnswered {
+                            event_id,
+                            result: Err("events 流 ready 未到，无 clientId".into()),
+                        });
+                        continue;
+                    }
+                    let result = answer_waterfall(port, &cookie, &client_id, &event_id, approve);
+                    if let Err(e) = &result {
+                        eprintln!("[dsh-shell] approval: answer FAILED: {e}");
+                    }
+                    send(&ui, &waker, NetEvent::WaterfallAnswered { event_id, result });
+                }
+                Cmd::LoadOlder { session_id, through_seq } => {
+                    eprintln!("[dsh-shell] page: loading older through_seq={through_seq} for {session_id}");
+                    match load_page(port, &cookie, &session_id, through_seq) {
+                        Ok((records, has_more)) => {
+                            eprintln!("[dsh-shell] page: {} records, hasMore={has_more}", records.len());
+                            send(&ui, &waker, NetEvent::PageLoaded { session_id, records, has_more });
+                        }
+                        Err(e) => send(&ui, &waker, NetEvent::PageError { session_id, error: e }),
+                    }
+                }
                 Cmd::Shutdown => {
                     eprintln!("[dsh-shell] net: shutdown");
                     return;
@@ -279,9 +422,56 @@ pub fn run(
                     use std::io::Write;
                     let _ = writeln!(cap, "{}", ev.value);
                 }
-                let inner = ev.value.get("value").cloned().unwrap_or(Value::Null);
+                let inner = payload(&ev.value);
                 if ev.stream_id == events_sid {
-                    send(&ui, &waker, NetEvent::Global(inner));
+                    let ty = inner.get("type").and_then(Value::as_str).unwrap_or("");
+                    match ty {
+                        "ready" => {
+                            client_id = inner
+                                .get("clientId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            eprintln!("[dsh-shell] events: ready clientId={client_id}");
+                            send(&ui, &waker, NetEvent::Global(inner));
+                        }
+                        "waterfall" => {
+                            let event = inner.get("event").and_then(Value::as_str).unwrap_or("?");
+                            let event_id = inner.get("eventId").and_then(Value::as_str).unwrap_or("").to_string();
+                            eprintln!(
+                                "[dsh-shell] approval: waterfall {event} eventId={event_id} agent={}",
+                                inner.get("agentId").and_then(Value::as_str).unwrap_or("?"),
+                            );
+                            if event == "approval/request" {
+                                send(&ui, &waker, NetEvent::Waterfall(inner));
+                            } else {
+                                // 非审批类 waterfall（user-questions/request 等）：round-2 不处理——
+                                // 立即答 {kind:"next"} 传给下一个 listener，避免阻塞整条瀑布链
+                                //（host 无其他 handler 时落到默认 fail-closed，语义正确）。
+                                if !client_id.is_empty() {
+                                    let payload = json!({"args":{
+                                        "clientId": client_id,
+                                        "eventId": event_id,
+                                        "outcome": {"kind": "next"},
+                                    }});
+                                    match rpc(port, &cookie, "$events/result", payload) {
+                                        Ok(_) => eprintln!("[dsh-shell] waterfall {event}: answered next（未实现类型，传递）"),
+                                        Err(e) => eprintln!("[dsh-shell] waterfall {event}: next answer FAILED: {e}"),
+                                    }
+                                }
+                            }
+                        }
+                        "cancel" => {
+                            let event_id = inner
+                                .get("eventId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            eprintln!("[dsh-shell] approval: cancel eventId={event_id}");
+                            send(&ui, &waker, NetEvent::WaterfallCancel { event_id });
+                        }
+                        _ => send(&ui, &waker, NetEvent::Global(inner)),
+                    }
                     continue;
                 }
                 if Some(&ev.stream_id) == follow_sid.as_ref() {
