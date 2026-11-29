@@ -74,7 +74,15 @@ impl Mux {
                     }
                 }
                 Ok(Message::Ping(_) | Message::Pong(_)) => {}
-                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(Message::Close(_)) => break,
+                Err(e) => {
+                    let _ = event_tx.send(MuxEvent {
+                        stream_id: 0,
+                        kind: StreamKind::Error,
+                        value: serde_json::json!({"type":"transport-error","error":e.to_string()}),
+                    });
+                    break;
+                }
                 _ => {}
             }
         });

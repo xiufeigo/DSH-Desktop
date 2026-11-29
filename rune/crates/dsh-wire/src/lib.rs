@@ -65,12 +65,11 @@ fn cookie_from(resp: &http::Response) -> Option<String> {
     })
 }
 
-static RPC_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// unary RPC：`POST /api/<endpoint>`，payload 需调用方按契约组装（含 `{args:{…}}` 包裹）。
 /// 返回 `result.value`；`ok:false` 映射为 `WireError::Rpc`。
 pub fn rpc(port: u16, cookie: &str, endpoint: &str, payload: Value) -> Result<Value> {
-    let rpc_id = RPC_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let rpc_id = uuid::Uuid::new_v4().to_string();
     let envelope = serde_json::json!({
         "type": "client-request",
         "rpcId": rpc_id,
