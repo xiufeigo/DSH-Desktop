@@ -198,3 +198,14 @@
 - request 全 optional：`{workspaceId?, cwd?, sessionId?, agentPreset?}`——cwd 指定会话工作目录，缺席=host spawn 目录
 - result：`{sessionId, agentPreset?}`
 - live 闭环实证：cwd 随 create 下行后，`api-session/added` emit 的 summary.cwd 精确回流同值——UI 侧以 emit/list 的 summary 为 cwd 显示数据源（create result 不含 cwd）
+
+## session/search 全文搜索（round-5 实证）
+
+- 请求 `{query: string}` → 响应 `{items: [{sessionId, snippet}], hasMore: bool}`（typert schema 实证）。
+- **部署默认禁用**：`cordis.patch.yml` 的 `session-query-sqlite` 行 `openAt: never`——
+  `ctx.sessionQuery` 仍挂载（精确读/标题/谱系可用），search 调用失败 `SESSION_QUERY_SEARCH_DISABLED`。
+- **官方启用机制**：`--patch <overlay.yml>` launcher 参数（在 bundle patch 层之后应用，last-write-wins）；
+  overlay 形状照 web 部署自己的 restatement：`- id: session-query-sqlite` + `config: {path, openAt}`，
+  patch 替换整行 config 而非合并。`openAt: first-search` 首次搜索才 import node:sqlite。
+- 索引严格性：搜索时同步观测日志持久化，遇未知事件类型（如新版 harness 的 `job/registered`）
+  整体拒绝——用户真实 home 混有新版本日志时搜索不可用，客户端需优雅降级。

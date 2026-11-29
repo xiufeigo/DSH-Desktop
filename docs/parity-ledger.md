@@ -184,3 +184,14 @@ round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话
 **sidebar 活跃排序**（round-5）：SessionInfo 加 updated_at（session/list 与 api-session/added 双路实证都是 epoch millis 数字——ISO 担忧属 workspace baseline 另一类型域，实证后简化解析）；api-session/activity emit（args=[id,epochMillis]）接线脉冲 bump。渲染时 Reverse(updated_at) 排序，键保持位置序（重排=原位内容更新非元素搬迁）。实证：demo 场景递变时间戳乱序输入快照——插入序最后的 demo0004(400) 正确上浮至顶；live capture 实证 activity 帧真实到达 + exit 0。顺带文档实证教训：defensive 代码的注释必须基于实证而非想象（初版 ISO 解析分支是没有证据的死重，实证后删简）。
 
 **模型选择 UI**（d1c20c5）：mux 连通即查 `session/modelCatalog`（重连重查），rune-kit Select 分组下拉嵌入标题栏。关键设计：当前值双源——会话 snapshot 的 `modelSelection` 投影（next ?? lastUsed，host projection wire view）+ 增量 `model/selection` 事件；选择确认无显式回显，事件流被动确认（selectModel 写事件进会话日志）。实证：live catalog 3 groups 到达、headless modelsel 场景快照（trigger 显示投影值而非 default、分组 overlay 正确）、26/26 reducer 测试。
+
+### 会话全文搜索（round-5）
+
+- typert schema 实证双形状后实施：sidebar 搜索行 Enter 提交 → `session/search` RPC →
+  结果模式替换会话列表（hit 标题 + snippet 预览）+ 过期守卫（query 已改则丢弃迟到结果）。
+- **部署级发现**：搜索在上游是 opt-in（`openAt: never`）——客户端经官方 `--patch` overlay 机制
+  在 spawn 时注入启用层（`:memory:` + `first-search`，照 web 部署 restatement 形状），
+  只作用于本进程 spawn 的 host，不侵入用户共享 profile 配置。
+- live 实证（混合 home：认证不可移植但索引链完整）：`search verified — self in 2 hits` exit 0；
+  真实 home 因新版 harness `job/registered` 日志触发索引严格性拒绝——host 端事实，UI 降级为时间线错误行。
+- 视觉实证：emit-demo.png 搜索态（搜索行 + 双 hit snippet 预览 + 选中高亮）。

@@ -130,6 +130,11 @@ struct State {
     rename_edit: TextEdit,
     /// 「+ 新会话」的工作目录输入（空 = host 默认 cwd）。
     new_session_cwd: TextEdit,
+    /// 会话搜索输入框模型；非空且已提交时 search_results 承载结果集。
+    search_edit: TextEdit,
+    /// 搜索结果 (sessionId, snippet)——Some 时 sidebar 切结果模式；
+    /// query 回显做过期守卫（旧查询后到丢弃）。
+    search_results: Option<(String, Vec<(String, String)>)>,
     /// composer 历史：已发 prompt（新→旧 push 尾，上限 100 滚动）。
     history: std::collections::VecDeque<String>,
     /// 召回导航位：None = 未在召回；Some(i) = history[i] 正在输入框。
@@ -197,6 +202,8 @@ impl State {
             renaming: None,
             rename_edit: TextEdit::default(),
             new_session_cwd: TextEdit::default(),
+            search_edit: TextEdit::default(),
+            search_results: None,
             history: std::collections::VecDeque::new(),
             history_nav: None,
             history_draft: String::new(),
@@ -647,6 +654,15 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
                 s.archived = newly;
                 s.archive_armed = None;
+            }
+            NetEvent::SearchResults { query, result } => {
+                // 过期守卫：结果只对当前输入框文本负责——用户已改 query 则丢弃。
+                if query == s.search_edit.text.trim() {
+                    match result {
+                        Ok(items) => s.search_results = Some((query, items)),
+                        Err(e) => s.timeline.push(RowKind::Log, format!("搜索失败：{e}")),
+                    }
+                }
             }
             NetEvent::SessionActivity { session_id, at } => {
                 if let Some(x) = s.sessions.iter_mut().find(|x| x.id == session_id)
@@ -1542,18 +1558,53 @@ fn sidebar(s: &State) -> El {
     let t = tok::theme(true);
     let mut list = col().w_full().px(8.0).py(6.0).gap(2.0);
     let mut visible = 0usize;
-    // 最近活跃降序：api-session/activity 脉冲 + added 的 updatedAt 驱动——
-    // 官方客户端同构行为，正在生成/刚用过的会话自然上浮。
-    // 键保持位置序（session-{位置}）：重排=原位内容更新而非元素搬迁，无跳变。
-    let mut order: Vec<usize> = (0..s.sessions.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(s.sessions[i].updated_at));
-    for (row_i, &i) in order.iter().enumerate() {
-        let info = &s.sessions[i];
-        if s.archived.contains(&info.id) {
-            continue;
+    // 搜索模式：结果集驱动行（snippet 取代 id 行——内容匹配的上下文证据）。
+    // 结果集属于已提交 query；输入框被清空即退回普通列表（见 on_input_change）。
+    let search_active = s.search_results.is_some() && !s.search_edit.text.trim().is_empty();
+    if search_active {
+        let (_, items) = s.search_results.as_ref().unwrap();
+        for (row_i, (sid, snippet)) in items.iter().enumerate() {
+            visible += 1;
+            let title = s.sessions.iter().find(|x| &x.id == sid)
+                .map(|x| if x.title.is_empty() { format!("会话 {}", &x.id[..x.id.len().min(8)]) } else { x.title.clone() })
+                .unwrap_or_else(|| sid.clone());
+            let on = s.selected.as_deref() == Some(sid.as_str());
+            let id_sel = sid.clone();
+            let snip = snippet.chars().take(120).collect::<String>();
+            list = list.child(
+                row()
+                    .key(format!("search-{row_i}"))
+                    .role("button")
+                    .label(title.clone())
+                    .w_full()
+                    .px(10.0).py(5.0)
+                    .gap(4.0)
+                    .radius(6.0)
+                    .center_y()
+                    .fill(if on { tok::accent(0, true).alpha(0.85) } else { Color::TRANSPARENT })
+                    .child(
+                        col()
+                            .grow(1.0).gap(1.0).min_w(0.0)
+                            .child(text(title).font(type_::BODY).color(if on { Color::WHITE } else { t.text }).truncate())
+                            .child(text(snip).font(type_::LABEL).color(if on { Color::WHITE.alpha(0.7) } else { t.text_secondary.alpha(0.8) }).truncate()),
+                    )
+                    .on_press(move |s: &mut State| s.select_session(id_sel.clone())),
+            );
         }
-        visible += 1;
-        list = list.child(session_row(s, info, row_i));
+    } else {
+        // 最近活跃降序：api-session/activity 脉冲 + added 的 updatedAt 驱动——
+        // 官方客户端同构行为，正在生成/刚用过的会话自然上浮。
+        // 键保持位置序（session-{位置}）：重排=原位内容更新而非元素搬迁，无跳变。
+        let mut order: Vec<usize> = (0..s.sessions.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(s.sessions[i].updated_at));
+        for (row_i, &i) in order.iter().enumerate() {
+            let info = &s.sessions[i];
+            if s.archived.contains(&info.id) {
+                continue;
+            }
+            visible += 1;
+            list = list.child(session_row(s, info, row_i));
+        }
     }
     if visible == 0 {
         list = list.child(
@@ -1614,6 +1665,40 @@ fn sidebar(s: &State) -> El {
                         .color(t.text)
                         .placeholder("新会话目录（空=默认）", t.text_secondary.alpha(0.6))
                         .on_edit(|s: &mut State| &mut s.new_session_cwd),
+                ),
+        )
+        .child(
+            // 全文搜索：Enter 提交 RPC（session/search 搜内容非只标题——
+            // 找「哪个会话讨论过 X」）；清空输入即退出结果模式。
+            row()
+                .w_full()
+                .h(30.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .child(text("⌕").font(type_::LABEL).color(t.text_secondary))
+                .child(
+                    text_input(&s.search_edit, type_::LABEL)
+                        .key("session-search")
+                        .label("搜索会话内容")
+                        .single_line()
+                        .grow(1.0)
+                        .color(t.text)
+                        .placeholder("搜索会话内容，Enter…", t.text_secondary.alpha(0.6))
+                        .on_edit(|s: &mut State| &mut s.search_edit)
+                        .on_input_change(|s: &mut State, _tx| {
+                            // 清空即退出结果模式（普通列表回归）；非空编辑保留旧结果
+                            // 直到新提交——避免逐键清屏的闪烁感。
+                            if s.search_edit.text.trim().is_empty() {
+                                s.search_results = None;
+                            }
+                        })
+                        .on_submit(|s: &mut State, _tx| {
+                            let q = s.search_edit.text.trim().to_string();
+                            if !q.is_empty() {
+                                s.send(Cmd::SearchSessions { query: q });
+                            }
+                        }),
                 ),
         )
         .child(el().h(1.0).w_full().fill(t.separator))
@@ -2022,6 +2107,15 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     let mut cwd_edit = TextEdit::default();
     cwd_edit.insert("C:/projects/other-repo");
     s.new_session_cwd = cwd_edit;
+    // 搜索视觉实证：已提交 "复用连接" 的结果态——demo0001 命中带 snippet，
+    // 不在会话表的陌生 id 也要兜底渲染（搜索能命中已归档/未列表化的会话）。
+    let mut qe = TextEdit::default();
+    qe.insert("复用连接");
+    s.search_edit = qe;
+    s.search_results = Some(("复用连接".into(), vec![
+        ("01JZX4A1demo0001".into(), "…建议改成 keep-alive 复用：当前 rpc 每次新建 TCP 连接…".into()),
+        ("session-stranger-9x".into(), "…这个连接复用问题在另一个项目也出现过…".into()),
+    ]));
     // 重命名编辑态视觉实证：demo0004 预置编辑中（键入一半的新标题）。
     s.renaming = Some("01JZX4A1demo0004".into());
     let mut edit = TextEdit::default();

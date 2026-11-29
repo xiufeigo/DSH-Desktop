@@ -35,7 +35,7 @@
 //!   （实证 mm=2 → snapshot 仅 [16..25] hasMore=true）；本 shell 不传（默认全量小会话，
 //!   hasMore 自然为 true 时再分页）。
 
-use dsh_host::{HostProcess, SpawnOptions};
+use dsh_host::{HostProcess, SpawnExtras, SpawnOptions};
 use dsh_wire::{Mux, StreamKind, authenticate, rpc};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, mpsc};
@@ -58,13 +58,39 @@ pub const DSH_BIN: &str =
 
 /// host spawn 参数单源：首次 boot 与崩溃重生共用。
 fn spawn_host() -> std::io::Result<HostProcess> {
-    HostProcess::spawn(&SpawnOptions {
-        bin_js: DSH_BIN,
-        node: "node",
-        dsh_home: None,
-        profile: None,
-        boot_timeout: Duration::from_secs(90),
-    })
+    // 全文搜索启用：host 部署默认 `openAt: never`（cordis.patch.yml 实证——
+    // 搜索是 opt-in），启用路径是官方文档化的 `--patch` overlay 机制。
+    // 按 web 部署自己的 restatement 形状：`:memory:` + `first-search`——
+    // 首次搜索才 import node:sqlite，Node 22 启动保持安静；launcher_args
+    // 只作用于我们 spawn 的 host 进程，不侵入用户共享的 profile 配置。
+    let overlay = std::env::temp_dir().join("dsh-shell-search-patch.yml");
+    let yaml = concat!(
+        "# dsh-shell 生成：启用全文会话搜索（host 默认 openAt:never 是 opt-out）\n",
+        "# 形状照 web 部署 restatement——:memory: + first-search（cordis.patch.yml 文档实证）\n",
+        "- id: session-query-sqlite\n",
+        "  config:\n",
+        "    path: ':memory:'\n",
+        "    openAt: first-search\n",
+    );
+    if let Err(e) = std::fs::write(&overlay, yaml) {
+        eprintln!("[dsh-shell] search patch overlay 写入失败（搜索将不可用）: {e}");
+    }
+    let overlay_str = overlay.to_string_lossy().replace('\\', "/");
+    HostProcess::spawn_ext(
+        &SpawnOptions {
+            bin_js: DSH_BIN,
+            node: "node",
+            dsh_home: None,
+            profile: None,
+            boot_timeout: Duration::from_secs(90),
+        },
+        &SpawnExtras {
+            env: Vec::new(),
+            // 同步消费：spawn_ext 返回前 launcher_args 已用完，局部借用生命周期足够。
+            launcher_args: vec!["--patch", overlay_str.as_str()],
+            args: Vec::new(),
+        },
+    )
 }
 
 /// modelCatalog 的一组（provider 维度）模型。serde 全字段解析实证见 wire-facts。
@@ -96,6 +122,8 @@ pub enum Cmd {
     /// 中断会话当前生成（session/cancel——idle 也返回 accepted，host 幂等）。
     CancelSession { session_id: String },
     RefreshSessions,
+    /// 全文搜索会话内容：session/search {query} → {items:[{sessionId,snippet}],hasMore}。
+    SearchSessions { query: String },
     /// 建新会话：cwd 空串 = host 默认（spawn 目录）——wire schema 全 optional。
     CreateSession { cwd: String },
     Follow(String),
@@ -139,6 +167,8 @@ pub enum NetEvent {
     SessionRemoved { session_id: String },
     /// `api-session/activity` emit：args=[sessionId, epochMillis]——活跃脉冲，排序键。
     SessionActivity { session_id: String, at: u64 },
+    /// session/search 结果：query 回显供过期守卫（旧查询后到则丢弃）。
+    SearchResults { query: String, result: Result<Vec<(String, String)>, String> },
     Sessions(Vec<SessionInfo>),
     SessionCreated(String),
     FollowItem { session_id: String, value: Value },
@@ -380,6 +410,21 @@ fn archive_session(port: u16, cookie: &str, session_id: &str) -> Result<Vec<Stri
     Ok(v.get("archivedSessionIds")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default())
+}
+
+/// session/search：`{query}` → `{items:[{sessionId,snippet}],hasMore}`（typert schema 实证）。
+/// 返回 (sessionId, snippet) 对；hasMore 分页暂不支持（v1 一页足够定位）。
+fn search_sessions(port: u16, cookie: &str, query: &str) -> Result<Vec<(String, String)>, String> {
+    let payload = json!({"args":{"request":{"query": query}}});
+    let v = rpc(port, cookie, "session/search", payload).map_err(|e| format!("session/search: {e}"))?;
+    Ok(v.get("items")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|it| {
+            let id = it.get("sessionId").and_then(Value::as_str)?.to_string();
+            let snip = it.get("snippet").and_then(Value::as_str).unwrap_or("").to_string();
+            Some((id, snip))
+        }).collect())
         .unwrap_or_default())
 }
 
@@ -865,6 +910,13 @@ pub fn run(
                         }
                     }
                 }
+                Cmd::SearchSessions { query } => {
+                    let result = search_sessions(port, &cookie, &query);
+                    if let Err(e) = &result {
+                        eprintln!("[dsh-shell] search: FAILED: {e}");
+                    }
+                    send(&ui, &waker, NetEvent::SearchResults { query, result });
+                }
                 Cmd::RenameSession { session_id, title } => {
                     eprintln!("[dsh-shell] rename: {session_id} → {title:?}");
                     let result = rename_session(port, &cookie, &session_id, &title);
@@ -1100,6 +1152,25 @@ pub fn run(
                                                 }
                                                 Err(e) => {
                                                     smoke_exit(&host, &mut capture, 1, &format!("rename RPC 失败: {e}"));
+                                                }
+                                            }
+                                        }
+                                        // DSH_SHELL_SMOKE_SEARCH：turn 终结（任意 kind）后搜 prompt 里的
+                                        // 独特词，断言本会话在结果集。用户 prompt 无论 turn 成败都落
+                                        // 会话日志，故不设 code==0 门槛——搜索模式下搜索裁决即终局
+                                        // （混合 home 验证：LLM 认证不可移植但日志索引链完整）。
+                                        if let Ok(q) = std::env::var("DSH_SHELL_SMOKE_SEARCH")
+                                            && !q.is_empty() && q != "0"
+                                        {
+                                            match search_sessions(port, &cookie, &q) {
+                                                Ok(items) if items.iter().any(|(id, _)| id == &session_id) => {
+                                                    smoke_exit(&host, &mut capture, 0, &format!("search verified — self in {} hits (turn kind={kind})", items.len()));
+                                                }
+                                                Ok(items) => {
+                                                    smoke_exit(&host, &mut capture, 1, &format!("search 结果（{} 项）不含本会话", items.len()));
+                                                }
+                                                Err(e) => {
+                                                    smoke_exit(&host, &mut capture, 1, &format!("search RPC 失败: {e}"));
                                                 }
                                             }
                                         }
