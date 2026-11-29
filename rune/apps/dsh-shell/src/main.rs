@@ -128,6 +128,12 @@ struct State {
     /// 重命名中的会话 id（行内编辑态）；rename_edit 是其文本模型。
     renaming: Option<String>,
     rename_edit: TextEdit,
+    /// composer 历史：已发 prompt（新→旧 push 尾，上限 100 滚动）。
+    history: std::collections::VecDeque<String>,
+    /// 召回导航位：None = 未在召回；Some(i) = history[i] 正在输入框。
+    history_nav: Option<usize>,
+    /// 召回开始时输入框的草稿（Down 越过最新条恢复——shell 语义）。
+    history_draft: String,
 }
 
 fn smoke_enabled() -> bool {
@@ -188,6 +194,9 @@ impl State {
             expanded_tools: std::collections::BTreeSet::new(),
             renaming: None,
             rename_edit: TextEdit::default(),
+            history: std::collections::VecDeque::new(),
+            history_nav: None,
+            history_draft: String::new(),
         }
     }
 
@@ -220,6 +229,15 @@ impl State {
             return;
         };
         self.input.clear();
+        // 历史入栈：连续重复去重（shell 惯例）；上限 100 滚动淘汰最旧。
+        if self.history.back().map(String::as_str) != Some(text.as_str()) {
+            self.history.push_back(text.clone());
+            while self.history.len() > 100 {
+                self.history.pop_front();
+            }
+        }
+        self.history_nav = None;
+        self.history_draft.clear();
         self.send(Cmd::Prompt { session_id, text });
     }
 
@@ -785,6 +803,50 @@ fn chip<'a>(key: &'static str, label: &'static str, accent: bool) -> El {
         .center_y()
         .fill(if accent { tok::accent(0, true).alpha(0.85) } else { t.control_off.alpha(0.75) })
         .child(text(label).font(type_::LABEL).color(if accent { Color::WHITE } else { t.text }))
+}
+
+/// composer 历史召回（shell 语义改造的输入框安全版）：
+/// - 触发门槛：输入框为空时 ↑ 才进召回——多行光标导航权不被劫持（核心冲突回避）；
+/// - 进入后 ↑/↓ 自由走位（此刻输入框内容是历史条目，光标导航价值让位）；
+/// - 进入瞬间草稿入 stash，↓ 越过最新条恢复草稿并退出召回；
+/// - 返回 true = 键已消费。文本替换整体重置 TextEdit，光标落末尾（召回的自然位）。
+fn history_key(s: &mut State, up: bool) -> bool {
+    if s.history.is_empty() {
+        return false;
+    }
+    if up {
+        let next = match s.history_nav {
+            None => {
+                // 门槛：仅空输入框可进召回。
+                if !s.input.text.is_empty() {
+                    return false;
+                }
+                s.history_draft = s.input.text.clone();
+                s.history.len() - 1
+            }
+            Some(0) => return true, // 顶端停住——键消费但无走位（防穿出回到底部）。
+            Some(i) => i - 1,
+        };
+        s.history_nav = Some(next);
+    } else {
+        let Some(i) = s.history_nav else { return false };
+        if i + 1 < s.history.len() {
+            s.history_nav = Some(i + 1);
+        } else {
+            // 越过最新条：恢复草稿退出召回。
+            s.history_nav = None;
+            let draft = s.history_draft.clone();
+            let mut edit = TextEdit::default();
+            edit.insert(&draft);
+            s.input = edit;
+            return true;
+        }
+    }
+    let text = s.history[s.history_nav.unwrap()].clone();
+    let mut edit = TextEdit::default();
+    edit.insert(&text);
+    s.input = edit;
+    true
 }
 
 /// 重命名提交：空标题拒发（host 侧 title 为空无意义）；撤回编辑态并走 RPC。
@@ -1597,6 +1659,15 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .color(t.text)
         .placeholder("输入消息，Enter 发送，Shift+Enter 换行…", t.text_secondary)
         .on_edit(|s: &mut State| &mut s.input)
+        .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx| match ev.key {
+            rune::Key::Up => history_key(s, true),
+            rune::Key::Down => history_key(s, false),
+            _ => false,
+        })
+        .on_input_change(|s: &mut State, _tx| {
+            // 键入即退出召回（编辑中的历史条目不再受 ↑↓ 走位绑架）。
+            s.history_nav = None;
+        })
         .on_submit(|s: &mut State, _tx| s.submit_prompt());
 
     // 中断按钮：working 相位（turn 进行中）渲染在发送旁——红色实心方块语义=停止。
@@ -2071,3 +2142,72 @@ fn env_logger_init() {
         if smoke_enabled() { " (smoke mode)" } else { "" }
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with_history(items: &[&str]) -> State {
+        let mut s = State::new();
+        for it in items {
+            s.history.push_back(it.to_string());
+        }
+        s
+    }
+
+    #[test]
+    fn history_recall_requires_empty_input() {
+        let mut s = state_with_history(&["first", "second"]);
+        // 非空输入框：↑ 不劫持（光标导航权保留）。
+        s.input.insert("draft-in-progress");
+        assert!(!history_key(&mut s, true));
+        assert_eq!(s.input.text, "draft-in-progress");
+        assert!(s.history_nav.is_none());
+    }
+
+    #[test]
+    fn history_walk_and_draft_restore() {
+        let mut s = state_with_history(&["first", "second"]);
+        // 空输入 ↑：进召回最新条。
+        assert!(history_key(&mut s, true));
+        assert_eq!(s.input.text, "second");
+        assert_eq!(s.history_nav, Some(1));
+        // 再 ↑：走位到旧条。
+        assert!(history_key(&mut s, true));
+        assert_eq!(s.input.text, "first");
+        assert_eq!(s.history_nav, Some(0));
+        // 顶端 ↑：停住不穿出。
+        assert!(history_key(&mut s, true));
+        assert_eq!(s.input.text, "first");
+        // ↓ 走回新条。
+        assert!(history_key(&mut s, false));
+        assert_eq!(s.input.text, "second");
+        // ↓ 越过最新：恢复草稿（空）退出召回。
+        assert!(history_key(&mut s, false));
+        assert!(s.history_nav.is_none());
+        assert_eq!(s.input.text, "");
+    }
+
+    #[test]
+    fn submit_pushes_history_dedup_and_caps() {
+        let mut s = State::new();
+        // 构造伪选中（submit 走 send 前入历史——send 无 net 端空转安全）。
+        s.selected = Some("fake".into());
+        s.input.insert("alpha");
+        s.submit_prompt();
+        s.input.insert("alpha");
+        s.submit_prompt();
+        s.input.insert("beta");
+        s.submit_prompt();
+        // 连续重复去重：alpha 只入一次。
+        assert_eq!(s.history.len(), 2);
+        assert_eq!(s.history.back().map(String::as_str), Some("beta"));
+        // 上限滚动。
+        for i in 0..120 {
+            s.input.insert(&format!("p{i}"));
+            s.submit_prompt();
+        }
+        assert!(s.history.len() <= 100);
+    }
+}
+
