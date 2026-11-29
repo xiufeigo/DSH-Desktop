@@ -177,4 +177,6 @@ round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话
 
 **token 用量显示**（round-5）：标题栏 `↑in ↓out` k 换算紧凑显示。机制实证自 host token-meter 源码：tokenUsage 投影由 `assistant/message` 的 `data.usage` 折叠，按 (turn,step) **替换式**累计（usage 是请求级累计值，同 step 流式重发覆盖而非累加）；reducer 同构实现 + 回归测试。live 实证：capture 真实样本 `{"inputTokens":7386,"outputTokens":71,"totalTokens":7457}` 非零到达。
 
+**上下文占用百分比**（round-5）：`request/context` 事件（实证 `{provider,model,contextWindow}`）专用折叠——此前落 catch-all 成原始 JSON 日志噪声行，拔出后时间线更净。关键语义区分实证：占用≠累计——每 turn 输入已含前文，累计和是花费不是填充度；占用用最新 (turn,step) 全量输入（三 bucket 不相交，host bucketsFrom 实证 uncachedInputTokens=usage.inputTokens 原值）。标题栏 `↑花费 ↓产出 · 占用%`（浮点一位——1M 窗口下整除恒 0 的显示陷阱实证修复）。replay 真实 capture 快照实证：`↑7.4k ↓71 · 0.7%` + request/context 噪声行消失。
+
 **模型选择 UI**（d1c20c5）：mux 连通即查 `session/modelCatalog`（重连重查），rune-kit Select 分组下拉嵌入标题栏。关键设计：当前值双源——会话 snapshot 的 `modelSelection` 投影（next ?? lastUsed，host projection wire view）+ 增量 `model/selection` 事件；选择确认无显式回显，事件流被动确认（selectModel 写事件进会话日志）。实证：live catalog 3 groups 到达、headless modelsel 场景快照（trigger 显示投影值而非 default、分组 overlay 正确）、26/26 reducer 测试。

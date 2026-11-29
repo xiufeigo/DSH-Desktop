@@ -1791,7 +1791,15 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                     text({
                         let (inp, out) = s.timeline.token_usage();
                         let k = |v: u64| if v >= 1000 { format!("{:.1}k", v as f64 / 1000.0) } else { format!("{v}") };
-                        if inp == 0 && out == 0 { String::new() } else { format!("↑{} ↓{}", k(inp), k(out)) }
+                        // 占用百分比：最新 step 输入 / contextWindow——长会话撞墙预警。
+                        let pct = if s.timeline.context_window > 0 {
+                            // 浮点一位小数：1M 窗口下整除恒 0 等于没显示。
+                            let v = s.timeline.latest_input() as f64 * 100.0 / s.timeline.context_window as f64;
+                            format!(" · {v:.1}%")
+                        } else {
+                            String::new()
+                        };
+                        if inp == 0 && out == 0 { String::new() } else { format!("↑{} ↓{}{}", k(inp), k(out), pct) }
                     })
                     .font(type_::LABEL)
                     .color(t.text_secondary.alpha(0.75)),

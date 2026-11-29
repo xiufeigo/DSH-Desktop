@@ -115,6 +115,9 @@ pub struct Timeline {
     /// host token-meter 同构——usage 按 step 替换式累计（同 step 重发覆盖，
     /// 跨 step 求和）；assistant/message 的 data.usage 直取（usageOf 实证路径）。
     usage_steps: std::collections::BTreeMap<(u64, u64), (u64, u64, u64, u64)>,
+    /// 当前模型的上下文窗口：request/context 事件的 data.contextWindow
+    /// （实证形状 {provider,model,contextWindow}）——模型切换会重发，覆盖语义。
+    pub context_window: u64,
     /// 审批 id → outcome 的暂存：decided 先于 asked 折叠（跨页边界）时存这里，
     /// asked 到达时取出——避免跨页断链的卡片永远 pending。
     decided_outcomes: std::collections::BTreeMap<String, String>,
@@ -203,6 +206,17 @@ impl Timeline {
         (inp, out)
     }
 
+    /// 当前上下文占用：最新 (turn,step) 的全量输入（uncached+cache_read+cache_write
+    /// 三 bucket 不相交——host bucketsFrom 实证 uncachedInputTokens 就是 usage.inputTokens
+    /// 原值）。占用语义≠累计：每 turn 输入已含前文，累计和是花费不是填充度。
+    pub fn latest_input(&self) -> u64 {
+        self.usage_steps
+            .iter()
+            .next_back()
+            .map(|(_, &(i, _, cr, cw))| i + cr + cw)
+            .unwrap_or(0)
+    }
+
     pub fn clear(&mut self) {
         self.rows.clear();
         self.open_step = None;
@@ -211,6 +225,7 @@ impl Timeline {
         self.tool_rows.clear();
         self.tool_results.clear();
         self.usage_steps.clear();
+        self.context_window = 0;
         self.decided_outcomes.clear();
         self.working = None;
         self.oldest_seq = None;
@@ -592,8 +607,15 @@ impl Timeline {
                 }
             }
             "session/title-llm-request" => {}
+            // request/context：上下文窗口是结构化数据（标题栏占用百分比的数据源），
+            // 落成 JSON 日志行是噪声——拔出 catch-all 专用折叠。
+            "request/context" => {
+                if let Some(cw) = data.get("contextWindow").and_then(Value::as_u64) {
+                    self.context_window = cw;
+                }
+            }
             "permission/preset" | "sandbox/mode" | "approval/policy" | "request/header"
-            | "request/context" | "session-log-deepseek/delivery-accepted" | "session/end-seed"
+            | "session-log-deepseek/delivery-accepted" | "session/end-seed"
             | "agent/inbox/spliced" | "workspace/changes" | "snapshot" => {
                 self.log_once(ety.to_string(), format!("{ety}: {}", compact(data, 140)));
             }
@@ -1379,6 +1401,20 @@ mod tests {
         let capped = cap_full(&big);
         assert!(capped.contains("截断至 32KB"));
         assert!(capped.len() < big.len());
+    }
+
+    #[test]
+    fn context_window_fold() {
+        let mut tl = Timeline::default();
+        tl.fold(&serde_json::json!({"type":"event","event":{"type":"request/context","seq":1,"time":0,"data":{
+            "provider": "stepfun", "model": "step-5-preview", "contextWindow": 1000000,
+        }}}));
+        assert_eq!(tl.context_window, 1000000);
+        // 覆盖语义：模型切换重发。
+        tl.fold(&serde_json::json!({"type":"event","event":{"type":"request/context","seq":2,"time":0,"data":{
+            "provider": "deepseek-official", "model": "deepseek-chat", "contextWindow": 128000,
+        }}}));
+        assert_eq!(tl.context_window, 128000);
     }
 
     #[test]
