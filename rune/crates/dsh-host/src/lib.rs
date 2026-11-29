@@ -183,6 +183,11 @@ impl HostProcess {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    /// 子进程 pid——外部故障注入（taskkill）与日志关联用。
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// `Ok(None)` = 仍在运行；`Ok(Some(status))` = 已退出。
     pub fn exit_status(&mut self) -> std::io::Result<Option<ExitStatus>> {
         self.child.try_wait()

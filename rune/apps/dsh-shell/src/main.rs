@@ -393,6 +393,17 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             NetEvent::Error(e) => {
                 s.timeline.push(RowKind::Error, e);
             }
+            NetEvent::HostRestarting => {
+                eprintln!("[dsh-shell] ui: host restarting");
+                s.timeline.push(RowKind::Log, "host 进程已退出 — 自动重启中…");
+            }
+            NetEvent::HostRestarted { port } => {
+                eprintln!("[dsh-shell] ui: host restarted port={port}");
+                if let Conn::Reconnecting(p) = &mut s.conn {
+                    *p = port;
+                }
+                s.timeline.push(RowKind::Log, format!("host 已重启（端口 {port}）— 重连中…"));
+            }
             NetEvent::MuxDied { reason } => {
                 eprintln!("[dsh-shell] ui: mux died — {reason}");
                 if let Conn::Ready(port) = s.conn {

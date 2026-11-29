@@ -56,6 +56,17 @@ pub fn kill_shared_host(host: &SharedHost) {
 pub const DSH_BIN: &str =
     "C:/sensorsdata/main/program/DSH-Desktop/node_modules/@deepseek-ai/dsh/lib/bin.js";
 
+/// host spawn 参数单源：首次 boot 与崩溃重生共用。
+fn spawn_host() -> std::io::Result<HostProcess> {
+    HostProcess::spawn(&SpawnOptions {
+        bin_js: DSH_BIN,
+        node: "node",
+        dsh_home: None,
+        profile: None,
+        boot_timeout: Duration::from_secs(90),
+    })
+}
+
 /// UI → net 命令。
 #[derive(Debug)]
 pub enum Cmd {
@@ -98,6 +109,10 @@ pub enum NetEvent {
     /// mux 死亡（终止事件或 channel 断开），net 进入自动重连——UI 转降级态，
     /// 待决 waterfall 句柄随连接作废应清除。reason 是诊断串（close code/io error）。
     MuxDied { reason: String },
+    /// host 进程死亡被检出，net 正在重生它（之后自动重认证+重连）。
+    HostRestarting,
+    /// host 重生且重认证成功（新 port/token）。mux 重连随后发生，MuxReady 才真正恢复。
+    HostRestarted { port: u16 },
 }
 
 /// mux 连接状态机：Live 持全部按连接有效的句柄（流 id 随连接作废），
@@ -362,13 +377,7 @@ pub fn run(
 
     eprintln!("[dsh-shell] net: spawning host (real home)…");
     let host: SharedHost = Arc::new(Mutex::new(None));
-    let booted = match HostProcess::spawn(&SpawnOptions {
-        bin_js: DSH_BIN,
-        node: "node",
-        dsh_home: None,
-        profile: None,
-        boot_timeout: Duration::from_secs(90),
-    }) {
+    let booted = match spawn_host() {
         Ok(h) => h,
         Err(e) => {
             eprintln!("[dsh-shell] net: host boot FAILED: {e}");
@@ -379,14 +388,15 @@ pub fn run(
             return;
         }
     };
-    let port = booted.port;
+    let mut port = booted.port;
     let token = booted.token.clone();
+    let pid = booted.pid();
     if let Ok(mut g) = host.lock() {
         *g = Some(booted);
     }
-    eprintln!("[dsh-shell] lifecycle: host-ready port={port}");
+    eprintln!("[dsh-shell] lifecycle: host-ready port={port} pid={pid}");
 
-    let cookie = match authenticate(port, &token) {
+    let mut cookie = match authenticate(port, &token) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("[dsh-shell] net: auth FAILED: {e}");
@@ -515,6 +525,53 @@ pub fn run(
         if let MuxConn::Dead { attempt, next_attempt } = mux_conn
             && Instant::now() >= next_attempt
         {
+            // host 死亡检测（每次重连尝试前）：host 死了重连 mux 无意义——先重生。
+            // 重生链路：reap 尸体 → 重 spawn（新 port/token）→ 重认证 → 更新
+            // port/cookie ——之后 mux 重连走同一条路径，会话数据由 host 落盘保住。
+            let host_dead = host.lock().ok().map(|mut g| g.as_mut().is_some_and(|h| !h.is_alive())).unwrap_or(false);
+            if host_dead {
+                eprintln!("[dsh-shell] host: process dead — respawning");
+                send(&ui, &waker, NetEvent::HostRestarting);
+                kill_shared_host(&host); // reap 尸体（幂等原语）
+                match spawn_host() {
+                    Ok(new_host) => {
+                        let new_port = new_host.port;
+                        let new_token = new_host.token.clone();
+                        let pid = new_host.pid();
+                        if let Ok(mut g) = host.lock() {
+                            *g = Some(new_host);
+                        }
+                        eprintln!("[dsh-shell] host: respawned pid={pid} port={new_port}");
+                        match authenticate(new_port, &new_token) {
+                            Ok(c) => {
+                                port = new_port;
+                                cookie = c;
+                                eprintln!("[dsh-shell] lifecycle: re-auth-ok port={port}");
+                                send(&ui, &waker, NetEvent::HostRestarted { port });
+                            }
+                            Err(e) => {
+                                // 重认证失败：杀掉刚重生的 host——下圈重检会重新走完整
+                                // 重生路径（而不是卡在「host 活着但没认证」的半态）。
+                                eprintln!("[dsh-shell] host: re-auth FAILED: {e}");
+                                kill_shared_host(&host);
+                                let attempt = attempt + 1;
+                                mux_conn = MuxConn::Dead { attempt, next_attempt: Instant::now() + backoff(attempt) };
+                                continue;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // 重生失败按重连失败处理：退避后重试（spawn 自身有 boot_timeout
+                        // 下限节拍，不会热转）。永久性失败（node/bin 缺失）会无限重试——
+                        // UI 持续降级态 + 日志，比静默退出诚实。
+                        eprintln!("[dsh-shell] host: respawn FAILED: {e}");
+                        send(&ui, &waker, NetEvent::Error(format!("host 重启失败: {e}")));
+                        let attempt = attempt + 1;
+                        mux_conn = MuxConn::Dead { attempt, next_attempt: Instant::now() + backoff(attempt) };
+                        continue;
+                    }
+                }
+            }
             match Mux::connect(port, &cookie) {
                 Ok(mux) => {
                     eprintln!("[dsh-shell] reconnect: mux reconnected (after {attempt} failed attempts)");
