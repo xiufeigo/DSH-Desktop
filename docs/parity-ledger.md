@@ -154,3 +154,9 @@
 **工单 E — user-questions waterfall UI**（f0a08d9）：wire 形状实证（探针 capture）——`request.questions[]` 每项 `{id,question,header?,detail?,options?[{label,description?}],multiSelect?}`，signal 不可序列化不下行。waterfall 无 callId 无法锚定时间线行 → composer 上方独立卡片区，eventId 键控。每题：header chip + 题面 + detail + 选项行 toggle（单选替换/多选累积）+ 自定义文本输入（host answerSchema 的 custom 自由文本路径）；提交门控每题至少一项。应答 `{answers:[{id,selected,custom?}]}` 走泛化后的同一 `$events/result` 路径。生命周期复用审批语义（cancel 清除/失败恢复/mux 死清空）。smoke 自动应答 `DSH_SHELL_SMOKE_QA`。**live 双跑实证**：auto-next 时工具收 NO_PROVIDER；实现后 tool/result `isError:false` 内容为真实答案 `{"answers":[{"id":"favorite_color","selected":["红色"]}]}` → turn completed exit 0。
 
 **round-3 收尾状态**：全 workspace 编译零警告；reducer 24/24 + wire 12/12 测试绿。计划文档列出的 round-3 工单只剩 **dsh-session crate 抽取**（headless 状态机与 UI 分离——架构工单，非阻塞性 parity 缺口）。
+
+### Round-4（2026-11-29 深夜起，Phase 2 收尾对照驱动）
+
+round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话管理（重命名/删除/归档/搜索）、工具卡片全集、diff 渲染、附件、@引用/斜杠、composer 增强、subagent 可视化、**设置面（模型选择已落地）**、通知、窗口状态持久化。
+
+**模型选择 UI**（d1c20c5）：mux 连通即查 `session/modelCatalog`（重连重查），rune-kit Select 分组下拉嵌入标题栏。关键设计：当前值双源——会话 snapshot 的 `modelSelection` 投影（next ?? lastUsed，host projection wire view）+ 增量 `model/selection` 事件；选择确认无显式回显，事件流被动确认（selectModel 写事件进会话日志）。实证：live catalog 3 groups 到达、headless modelsel 场景快照（trigger 显示投影值而非 default、分组 overlay 正确）、26/26 reducer 测试。

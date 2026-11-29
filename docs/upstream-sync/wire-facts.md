@@ -160,3 +160,9 @@
 - mux 死亡后重连同端口即可（host 存活时）：重开 `$events` 流拿新 clientId + 重 follow 会话，**opening snapshot 是权威全量**——重同步语义 = 替换而非合并；重连期间 eventId 键控的 waterfall 句柄随旧连接作废
 - **host 崩溃恢复链**：重 spawn（新 port/token）→ 重新 authenticate → mux 重连走同一路径。实证：taskkill 中段 → respawn → re-auth → 重连 0 失败 → 重 follow 全量快照
 - **关键实证：host 重启后为中断的 turn 落 `turn/end reason.kind=interrupted`**——客户端不会遇到无声悬挂的 turn；会话事件数据由 host $DSH_HOME 落盘保住，重 follow 快照完整含终局
+
+## modelSelection 投影（2026-11-29 host 源码 + live 实证）
+
+- 会话 snapshot `projections.values.modelSelection` wire view = `{lastUsed: {provider,model,reasoningEffort?}|null, next: {...}|null}`——**next = 待生效/已选意图，lastUsed = 最近 request/header 实际使用**；当前值读取优先级 next ?? lastUsed，皆 null = 继承 catalog default（host dsh-api-session-controller modelSelectionProjection）
+- `session/selectModel` 写 `model/selection` 事件（data `{provider,model,reasoningEffort?}`）进会话日志——follow 流增量到达即选择成功的被动确认，无独立回显 RPC
+- `model/selection` 事件是 durable intent：projection 状态机 pending→lastUsed 的迁移由下一条 request/header 驱动（换模型后首个请求才真正生效）
