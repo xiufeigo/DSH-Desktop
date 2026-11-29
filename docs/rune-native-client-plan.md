@@ -103,7 +103,7 @@
 
 ## 4. 阶段总览
 
-> **进度快照（2026-11-29，round-6 进行中）**：round-4 七项全落地（模型选择/归档/中断/列表实时化/工具展开/重命名/composer 历史，d1c20c5…bf40c1e）；round-5 七项全落地（dsh-session crate 抽取 16eae16、cwd 53ea7fd、token 用量 d9ac20b、占用百分比、时间线降噪、活跃排序、全文搜索 2d94c11）；round-6 已落地三项——todo 任务清单（557c816）、compaction 可见性（65966d2）、斜杠命令自动补全（99ec609）。57/57 测试绿、零警告。剩余候选：交互式 UI 人工验收（等人工）；fork/restore 边流（fork 已废弃，价值存疑）；net.rs 入 crate 架构评估。
+> **进度快照（2026-11-29，round-6 收官）**：round-4 七项 + round-5 七项全落地；round-6 四项落地——todo 任务清单（557c816）、compaction 可见性（65966d2）、斜杠命令自动补全（99ec609）、排队项编辑 UI（2546381）。57/57 测试绿、零警告、树净。**客户端已达功能 parity 水面**：剩余候选全部闭环评估——交互式 UI 人工验收（等人工）；fork/restore（fork 上游已废弃，价值存疑）；net.rs 入 crate（评估结论：不抽取，重估条件已录）。
 
 > - **Phase 0 全部通过** ✅ —— 0.1 协议（72/72 端点可达、双认证、mux、waterfall 闭环）、0.2 IME（一票否决解除，微信/微软拼音双验证）、0.3 sidecar（Rust 探针实证生命周期）
 > - **Phase 1 垂直切片完成** ✅ —— `rune/apps/dsh-shell` 端到端跑通：真实 home、stepfun/step-5-preview、工具调用渲染、9/9 reducer 单测、headless 快照验证
