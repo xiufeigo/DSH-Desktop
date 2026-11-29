@@ -388,7 +388,8 @@ impl Timeline {
                     .and_then(|r| r.get("kind"))
                     .and_then(Value::as_str)
                     .unwrap_or("?");
-                // 实证：reason.kind == "error" 时带 reason.error.{message,code}。
+                // 实证：reason.kind == "error" 时带 reason.error.{message,code}；
+                // "aborted" 时嵌套 reason.reason.kind = "user"（用户取消，cancel-probe 捕获）。
                 if reason == "error" {
                     let msg = data
                         .get("reason")
@@ -397,6 +398,8 @@ impl Timeline {
                         .and_then(Value::as_str)
                         .unwrap_or("未知错误");
                     self.push(RowKind::Error, format!("turn {turn} 失败: {msg}"));
+                } else if reason == "aborted" {
+                    self.push(RowKind::Boundary, format!("turn {turn} 已中止"));
                 } else {
                     self.push(RowKind::Boundary, format!("turn {turn} 结束 · {reason}"));
                 }
@@ -445,8 +448,11 @@ impl Timeline {
                 // - 只在失败路径落账：流异常、finish.kind == error|aborted 时；
                 //   成功路径永远是 assistant/message（interrupted:true 的部分内容也走
                 //   assistant/message）——"成功形状未知"实为不存在。
-                // - stream 项 = {type:"chunk",time,chunk:{type,…}}，chunk.type 含 finish
-                //   （reason.failure.{message,code}）等；此处逐条抠 finish 错误落 Error 行。
+                // - 实证变体一（2026-11-29 cancel-probe 捕获）：prompt 后 1.5s 取消——
+                //   内容未到时中止，`{turn:1,step:1,stream:[]}` 空流；伴随
+                //   turn/end reason={kind:"aborted",reason:{kind:"user"}}（双层嵌套）。
+                // - 实证变体二（wire-facts provider 失败 run）：stream 含 finish/error chunk，
+                //   chunk.type 至少含 "finish"（reason.failure.{message,code}）。
                 if let Some(Value::Array(chunks)) = data.get("stream") {
                     for c in chunks {
                         let chunk = c.get("chunk").cloned().unwrap_or(Value::Null);
