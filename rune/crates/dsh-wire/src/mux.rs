@@ -1,11 +1,12 @@
 //! /api/remote.mux 复用 WebSocket 客户端。
 //! 帧语义（Spike 0.1 实证）：
-//!   客户端 → open{streamId,endpoint,payload} / item{streamId,value} / end{streamId} / cancel{streamId}
-//!   服务端 → item{streamId,value} / error{streamId,error{code,message,details}} / end{streamId}
+//!   客户端 → open{streamId,endpoint,payload} / item / end / cancel
+//!   服务端 → item{streamId,value} / error{streamId,error} / end{streamId}
+//! 注意（实证教训）：streamId 必须是**字符串**；session/follow 的 payload 是
+//! `{args:{request:{address:{kind:'session',sessionId}}}}`（有 address 包装层）。
 //!
-//! 模型：连接后起两个线程——写线程从 channel 收文本帧发出（客户端帧掩码由独立的
-//! 写侧 WebSocket 状态机生成，TCP 全双工与读侧互不干扰），读线程把服务端帧解析后
-//! 推进事件 channel，调用方按 streamId 自行分发。
+//! 模型：连接后起两个线程——写线程从 channel 收文本帧发出，读线程解析服务端帧
+//! 推进事件 channel，调用方按 streamId 分发。
 
 use crate::{Result, WireError};
 use serde_json::Value;
@@ -24,7 +25,7 @@ pub enum StreamKind {
 
 #[derive(Debug)]
 pub struct MuxEvent {
-    pub stream_id: u64,
+    pub stream_id: String,
     pub kind: StreamKind,
     pub value: Value,
 }
@@ -36,10 +37,6 @@ pub struct Mux {
 }
 
 static STREAM_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-pub fn next_stream_id() -> u64 {
-    STREAM_COUNTER.fetch_add(1, Ordering::Relaxed)
-}
 
 impl Mux {
     pub fn connect(port: u16, cookie: &str) -> Result<Mux> {
@@ -60,13 +57,16 @@ impl Mux {
                 if writer.send(Message::Text(text.into())).is_err() {
                     break;
                 }
-                let _ = writer.flush();
+                if writer.flush().is_err() {
+                    break;
+                }
             }
         });
 
         thread::spawn(move || loop {
             match reader_ws.read() {
                 Ok(Message::Text(text)) => {
+                    eprintln!("[mux-reader] frame {} bytes: {}", text.len(), &text[..text.len().min(150)]);
                     if let Some((stream_id, kind, value)) = decode_frame(&text) {
                         if event_tx.send(MuxEvent { stream_id, kind, value }).is_err() {
                             break;
@@ -77,7 +77,7 @@ impl Mux {
                 Ok(Message::Close(_)) => break,
                 Err(e) => {
                     let _ = event_tx.send(MuxEvent {
-                        stream_id: 0,
+                        stream_id: String::new(),
                         kind: StreamKind::Error,
                         value: serde_json::json!({"type":"transport-error","error":e.to_string()}),
                     });
@@ -90,26 +90,35 @@ impl Mux {
         Ok(Mux { tx: write_tx, rx: event_rx })
     }
 
-    /// 开一条流，返回其 streamId。
-    pub fn open_stream(&self, endpoint: &str, payload: Value) -> u64 {
-        let stream_id = next_stream_id();
+    /// 开一条流，返回其 streamId（字符串，服务端校验类型）。
+    pub fn open_stream(&self, endpoint: &str, payload: Value) -> String {
+        let stream_id = format!("s{}", STREAM_COUNTER.fetch_add(1, Ordering::Relaxed));
         let frame = serde_json::json!({"type":"open","streamId":stream_id,"endpoint":endpoint,"payload":payload}).to_string();
         let _ = self.tx.send(frame);
         stream_id
     }
 
-    pub fn end_stream(&self, stream_id: u64) {
+    pub fn end_stream(&self, stream_id: &str) {
         let _ = self.tx.send(serde_json::json!({"type":"end","streamId":stream_id}).to_string());
     }
 
-    pub fn cancel_stream(&self, stream_id: u64) {
+    pub fn cancel_stream(&self, stream_id: &str) {
         let _ = self.tx.send(serde_json::json!({"type":"cancel","streamId":stream_id}).to_string());
     }
 }
 
-pub fn decode_frame(text: &str) -> Option<(u64, StreamKind, Value)> {
+/// session/follow 流的正确 payload 形状（address 包装层）。
+pub fn follow_payload(session_id: &str) -> Value {
+    serde_json::json!({"args":{"request":{"address":{"kind":"session","sessionId":session_id}}}})
+}
+
+pub fn events_payload() -> Value {
+    serde_json::json!({"args":{}})
+}
+
+pub fn decode_frame(text: &str) -> Option<(String, StreamKind, Value)> {
     let v: Value = serde_json::from_str(text).ok()?;
-    let stream_id = v.get("streamId").and_then(Value::as_u64)?;
+    let stream_id = v.get("streamId").and_then(Value::as_str)?.to_string();
     let kind = match v.get("type").and_then(Value::as_str)? {
         "item" => StreamKind::Item,
         "end" => StreamKind::End,
@@ -125,8 +134,8 @@ mod tests {
 
     #[test]
     fn decodes_item() {
-        let (id, kind, v) = decode_frame(r#"{"type":"item","streamId":7,"value":{"x":1}}"#).unwrap();
-        assert_eq!(id, 7);
+        let (id, kind, v) = decode_frame(r#"{"type":"item","streamId":"events","value":{"x":1}}"#).unwrap();
+        assert_eq!(id, "events");
         assert_eq!(kind, StreamKind::Item);
         assert_eq!(v["value"]["x"], 1);
     }

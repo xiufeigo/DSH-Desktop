@@ -32,8 +32,8 @@ fn main() {
     println!("[probe] session created: {session_id}");
 
     let mux = Mux::connect(host.port, &cookie).expect("mux connect");
-    let events_id = mux.open_stream("$events", json!({"args":{}}));
-    let follow_id = mux.open_stream("session/follow", json!({"args":{"request":{"sessionId":session_id}}}));
+    let events_id = mux.open_stream("$events", dsh_wire::mux::events_payload());
+    let follow_id = mux.open_stream("session/follow", dsh_wire::mux::follow_payload(&session_id));
     println!("[probe] streams open: $events={events_id} follow={follow_id}");
 
     let prompt = json!({"args":{"request":{
@@ -53,6 +53,7 @@ fn main() {
     while Instant::now() < deadline {
         match mux.rx.recv_timeout(Duration::from_millis(500)) {
             Ok(ev) => {
+                eprintln!("[probe] recv event stream={} kind={:?}", ev.stream_id, ev.kind);
                 let ty = ev.value.get("type").and_then(|v| v.as_str()).unwrap_or("?");
                 let name = ev.value.get("event").and_then(|v| v.as_str()).unwrap_or(ty);
                 let label = match ev.kind {
