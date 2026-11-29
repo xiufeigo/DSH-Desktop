@@ -50,9 +50,15 @@ pub struct MuxEvent {
 }
 
 /// mux 连接句柄：`tx` 提交客户端帧文本，`rx` 收服务端事件。
+/// 线程句柄留存供测试观察退出卫生（`is_finished`）；drop 不 join，detached 语义不变。
 pub struct Mux {
     pub tx: mpsc::Sender<String>,
     pub rx: mpsc::Receiver<MuxEvent>,
+    // 仅测试读取（threads_finish）；正常构建不读，但句柄本身的留存语义就是用途。
+    #[allow(dead_code)]
+    writer_handle: thread::JoinHandle<()>,
+    #[allow(dead_code)]
+    reader_handle: thread::JoinHandle<()>,
 }
 
 /// 连接配置（`Mux::connect_with_config`）。`Default` 与 `Mux::connect` 行为一致。
@@ -104,7 +110,7 @@ impl Mux {
         // 消费方 drop。没有它，mux 死后写线程是握着死 socket 的僵尸（重连场景下
         // 每次重连泄漏一个线程 + 一个 fd）。
         let dead = Arc::new(AtomicBool::new(false));
-        {
+        let writer_handle = {
             let dead = Arc::clone(&dead);
             thread::spawn(move || {
                 // 注意：写线程刻意不持有 event_tx——socket 死亡时读线程必然先于/同时感知
@@ -138,10 +144,16 @@ impl Mux {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-            });
-        }
+                // 退出收尾：shutdown 底层 socket——读线程若还阻塞在 read() 里立即失败
+                // 退出（消费方 drop 路径：tx disconnect 让本线程退出，但读线程在空闲连接上
+                // 可能永无帧可收、永远看不到 event_tx send 失败；socket shutdown 是唤醒它
+                // 的唯一可靠手段）。三条退出路径（disconnect/写失败/dead）下 shutdown 都
+                // 要么必要要么无害。
+                let _ = writer.get_ref().shutdown(std::net::Shutdown::Both);
+            })
+        };
 
-        thread::spawn(move || {
+        let reader_handle = thread::spawn(move || {
             let terminal = loop {
                 match reader_ws.read() {
                     Ok(Message::Text(text)) => {
@@ -179,7 +191,7 @@ impl Mux {
             }
         });
 
-        Ok(Mux { tx: write_tx, rx: event_rx })
+        Ok(Mux { tx: write_tx, rx: event_rx, writer_handle, reader_handle })
     }
 
     /// 初始连接的重试包装：指数回退（100ms 起步 ×2，上限 2s），最多 `max_attempts` 次。
@@ -278,5 +290,114 @@ mod tests {
         assert_eq!(ev.value["type"], "transport-close");
         assert_eq!(ev.value["cause"], "close-frame");
         assert_eq!(ev.value["code"], "1000");
+    }
+
+    // ── 写线程退出卫生（round-3 工单 B）─────────────────────────────
+    // 不变量：socket 死亡后写线程必须自行退出（dead 信号），即使消费方仍持有 tx；
+    // 消费方 drop 是另一条退出路径（channel disconnect）。重连场景每次泄漏一个
+    // 线程 + fd 是这里防的回归。
+
+    use std::net::TcpListener;
+
+    /// mock WS 服务端：accept 一次握手后按脚本行动（发 Close / 直接断 / 挂着不动）。
+    /// 返回 (port, 句柄, 服务端事件接收端)——服务端观察到客户端 socket EOF/读失败时
+    /// 推 "eof"，是「客户端双线程都退出、socket 完全关闭」的端到端证据。
+    fn mock_server(action: &'static str) -> (u16, thread::JoinHandle<()>, mpsc::Receiver<&'static str>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (obs_tx, obs_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).ok();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            // 给客户端一个窗口完成写入/开流，再行动。
+            thread::sleep(Duration::from_millis(150));
+            match action {
+                "close-frame" => {
+                    let _ = ws.send(Message::Close(None));
+                    let _ = ws.flush();
+                }
+                "drop" | "idle" => {}
+                _ => {}
+            }
+            if action == "drop" {
+                // 直接 drop：无 close 帧的 TCP FIN（host 崩溃的近似形状）。
+                return;
+            }
+            // 其余脚本：读循环观察客户端 socket 何时彻底关闭
+            // （写/读线程都退出、两个克隆都 drop 才会发生）。
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match ws.read() {
+                    Ok(Message::Close(_)) | Err(_) => {
+                        let _ = obs_tx.send("eof");
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+                if Instant::now() > deadline {
+                    return;
+                }
+            }
+        });
+        (port, handle, obs_rx)
+    }
+
+    /// 在 deadline 内等写/读线程退出；返回是否双双退出。
+    fn threads_finish(mux: &Mux, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if mux.writer_handle.is_finished() && mux.reader_handle.is_finished() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn writer_exits_on_close_frame_while_tx_held() {
+        let (port, server, _obs) = mock_server("close-frame");
+        let mux = Mux::connect(port, "test-cookie").unwrap();
+        // 终止事件先到：transport-close。
+        let ev = mux.rx.recv_timeout(Duration::from_secs(3)).expect("terminal event");
+        assert_eq!(ev.value["type"], "transport-close", "got {}", ev.value);
+        // 关键断言条件：mux（含 tx）始终持有不 drop——写线程必须靠 dead 信号退出，
+        // 而不是 channel disconnect。is_finished 在 tx 存活期间变真是回归证明。
+        assert!(
+            threads_finish(&mux, Duration::from_secs(2)),
+            "writer/reader threads must exit within 2s of close frame while tx still held"
+        );
+        drop(mux);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn writer_exits_on_server_drop() {
+        let (port, server, _obs) = mock_server("drop");
+        let mux = Mux::connect(port, "test-cookie").unwrap();
+        let ev = mux.rx.recv_timeout(Duration::from_secs(3)).expect("terminal event");
+        assert_eq!(ev.value["type"], "transport-error", "got {}", ev.value);
+        assert!(
+            threads_finish(&mux, Duration::from_secs(2)),
+            "writer/reader threads must exit within 2s of server drop"
+        );
+        drop(mux);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn both_threads_exit_on_consumer_drop() {
+        let (port, server, obs) = mock_server("idle");
+        let mux = Mux::connect(port, "test-cookie").unwrap();
+        drop(mux);
+        // 服务端看到 EOF ⟺ 客户端 socket 完全关闭 ⟺ 写线程（write_sock 克隆）与
+        // 读线程（reader_ws）都已退出并 drop 各自副本。写线程不退出则 socket 永开。
+        assert_eq!(
+            obs.recv_timeout(Duration::from_secs(3)).unwrap_or("timeout"),
+            "eof",
+            "server must observe client socket EOF within 3s of consumer drop"
+        );
+        let _ = server.join();
     }
 }
