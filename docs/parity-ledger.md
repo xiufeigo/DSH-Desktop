@@ -207,3 +207,17 @@ round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话
   首 prompt insert → consume remove → 第二条 insert；插入项真实形状 `{id,role,content,source}` 确认解析正确。
 - 副产物发现：**所有 prompt 都经 inbox transit**（空闲首条亦然）——排队指示是准确事实。
 - 视觉实证：emit-demo.png 排队态双行（走真实 splice 折叠路径非塞字段）。
+
+### 斜杠命令支持 + 权限预设切换（round-5）
+
+- 起源调查：审批策略设置缺口——实证 `session/control` 是无参观察 stream 非设置通道；
+  逐层溯源发现 host 命令系统（dsh-commands 自带 typert 面，`/permission` 等 6 命令注册于 commands 服务）。
+- 实施：composer 前导斜杠路由 `commands/execute`（NoMatch 回退普通 prompt 不吞文本）；
+  reducer 折叠 command/run+done 生命周期（run 静默登记名称、done 单行反馈）；
+  `permission/preset`/`approval/policy` 从静默清单捞出——首现静默建基线、mid-session 变更落反馈行。
+- live 实证（SMOKE_COMMAND 钩子 turn 中段触发）：`/permission` →
+  `text=current preset workspace-write (available: read-only, workspace-write, danger-full-access)`；
+  `/permission read-only` → `preset read-only` + capture 双 preset 事件序列（基线→变更）。
+- 误诊记录：初期 NO MATCH 归因 agent 未就绪——真凶是 Git Bash MSYS 路径转换 mangling
+  （`/permission` → `C:/Program Files/Git/permission`），已录 wire-facts 防再犯。
+- 视觉实证：emit-demo.png 命令反馈行。36/36+2 reducer 测试（命令生命周期/preset 变更可见性）。

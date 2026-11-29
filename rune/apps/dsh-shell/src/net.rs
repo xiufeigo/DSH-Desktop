@@ -123,6 +123,8 @@ pub enum Cmd {
     CancelSession { session_id: String },
     /// 移除排队输入（session/updateQueue remove）——确认经 splice 回声被动到达。
     RemoveQueued { session_id: String, item_id: String },
+    /// 执行斜杠命令（commands/execute）——line 含前导斜杠；NoMatch 时 UI 回退 prompt。
+    RunCommand { session_id: String, line: String },
     RefreshSessions,
     /// 全文搜索会话内容：session/search {query} → {items:[{sessionId,snippet}],hasMore}。
     SearchSessions { query: String },
@@ -159,6 +161,8 @@ pub enum NetEvent {
     CancelResult { session_id: String, result: Result<(), String> },
     /// session/updateQueue RPC 结果——仅错误需要 surfacing（成功经 splice 回声确认）。
     QueueUpdated { session_id: String, result: Result<(), String> },
+    /// commands/execute 终局：line 回显供 NoMatch 回退（UI 重发为普通 prompt）。
+    CommandResult { session_id: String, line: String, result: Result<CommandOutcome, String> },
     /// `api-session/added` emit：会话创建（本端或他端）——summary 全量上行。
     /// 形状实证：args[0] = {sessionId,updatedAt,agentAvailable,running,blank,cwd,
     /// projections{values{title|null,…}}}。标题初始常为 null（LLM 后补）。
@@ -442,6 +446,48 @@ fn search_sessions(port: u16, cookie: &str, query: &str) -> Result<Vec<(String, 
         .unwrap_or_default())
 }
 
+/// commands/list：`{agentId}` → `[{name, description, input?}]`——会话可用命令目录
+///（typert schema 实证；注册随 profile/插件配置变化，是斜杠路由的权威判定源）。
+fn list_commands(port: u16, cookie: &str, session_id: &str) -> Result<Vec<(String, String)>, String> {
+    let payload = json!({"args":{"agentId": session_id}});
+    let v = rpc(port, cookie, "commands/list", payload).map_err(|e| format!("commands/list: {e}"))?;
+    Ok(v.as_array()
+        .map(|a| a.iter().filter_map(|it| {
+            let name = it.get("name").and_then(Value::as_str)?.to_string();
+            let desc = it.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+            Some((name, desc))
+        }).collect())
+        .unwrap_or_default())
+}
+
+/// commands/execute 终局：斜杠命令的执行裁决（host 实证形状——
+/// result = undefined | {commandId, result:{kind:success|error, text?}}）。
+#[derive(Debug)]
+pub enum CommandOutcome {
+    /// 命令匹配并已执行——text 是反馈（如 `/permission` 无参返回当前值+可用集）。
+    Matched { text: Option<String>, error: bool },
+    /// 未匹配：语法非命令或名称未注册——调用方应回退为普通 prompt。
+    NoMatch,
+}
+
+/// commands/execute：`{agentId, line, submittedAttachments}` 三独立参数
+///（typert 描述符实证——scope context:agent wire:agentId；session 即 agent）。
+/// 斜杠命令是 host 侧执行系统（command/run+done 会话事件对），prompt 路径不拦截。
+fn execute_command(port: u16, cookie: &str, session_id: &str, line: &str) -> Result<CommandOutcome, String> {
+    let payload = json!({"args":{"agentId": session_id, "line": line, "submittedAttachments": []}});
+    let v = rpc(port, cookie, "commands/execute", payload).map_err(|e| format!("commands/execute: {e}"))?;
+    if v.is_null() {
+        return Ok(CommandOutcome::NoMatch);
+    }
+    let result = v.get("result").cloned().unwrap_or(Value::Null);
+    let kind = result.get("kind").and_then(Value::as_str).unwrap_or("");
+    if kind.is_empty() {
+        return Ok(CommandOutcome::NoMatch);
+    }
+    let text = result.get("text").and_then(Value::as_str).map(str::to_string);
+    Ok(CommandOutcome::Matched { text, error: kind == "error" })
+}
+
 /// session/rename：`{sessionId,title}` → `{title,seq}`（wire-facts 已确认）。
 /// 返回权威 title——host 可能规范化（trim 等），UI 以回值为准。
 fn rename_session(port: u16, cookie: &str, session_id: &str, title: &str) -> Result<String, String> {
@@ -668,6 +714,11 @@ pub fn run(
     // 生成中入队，端到端验证 agent/inbox/spliced 帧形状与队列折叠（capture 实证）。
     let smoke_queue_ms: Option<u64> = smoke.then(|| std::env::var("DSH_SHELL_SMOKE_QUEUE").ok().and_then(|v| v.parse().ok())).flatten();
     let mut smoke_queue_at: Option<Instant> = None;
+    // DSH_SHELL_SMOKE_COMMAND=<line>：prompt accepted 后 6s（turn 中段、agent 已初始化）
+    // 执行斜杠命令——command/run+done 帧在 turn 期内到达，capture 自然收录。
+    // （建会话立即 execute 返回 undefined：view(agent) 初始化前为空——实证。）
+    let smoke_command_line: Option<String> = smoke.then(|| std::env::var("DSH_SHELL_SMOKE_COMMAND").ok()).flatten().filter(|v| !v.is_empty() && v != "0");
+    let mut smoke_command_at: Option<Instant> = None;
     // 测试钩子 DSH_SHELL_MUX_KILL_AFTER=<ms>：boot 后计时，到点强制走一次 mux 死亡
     // 转移（drop 连接→真实 socket 关闭，服务端看到真断连），验证重连+重同步链路。
     let mut mux_kill_at = std::env::var("DSH_SHELL_MUX_KILL_AFTER")
@@ -719,6 +770,18 @@ pub fn run(
                         Err(e) => eprintln!("[dsh-shell] smoke: selectModel FAILED: {e}"),
                     }
                 }
+                // 命令目录诊断：commands/list 是斜杠路由权威判定源——注册随 profile 变。
+                if std::env::var("DSH_SHELL_SMOKE_CMDLIST").is_ok_and(|v| v != "0") {
+                    match list_commands(port, &cookie, &id) {
+                        Ok(cmds) => {
+                            let names = cmds.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(",");
+                            eprintln!("[dsh-shell] smoke: commands catalog ({}): {names}", cmds.len());
+                        }
+                        Err(e) => eprintln!("[dsh-shell] smoke: commands/list FAILED: {e}"),
+                    }
+                }
+                // DSH_SHELL_SMOKE_COMMAND 已移至 turn 完结后执行（agent 就绪语义：
+                // 建会话立即 execute 返回 undefined——view(agent) 在初始化前为空）。
                 match send_prompt(port, &cookie, &id, &smoke_prompt) {
                     Ok(v) => {
                         eprintln!("[dsh-shell] smoke: prompt accepted: {}", preview(&v, 200));
@@ -730,6 +793,10 @@ pub fn run(
                         if let Some(ms) = smoke_queue_ms {
                             smoke_queue_at = Some(Instant::now() + Duration::from_millis(ms));
                             eprintln!("[dsh-shell] smoke: queue-inject scheduled in {ms}ms");
+                        }
+                        if smoke_command_line.is_some() {
+                            smoke_command_at = Some(Instant::now() + Duration::from_secs(6));
+                            eprintln!("[dsh-shell] smoke: command scheduled in 6s");
                         }
                     }
                     Err(e) => {
@@ -779,6 +846,24 @@ pub fn run(
             match send_prompt(port, &cookie, &sess, "quokkaqueued 排队验证：回复收到即可") {
                 Ok(_) => eprintln!("[dsh-shell] smoke: queue-inject accepted"),
                 Err(e) => eprintln!("[dsh-shell] smoke: queue-inject FAILED: {e}"),
+            }
+        }
+
+        // smoke command 到期：turn 中段执行斜杠命令。
+        if let Some(at) = smoke_command_at
+            && Instant::now() >= at
+        {
+            smoke_command_at = None;
+            let sess = follow_session.clone().unwrap_or_default();
+            if let Some(line) = smoke_command_line.clone() {
+                eprintln!("[dsh-shell] smoke: command firing {line:?}");
+                match execute_command(port, &cookie, &sess, &line) {
+                    Ok(CommandOutcome::Matched { text, error }) => {
+                        eprintln!("[dsh-shell] smoke: command matched error={error} text={}", text.as_deref().unwrap_or("(none)"));
+                    }
+                    Ok(CommandOutcome::NoMatch) => eprintln!("[dsh-shell] smoke: command NO MATCH"),
+                    Err(e) => eprintln!("[dsh-shell] smoke: command RPC FAILED: {e}"),
+                }
             }
         }
 
@@ -940,6 +1025,18 @@ pub fn run(
                         eprintln!("[dsh-shell] queue: remove FAILED: {e}");
                     }
                     send(&ui, &waker, NetEvent::QueueUpdated { session_id, result });
+                }
+                Cmd::RunCommand { session_id, line } => {
+                    eprintln!("[dsh-shell] command: executing {line:?} in {session_id}");
+                    let result = execute_command(port, &cookie, &session_id, &line);
+                    match &result {
+                        Ok(CommandOutcome::Matched { text, error }) => {
+                            eprintln!("[dsh-shell] command: matched error={error} text={}", text.as_deref().unwrap_or("(none)"));
+                        }
+                        Ok(CommandOutcome::NoMatch) => eprintln!("[dsh-shell] command: no match — UI 回退 prompt"),
+                        Err(e) => eprintln!("[dsh-shell] command: execute FAILED: {e}"),
+                    }
+                    send(&ui, &waker, NetEvent::CommandResult { session_id, line, result });
                 }
                 Cmd::ArchiveSession { session_id } => {
                     eprintln!("[dsh-shell] workspace: archiving {session_id}");

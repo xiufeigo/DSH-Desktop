@@ -121,6 +121,13 @@ pub struct Timeline {
     /// 审批 id → outcome 的暂存：decided 先于 asked 折叠（跨页边界）时存这里，
     /// asked 到达时取出——避免跨页断链的卡片永远 pending。
     decided_outcomes: std::collections::BTreeMap<String, String>,
+    /// 进行中斜杠命令：commandId → 名称——command/done 只带 commandId，
+    /// 行反馈需要 run 阶段登记的名称配对（recordInput=false 的命令 args 缺席）。
+    pending_commands: std::collections::BTreeMap<String, String>,
+    /// 权限预设/审批策略的基线值：首现静默建基线，mid-session 变更才落反馈行
+    /// （/permission 斜杠命令的生效证据——session 开端静态事实不值得成行）。
+    last_permission_preset: Option<String>,
+    last_approval_policy: Option<String>,
     /// 工作指示相位：派生状态，view 在尾部画行。
     pub working: Option<Working>,
     /// snapshot/page 分页状态：最老已加载 seq 与是否还有更早页。
@@ -248,6 +255,9 @@ impl Timeline {
         self.usage_steps.clear();
         self.context_window = 0;
         self.decided_outcomes.clear();
+        self.pending_commands.clear();
+        self.last_permission_preset = None;
+        self.last_approval_policy = None;
         self.working = None;
         self.oldest_seq = None;
         self.has_more = false;
@@ -646,9 +656,47 @@ impl Timeline {
             // 但它们是每会话恒定的静态事实（权限/沙箱/审批策略/请求头），捕获文件
             // 才是调试真相源——时间线里 7-8 行灰字噪声挤占对话主体。
             // 注意必须显式静默而非删臂——删了会落进 other 兜底重新成日志行。
-            "permission/preset" | "sandbox/mode" | "approval/policy" | "request/header"
-            | "session-log-deepseek/delivery-accepted" | "session/end-seed"
+            "request/header" | "session-log-deepseek/delivery-accepted" | "session/end-seed"
             | "workspace/changes" | "snapshot" => {}
+            // 权限/审批策略：会话开端的静态事实静默建基线，mid-session 变更是
+            // 斜杠命令（/permission）的生效反馈——值变化才落行。
+            "permission/preset" => {
+                let v = data.get("preset").and_then(Value::as_str).unwrap_or("");
+                if self.last_permission_preset.as_deref() != Some(v) && self.last_permission_preset.is_some() {
+                    self.push(RowKind::Log, format!("权限预设已切换: {v}"));
+                }
+                self.last_permission_preset = if v.is_empty() { None } else { Some(v.to_string()) };
+            }
+            "approval/policy" => {
+                let v = data.get("policy").and_then(Value::as_str).unwrap_or("");
+                if self.last_approval_policy.as_deref() != Some(v) && self.last_approval_policy.is_some() {
+                    self.push(RowKind::Log, format!("审批策略已切换: {v}"));
+                }
+                self.last_approval_policy = if v.is_empty() { None } else { Some(v.to_string()) };
+            }
+            "sandbox/mode" => {}
+            "command/run" => {
+                // 登记名称供 done 配对；执行行本身静默——done 是唯一反馈行。
+                if let (Some(id), Some(name)) = (
+                    data.get("commandId").and_then(Value::as_str),
+                    data.get("name").and_then(Value::as_str),
+                ) {
+                    self.pending_commands.insert(id.to_string(), name.to_string());
+                }
+            }
+            "command/done" => {
+                let id = data.get("commandId").and_then(Value::as_str).unwrap_or("");
+                let name = self.pending_commands.remove(id).unwrap_or_else(|| "?".to_string());
+                let kind = data.get("kind").and_then(Value::as_str).unwrap_or("");
+                let text = data.get("text").and_then(Value::as_str).unwrap_or("");
+                if kind == "error" {
+                    self.push(RowKind::Error, format!("/{name} 失败: {text}"));
+                } else if text.is_empty() {
+                    self.push(RowKind::Log, format!("/{name} ✓"));
+                } else {
+                    self.push(RowKind::Log, format!("/{name}: {text}"));
+                }
+            }
             "agent/inbox/spliced" => {
                 // 队列可见性的数据源：splice 三段式重放（host 投影同构——
                 // data = {target, start, removedCount?, inserted[]}，
@@ -1514,6 +1562,41 @@ mod tests {
         // 界外钳制不 panic（协议漂移宽容）。
         tl.fold(&ev(serde_json::json!({"target":"next-turn","start":99,"removedCount":5,"inserted":[]})));
         assert_eq!(tl.inbox_next_turn.len(), 1);
+    }
+
+    #[test]
+    fn command_lifecycle_fold() {
+        // command/run 静默登记 + command/done 单行反馈（名称配对）；error 落 Error 行。
+        let mut tl = Timeline::default();
+        let ev = |ety: &str, data: serde_json::Value| {
+            serde_json::json!({"type":"event","event":{"type":ety,"seq":1,"time":0,"data":data}})
+        };
+        tl.fold(&ev("command/run", serde_json::json!({"commandId": "c1", "name": "permission", "args": "", "source": {"kind": "user"}})));
+        assert!(tl.rows.is_empty(), "run 阶段不产生行");
+        tl.fold(&ev("command/done", serde_json::json!({"commandId": "c1", "kind": "success", "text": "current preset auto (available: auto, readonly)"})));
+        let row = tl.rows.last().expect("done row");
+        assert!(row.text.contains("/permission: current preset auto"), "got: {}", row.text);
+        // error 路径。
+        tl.fold(&ev("command/run", serde_json::json!({"commandId": "c2", "name": "permission"})));
+        tl.fold(&ev("command/done", serde_json::json!({"commandId": "c2", "kind": "error", "text": "unknown preset \"yolo\""})));
+        let row = tl.rows.last().expect("error row");
+        assert!(row.text.contains("unknown preset"), "got: {}", row.text);
+    }
+
+    #[test]
+    fn permission_preset_change_visibility() {
+        // 首现静默建基线，mid-session 变更落反馈行（/permission 生效证据）。
+        let mut tl = Timeline::default();
+        let ev = |v: &str| {
+            serde_json::json!({"type":"event","event":{"type":"permission/preset","seq":1,"time":0,"data":{"preset": v}}})
+        };
+        tl.fold(&ev("default"));
+        assert!(tl.rows.is_empty(), "基线首现静默");
+        tl.fold(&ev("default"));
+        assert!(tl.rows.is_empty(), "同值重放静默（重同步安全）");
+        tl.fold(&ev("auto"));
+        assert_eq!(tl.rows.len(), 1, "变更落行");
+        assert!(tl.rows[0].text.contains("auto"));
     }
 
     #[test]

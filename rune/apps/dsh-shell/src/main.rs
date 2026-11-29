@@ -12,7 +12,7 @@
 
 mod net;
 
-use net::{Cmd, NetEvent, SessionInfo};
+use net::{Cmd, CommandOutcome, NetEvent, SessionInfo};
 use dsh_session::reduce;
 use dsh_session::reduce::{ApprovalInfo, RowKind, Timeline};
 use rune::tok::{self, type_};
@@ -248,6 +248,18 @@ impl State {
         }
         self.history_nav = None;
         self.history_draft.clear();
+        // 斜杠命令路由：host 有独立命令执行系统（commands/execute），prompt 路径
+        // 不拦截 `/`（实证：`/permission` 作 prompt 落普通 user/message 进 LLM）。
+        // NoMatch 时回退 prompt——用户真心想发的斜杠文本不会被吞。
+        if text.starts_with('/') && text.len() > 1 && text.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()) {
+            self.send(Cmd::RunCommand { session_id, line: text });
+        } else {
+            self.send(Cmd::Prompt { session_id, text });
+        }
+    }
+
+    /// NoMatch 回退：命令未注册时把原文当普通 prompt 重发（绕过命令路由防循环）。
+    fn send_as_prompt(&mut self, session_id: String, text: String) {
         self.send(Cmd::Prompt { session_id, text });
     }
 
@@ -708,6 +720,20 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 if let Err(e) = result {
                     let short = &session_id[..session_id.len().min(20)];
                     s.timeline.push(RowKind::Error, format!("移除排队失败（{short}）: {e}"));
+                }
+            }
+            NetEvent::CommandResult { session_id, line, result } => {
+                match result {
+                    // Matched 无操作：command/done 经 follow 流成行即规范反馈通道。
+                    Ok(CommandOutcome::Matched { .. }) => {}
+                    // 未匹配（名称未注册/语法非命令）：回退为普通 prompt——
+                    // 用户真心想发的斜杠文本不被吞（resolver 设计前提）。
+                    Ok(CommandOutcome::NoMatch) => {
+                        s.send_as_prompt(session_id, line);
+                    }
+                    Err(e) => {
+                        s.timeline.push(RowKind::Error, format!("命令执行失败: {e}"));
+                    }
                 }
             }
             NetEvent::SessionUpsert { info } => {
@@ -2157,6 +2183,9 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     if let Some(id) = s.timeline.rows.iter().find(|r| r.tool.as_ref().is_some_and(|t| t.call_id == "call-demo-1")).map(|r| r.id) {
         s.expanded_tools.insert(id);
     }
+    // 命令反馈视觉实证：/permission 查询的 run+done 生命周期（run 静默、done 成行）。
+    s.timeline.fold(&ev("command/run", json!({"commandId": "cmd-demo-1", "name": "permission", "args": "", "source": {"kind": "user"}})));
+    s.timeline.fold(&ev("command/done", json!({"commandId": "cmd-demo-1", "kind": "success", "text": "current preset workspace-write (available: read-only, workspace-write, danger-full-access)"})));
     // 排队视觉实证：生成中追加的两条 prompt——走真实 splice 折叠路径（非直接塞字段）。
     s.timeline.fold(&ev("agent/inbox/spliced", json!({
         "target": "next-turn", "start": 0, "inserted": [

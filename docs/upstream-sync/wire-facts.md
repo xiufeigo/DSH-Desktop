@@ -223,3 +223,19 @@
   （typert schema 实证；edit 动作同端点携带 content）。remove 不需 target 箱位——itemId 全局寻址。
 - `session/control` 是无参 stream（SessionControlFrame 观察通道），**不是**审批策略的设置通道——
   审批/权限 setter 调查此路不通，需在 settings/controller 或 workspace 面继续。
+
+## 斜杠命令系统（round-5 实证）
+
+- **prompt 路径不拦截 `/`**：`/permission` 作 prompt 落普通 user/message 进 LLM（live capture 实证）——
+  斜杠命令是独立的 host 执行系统，必须走 `commands/execute` RPC。
+- `commands/execute`：`{agentId, line, submittedAttachments:[]}` 三独立参数（typert 描述符实证，
+  scope context:agent wire:agentId——session 即 agent）；line 含前导斜杠。
+  result = `undefined`（语法非命令或名称未注册）| `{commandId, result:{kind:success|error, text?}}`。
+- `commands/list`：`{agentId}` → `[{name,description,input?}]`——目录随 profile 变
+  （本部署实证 6 个：`compact,export,feedback,goal,permission,plan`）。
+- 生命周期会话事件：`command/run {commandId,name,args?,source}` + `command/done {commandId,kind,text?}`——
+  done 不带名称，配对需 run 阶段登记。
+- `/permission` 无参返回 `current preset X (available: …)`；`/permission <name>` 切换——
+  preset 变更产生 `permission/preset`/`approval/policy` 事件（capture 实证 workspace-write→read-only 序列）。
+- **Git Bash 陷阱**：`DSH_SHELL_SMOKE_COMMAND="/permission"` 被 MSYS 路径转换 mangling 成
+  `C:/Program Files/Git/permission`——smoke 传参斜杠命令必须 `MSYS_NO_PATHCONV=1`。
