@@ -63,3 +63,21 @@
 - 自定义 provider 经 cordis.patch.yml 的 `llm-pi-ai` 条目 config.providers 注入；`agent-default-model` 条目设默认
 - **YAML 陷阱**：`reasoningEfforts` 的 `off` 键在 YAML 1.1 解析器中变布尔 false（挪威问题）——PyYAML round-trip 会破坏它导致适配器不注册（报 `no adapter registered for provider`）。必须手写 YAML 或用引号
 - stepfun/step-5-preview 全链路实证：selectModel ok → prompt → `assistant/message provider=stepfun` → turn/end completed。API key 解析链未完全摸清但工作正常
+
+## waterfall 权限问答（2026-11-29 R 实证闭环）
+
+- 帧：`{type:'waterfall', event:'approval/request', eventId, agentId:sessionId, request:{toolName,callId,reason,displayReason{en,zh}}}`
+- 应答：`POST /api/$events/result`，payload `{args:{clientId,eventId,outcome:{kind:'result',value:true}}}`——value:true 批准（实测批准后事件流继续：approval/decided → tool/result → turn/end completed）
+- outcome 三态（源码）：`{kind:'result',value?}` / `{kind:'next'}`（不处理，传递）/ `{kind:'rejected',error{name,message,code?}}`
+- clientId 来自 $events ready 帧；result envelope 严格校验 exactKeys[clientId,eventId,outcome]
+- 注意：触发的是 shell 命令沙箱提权审批；displayReason 同时带 en/zh 文案（UI 可直接用）
+
+## snapshot 与事件细节（dsh-shell 切片实证）
+
+- snapshot: `{type:'snapshot',header,cursor,records[],hasMore,projections{values{title}}}`；records 元素与 live event 同形；`hasMore:true` 有更早分页（切片未实现分页）
+- user/message 判别：`data.source.kind` = `user`（真实，带 rpcId）| `runtime-context` | `skill-catalog`（host 注入噪音，每轮 2 条假用户消息）
+- assistant/message content 块序：text / reasoning（可空或 4-8k 字符）/ tool-call（id 键是 `id`）
+- tool/call 与 tool-call 块**重复**（同 id），reducer 需去重
+- assistant/attempt：仅在 provider 失败 turn 观察到，data.stream 含 finish/error chunk；成功路径形状未知
+- **步进模型最终确认**：step/start 与 assistant/message 之间零中间帧（多秒生成也一样）——UI 只能按 step 更新 + working 指示器，无逐 token 流
+- session list 标题在 `items[].projections.values.title`

@@ -103,6 +103,12 @@
 
 ## 4. 阶段总览
 
+> **进度快照（2026-11-29）**：
+> - **Phase 0 全部通过** ✅ —— 0.1 协议（72/72 端点可达、双认证、mux、waterfall 闭环）、0.2 IME（一票否决解除，微信/微软拼音双验证）、0.3 sidecar（Rust 探针实证生命周期）
+> - **Phase 1 垂直切片完成** ✅ —— `rune/apps/dsh-shell` 端到端跑通：真实 home、stepfun/step-5-preview、工具调用渲染、9/9 reducer 单测、headless 快照验证
+> - 当前处于 **Phase 2 早期**；实证细节全部沉淀在 `docs/upstream-sync/wire-facts.md`
+
+
 | 阶段 | 目标 | 量级（1-2 名高级工程师 + 重 agentic 工作流） | 出口决策 |
 |---|---|---|---|
 | **Phase 0** 验证 Spikes | 三个技术死结的实证 | 1–2 周 | **Go/No-Go 总闸** |

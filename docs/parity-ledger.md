@@ -1,0 +1,100 @@
+# Parity Ledger：dsh-shell vs 官方桌面客户端
+
+> 方法论移植自 opencode-rune 的 upstream-sync ledger：逐功能对拍，每条目记录状态与证据日期。
+> 状态：**same**（行为一致）/ **differs**（有差异，须注明理由）/ **ours-only**（我们没有）/ **degraded**（有但弱化）/ **not-run**（未对拍）/ **n/a**（官方有但显式排除，见计划边界）
+> 对拍基准：官方 Electron 桌面版 `@deepseek-ai/dsh` 0.2.x + 本仓库 Tauri 壳。
+
+## 评级图例（优先级）
+
+- **P0** = MVP 必须（dogfood 阻塞项）
+- **P1** = MVP 应当（显著影响日用体验）
+- **P2** = Phase 3 扩展
+- **X** = 显式排除（计划边界外，inline React 插件等）
+
+## 1. 会话核心链路
+
+| 功能 | 官方包/机制 | 优先级 | 状态 | 证据/备注 |
+|---|---|---|---|---|
+| 会话列表 | ui-sidebar / session/list | P0 | **same** | 切片实证 2026-11-29（标题取自 projections） |
+| 新建会话 | session/create | P0 | **same** | 切片实证 |
+| 发送 prompt | session/prompt + composer | P0 | **same** | Enter 发送、Shift+Enter 换行 |
+| 时间线渲染（user/assistant 消息） | ui-conversation | P0 | **same** | 按 step 完整渲染；无逐 token 流（协议本身不支持，官方亦同） |
+| 工具调用/结果渲染 | ui-tool | P0 | **degraded** | 通用行渲染，无按工具专用卡片 |
+| 思考过程（reasoning）渲染 | ui-conversation | P1 | **not-run** | 块存在，渲染未对拍 |
+| 系统提示/注入上下文 | host injected | P0 | **same** | 折叠为日志行（正确决策——官方也不展示） |
+| turn/step 状态指示 | ui-session-status | P0 | **not-run** | working 指示器进行中（UX round 2） |
+| 权限审批问答 | ui-approval + waterfall | P0 | **not-run** | wire 闭环已实证；UI 进行中 |
+| 会话重命名 | session/rename | P1 | **ours-only** | wire helper 待验证 |
+| 会话归档/删除 | workspace/archiveSession | P1 | **ours-only** | |
+| 会话搜索 | session/search | P2 | **ours-only** | |
+| 历史分页 | snapshot hasMore + session/page | P1 | **ours-only** | wire 调查待做 |
+| 会话 fork | session/fork | P2 | **ours-only** | |
+| 取消生成 | session/cancel | P0 | **ours-only** | |
+| queue/steer 模式 | session/prompt mode | P1 | **degraded** | 硬编码 queue |
+| @引用/斜杠命令 | ui-input-trigger / ui-commands | P1 | **ours-only** | |
+| 草稿/历史/inbox 队列 | composer 增强 | P2 | **ours-only** | |
+
+## 2. 模型与账户
+
+| 功能 | 官方包 | 优先级 | 状态 | 备注 |
+|---|---|---|---|---|
+| 模型目录/选择 | ui-model-selection + session/modelCatalog,selectModel | P1 | **ours-only** | wire 已实证可用（stepfun） |
+| reasoning effort 选择 | 同上 | P2 | **ours-only** | |
+| API key 管理 | ui-settings-models + credentials/set | P1 | **ours-only** | |
+| 账户登录/余额 | ui-connector-account | P2 | **n/a** | deepseek-account 场景，低频 |
+| subagent 模型配置 | ui-settings-subagent | P2 | **ours-only** | |
+
+## 3. 工作区与文件
+
+| 功能 | 官方包 | 优先级 | 状态 | 备注 |
+|---|---|---|---|---|
+| 工作区列表/切换 | workspace/* | P0 | **ours-only** | 切片无工作区概念——**dogfood 阻塞** |
+| 文件树/引用 | ui-sidebar-files + workspaceFiles/list | P1 | **ours-only** | |
+| 文件预览/打开 | ui-sidebar-documentpreview | P2 | **ours-only** | |
+| 附件上传（图片/文件） | ui-attachment + session/attachment | P1 | **ours-only** | multipart 未实证 |
+| workspace/changes 通知 | 事件 | P1 | **ours-only** | 事件已观察到 |
+| 目录选择器 | ui-directory-picker-* | P1 | **ours-only** | |
+
+## 4. 终端
+
+| 功能 | 官方包 | 优先级 | 状态 | 备注 |
+|---|---|---|---|---|
+| 终端面板 | ui-sidebar-terminal + terminal/* | P1 | **ours-only** | xterm 级别成本高；vte 类 Rust 方案待评估 |
+| 任务（job）面板 | ui-jobs + job/* | P2 | **ours-only** | |
+
+## 5. 插件与扩展
+
+| 功能 | 官方包 | 优先级 | 状态 | 备注 |
+|---|---|---|---|---|
+| React 插件 inline 渲染 | ui-renderer + slots | X | **n/a** | 永久排除（计划边界） |
+| React 插件页面/面板 | 同上 | X | **n/a** | Phase 4 兼容岛，另轨 |
+| 插件市场 | ui-plugin-market | X | **n/a** | 同上 |
+| Luau 插件系统 | （不存在于官方） | P2 | — | 我们的独有路线，Phase 3 |
+
+## 6. 壳层与系统
+
+| 功能 | 机制 | 优先级 | 状态 | 备注 |
+|---|---|---|---|---|
+| 中文 IME | OS + rune-edit | P0 | **same** | Spike 0.2 全项 PASS |
+| 断线重连/状态重建 | connection 层 | P0 | **ours-only** | dogfood 阻塞 |
+| Host 崩溃恢复 | sidecar 管理 | P0 | **degraded** | 孤儿进程风险已识别 |
+| 窗口状态持久化 | shell | P2 | **ours-only** | |
+| 快捷键体系 | ui-shortcuts | P1 | **ours-only** | |
+| 系统通知 | ui-account-notifications 等 | P2 | **ours-only** | |
+| 主题（明暗） | ui-theme | P1 | **degraded** | 硬编码暗色 |
+| 设置面 | ui-settings* | P1 | **ours-only** | |
+| 语音输入 | ui-settings 等 experimental | X | **n/a** | experimental bundle |
+
+## 当前统计（2026-11-29 基线）
+
+- P0 项 same/degraded: 5/10；其余 ours-only/not-run
+- **dogfood 三大阻塞**：工作区概念缺失、权限审批 UI（进行中）、断线重连
+
+## 对拍记录区
+
+> 每次对拍在此追加一行：`日期 | 功能 | 官方版本 | 结果 | 证据`
+
+| 日期 | 功能 | 官方版本 | 结果 | 证据 |
+|---|---|---|---|---|
+| 2026-11-29 | 会话核心链路垂直切片 | 0.2.0-rc.2/alpha | same（切片级） | rune/replay-final.png |
+| 2026-11-29 | 权限 waterfall wire 闭环 | 0.2.0-rc.2 | same（协议级） | probe 日志 approval/decided→completed |
