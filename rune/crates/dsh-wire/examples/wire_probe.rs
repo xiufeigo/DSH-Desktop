@@ -56,19 +56,43 @@ fn main() {
         "requestId": format!("probe-{}", std::process::id()),
         "sessionId": session_id,
         "mode": "queue",
-        "content": [{"type":"text","text":"Reply with exactly: step-ok"}],
+        "content": [{"type":"text","text":"Use the shell or terminal tool to run exactly this command: echo probe-test"}],
     }}});
     match rpc(host.port, &cookie, "session/prompt", prompt) {
         Ok(v) => println!("[probe] prompt accepted: {v}"),
         Err(e) => println!("[probe] prompt error (may be fine): {e}"),
     }
 
+    let mut client_id = String::new();
     let deadline = Instant::now() + Duration::from_secs(40);
     let mut histogram: std::collections::BTreeMap<String, u32> = Default::default();
     let mut waterfall = 0u32;
     while Instant::now() < deadline {
         match mux.rx.recv_timeout(Duration::from_millis(500)) {
             Ok(ev) => {
+                // waterfall 捕获与自动应答
+                let empty = json!({});
+                let fval = ev.value.get("value").unwrap_or(&empty);
+                if fval.get("type").and_then(|v| v.as_str()) == Some("waterfall") {
+                    let event = fval.get("event").and_then(|v| v.as_str()).unwrap_or("?");
+                    let event_id = fval.get("eventId").and_then(|v| v.as_str()).unwrap_or("");
+                    println!("[probe] WATERFALL event={event} eventId={event_id}");
+                    println!("[probe] waterfall request: {}", serde_json::to_string_pretty(fval.get("request").unwrap_or(&json!(null))).unwrap_or_default());
+                    waterfall += 1;
+                    if !client_id.is_empty() && !event_id.is_empty() {
+                        let result = json!({"args":{"clientId":client_id,"eventId":event_id,"outcome":{"kind":"result","value":true}}});
+                        match rpc(host.port, &cookie, "$events/result", result) {
+                            Ok(v) => println!("[probe] waterfall answered true: {v}"),
+                            Err(e) => println!("[probe] waterfall answer error: {e}"),
+                        }
+                    }
+                }
+                if fval.get("type").and_then(|v| v.as_str()) == Some("ready") {
+                    if let Some(cid) = fval.get("clientId").and_then(|v| v.as_str()) {
+                        client_id = cid.to_string();
+                        println!("[probe] clientId={cid}");
+                    }
+                }
                 eprintln!("[probe] recv event stream={} kind={:?}", ev.stream_id, ev.kind);
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("wire-probe-frames.jsonl") { use std::io::Write; let _ = writeln!(f, "{}", serde_json::json!({"stream":ev.stream_id,"frame":ev.value})); }
                 let ty = ev.value.get("type").and_then(|v| v.as_str()).unwrap_or("?");

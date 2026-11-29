@@ -64,13 +64,18 @@
 - **YAML 陷阱**：`reasoningEfforts` 的 `off` 键在 YAML 1.1 解析器中变布尔 false（挪威问题）——PyYAML round-trip 会破坏它导致适配器不注册（报 `no adapter registered for provider`）。必须手写 YAML 或用引号
 - stepfun/step-5-preview 全链路实证：selectModel ok → prompt → `assistant/message provider=stepfun` → turn/end completed。API key 解析链未完全摸清但工作正常
 
-## waterfall 权限问答（2026-11-29 R 实证闭环）
+## waterfall 权限问答（2026-11-29 R 实证闭环；**outcome 词汇表同日更正**）
 
 - 帧：`{type:'waterfall', event:'approval/request', eventId, agentId:sessionId, request:{toolName,callId,reason,displayReason{en,zh}}}`
-- 应答：`POST /api/$events/result`，payload `{args:{clientId,eventId,outcome:{kind:'result',value:true}}}`——value:true 批准（实测批准后事件流继续：approval/decided → tool/result → turn/end completed）
-- outcome 三态（源码）：`{kind:'result',value?}` / `{kind:'next'}`（不处理，传递）/ `{kind:'rejected',error{name,message,code?}}`
+- 应答：`POST /api/$events/result`，payload `{args:{clientId,eventId,outcome:{kind:'result',value}}}`；应答 rpc 成功返回 `null`
+- **⚠️ 更正（2026-11-29 R+S 双重实证）：审批 value 不是布尔！** approval 结果词表（dsh-user-approval 源码 OUTCOMES）：`"allowed-once"`（唯一授权）/ `"rejected"`（明确拒绝）/ `"cancelled"`（用户取消）/ `"unavailable"`（兜底失败关闭）。**任何词表外值——包括布尔 true/false——一律归一化为 `"unavailable"`**。早期条目"value:true 批准（实测事件流继续）"是**假阳性**：true 被归一化为 unavailable，turn 完成只是因为模型收到工具错误后自行收尾，提权从未发生
+  - 实证矩阵：`value:"allowed-once"` → `approval/decided outcome:"allowed-once"` + 命令真正执行成功；`value:"rejected"` → `outcome:"rejected"`；`value:false` 与 `{kind:'rejected'}` → 均 `outcome:"unavailable"`
+  - dsh-wire 的 `Outcome::approve()/deny()/cancelled()` 已按词表实现
+- outcome 三态（waterfall 机制层，源码）：`{kind:'result',value?}` / `{kind:'next'}`（不处理，传递）/ `{kind:'rejected',error{name,message,code?}}`——注意区分：审批的"拒绝"是 `result` 携带字符串 `"rejected"`，与机制层 `kind:'rejected'`（handler 出错，效果落入 unavailable）是两回事
 - clientId 来自 $events ready 帧；result envelope 严格校验 exactKeys[clientId,eventId,outcome]
-- 注意：触发的是 shell 命令沙箱提权审批；displayReason 同时带 en/zh 文案（UI 可直接用）
+- 触发方式实证：模型在 shell 调用上设 `sandbox_permissions:"danger-full-access"` 时提权审批必定触发（写工作区外路径 + 显式指示模型设置该参数是最可靠的探针手法）；follow 流上同时可见 `approval/asked` → `approval/decided` 事件对
+- **第二 waterfall 家族实证**：`event:'user-questions/request'`——ask_user_question 工具触发，request 内含 questions 数组（header/id/multi_select/options）；Phase-2 问题 UI 与审批 UI 需分开实现
+- 注意：displayReason 同时带 en/zh 文案（UI 可直接用）
 
 ## snapshot 与事件细节（dsh-shell 切片实证）
 
@@ -81,3 +86,64 @@
 - assistant/attempt：仅在 provider 失败 turn 观察到，data.stream 含 finish/error chunk；成功路径形状未知
 - **步进模型最终确认**：step/start 与 assistant/message 之间零中间帧（多秒生成也一样）——UI 只能按 step 更新 + working 指示器，无逐 token 流
 - session list 标题在 `items[].projections.values.title`
+
+
+## session/page 分页语义（2026-11-29 R 实证钉死）
+
+| 事实 | 来源 |
+|---|---|
+| `throughSeq` 必填，是**含端点上界**（seq ≤ throughSeq）；缺它 → `gateway/input-invalid` boundary validation | R |
+| throughSeq 必须 ≥ -1 的安全整数；**超过会话 tip 报错** `gateway/bad-request: session page through seq X is past cursor N`——错误信息本身泄露 tip，可作 tip 发现术 | R |
+| `throughSeq: -1` 合法但恒空（seq ≤ -1 无记录）——不是"最新"语义 | R |
+| `beforeSeq` 是**排他上界**：生效窗口 = `seq ≤ throughSeq AND seq < beforeSeq`（取 min 规则；throughSeq=4,beforeSeq=6 → seqs 0-4；throughSeq=10,beforeSeq=6 → seqs 0-5） | R |
+| `maxMessages` 计数对象 = **user/message + assistant/message 记录**：从上界往前数第 N 条 message 起开窗（含），窗口自动覆盖 message 前后的 step/turn/request 等伴随记录。实证：maxMessages=1 → [15,16,17]（assistant/message+step/end+turn/end）；=2 → [12..17]（+user/message 及其 request/header+context）；=3 → [11..17] | R |
+| maxMessages 非正整数 → `gateway/bad-request: maxMessages must be a positive safe integer` | R |
+| `turnWindow:{minMessages,minTurns}` 同类开窗（按 turn 数扩张），与 maxMessages 可单独用 | R |
+| `hasMore:true` = 窗口之前还有更早记录；**翻页配方：`beforeSeq = 当前页最老 seq` 链式回翻**——实证 5 跳重建链与全量页逐 seq 相等（chain == full） | R |
+| 记录按 seq 升序；seq 每会话从 0 连续整数 | R |
+| follow 快照的 `cursor` = 快照覆盖的最新 seq 水位线（= 快照 records 最大 seq），`hasMore` 标记是否有更早；follow 的 maxMessages/turnWindow 入参控制快照窗口（maxMessages=1 快照只有尾部 4 条 + hasMore:true） | R |
+
+## session/search（2026-11-29 R 实证闭环+开启方法）
+
+- **默认部署禁用**：`gateway/internal: session search is disabled: this deployment configures the session-query index with openAt "never"`——dsh-base cordis.patch.yml 注释自证：全文索引是 opt-in，`openAt: never` 时 SQLite 不打开
+- **开启方法（官方扩展点，不改源码）**：`--patch <overlay.yml>` launcher 旗标，overlay 内容 `- id: session-query-sqlite
+  config:
+    path: ':memory:'
+    openAt: first-search`——临时 home 全链路实证：token 查询命中 items=1 snippet 命中 prompt 文本；子串/前缀查询（"needle-xyzzy"）同样命中（分词索引）；无命中 query → `items:[] hasMore:false`；空 query → `gateway/bad-request: session search query must not be empty`
+- **索引污染陷阱**：first-search 触发**全店扫描**，任一会话含本 harness 未知且未标 ignorable 的事件类型（如新版 harness 的 `job/registered`）→ 整个 search 失败 `session-search persistence observation failed ... refusing to interpret the log`。真实 home 当前即此状态（混用新旧版本客户端的 home 无法搜索）——错误里暴露原始日志路径 session.v4.jsonl.zstd
+- **bin.js 参数序规则**（源码）：launcher 只解析自己的旗标（--profile/--patch/--dump-*），第一个不认识的 token 起全部透给 app——`--patch` 必须插在 `--profile X` 之后、`--no-open` 之前。dsh-host SpawnExtras.launcher_args 即此位
+
+## session/rename / cancel / fork（2026-11-29 R）
+
+- `session/rename` `{sessionId,title}` → `{title, seq}`，seq 是重命名产生的事件序号
+- `session/cancel` idle 会话也返回 `{accepted:true}`（无错误）——UI 无需预判 running 态
+- `session/fork` 全量 fork → `{sessionId}`；`atSeq:N` 从序号 N 分叉；不存在会话 → `session/not-found: session "..." not found`
+- fork 副本继承标题出现在 session/list；fork 会话事件数 = 源 +1（尾部多一条 fork 相关事件，seq 重排连续）——快照实证源 0-17 fork 后 0-18
+
+## 模型与技能类型面（2026-11-29 R）
+
+- `session/modelCatalog` 完整形状：`{default{provider,model,reasoningEffort?}, routableProviders[], groups[{id,name,models[{id,name,description?,reasoning?{efforts[{id,name,description?}],defaultEffort?}}]}], failures[{id,name,message}]}`——serde 类型全字段解析实证（3 groups: stepfun/deepseek-official/deepseek-account）
+- `session/selectModel` 错误路径实证：未配置 provider → `session/model-unavailable: Select an available model before sending a message.`
+- `skills/list` `{sessionId}` → `{skills:[{path?,name,description,whenToUse?,modelInvocable}]}`；**path 可缺席**（内置 skill 无路径）——serde 必须 Option
+
+## workspace 面（2026-11-29 R）
+
+- **无 unary list 端点**——列表只有一条路：`workspace/follow` 零参数流（payload `{args:{}}`），首帧 item `{type:'baseline',value:{items[workspace],archivedSessionIds[],pinnedSessionIds[]}}`，之后 `{type:'upsert'|'remove'|'order'|'archived'|'pinned', …}` 增量
+- workspace 对象：`{workspaceId,path,title,sessionIds[],createdAt,updatedAt}`——createdAt/updatedAt 是 **ISO 日期字符串**不是 epoch
+- `workspace/create` `{path}` **按路径幂等**：首次 `{workspace,created:true}`，同路径再次 `created:false` 且同 id
+- `workspace/rename` `{workspaceId,title}` → `{workspace}`；`workspace/delete` → `{deleted:true}`
+- create/rename 时 follow 流实时收到 upsert + order 事件（顺序不保证先于 unary 返回）
+
+## mux 传输层（2026-11-29 R 实证）
+
+- **空闲存活**：$events 流静默 100 秒无断线无帧——服务端无空闲超时，**不需要客户端 ping**；tungstenite read 路径自动回 pong（无 ping 到达过）。ConnectConfig.keepalive 留作 opt-in
+- host 死亡（kill）→ 读线程收到 `IO error: 远程主机强迫关闭 (os error 10054)`，dsh-wire 终止事件 `{type:'transport-error',cause:'read'}` 先于 channel 断开送达（实证输出）
+- 零参数端点（workspace/follow、session/modelCatalog、session/control 等 15 个）payload 必须 `{args:{}}`，多传 request 字段报 `gateway/arguments-invalid: args fields do not match the descriptor: unexpected "request"`
+
+## session/list 形状补充（2026-11-29 R）
+
+- 响应**只有 `items` 顶层键**——输入 schema 虽有 cursor 参数，响应无 cursor/hasMore；27+ 会话一次全返。items 元素键：`sessionId,updatedAt,agentAvailable,running,blank,cwd,projections`
+
+## $events/result 错误路径（2026-11-29 R）
+
+- bogus clientId/eventId → `gateway/internal: typert gateway: Remote event result identifies no active event stream`——端点可达性实证；正确性闭环（approve）已由 Spike 0.1 + wire_probe 证实

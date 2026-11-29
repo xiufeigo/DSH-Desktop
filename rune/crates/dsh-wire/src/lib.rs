@@ -5,9 +5,15 @@
 //! 全部走 127.0.0.1 明文 HTTP，用 std::net 手写最小 HTTP/1.1，无线程安全问题；
 //! 调用方在自己的线程上阻塞使用。
 
-mod http;
-pub mod mux;
+#![forbid(unsafe_code)]
 
+mod http;
+pub mod client;
+pub mod gen_proto;
+pub mod mux;
+pub mod types;
+
+pub use client::Client;
 pub use mux::{Mux, MuxEvent, StreamKind};
 
 use serde_json::Value;
