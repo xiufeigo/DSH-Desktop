@@ -1785,6 +1785,17 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                         .truncate(),
                 )
                 .child(spacer())
+                .child(
+                    // token 用量：input/output 双值紧凑显示（k 换算）——
+                    // 上下文消耗感知是长会话的基本面。全零不渲染占位。
+                    text({
+                        let (inp, out) = s.timeline.token_usage();
+                        let k = |v: u64| if v >= 1000 { format!("{:.1}k", v as f64 / 1000.0) } else { format!("{v}") };
+                        if inp == 0 && out == 0 { String::new() } else { format!("↑{} ↓{}", k(inp), k(out)) }
+                    })
+                    .font(type_::LABEL)
+                    .color(t.text_secondary.alpha(0.75)),
+                )
                 .child(model_select(s, layers))
                 .child(text(status).font(type_::LABEL).color(t.text_secondary)),
         )

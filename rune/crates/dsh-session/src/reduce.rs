@@ -111,6 +111,10 @@ pub struct Timeline {
     /// callId → (结果摘要, is_error)：结果先存表，行重建（同 step 替换）时带出，
     /// 这样合并不因 assistant 重发丢失。
     tool_results: std::collections::BTreeMap<String, (String, bool, String)>,
+    /// token 用量：(turn,step) → (uncached_input, output, cache_read, cache_write)。
+    /// host token-meter 同构——usage 按 step 替换式累计（同 step 重发覆盖，
+    /// 跨 step 求和）；assistant/message 的 data.usage 直取（usageOf 实证路径）。
+    usage_steps: std::collections::BTreeMap<(u64, u64), (u64, u64, u64, u64)>,
     /// 审批 id → outcome 的暂存：decided 先于 asked 折叠（跨页边界）时存这里，
     /// asked 到达时取出——避免跨页断链的卡片永远 pending。
     decided_outcomes: std::collections::BTreeMap<String, String>,
@@ -187,6 +191,18 @@ fn args_brief(args: &str) -> String {
 }
 
 impl Timeline {
+    /// token 用量汇总：(input 合计, output 合计)——input 侧全量 buckets 求和
+    /// （uncached+cache_read+cache_write，host token-meter 同构口径）。
+    pub fn token_usage(&self) -> (u64, u64) {
+        let mut inp = 0u64;
+        let mut out = 0u64;
+        for &(i, o, cr, cw) in self.usage_steps.values() {
+            inp += i + cr + cw;
+            out += o;
+        }
+        (inp, out)
+    }
+
     pub fn clear(&mut self) {
         self.rows.clear();
         self.open_step = None;
@@ -194,6 +210,7 @@ impl Timeline {
         self.seen_tool_calls.clear();
         self.tool_rows.clear();
         self.tool_results.clear();
+        self.usage_steps.clear();
         self.decided_outcomes.clear();
         self.working = None;
         self.oldest_seq = None;
@@ -655,6 +672,15 @@ impl Timeline {
     fn fold_assistant(&mut self, data: &Value) {
         let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
         let step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
+        // token 用量：data.usage 直取（host usageOf 实证首选路径）——按 (turn,step)
+        // 替换式登记，同 step 流式重发覆盖而非累加（usage 本就是请求级累计值）。
+        if let Some(u) = data.get("usage") {
+            let inp = u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
+            let out = u.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
+            let cr = u.get("cacheReadTokens").and_then(Value::as_u64).unwrap_or(0);
+            let cw = u.get("cacheWriteTokens").and_then(Value::as_u64).unwrap_or(0);
+            self.usage_steps.insert((turn, step), (inp, out, cr, cw));
+        }
         let content = data.get("message").and_then(|m| m.get("content"));
 
         // 组装这一 step 的渲染行：按 content 块的原始顺序（实证 [text, tool-call]）。
@@ -1353,5 +1379,24 @@ mod tests {
         let capped = cap_full(&big);
         assert!(capped.contains("截断至 32KB"));
         assert!(capped.len() < big.len());
+    }
+
+    #[test]
+    fn token_usage_step_replacement() {
+        let mut tl = Timeline::default();
+        let ev = |step: u64, inp: u64, out: u64| {
+            serde_json::json!({"type":"event","event":{"type":"assistant/message","seq":1,"time":0,"data":{
+                "turn": 1, "step": step,
+                "usage": {"inputTokens": inp, "outputTokens": out},
+                "message": {"role": "assistant", "content": [{"type":"text","text":"x"}]},
+            }}})
+        };
+        // 同 step 重发：替换不累计（流式增长每次带累计值）。
+        tl.fold(&ev(1, 100, 10));
+        tl.fold(&ev(1, 180, 20));
+        assert_eq!(tl.token_usage(), (180, 20));
+        // 新 step 累加。
+        tl.fold(&ev(2, 300, 30));
+        assert_eq!(tl.token_usage(), (480, 50));
     }
 }
