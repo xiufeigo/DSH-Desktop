@@ -195,3 +195,15 @@ round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话
 - live 实证（混合 home：认证不可移植但索引链完整）：`search verified — self in 2 hits` exit 0；
   真实 home 因新版 harness `job/registered` 日志触发索引严格性拒绝——host 端事实，UI 降级为时间线错误行。
 - 视觉实证：emit-demo.png 搜索态（搜索行 + 双 hit snippet 预览 + 选中高亮）。
+
+### prompt 队列可见性 + 移除控制（round-5）
+
+- 动机：排队本就工作（`send_prompt mode:"queue"` 实证）但零反馈——生成中发消息像掉进了黑洞。
+- reducer：inbox 投影折叠——snapshot 权威全量替换 + `agent/inbox/spliced` 三段式 splice 重放
+  （host 投影同构语义，界外钳制不 panic）；+2 回归测试（insert/remove/两箱独立/重同步清空）。
+- UI：composer 上方排队行（⏳ 预览 + ✕ 移除）——next-step 在前（消费顺序语义）；
+  remove 经 `session/updateQueue`，确认路径与 selectModel 同构（splice 回声被动到达，仅错误 surfacing）。
+- live 实证（DSH_SHELL_SMOKE_QUEUE 钩子，生成中注入第二条 prompt）：capture 三帧完整生命周期——
+  首 prompt insert → consume remove → 第二条 insert；插入项真实形状 `{id,role,content,source}` 确认解析正确。
+- 副产物发现：**所有 prompt 都经 inbox transit**（空闲首条亦然）——排队指示是准确事实。
+- 视觉实证：emit-demo.png 排队态双行（走真实 splice 折叠路径非塞字段）。

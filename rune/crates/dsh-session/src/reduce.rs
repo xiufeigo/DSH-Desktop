@@ -135,6 +135,13 @@ pub struct Timeline {
     ///（next ?? lastUsed，host 投影定义）与增量 model/selection 事件维护；
     /// None = 未选择（新会话继承 host catalog default）。
     pub model_spec: Option<String>,
+    /// 排队输入（next-turn 箱）：inbox 投影折叠——snapshot 的 projections.values.inbox
+    /// 全集替换 + 增量 agent/inbox/spliced 事件的 splice 重放（host 投影同构：
+    /// start/removedCount/inserted 三段式，itemId 跨两箱唯一）。项 = (itemId, 文本预览)。
+    pub inbox_next_turn: Vec<(String, String)>,
+    /// 排队输入（next-step 箱）：语义同上。next-step 项在当前 step 间隙即消费，
+    /// next-turn 项等下个 turn——UI 合并显示但保留箱位语义供 remove 精确寻址。
+    pub inbox_next_step: Vec<(String, String)>,
     next_id: u64,
 }
 
@@ -177,6 +184,20 @@ pub fn floor_char_boundary(s: &str, idx: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+/// inbox 项解析：(itemId, 文本预览)。消息形状未完整公开——host 侧只用 `.id` 做
+/// 唯一性约束（agent-loop 投影实证）；文本按 user/message 同构的 content 块抽取，
+/// 兜底紧凑 JSON（项形状漂移时仍可见而非消失）。
+fn parse_inbox_item(v: &Value) -> (String, String) {
+    let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let text = blocks_text(v.get("content"), "text");
+    let text = if text.is_empty() { compact(v, 120) } else { text };
+    (id, text)
+}
+
+fn parse_inbox_box(arr: Option<&Value>) -> Vec<(String, String)> {
+    arr.and_then(Value::as_array).map(|a| a.iter().map(parse_inbox_item).collect()).unwrap_or_default()
 }
 
 /// 从参数 JSON 里抠一个适合单行展示的摘要。
@@ -232,6 +253,8 @@ impl Timeline {
         self.has_more = false;
         self.cut = None;
         self.title.clear();
+        self.inbox_next_turn.clear();
+        self.inbox_next_step.clear();
         // next_id 不清零：id 只需稳定唯一，跨会话单调无妨。
     }
 
@@ -317,6 +340,11 @@ impl Timeline {
                 let m = sel.get("model").and_then(Value::as_str)?;
                 Some(format!("{p}/{m}"))
             });
+        }
+        // inbox 投影：snapshot 是权威全量——两箱整体替换（重同步语义与行数据同源）。
+        if let Some(inbox) = value.get("projections").and_then(|p| p.get("values")).and_then(|v| v.get("inbox")) {
+            self.inbox_next_turn = parse_inbox_box(inbox.get("next-turn"));
+            self.inbox_next_step = parse_inbox_box(inbox.get("next-step"));
         }
         let Some(records) = value.get("records").and_then(Value::as_array) else {
             let keys = value
@@ -617,11 +645,32 @@ impl Timeline {
             // 机械会话配置事件：静默折叠。round-2 时代它们落日志行做协议透明度，
             // 但它们是每会话恒定的静态事实（权限/沙箱/审批策略/请求头），捕获文件
             // 才是调试真相源——时间线里 7-8 行灰字噪声挤占对话主体。
-            // agent/inbox/spliced 额外是 user/message 的队列回声（内容重复）。
             // 注意必须显式静默而非删臂——删了会落进 other 兜底重新成日志行。
             "permission/preset" | "sandbox/mode" | "approval/policy" | "request/header"
             | "session-log-deepseek/delivery-accepted" | "session/end-seed"
-            | "agent/inbox/spliced" | "workspace/changes" | "snapshot" => {}
+            | "workspace/changes" | "snapshot" => {}
+            "agent/inbox/spliced" => {
+                // 队列可见性的数据源：splice 三段式重放（host 投影同构——
+                // data = {target, start, removedCount?, inserted[]}，
+                // 等价 JS toSpliced(start, removedCount, ...inserted)）。
+                // 界外钳制而非 panic：显示逻辑对漂移宽容，capture 才是调试真相源。
+                let target = data.get("target").and_then(Value::as_str).unwrap_or("");
+                let boxv = match target {
+                    "next-turn" => &mut self.inbox_next_turn,
+                    "next-step" => &mut self.inbox_next_step,
+                    _ => return,
+                };
+                let start = data.get("start").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let removed = data.get("removedCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let inserted: Vec<(String, String)> = data
+                    .get("inserted")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().map(parse_inbox_item).collect())
+                    .unwrap_or_default();
+                let start = start.min(boxv.len());
+                let end = (start + removed).min(boxv.len());
+                boxv.splice(start..end, inserted);
+            }
             "model/selection" => {
                 // data = {provider, model, reasoningEffort?}（host projection apply 同款读取）。
                 let spec = data.get("provider").and_then(Value::as_str).and_then(|p| {
@@ -1437,5 +1486,53 @@ mod tests {
         // 新 step 累加。
         tl.fold(&ev(2, 300, 30));
         assert_eq!(tl.token_usage(), (480, 50));
+    }
+
+    #[test]
+    fn inbox_splice_replay() {
+        // splice 三段式重放（host 投影同构语义）：insert / remove / 两箱独立。
+        let mut tl = Timeline::default();
+        let ev = |data: serde_json::Value| {
+            serde_json::json!({"type":"event","event":{"type":"agent/inbox/spliced","seq":1,"time":0,"data":data}})
+        };
+        let item = |id: &str, text: &str| {
+            serde_json::json!({"id": id, "content": [{"type": "text", "text": text}]})
+        };
+        // 入队两条。
+        tl.fold(&ev(serde_json::json!({"target":"next-turn","start":0,"inserted":[item("q1","第一条排队")]})));
+        tl.fold(&ev(serde_json::json!({"target":"next-turn","start":1,"inserted":[item("q2","第二条")]})));
+        assert_eq!(tl.inbox_next_turn.len(), 2);
+        assert_eq!(tl.inbox_next_turn[0], ("q1".to_string(), "第一条排队".to_string()));
+        // 消费第一条：start=0 removedCount=1 无 inserted。
+        tl.fold(&ev(serde_json::json!({"target":"next-turn","start":0,"removedCount":1,"inserted":[]})));
+        assert_eq!(tl.inbox_next_turn.len(), 1);
+        assert_eq!(tl.inbox_next_turn[0].0, "q2");
+        // next-step 箱独立。
+        tl.fold(&ev(serde_json::json!({"target":"next-step","start":0,"inserted":[item("s1","steer 这条")]})));
+        assert_eq!(tl.inbox_next_step.len(), 1);
+        assert_eq!(tl.inbox_next_turn.len(), 1);
+        // 界外钳制不 panic（协议漂移宽容）。
+        tl.fold(&ev(serde_json::json!({"target":"next-turn","start":99,"removedCount":5,"inserted":[]})));
+        assert_eq!(tl.inbox_next_turn.len(), 1);
+    }
+
+    #[test]
+    fn inbox_snapshot_projection_and_resync() {
+        // snapshot 的 projections.values.inbox 是权威全量：解析 + 重同步整体替换。
+        let mut tl = Timeline::default();
+        let snap = |inbox: serde_json::Value| {
+            serde_json::json!({"type":"snapshot","cursor":5,"hasMore":false,"records":[],
+                "projections": {"values": {"inbox": inbox}}})
+        };
+        tl.fold_snapshot(&snap(serde_json::json!({
+            "next-turn": [{"id":"a","content":[{"type":"text","text":"排队甲"}]}],
+            "next-step": [],
+        })));
+        assert_eq!(tl.inbox_next_turn.len(), 1);
+        assert_eq!(tl.inbox_next_turn[0].1, "排队甲");
+        // 重同步：旧队列被权威全量替换（清空语义与行数据同源）。
+        tl.clear();
+        tl.fold_snapshot(&snap(serde_json::json!({"next-turn": [], "next-step": []})));
+        assert!(tl.inbox_next_turn.is_empty());
     }
 }

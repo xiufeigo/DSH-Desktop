@@ -209,3 +209,17 @@
   patch 替换整行 config 而非合并。`openAt: first-search` 首次搜索才 import node:sqlite。
 - 索引严格性：搜索时同步观测日志持久化，遇未知事件类型（如新版 harness 的 `job/registered`）
   整体拒绝——用户真实 home 混有新版本日志时搜索不可用，客户端需优雅降级。
+
+## prompt 队列 / inbox（round-5 实证）
+
+- **所有 prompt 都经 inbox  transit**：即使空闲会话的第一条 prompt 也先 insert 再 remove
+  （capture 实证三帧生命周期）——UI 排队指示是准确事实而非噪声。
+- `agent/inbox/spliced` 增量事件：data = `{target: "next-turn"|"next-step", start,
+  removedCount?, inserted[]}`——等价 JS `toSpliced(start, removedCount, ...inserted)` 重放
+  （host agent-loop 投影定义同构，itemId 跨两箱唯一强制）。
+- 插入项形状实证：`{id, role:"user", content:[{type:"text",text}], source:{kind,rpcId}}`。
+- snapshot 投影 `projections.values.inbox` = `{next-turn[], next-step[]}`（权威全量，重同步整体替换）。
+- `session/updateQueue`：`{sessionId, itemId, action:{kind:"remove"}}` → `{accepted:true}`
+  （typert schema 实证；edit 动作同端点携带 content）。remove 不需 target 箱位——itemId 全局寻址。
+- `session/control` 是无参 stream（SessionControlFrame 观察通道），**不是**审批策略的设置通道——
+  审批/权限 setter 调查此路不通，需在 settings/controller 或 workspace 面继续。

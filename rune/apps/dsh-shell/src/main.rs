@@ -702,6 +702,14 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
+            NetEvent::QueueUpdated { session_id, result } => {
+                // 成功无操作：splice 回声经 follow 流折回即生效证据（与 selectModel 同构）；
+                // 仅错误 surfacing——典型场景：项已被消费后点到 ✕。
+                if let Err(e) = result {
+                    let short = &session_id[..session_id.len().min(20)];
+                    s.timeline.push(RowKind::Error, format!("移除排队失败（{short}）: {e}"));
+                }
+            }
             NetEvent::SessionUpsert { info } => {
                 // upsert 语义：同 id 覆盖（标题后补/running 翻转），新 id 插首部
                 //（session/list 按 updatedAt 倒序，新会话最年轻）。
@@ -1867,6 +1875,48 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         }
     }
 
+    // 排队输入区：inbox 投影非空时一行一项（⏳ 预览 + ✕ 移除）。
+    // next-step 在前（step 间隙即消费）——箱位语义只影响排序，remove 按 itemId 寻址。
+    let queued: Vec<&(String, String)> = s.timeline.inbox_next_step.iter().chain(s.timeline.inbox_next_turn.iter()).collect();
+    let mut queue_area = col().w_full().px(12.0).py(4.0).gap(3.0);
+    for (item_id, preview) in &queued {
+        let one_line = preview.lines().next().unwrap_or("");
+        let preview_text = if one_line.chars().count() > 60 { format!("{}…", one_line.chars().take(60).collect::<String>()) } else { one_line.to_string() };
+        let id = item_id.clone();
+        queue_area = queue_area.child(
+            row()
+                .key(format!("queued-{item_id}"))
+                .w_full()
+                .h(26.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(5.0)
+                .fill(tok::accent(0, true).alpha(0.10))
+                .child(text("⏳").font(type_::LABEL))
+                .child(text(preview_text).font(type_::LABEL).color(t.text_secondary).truncate())
+                .child(spacer())
+                .child(
+                    row()
+                        .key(format!("queued-x-{item_id}"))
+                        .role("button")
+                        .label("移除排队")
+                        .focusable(true)
+                        .h(20.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(4.0)
+                        .fill(tok::accent(2, true).alpha(0.55))
+                        .child(text("✕").font(type_::LABEL).color(Color::WHITE))
+                        .on_press(move |s: &mut State| {
+                            if let Some(session_id) = s.selected.clone() {
+                                s.send(Cmd::RemoveQueued { session_id, item_id: id.clone() });
+                            }
+                        }),
+                ),
+        );
+    }
+
     let mut root = col()
         .grow(1.0)
         .h_full()
@@ -1912,6 +1962,9 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .child(timeline);
     if has_qa {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(qa_area);
+    }
+    if !queued.is_empty() {
+        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(queue_area);
     }
     root.child(el().h(1.0).w_full().fill(t.separator)).child(composer)
 }
@@ -2104,6 +2157,15 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     if let Some(id) = s.timeline.rows.iter().find(|r| r.tool.as_ref().is_some_and(|t| t.call_id == "call-demo-1")).map(|r| r.id) {
         s.expanded_tools.insert(id);
     }
+    // 排队视觉实证：生成中追加的两条 prompt——走真实 splice 折叠路径（非直接塞字段）。
+    s.timeline.fold(&ev("agent/inbox/spliced", json!({
+        "target": "next-turn", "start": 0, "inserted": [
+            {"id": "q-demo-1", "content": [{"type": "text", "text": "顺便把 ultrafly 的用法也总结一下"}]},
+    ]})));
+    s.timeline.fold(&ev("agent/inbox/spliced", json!({
+        "target": "next-turn", "start": 1, "inserted": [
+            {"id": "q-demo-2", "content": [{"type": "text", "text": "再把结果写到 C:/temp/out.md 里"}]},
+    ]})));
     let mut cwd_edit = TextEdit::default();
     cwd_edit.insert("C:/projects/other-repo");
     s.new_session_cwd = cwd_edit;

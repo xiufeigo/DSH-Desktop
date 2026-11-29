@@ -121,6 +121,8 @@ pub enum Cmd {
     RenameSession { session_id: String, title: String },
     /// 中断会话当前生成（session/cancel——idle 也返回 accepted，host 幂等）。
     CancelSession { session_id: String },
+    /// 移除排队输入（session/updateQueue remove）——确认经 splice 回声被动到达。
+    RemoveQueued { session_id: String, item_id: String },
     RefreshSessions,
     /// 全文搜索会话内容：session/search {query} → {items:[{sessionId,snippet}],hasMore}。
     SearchSessions { query: String },
@@ -155,6 +157,8 @@ pub enum NetEvent {
     /// session/cancel RPC 结果。accepted=true 只代表 host 受理中断意图——
     /// 真正的终局确认是 follow 流的 turn/end reason（aborted 家族，wire-facts 实证）。
     CancelResult { session_id: String, result: Result<(), String> },
+    /// session/updateQueue RPC 结果——仅错误需要 surfacing（成功经 splice 回声确认）。
+    QueueUpdated { session_id: String, result: Result<(), String> },
     /// `api-session/added` emit：会话创建（本端或他端）——summary 全量上行。
     /// 形状实证：args[0] = {sessionId,updatedAt,agentAvailable,running,blank,cwd,
     /// projections{values{title|null,…}}}。标题初始常为 null（LLM 后补）。
@@ -398,6 +402,16 @@ fn cancel_session(port: u16, cookie: &str, session_id: &str) -> Result<(), Strin
     rpc(port, cookie, "session/cancel", payload)
         .map(|v| eprintln!("[dsh-shell] cancel: response {}", preview(&v, 120)))
         .map_err(|e| format!("session/cancel: {e}"))
+}
+
+/// session/updateQueue `{sessionId,itemId,action:{kind:"remove"}}` → `{accepted:true}`
+///（typert schema 实证；edit 动作同端点但 UI 暂不支持排队项编辑）。
+/// 确认路径与 model/select 同构：splice 回声经 follow 流折回即生效证据。
+fn remove_queued(port: u16, cookie: &str, session_id: &str, item_id: &str) -> Result<(), String> {
+    let payload = json!({"args":{"request":{"sessionId": session_id, "itemId": item_id, "action": {"kind": "remove"}}}});
+    rpc(port, cookie, "session/updateQueue", payload)
+        .map(|v| eprintln!("[dsh-shell] queue: remove response {}", preview(&v, 120)))
+        .map_err(|e| format!("session/updateQueue: {e}"))
 }
 
 /// workspace/archiveSession `{request:{sessionId}}` → `{archivedSessionIds[]}`
@@ -650,6 +664,10 @@ pub fn run(
     let smoke_cancel_ms: Option<u64> = smoke.then(|| std::env::var("DSH_SHELL_SMOKE_CANCEL").ok().and_then(|v| v.parse().ok())).flatten();
     let mut smoke_cancel_at: Option<Instant> = None;
     let mut smoke_cancelled = false;
+    // DSH_SHELL_SMOKE_QUEUE=<ms>：prompt accepted 后 ms 毫秒再发第二条 prompt——
+    // 生成中入队，端到端验证 agent/inbox/spliced 帧形状与队列折叠（capture 实证）。
+    let smoke_queue_ms: Option<u64> = smoke.then(|| std::env::var("DSH_SHELL_SMOKE_QUEUE").ok().and_then(|v| v.parse().ok())).flatten();
+    let mut smoke_queue_at: Option<Instant> = None;
     // 测试钩子 DSH_SHELL_MUX_KILL_AFTER=<ms>：boot 后计时，到点强制走一次 mux 死亡
     // 转移（drop 连接→真实 socket 关闭，服务端看到真断连），验证重连+重同步链路。
     let mut mux_kill_at = std::env::var("DSH_SHELL_MUX_KILL_AFTER")
@@ -709,6 +727,10 @@ pub fn run(
                             smoke_cancel_at = Some(Instant::now() + Duration::from_millis(ms));
                             eprintln!("[dsh-shell] smoke: cancel scheduled in {ms}ms");
                         }
+                        if let Some(ms) = smoke_queue_ms {
+                            smoke_queue_at = Some(Instant::now() + Duration::from_millis(ms));
+                            eprintln!("[dsh-shell] smoke: queue-inject scheduled in {ms}ms");
+                        }
                     }
                     Err(e) => {
                         eprintln!("[dsh-shell] smoke: prompt FAILED: {e}");
@@ -743,6 +765,20 @@ pub fn run(
             match cancel_session(port, &cookie, &sess) {
                 Ok(()) => eprintln!("[dsh-shell] smoke: cancel accepted"),
                 Err(e) => smoke_exit(&host, &mut capture, 1, &format!("cancel RPC 失败: {e}")),
+            }
+        }
+
+        // smoke queue-inject 到期：生成中发第二条 prompt（独特词便于 capture 检索）——
+        // 它不会立即执行，而是入队等当前 turn 完结，splice 帧即证据。
+        if let Some(at) = smoke_queue_at
+            && Instant::now() >= at
+        {
+            smoke_queue_at = None;
+            let sess = follow_session.clone().unwrap_or_default();
+            eprintln!("[dsh-shell] smoke: queue-inject firing for {sess}");
+            match send_prompt(port, &cookie, &sess, "quokkaqueued 排队验证：回复收到即可") {
+                Ok(_) => eprintln!("[dsh-shell] smoke: queue-inject accepted"),
+                Err(e) => eprintln!("[dsh-shell] smoke: queue-inject FAILED: {e}"),
             }
         }
 
@@ -896,6 +932,14 @@ pub fn run(
                         eprintln!("[dsh-shell] cancel: FAILED: {e}");
                     }
                     send(&ui, &waker, NetEvent::CancelResult { session_id, result });
+                }
+                Cmd::RemoveQueued { session_id, item_id } => {
+                    eprintln!("[dsh-shell] queue: removing {item_id} from {session_id}");
+                    let result = remove_queued(port, &cookie, &session_id, &item_id);
+                    if let Err(e) = &result {
+                        eprintln!("[dsh-shell] queue: remove FAILED: {e}");
+                    }
+                    send(&ui, &waker, NetEvent::QueueUpdated { session_id, result });
                 }
                 Cmd::ArchiveSession { session_id } => {
                     eprintln!("[dsh-shell] workspace: archiving {session_id}");
