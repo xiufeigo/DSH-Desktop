@@ -1,0 +1,167 @@
+{
+  "startedAt": "2026-11-29T04:41:27.972Z",
+  "sessionId": "session-c2f235d3-5876-46a5-aba3-4dd7c1235b6b",
+  "histogram": {
+    "follow:snapshot": 1,
+    "follow:agent/inbox/spliced": 2,
+    "events:emit:api-session/status": 2,
+    "follow:turn/start": 1,
+    "follow:step/start": 1,
+    "follow:system/message": 1,
+    "events:emit:api-session/activity": 1,
+    "follow:user/message": 4,
+    "follow:request/header": 1,
+    "follow:request/context": 1,
+    "follow:session/title": 1,
+    "follow:session/title-llm-request": 1,
+    "follow:assistant/attempt": 1,
+    "follow:step/end": 1,
+    "events:emit:api-session/error": 1,
+    "follow:turn/end": 1
+  },
+  "waterfallCount": 0,
+  "waterfallSamples": [],
+  "events": [
+    {
+      "stream": "follow",
+      "kind": "snapshot",
+      "head": "{\"type\":\"snapshot\",\"header\":{\"version\":4,\"id\":\"session-c2f235d3-5876-46a5-aba3-4dd7c1235b6b\",\"createdAt\":1795927272806,\"cwd\":\"C:\\\\Users\\\\xiufe\\\\AppData\\\\Local\\\\Temp\\\\dsh-spike-workspace\",\"isSeeded\":fa"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "agent/inbox/spliced",
+      "seq": 3,
+      "dataHead": "{\"target\":\"next-turn\",\"start\":0,\"inserted\":[{\"content\":[{\"type\":\"text\",\"text\":\"Reply with exactly the single word: ok\"}],\"source\":{\"kind\":\"user\",\"rpcId\":\"a050a7"
+    },
+    {
+      "stream": "events",
+      "kind": "emit",
+      "event": "api-session/status",
+      "argsHead": "[\"session-c2f235d3-5876-46a5-aba3-4dd7c1235b6b\",true]"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "turn/start",
+      "seq": 4,
+      "dataHead": "{\"turn\":1}"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "agent/inbox/spliced",
+      "seq": 5,
+      "dataHead": "{\"target\":\"next-turn\",\"start\":0,\"removedCount\":1,\"inserted\":[]}"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "step/start",
+      "seq": 6,
+      "dataHead": "{\"turn\":1,\"step\":1}"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "system/message",
+      "seq": 7,
+      "dataHead": "{\"turn\":1,\"step\":1,\"message\":{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"You are an AI agent powered by DeepSeek Harness.\"},{\"type\":\"text\",\"text\":\"You ar"
+    },
+    {
+      "stream": "events",
+      "kind": "emit",
+      "event": "api-session/activity",
+      "argsHead": "[\"session-c2f235d3-5876-46a5-aba3-4dd7c1235b6b\",1795927274107]"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "user/message",
+      "seq": 8,
+      "dataHead": "{\"content\":[{\"type\":\"text\",\"text\":\"Reply with exactly the single word: ok\"}],\"source\":{\"kind\":\"user\",\"rpcId\":\"a050a73f-f938-4531-8756-c38c731da603\"},\"role\":\"use"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "user/message",
+      "seq": 9,
+      "dataHead": "{\"content\":[{\"type\":\"text\",\"text\":\"<system-reminder>\\nThe following information describes your current session:\\n\\nCurrent working directory: \\\"C:\\\\\\\\Users\\\\\\\\x"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "user/message",
+      "seq": 10,
+      "dataHead": "{\"content\":[{\"type\":\"text\",\"text\":\"<system-reminder>\\nA skill is a reusable set of task-specific instructions. The following skills are available in this sessio"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "user/message",
+      "seq": 11,
+      "dataHead": "{\"content\":[{\"type\":\"text\",\"text\":\"<system-reminder>\\nTime sampled while preparing turn 1, step 1: 2026-11-29T12:41:14+08:00[Asia/Shanghai]\\nBrowser time zone f"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "request/header",
+      "seq": 12,
+      "dataHead": "{\"header\":{\"config\":{\"provider\":\"deepseek-official\",\"model\":\"deepseek-flash\",\"maxTokens\":256000,\"reasoningEffort\":\"high\"},\"adapterDefaults\":{\"reasoningEffort\":t"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "request/context",
+      "seq": 13,
+      "dataHead": "{\"provider\":\"deepseek-official\",\"model\":\"deepseek-flash\",\"contextWindow\":1048576,\"systemPromptUpdate\":\"in-history\"}"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "session/title",
+      "seq": 14,
+      "dataHead": "{\"title\":\"Reply with exactly the single\",\"messageSeqs\":[8],\"source\":{\"kind\":\"fallback\"}}"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "session/title-llm-request",
+      "seq": 15,
+      "dataHead": "{\"titleProvider\":\"session-title-first-prompt-llm\",\"messageSeqs\":[8],\"route\":{\"provider\":\"deepseek-official\",\"model\":\"deepseek-flash\"},\"system\":\"Create a concise"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "assistant/attempt",
+      "seq": 16,
+      "dataHead": "{\"turn\":1,\"step\":1,\"stream\":[{\"type\":\"chunk\",\"time\":1795927274120,\"chunk\":{\"type\":\"finish\",\"reason\":{\"kind\":\"error\",\"failure\":{\"message\":\"llm-deepseek: no API k"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "step/end",
+      "seq": 17,
+      "dataHead": "{\"turn\":1,\"step\":1}"
+    },
+    {
+      "stream": "events",
+      "kind": "emit",
+      "event": "api-session/error",
+      "argsHead": "[\"session-c2f235d3-5876-46a5-aba3-4dd7c1235b6b\",\"llm-deepseek: no API key for provider route \\\"deepseek-official\\\"; store DEEPSEEK_API_KEY through the credentials service (the web Models page writes i"
+    },
+    {
+      "stream": "events",
+      "kind": "emit",
+      "event": "api-session/status",
+      "argsHead": "[\"session-c2f235d3-5876-46a5-aba3-4dd7c1235b6b\",false]"
+    },
+    {
+      "stream": "follow",
+      "kind": "session-event",
+      "eventType": "turn/end",
+      "seq": 18,
+      "dataHead": "{\"turn\":1,\"reason\":{\"kind\":\"error\",\"error\":{\"message\":\"llm-deepseek: no API key for provider route \\\"deepseek-official\\\"; store DEEPSEEK_API_KEY through the cre"
+    }
+  ]
+}

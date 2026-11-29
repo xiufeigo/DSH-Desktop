@@ -1,0 +1,463 @@
+{
+  "startedAt": "2026-11-29T04:37:56.685Z",
+  "live": false,
+  "steps": {
+    "spawn": {
+      "port": "51877",
+      "hasToken": true
+    },
+    "connect": {
+      "authFlow": "root-token-browser-cookie"
+    },
+    "sessionList": {
+      "http": 200,
+      "ok": true,
+      "head": "{\"type\":\"server-response\",\"rpcId\":\"4ae820cc-e427-4234-8d1d-484f4b823eee\",\"result\":{\"ok\":true,\"value\":{\"items\":[]}}}"
+    },
+    "endpointProbe": {
+      "classes": {
+        "reachable-validation": 70,
+        "ok": 2
+      },
+      "detail": {
+        "fileReferences/list": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: fileReferences/list: args fields do not match the descriptor: missing \"query\"",
+          "http": 200
+        },
+        "session/attachment": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: session/attachment: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "session/cancel": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: session/cancel: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "session/canOpenWorkspacePath": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: session/canOpenWorkspacePath: args fields do not match the descriptor: unexpected \"request\"",
+          "http": 200
+        },
+        "session/control": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: session/control: args fields do not match the descriptor: unexpected \"request\"",
+          "http": 200
+        },
+        "session/create": {
+          "class": "ok",
+          "code": null,
+          "msg": "",
+          "http": 200
+        },
+        "session/follow": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: session/follow: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "session/fork": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: session/fork: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "session/initializeDefaultModel": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: session/initializeDefaultModel: args fields do not match the descriptor: unexpected \"request\"",
+          "http": 200
+        },
+        "session/list": {
+          "class": "ok",
+          "code": null,
+          "msg": "",
+          "http": 200
+        },
+        "session/modelCatalog": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: session/modelCatalog: args fields do not match the descriptor: unexpected \"request\"",
+          "http": 200
+        },
+        "session/openWorkspacePath": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: session/openWorkspacePath: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "session/page": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: session/page: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "session/projections": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: session/projections: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "session/prompt": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: session/prompt: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "session/rename": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: session/rename: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "session/search": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: session/search: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "session/selectModel": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: session/selectModel: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "session/updateQueue": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: session/updateQueue: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "session/workspacePathApplications": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: session/workspacePathApplications: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "skills/list": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: skills/list: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "credentials/describe": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: credentials/describe: wire field \"refs\" failed boundary validation",
+          "http": 200
+        },
+        "credentials/set": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: credentials/set: args fields do not match the descriptor: missing \"value\"",
+          "http": 200
+        },
+        "credentials/unset": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: credentials/unset: wire field \"ref\" failed boundary validation",
+          "http": 200
+        },
+        "settings/describe": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: settings/describe: args fields do not match the descriptor: unexpected \"request\"",
+          "http": 200
+        },
+        "settings/mutate": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: settings/mutate: args fields do not match the descriptor: missing \"ops\"",
+          "http": 200
+        },
+        "settings/openSettingsDocument": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: settings/openSettingsDocument: args fields do not match the descriptor: unexpected \"request\"",
+          "http": 200
+        },
+        "settings/replace": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: settings/replace: args fields do not match the descriptor: missing \"section\"",
+          "http": 200
+        },
+        "settings/update": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: settings/update: args fields do not match the descriptor: missing \"patch\"",
+          "http": 200
+        },
+        "directoryPicker/createDirectory": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: directoryPicker/createDirectory: args fields do not match the descriptor: missing \"name\"",
+          "http": 200
+        },
+        "directoryPicker/list": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: directoryPicker/list: wire field \"path\" failed boundary validation",
+          "http": 200
+        },
+        "directoryPicker/pick": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: directoryPicker/pick: args fields do not match the descriptor: unexpected \"request\"",
+          "http": 200
+        },
+        "workspace/archiveSession": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: workspace/archiveSession: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "workspace/create": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: workspace/create: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "workspace/delete": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: workspace/delete: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "workspace/follow": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: workspace/follow: args fields do not match the descriptor: unexpected \"request\"",
+          "http": 200
+        },
+        "workspace/initializeDefault": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: workspace/initializeDefault: args fields do not match the descriptor: unexpected \"request\"",
+          "http": 200
+        },
+        "workspace/insertBefore": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: workspace/insertBefore: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "workspace/insertSessionBefore": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: workspace/insertSessionBefore: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "workspace/pinSession": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: workspace/pinSession: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "workspace/rename": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: workspace/rename: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "workspace/unarchiveSession": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: workspace/unarchiveSession: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "workspace/unpinSession": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: workspace/unpinSession: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "terminal/close": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: terminal/close: args fields do not match the descriptor: missing \"id\"",
+          "http": 200
+        },
+        "terminal/create": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: terminal/create: args fields do not match the descriptor: missing \"request\"",
+          "http": 200
+        },
+        "terminal/environment": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: terminal/environment: wire field \"agentId\" failed boundary validation",
+          "http": 200
+        },
+        "terminal/follow": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: terminal/follow: args fields do not match the descriptor: missing \"id\", \"attachmentId\"",
+          "http": 200
+        },
+        "terminal/list": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: terminal/list: wire field \"sessionId\" failed boundary validation",
+          "http": 200
+        },
+        "terminal/rename": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: terminal/rename: args fields do not match the descriptor: missing \"id\", \"title\"",
+          "http": 200
+        },
+        "terminal/resize": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: terminal/resize: args fields do not match the descriptor: missing \"id\", \"attachmentId\", \"cols\", \"rows\"",
+          "http": 200
+        },
+        "terminal/retain": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: terminal/retain: args fields do not match the descriptor: missing \"id\"",
+          "http": 200
+        },
+        "terminal/shells": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: terminal/shells: wire field \"agentId\" failed boundary validation",
+          "http": 200
+        },
+        "terminal/write": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: terminal/write: args fields do not match the descriptor: missing \"id\", \"attachmentId\", \"data\"",
+          "http": 200
+        },
+        "job/follow": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: job/follow: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "job/kill": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: job/kill: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "job/list": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: job/list: wire field \"request\" failed boundary validation",
+          "http": 200
+        },
+        "account/ackBonusNotified": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: account/ackBonusNotified: args fields do not match the descriptor: missing \"orderId\", \"client\"",
+          "http": 200
+        },
+        "account/cancelSignIn": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: account/cancelSignIn: wire field \"attemptId\" failed boundary validation",
+          "http": 200
+        },
+        "account/getBalance": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: account/getBalance: wire field \"client\" failed boundary validation",
+          "http": 200
+        },
+        "account/getProfile": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: account/getProfile: wire field \"client\" failed boundary validation",
+          "http": 200
+        },
+        "account/getState": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: account/getState: args fields do not match the descriptor: unexpected \"request\"",
+          "http": 200
+        },
+        "account/getUnnotifiedBonuses": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: account/getUnnotifiedBonuses: wire field \"client\" failed boundary validation",
+          "http": 200
+        },
+        "account/hasRunningAccountTasks": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: account/hasRunningAccountTasks: args fields do not match the descriptor: unexpected \"request\"",
+          "http": 200
+        },
+        "account/signOut": {
+          "class": "reachable-validation",
+          "code": "gateway/input-invalid",
+          "msg": "typert gateway: account/signOut: wire field \"client\" failed boundary validation",
+          "http": 200
+        },
+        "account/startSignIn": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: account/startSignIn: args fields do not match the descriptor: missing \"callbackOrigin\", \"loginSource\"",
+          "http": 200
+        },
+        "account/watch": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: account/watch: args fields do not match the descriptor: unexpected \"request\"",
+          "http": 200
+        },
+        "account/watchExpiry": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: account/watchExpiry: args fields do not match the descriptor: unexpected \"request\"",
+          "http": 200
+        },
+        "workspaceFiles/changes": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: workspaceFiles/changes: args fields do not match the descriptor: missing \"path\"",
+          "http": 200
+        },
+        "workspaceFiles/list": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: workspaceFiles/list: args fields do not match the descriptor: missing \"path\"",
+          "http": 200
+        },
+        "workspaceFiles/read": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: workspaceFiles/read: args fields do not match the descriptor: missing \"path\", \"range\"",
+          "http": 200
+        },
+        "workspaceFiles/readBytes": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: workspaceFiles/readBytes: args fields do not match the descriptor: missing \"path\", \"options\"",
+          "http": 200
+        },
+        "workspaceFiles/stat": {
+          "class": "reachable-validation",
+          "code": "gateway/arguments-invalid",
+          "msg": "typert gateway: workspaceFiles/stat: args fields do not match the descriptor: missing \"path\"",
+          "http": 200
+        }
+      }
+    },
+    "eventsStream": {
+      "ok": true,
+      "clientId": "70bb73d0-815e-474a-b143-95ad42c653dc",
+      "frameCount": 1
+    }
+  }
+}
