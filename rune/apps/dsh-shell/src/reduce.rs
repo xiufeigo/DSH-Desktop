@@ -105,6 +105,10 @@ pub struct Timeline {
     /// snapshot/page 分页状态：最老已加载 seq 与是否还有更早页。
     pub oldest_seq: Option<u64>,
     pub has_more: bool,
+    /// follow opening 的 cursor（含头日志切点）——session/page 的 throughSeq 实参，
+    /// 整个分页过程固定不变（host 语义实证：throughSeq 是 follow 快照的 inclusive
+    /// log cut，分页游标走 beforeSeq；throughSeq 超过当前日志 cursor 会被拒绝）。
+    pub cut: Option<u64>,
     pub title: String,
     next_id: u64,
 }
@@ -154,6 +158,7 @@ impl Timeline {
         self.working = None;
         self.oldest_seq = None;
         self.has_more = false;
+        self.cut = None;
         self.title.clear();
         // next_id 不清零：id 只需稳定唯一，跨会话单调无妨。
     }
@@ -220,12 +225,14 @@ impl Timeline {
             return;
         };
         eprintln!("[dsh-shell] snapshot: {} records", records.len());
-        // 分页锚点：首条记录的 seq 即本页窗口下界（host paginate 的 cut）。
+        // 分页锚点：首条记录的 seq 即本页窗口下界；cursor 是固定不变的日志切点
+        //（实证：snapshot.cursor = 末条记录 seq，session/page 的 throughSeq 实参）。
         self.oldest_seq = records
             .first()
             .and_then(|r| r.get("event"))
             .and_then(|e| e.get("seq"))
             .and_then(Value::as_u64);
+        self.cut = value.get("cursor").and_then(Value::as_u64);
         self.has_more = value.get("hasMore").and_then(Value::as_bool) == Some(true);
         for r in records {
             self.fold_record(r);
@@ -233,8 +240,13 @@ impl Timeline {
     }
 
     /// session/page 返回的更早一页：折叠后**前插**到现有行之前。
-    /// host paginate 语义（源码实证）：end = throughSeq+1，反向按 message 组切 cut，
-    /// 返回 [cut, end)——严格更老且与已加载窗口相接，无重叠。
+    /// host paginate 语义（2026-11-29 探针实证，host v0.1.0-rc.7）：
+    /// - throughSeq 固定 = follow opening 的 cursor（>日志当前 cursor 会被 bad-request 拒绝；
+    ///   -1 = 空切点，返回 0 条）。
+    /// - beforeSeq **排他**：页 = seq < min(beforeSeq, throughSeq+1)，按 append-origin
+    ///   user/assistant message 数（maxMessages）反向切，升序连续无空洞。
+    /// - 省略 beforeSeq = 从切点向后（最新页）；hasMore = 页下界 > 0。
+    /// - 翻页：beforeSeq = 已加载最老 seq，返回 [x, 最老seq) 与窗口严格相接无重叠。
     pub fn prepend_page(&mut self, records: &[Value], has_more: bool) {
         if records.is_empty() {
             self.has_more = has_more;
@@ -427,9 +439,14 @@ impl Timeline {
                 }
             }
             "assistant/attempt" => {
-                // 实证（stepfun 报错 run）：data.stream = [{type:"chunk",time,chunk:{type,…}}]，
-                // chunk.type 至少含 "finish"（reason.kind = error|completed…）。
-                // 是否逐步重发未知——按增量 chunk 逐条抠文本，finish 错误落 Error 行。
+                // 形状实证 + host 源码核对（dsh-agent-loop/lib/index.js ~1101、
+                // dsh-agent-preset-registry SessionEventMap 类型声明）：
+                // - data = {turn, step, stream: AssistantStreamRecord[]}——**没有 message 键**。
+                // - 只在失败路径落账：流异常、finish.kind == error|aborted 时；
+                //   成功路径永远是 assistant/message（interrupted:true 的部分内容也走
+                //   assistant/message）——"成功形状未知"实为不存在。
+                // - stream 项 = {type:"chunk",time,chunk:{type,…}}，chunk.type 含 finish
+                //   （reason.failure.{message,code}）等；此处逐条抠 finish 错误落 Error 行。
                 if let Some(Value::Array(chunks)) = data.get("stream") {
                     for c in chunks {
                         let chunk = c.get("chunk").cloned().unwrap_or(Value::Null);

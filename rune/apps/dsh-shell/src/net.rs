@@ -20,12 +20,20 @@
 //!   outcome 实为 "unavailable"，工具并未执行——本文件实证矫正（见 capture 与 stderr 日志）。
 //! - clientId 来自 `$events` 流首帧 `{type:"ready",clientId,host:{home}}`。
 //!
-//! ## 分页（session/page，host 源码语义）
+//! ## 分页（session/page，2026-11-29 探针实证 + host 类型声明核对）
 //!
-//! - 请求 `{args:{request:{address:{kind:"session",sessionId},throughSeq}}}`；
-//!   throughSeq 是**含头**的最新 seq——页 = [cut, throughSeq+1) 内反向数 maxMessages
-//!   个 user/assistant message（默认 50）切出，hasMore = cut > 0。
-//! - 翻更老页：throughSeq = 已加载最老 seq - 1；返回与现有窗口严格相接、无重叠。
+//! - 请求 `{args:{request:{address:{kind:"session",sessionId},throughSeq,beforeSeq?,
+//!   maxMessages?,turnWindow?{minMessages,minTurns}}}}`，返回 `{records,hasMore}`。
+//! - **throughSeq 固定** = follow opening snapshot 的 cursor（含头日志切点，host 校验
+//!   不得大于日志当前 cursor——"through seq N is past cursor M"；-1 = 空切点返回 0 条）。
+//!   它不随分页移动；**beforeSeq 才是移动的游标**（排他下界：页 = seq < min(beforeSeq,
+//!   throughSeq+1)）。
+//! - 页按 append-origin user/assistant message 条数（maxMessages）反向切出，升序连续；
+//!   hasMore = 页下界 > 0。翻更老页：beforeSeq = 已加载最老 seq，返回与窗口严格相接、
+//!   无重叠。实证样例：deny 会话 26 条，ts=25 bq=14 mm=1 → seqs [11,12,13] hasMore=true。
+//! - follow 请求的 request 同样可以带 maxMessages/turnWindow 控制 opening 快照页大小
+//!   （实证 mm=2 → snapshot 仅 [16..25] hasMore=true）；本 shell 不传（默认全量小会话，
+//!   hasMore 自然为 true 时再分页）。
 
 use dsh_host::{HostProcess, SpawnOptions};
 use dsh_wire::{Mux, StreamKind, authenticate, rpc};
@@ -45,8 +53,9 @@ pub enum Cmd {
     Prompt { session_id: String, text: String },
     /// 回答 waterfall 审批：approve=true 批准（value:"allowed-once"），false 拒绝（"rejected"）。
     AnswerWaterfall { event_id: String, approve: bool },
-    /// 翻更老一页历史：through_seq = 已加载最老 seq - 1（含头语义）。
-    LoadOlder { session_id: String, through_seq: i64 },
+    /// 翻更老一页历史：through_seq = follow opening 的固定 cursor（cut），
+    /// before_seq = 已加载最老 seq（排他——页覆盖严格更老的事件）。
+    LoadOlder { session_id: String, through_seq: i64, before_seq: i64 },
     Shutdown,
 }
 
@@ -186,16 +195,36 @@ fn answer_waterfall(port: u16, cookie: &str, client_id: &str, event_id: &str, ap
         .map_err(|e| format!("$events/result: {e}"))
 }
 
-/// session/page：翻更老一页。through_seq 含头（页覆盖 ≤ through_seq 的事件）。
-fn load_page(port: u16, cookie: &str, session_id: &str, through_seq: i64) -> Result<(Vec<Value>, bool), String> {
+/// session/page：翻更老一页。through_seq 固定（follow opening 的 cursor），
+/// before_seq 排他（页 = seq < before_seq）。页大小对齐官方 web 客户端的
+/// HISTORY_PAGE_OPTIONS 缩小版：maxMessages 50、turnWindow{minMessages:20,minTurns:1}
+/// ——message 组对齐，边界不断组（host 语义：满足双下限后在 turn 边界收页）。
+fn load_page(port: u16, cookie: &str, session_id: &str, through_seq: i64, before_seq: i64) -> Result<(Vec<Value>, bool), String> {
     let payload = json!({"args":{"request":{
         "address": {"kind": "session", "sessionId": session_id},
         "throughSeq": through_seq,
+        "beforeSeq": before_seq,
+        "maxMessages": 50,
+        "turnWindow": {"minMessages": 20, "minTurns": 1},
     }}});
     let v = rpc(port, cookie, "session/page", payload).map_err(|e| format!("session/page: {e}"))?;
     let records = v.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
     let has_more = v.get("hasMore").and_then(Value::as_bool) == Some(true);
     Ok((records, has_more))
+}
+
+/// session/follow 开流 payload。`DSH_SHELL_PAGE_MM=<n>` 测试钩子：给 request 注入
+/// maxMessages+turnWindow，强制 opening 快照分页（实证 host 接受——mm=2 时长会话
+/// snapshot 只带末尾一页 hasMore=true），用于小规模会话上端到端验证翻页链路。
+fn follow_request_payload(session_id: &str) -> Value {
+    let mut request = json!({"address": {"kind": "session", "sessionId": session_id}});
+    if let Ok(mm) = std::env::var("DSH_SHELL_PAGE_MM")
+        && let Ok(n) = mm.parse::<u64>()
+    {
+        request["maxMessages"] = json!(n);
+        request["turnWindow"] = json!({"minMessages": n, "minTurns": 1});
+    }
+    json!({"args": {"request": request}})
 }
 
 fn select_model(port: u16, cookie: &str, session_id: &str, provider: &str, model: &str) -> Result<(), String> {
@@ -302,7 +331,7 @@ pub fn run(
     // 用真实历史验证 snapshot 折叠与渲染，无需可用模型。
     if let Ok(follow_id) = std::env::var("DSH_SHELL_FOLLOW") {
         if !follow_id.is_empty() {
-            follow_sid = Some(mux.open_stream("session/follow", dsh_wire::mux::follow_payload(&follow_id)));
+            follow_sid = Some(mux.open_stream("session/follow", follow_request_payload(&follow_id)));
             follow_session = Some(follow_id.clone());
             eprintln!("[dsh-shell] follow-mode: following {follow_id} as {:?}", follow_sid);
             send(&ui, &waker, NetEvent::SessionCreated(follow_id));
@@ -312,7 +341,7 @@ pub fn run(
         match create_session(port, &cookie) {
             Ok(id) => {
                 eprintln!("[dsh-shell] smoke: session created {id}");
-                follow_sid = Some(mux.open_stream("session/follow", dsh_wire::mux::follow_payload(&id)));
+                follow_sid = Some(mux.open_stream("session/follow", follow_request_payload(&id)));
                 follow_session = Some(id.clone());
                 eprintln!("[dsh-shell] smoke: following {} as {:?}", id, follow_sid);
                 send(&ui, &waker, NetEvent::SessionCreated(id.clone()));
@@ -351,7 +380,7 @@ pub fn run(
                             mux.cancel_stream(&old);
                         }
                         follow_sid =
-                            Some(mux.open_stream("session/follow", dsh_wire::mux::follow_payload(&id)));
+                            Some(mux.open_stream("session/follow", follow_request_payload(&id)));
                         follow_session = Some(id.clone());
                         // DSH_SHELL_MODEL=provider/model：新会话创建后切模型（实证流程用
                         // stepfun/step-5-preview；不设则沿用 host/profile 默认）。
@@ -374,7 +403,7 @@ pub fn run(
                             mux.cancel_stream(&old);
                         }
                         follow_sid =
-                            Some(mux.open_stream("session/follow", dsh_wire::mux::follow_payload(&id)));
+                            Some(mux.open_stream("session/follow", follow_request_payload(&id)));
                         follow_session = Some(id);
                     }
                 }
@@ -400,9 +429,9 @@ pub fn run(
                     }
                     send(&ui, &waker, NetEvent::WaterfallAnswered { event_id, result });
                 }
-                Cmd::LoadOlder { session_id, through_seq } => {
-                    eprintln!("[dsh-shell] page: loading older through_seq={through_seq} for {session_id}");
-                    match load_page(port, &cookie, &session_id, through_seq) {
+                Cmd::LoadOlder { session_id, through_seq, before_seq } => {
+                    eprintln!("[dsh-shell] page: loading older cut={through_seq} before={before_seq} for {session_id}");
+                    match load_page(port, &cookie, &session_id, through_seq, before_seq) {
                         Ok((records, has_more)) => {
                             eprintln!("[dsh-shell] page: {} records, hasMore={has_more}", records.len());
                             send(&ui, &waker, NetEvent::PageLoaded { session_id, records, has_more });

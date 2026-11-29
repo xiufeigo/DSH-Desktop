@@ -76,6 +76,9 @@ struct State {
     page_loading: bool,
     page_anchor: Option<u64>,
     page_exhausted: bool,
+    /// smoke 自动翻页剩余次数（DSH_SHELL_SMOKE_PAGE=<n>）：snapshot hasMore 时自动
+    /// 触发 load_older，端到端验证翻页链路；0 = 不自动。
+    smoke_pages_left: u8,
 }
 
 fn smoke_enabled() -> bool {
@@ -117,6 +120,10 @@ impl State {
             page_loading: false,
             page_anchor: None,
             page_exhausted: false,
+            smoke_pages_left: std::env::var("DSH_SHELL_SMOKE_PAGE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
         }
     }
 
@@ -165,12 +172,15 @@ impl State {
     }
 
     /// 顶部分页触发（手动按钮与滚到顶自动都走这里）。
+    /// host 语义（实证）：throughSeq 固定为 follow opening 的 cursor（cut），
+    /// beforeSeq 排他——传已加载最老 seq，页覆盖严格更老的事件。
     fn load_older(&mut self) {
         if self.page_loading || self.page_exhausted || !self.timeline.has_more {
             return;
         }
         let Some(session_id) = self.selected.clone() else { return };
         let Some(oldest) = self.timeline.oldest_seq else { return };
+        let Some(cut) = self.timeline.cut else { return };
         if oldest == 0 {
             self.timeline.has_more = false;
             return;
@@ -178,7 +188,11 @@ impl State {
         self.page_loading = true;
         // 锚定当前首行：prepend 后 keep_on_screen 把它留在原视口位置。
         self.page_anchor = self.timeline.rows.first().map(|r| r.id);
-        self.send(Cmd::LoadOlder { session_id, through_seq: oldest as i64 - 1 });
+        self.send(Cmd::LoadOlder {
+            session_id,
+            through_seq: cut as i64,
+            before_seq: oldest as i64,
+        });
     }
 }
 
@@ -411,6 +425,20 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         && s.scroll_max.get() > 1.0
         && s.scroll_off.get() < 80.0
     {
+        s.load_older();
+        changed = true;
+    }
+
+    // smoke 自动翻页测试钩子（DSH_SHELL_SMOKE_PAGE=<n>）：快照落地后串链翻 n 页，
+    // 不依赖滚动位置——headless/脚本验证分页链路用。
+    if s.smoke_pages_left > 0
+        && !s.page_loading
+        && !s.page_exhausted
+        && s.timeline.has_more
+        && s.selected.is_some()
+    {
+        s.smoke_pages_left -= 1;
+        eprintln!("[dsh-shell] smoke: auto load-older ({} left after this)", s.smoke_pages_left);
         s.load_older();
         changed = true;
     }
