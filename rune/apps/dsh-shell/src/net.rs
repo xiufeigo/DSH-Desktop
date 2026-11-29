@@ -92,6 +92,7 @@ pub enum Cmd {
     SelectModel { session_id: String, provider: String, model: String },
     /// 归档会话（host 的"删除"语义是归档——durable 日志不销毁）。
     ArchiveSession { session_id: String },
+    RenameSession { session_id: String, title: String },
     /// 中断会话当前生成（session/cancel——idle 也返回 accepted，host 幂等）。
     CancelSession { session_id: String },
     RefreshSessions,
@@ -129,6 +130,8 @@ pub enum NetEvent {
     /// 形状实证：args[0] = {sessionId,updatedAt,agentAvailable,running,blank,cwd,
     /// projections{values{title|null,…}}}。标题初始常为 null（LLM 后补）。
     SessionUpsert { info: SessionInfo },
+    /// session/rename RPC 终局：权威 title 回写（emit 再广播只是确认副本）。
+    SessionRenamed { session_id: String, result: Result<String, String> },
     /// `api-session/status` emit：args=[sessionId, running]——生成启停脉冲。
     SessionRunning { session_id: String, running: bool },
     /// `api-session/removed` emit：args[0]=sessionId——dispose 即移除（归档不触发）。
@@ -356,6 +359,15 @@ fn archive_session(port: u16, cookie: &str, session_id: &str) -> Result<Vec<Stri
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default())
+}
+
+/// session/rename：`{sessionId,title}` → `{title,seq}`（wire-facts 已确认）。
+/// 返回权威 title——host 可能规范化（trim 等），UI 以回值为准。
+fn rename_session(port: u16, cookie: &str, session_id: &str, title: &str) -> Result<String, String> {
+    let payload = json!({"args":{"request":{"sessionId": session_id, "title": title}}});
+    let v = rpc(port, cookie, "session/rename", payload).map_err(|e| format!("session/rename: {e}"))?;
+    v.get("title").and_then(Value::as_str).map(str::to_string)
+        .ok_or_else(|| format!("session/rename: 结果缺 title 字段: {v}"))
 }
 
 /// session/modelCatalog：零参数端点（payload `{args:{}}`，wire-facts 实证）。
@@ -828,6 +840,14 @@ pub fn run(
                         }
                     }
                 }
+                Cmd::RenameSession { session_id, title } => {
+                    eprintln!("[dsh-shell] rename: {session_id} → {title:?}");
+                    let result = rename_session(port, &cookie, &session_id, &title);
+                    if let Err(e) = &result {
+                        eprintln!("[dsh-shell] rename: FAILED: {e}");
+                    }
+                    send(&ui, &waker, NetEvent::SessionRenamed { session_id, result });
+                }
                 Cmd::SelectModel { session_id, provider, model } => {
                     eprintln!("[dsh-shell] model: selecting {provider}/{model} for {session_id}");
                     let result = select_model(port, &cookie, &session_id, &provider, &model);
@@ -1023,6 +1043,23 @@ pub fn run(
                                                 }
                                                 Err(e) => {
                                                     smoke_exit(&host, &mut capture, 1, &format!("archive RPC 失败: {e}"));
+                                                }
+                                            }
+                                        }
+                                        // DSH_SHELL_SMOKE_RENAME：turn 完结后重命名并断言回值 title
+                                        // 一致——端到端验证 rename RPC 请求/响应双形状。
+                                        if code == 0
+                                            && std::env::var("DSH_SHELL_SMOKE_RENAME").is_ok_and(|v| v != "0")
+                                        {
+                                            match rename_session(port, &cookie, &session_id, "smoke 重命名验证") {
+                                                Ok(title) if title == "smoke 重命名验证" => {
+                                                    eprintln!("[dsh-shell] smoke: rename verified — authoritative title echoed");
+                                                }
+                                                Ok(title) => {
+                                                    smoke_exit(&host, &mut capture, 1, &format!("rename 回值 title 不符: {title:?}"));
+                                                }
+                                                Err(e) => {
+                                                    smoke_exit(&host, &mut capture, 1, &format!("rename RPC 失败: {e}"));
                                                 }
                                             }
                                         }

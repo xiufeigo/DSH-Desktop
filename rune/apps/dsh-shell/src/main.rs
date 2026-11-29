@@ -125,6 +125,9 @@ struct State {
     archive_armed: Option<String>,
     /// 展开的工具行 id 集（row.id 键控——重同步换行 id 自然失效收起，语义正确）。
     expanded_tools: std::collections::BTreeSet<u64>,
+    /// 重命名中的会话 id（行内编辑态）；rename_edit 是其文本模型。
+    renaming: Option<String>,
+    rename_edit: TextEdit,
 }
 
 fn smoke_enabled() -> bool {
@@ -183,6 +186,8 @@ impl State {
             archived: std::collections::BTreeSet::new(),
             archive_armed: None,
             expanded_tools: std::collections::BTreeSet::new(),
+            renaming: None,
+            rename_edit: TextEdit::default(),
         }
     }
 
@@ -622,6 +627,20 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.archived = newly;
                 s.archive_armed = None;
             }
+            NetEvent::SessionRenamed { session_id, result } => {
+                match result {
+                    Ok(title) => {
+                        // RPC 回值是权威（host 可能 trim/规范化）；
+                        // emit added 再广播到达时 upsert 同值覆盖，幂等。
+                        if let Some(info) = s.sessions.iter_mut().find(|i| i.id == session_id) {
+                            info.title = title;
+                        }
+                    }
+                    Err(e) => {
+                        s.timeline.push(RowKind::Log, format!("重命名失败 #{session_id}：{e}"));
+                    }
+                }
+            }
             NetEvent::ArchiveError { session_id, error } => {
                 s.archive_armed = None;
                 let short = &session_id[..session_id.len().min(20)];
@@ -768,6 +787,19 @@ fn chip<'a>(key: &'static str, label: &'static str, accent: bool) -> El {
         .child(text(label).font(type_::LABEL).color(if accent { Color::WHITE } else { t.text }))
 }
 
+/// 重命名提交：空标题拒发（host 侧 title 为空无意义）；撤回编辑态并走 RPC。
+/// 权威回写靠 SessionRenamed 事件（host 可能 trim）——这里不做乐观更新，
+/// 编辑态先行退出避免输入滞留感。
+fn commit_rename(s: &mut State, session_id: &str) {
+    let title = s.rename_edit.text.trim().to_string();
+    s.renaming = None;
+    s.rename_edit = TextEdit::default();
+    if title.is_empty() {
+        return;
+    }
+    s.send(Cmd::RenameSession { session_id: session_id.to_string(), title });
+}
+
 fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
     let t = tok::theme(true);
     let on = s.selected.as_deref() == Some(info.id.as_str());
@@ -776,7 +808,6 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
     } else {
         info.title.clone()
     };
-    let id = info.id.clone();
 
     // 行内二段确认（避免 overlay dialog 成本）：✕ 一点 armed——行变确认态，
     // 「归档」执行 / 「×」撤回；二段同时是防误触（归档虽可逆，列表即时空缺仍惊扰）。
@@ -828,9 +859,63 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
             .into();
     }
 
+    // 行内重命名编辑态：text_input 原位替换标题 + [✓]提交/[×]撤回——
+    // 与归档确认同一 idioms（行内二段、无 overlay 成本）。Enter 经 on_submit 提交。
+    if s.renaming.as_deref() == Some(info.id.as_str()) {
+        let accent = tok::accent(0, true);
+        let id_commit = info.id.clone();
+        let id_commit2 = info.id.clone();
+        let field = text_input(&s.rename_edit, type_::BODY)
+            .key(format!("rename-input-{index}"))
+            .label("重命名会话")
+            .grow(1.0)
+            .color(t.text)
+            .on_edit(|s: &mut State| &mut s.rename_edit)
+            .on_submit(move |s: &mut State, _tx| {
+                commit_rename(s, &id_commit);
+            });
+        return row()
+            .key(format!("session-{index}"))
+            .w_full()
+            .h(34.0)
+            .px(8.0)
+            .gap(6.0)
+            .radius(6.0)
+            .center_y()
+            .fill(accent.alpha(0.12))
+            .child(field)
+            .child(
+                row()
+                    .key(format!("rename-yes-{index}"))
+                    .role("button")
+                    .label("确认重命名")
+                    .focusable(true)
+                    .h(22.0).px(8.0).radius(4.0).center_y()
+                    .fill(accent.alpha(0.75))
+                    .child(text("✓").font(type_::LABEL).color(Color::WHITE))
+                    .on_press(move |s: &mut State| commit_rename(s, &id_commit2)),
+            )
+            .child(
+                row()
+                    .key(format!("rename-no-{index}"))
+                    .role("button")
+                    .label("取消重命名")
+                    .focusable(true)
+                    .h(22.0).px(8.0).radius(4.0).center_y()
+                    .fill(t.control_off.alpha(0.6))
+                    .child(text("×").font(type_::LABEL).color(t.text_secondary))
+                    .on_press(|s: &mut State| {
+                        s.renaming = None;
+                        s.rename_edit = TextEdit::default();
+                    }),
+            )
+            .into();
+    }
+
     let id_sel = info.id.clone();
     let id_arm = info.id.clone();
-    let _ = id;
+    let id_ren = info.id.clone();
+    let title_seed = if info.title.is_empty() { String::new() } else { info.title.clone() };
     row()
         .key(format!("session-{index}"))
         .role("button")
@@ -866,6 +951,25 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
                         .font(type_::LABEL)
                         .color(if on { Color::WHITE.alpha(0.7) } else { t.text_secondary.alpha(0.7) }),
                 ),
+        )
+        .child(
+            // 重命名触发器：✎ 进入行内编辑态，预填当前标题并全选（键入即替换）。
+            text("✎")
+                .font(type_::LABEL)
+                .color(if on { Color::WHITE.alpha(0.75) } else { t.text_secondary.alpha(0.6) })
+                .key(format!("rename-arm-{index}"))
+                .role("button")
+                .label("重命名会话")
+                .focusable(true)
+                .on_press(move |s: &mut State| {
+                    s.renaming = Some(id_ren.clone());
+                    s.archive_armed = None;
+                    let mut edit = TextEdit::default();
+                    edit.insert(&title_seed);
+                    let len = edit.text.len();
+                    edit.set_selection(0, len);
+                    s.rename_edit = edit;
+                }),
         )
         .child(
             // 归档触发器：嵌套 pressable——rune hit-test 最深层优先，不冒泡到行选择。
@@ -1682,6 +1786,7 @@ fn demo_scene(s: &mut State) {
         SessionInfo { id: "01JZX4A1demo0001".into(), title: "重构 wire 客户端".into(), running: true },
         SessionInfo { id: "01JZX4A1demo0002".into(), title: "Rust 里怎么写状态机".into(), running: false },
         SessionInfo { id: "01JZX4A1demo0003".into(), title: String::new(), running: false },
+        SessionInfo { id: "01JZX4A1demo0004".into(), title: "老标题：布线整理".into(), running: false },
     ];
     s.selected = Some("01JZX4A1demo0001".into());
     let ev = |ety: &str, data: serde_json::Value| {
@@ -1764,6 +1869,11 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     if let Some(id) = s.timeline.rows.iter().find(|r| r.tool.as_ref().is_some_and(|t| t.call_id == "call-demo-1")).map(|r| r.id) {
         s.expanded_tools.insert(id);
     }
+    // 重命名编辑态视觉实证：demo0004 预置编辑中（键入一半的新标题）。
+    s.renaming = Some("01JZX4A1demo0004".into());
+    let mut edit = TextEdit::default();
+    edit.insert("布线整理与文档收尾");
+    s.rename_edit = edit;
 }
 
 /// markdown 场景：fold 合成事件走真实 reducer 路径，覆盖 round-3 的 markdown 渲染要素——
