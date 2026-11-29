@@ -125,6 +125,14 @@ pub enum NetEvent {
     /// session/cancel RPC 结果。accepted=true 只代表 host 受理中断意图——
     /// 真正的终局确认是 follow 流的 turn/end reason（aborted 家族，wire-facts 实证）。
     CancelResult { session_id: String, result: Result<(), String> },
+    /// `api-session/added` emit：会话创建（本端或他端）——summary 全量上行。
+    /// 形状实证：args[0] = {sessionId,updatedAt,agentAvailable,running,blank,cwd,
+    /// projections{values{title|null,…}}}。标题初始常为 null（LLM 后补）。
+    SessionUpsert { info: SessionInfo },
+    /// `api-session/status` emit：args=[sessionId, running]——生成启停脉冲。
+    SessionRunning { session_id: String, running: bool },
+    /// `api-session/removed` emit：args[0]=sessionId——dispose 即移除（归档不触发）。
+    SessionRemoved { session_id: String },
     Sessions(Vec<SessionInfo>),
     SessionCreated(String),
     FollowItem { session_id: String, value: Value },
@@ -187,6 +195,8 @@ fn open_follow(live: &mut Live, session_id: &str) {
 pub struct SessionInfo {
     pub id: String,
     pub title: String,
+    /// 生成中标记：session/list 的 running 键与 api-session/status emit 双源。
+    pub running: bool,
 }
 
 /// mux item 帧 payload 解包，容忍两种 wire 形状：
@@ -234,14 +244,15 @@ pub fn parse_session_list(value: &Value) -> Vec<SessionInfo> {
                 .or_else(|| it.get("summary").and_then(Value::as_str))
                 .unwrap_or("")
                 .to_string();
-            Some(SessionInfo { id, title })
+            let running = it.get("running").and_then(Value::as_bool) == Some(true);
+            Some(SessionInfo { id, title, running })
         })
         .collect()
 }
 
 pub fn preview(v: &Value, max: usize) -> String {
     let s = v.to_string();
-    if s.len() <= max { s } else { format!("{}…(+{} bytes)", &s[..max], s.len() - max) }
+    if s.len() <= max { s } else { format!("{}…(+{} bytes)", crate::reduce::floor_char_boundary(&s, max), s.len() - max) }
 }
 
 fn send(ui: &mpsc::Sender<NetEvent>, waker: &rune::Waker, ev: NetEvent) {
@@ -931,6 +942,50 @@ pub fn run(
                                         .to_string();
                                     eprintln!("[dsh-shell] approval: cancel eventId={event_id}");
                                     send(&ui, &waker, NetEvent::WaterfallCancel { event_id });
+                                }
+                                "emit" => {
+                                    // host 事件总线 relay（api-session/* 家族，capture 实证）——
+                                    // 会话列表的实时更新通道，workspace/follow 不管 session 元数据。
+                                    let event = inner.get("event").and_then(Value::as_str).unwrap_or("");
+                                    let args = inner.get("args").and_then(Value::as_array);
+                                    match event {
+                                        "api-session/added" => {
+                                            if let Some(summary) = args.and_then(|a| a.first()) {
+                                                let id = summary.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string();
+                                                let title = summary
+                                                    .get("projections")
+                                                    .and_then(|p| p.get("values"))
+                                                    .and_then(|v| v.get("title"))
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("")
+                                                    .to_string();
+                                                let running = summary.get("running").and_then(Value::as_bool) == Some(true);
+                                                if !id.is_empty() {
+                                                    eprintln!("[dsh-shell] emit: session added {id} title={title:?} running={running}");
+                                                    send(&ui, &waker, NetEvent::SessionUpsert { info: SessionInfo { id, title, running } });
+                                                }
+                                            }
+                                        }
+                                        "api-session/status" => {
+                                            if let Some(a) = args
+                                                && a.len() >= 2
+                                            {
+                                                let id = a[0].as_str().unwrap_or("").to_string();
+                                                let running = a[1].as_bool() == Some(true);
+                                                if !id.is_empty() {
+                                                    send(&ui, &waker, NetEvent::SessionRunning { session_id: id, running });
+                                                }
+                                            }
+                                        }
+                                        "api-session/removed" => {
+                                            if let Some(id) = args.and_then(|a| a.first()).and_then(Value::as_str) {
+                                                eprintln!("[dsh-shell] emit: session removed {id}");
+                                                send(&ui, &waker, NetEvent::SessionRemoved { session_id: id.to_string() });
+                                            }
+                                        }
+                                        // activity/其他家族：噪声或未知——计数进 Global 不逐帧打扰。
+                                        _ => send(&ui, &waker, NetEvent::Global(inner)),
+                                    }
                                 }
                                 _ => send(&ui, &waker, NetEvent::Global(inner)),
                             }

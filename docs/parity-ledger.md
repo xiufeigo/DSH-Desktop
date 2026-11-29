@@ -163,4 +163,6 @@ round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话
 
 **中断生成**（本轮）：composer 在 working 相位渲染红色「■ 中断」按钮（停止语义）→ `session/cancel` RPC；accepted 只是受理回执，turn/end aborted 才是终局——即时反馈 Log 行桥接等待期。smoke 钩子 `DSH_SHELL_SMOKE_CANCEL=<ms>`（prompt 后定时中断，成功判据反转：aborted=exit 0）。**测试揪出真实 bug**：中断造成半截流式文本触发 reduce.rs `compact()` UTF-8 字节切片 panic（中文 3 字节字符边界）——根因修复 `floor_char_boundary` + 回归测试，同模式清查发现 main.rs MuxDied 的 reason 切片同类隐患（os error 是本地化中文）一并修复。实证：cancel accepted → turn/end aborted → exit 0；headless demo 快照停止按钮视觉正确；27/27 测试。
 
+**会话列表实时化**（本轮）：`$events` emit 帧是 host 事件总线 relay——`api-session/added`（summary 全量，本端自建也收且重复两帧，upsert 幂等吸收）/`status`（running 脉冲）/`removed`。sidebar 自动add/标题后补/running 圆点指示/移除清选择，告别手动「刷新」。关键认知纠正：workspace/follow 的 items 是 path 容器不管 session 元数据——emit 才是正确通道。顺带修复 net.rs `preview()` 同类 UTF-8 字节切片隐患（中文 displayReason JSON 随时可能撞上）。实证：live smoke emit added 双帧到达 exit 0、headless demo 快照 running 圆点视觉正确、27/27 测试。
+
 **模型选择 UI**（d1c20c5）：mux 连通即查 `session/modelCatalog`（重连重查），rune-kit Select 分组下拉嵌入标题栏。关键设计：当前值双源——会话 snapshot 的 `modelSelection` 投影（next ?? lastUsed，host projection wire view）+ 增量 `model/selection` 事件；选择确认无显式回显，事件流被动确认（selectModel 写事件进会话日志）。实证：live catalog 3 groups 到达、headless modelsel 场景快照（trigger 显示投影值而非 default、分组 overlay 正确）、26/26 reducer 测试。

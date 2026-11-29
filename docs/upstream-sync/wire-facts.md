@@ -183,3 +183,12 @@
 
 - `{args:{request:{sessionId}}}` → `{accepted:true}`——accepted 是中断意图受理回执不是终局；终局 = follow 流 `turn/end reason.kind=aborted`（本次实证完整链：cancel 5s 后 → accepted → turn/end aborted）
 - idle 会话同样 accepted（早前实证）——UI 无需 running 预判，中断按钮可无脑可点
+
+## $events emit 帧——会话列表实时更新通道（2026-11-29 capture 实证 + live 验证）
+
+- `$events` 流除 waterfall/ready/cancel 外还有 `{type:"emit",event,args[]}` 帧——host 事件总线 relay：
+  - `api-session/added` args[0] = 完整 summary `{sessionId,updatedAt,agentAvailable,running,blank,cwd,projections{kind:"sequenced",asOfSeq,values{title|null,goal,tokenUsage…}}}`——**本端建的会话也会收到且重复两帧**（upsert 幂等设计吸收）；title 初始 null（LLM 后补）
+  - `api-session/status` args = `[sessionId, running:bool]`——生成启停脉冲
+  - `api-session/activity` args = `[sessionId, timestamp]`——噪声级
+  - `api-session/removed` args[0] = sessionId 字符串——dispose 触发（归档不触发）
+- **workspace/follow 不管 session 元数据**（items 是 path 容器非会话）——sidebar 实时性的正确通道就是 emit 帧；标题后补事件名未实证（fast smoke 里 LLM 标题来不及生成），防御按 added 同形 upsert 吸收
