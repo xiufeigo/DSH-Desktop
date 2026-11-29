@@ -106,7 +106,8 @@
 > **进度快照（2026-11-29）**：
 > - **Phase 1 垂直切片完成** ✅ —— dsh-shell 端到端可用（e067eea）
 > - **Phase 2 round-2 完成**（2026-11-29）—— wire/host 硬化轨道（typed client、waterfall 词汇表纠正、session/page 语义、codegen 可行性结论、mux/host 强化）+ shell UX 轨道（审批卡全链路、working 指示、去重、稳定行键、分页、22/22 测试）。详见 parity-ledger.md round-2 节
-> - **round-3 工单**（下一批）：markdown 渲染（进行中）、mux 断连重连+会话重同步、writer 线程退出卫生、host 崩溃 UX、user-questions waterfall UI、smoke 自动退出、dsh-session crate 抽取（headless 状态机与 UI 分离）
+> - **round-3 完成**（2026-11-29 深夜）—— markdown 渲染 + 五工单全实证：smoke 自动退出（验证基建）、writer 线程退出卫生（含读线程僵尸对称修复）、mux 断连重连+会话重同步（snapshot 权威语义）、host 崩溃检测重生（真实 taskkill 实证 + interrupted 终局发现）、user-questions waterfall UI（问答卡全链路 isError:false）。详见 parity-ledger.md round-3 节
+> - **round-4 候选**：dsh-session crate 抽取（headless 状态机与 UI 分离——round-3 唯一未做项）、交互式 UI 人工验收（问题卡点击路径协议层已实证、视觉层待人工）、Phase 2 收尾对照
 
 > - **Phase 0 全部通过** ✅ —— 0.1 协议（72/72 端点可达、双认证、mux、waterfall 闭环）、0.2 IME（一票否决解除，微信/微软拼音双验证）、0.3 sidecar（Rust 探针实证生命周期）
 > - **Phase 1 垂直切片完成** ✅ —— `rune/apps/dsh-shell` 端到端跑通：真实 home、stepfun/step-5-preview、工具调用渲染、9/9 reducer 单测、headless 快照验证

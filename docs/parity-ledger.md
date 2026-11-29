@@ -140,3 +140,17 @@
 - rune-kit `markdown` feature 集成（pulldown-cmark 后端）；assistant 文本行全面 markdown 化，reasoning/user 保持纯文本。
 - 视觉证据 `rune/round2-markdown.png`：标题、有序/无序列表、**表格**（表头底色）、行内 code、代码块（深底+正确软换行）、blockquote、链接、中文混排全部正确。
 - 23/23 测试绿，编译零警告；memo 键修复防止重渲染。
+
+### Round-3 全批落地（2026-11-29 深夜，A–E 五工单全实证）
+
+**工单 A — smoke 自动退出**（34997d1）：`smoke_exit` 状态机（0=completed / 1=error·abort / 2=硬超时 `DSH_SHELL_SMOKE_TIMEOUT` 默认 120s / 3=boot 链失败）；`turn_end_kind` 同时扫增量事件帧与快照 records（重同步场景终局只在快照里）；`SharedHost`（`Arc<Mutex<Option<HostProcess>>>`）+ `kill_shared_host` 幂等原语，UI on_close 与 net 共用。实证：完整链 boot→auth→mux→建会话→prompt→turn/end completed → **exit 0 + host reaped 无孤儿 node 进程**。
+
+**工单 B — writer 线程退出卫生**（34997d1）：mux writer 250ms tick 检查 `dead: AtomicBool`；reader 终止路径置 dead + `shutdown(Shutdown::Both)`——在飞行中的 writer send/flush 快速失败；对称修复读线程僵尸形态（消费方 drop 后空闲连接 read 永阻塞——写线程退出路径上的 shutdown 唤醒它）。读循环重构为 loop-returns-terminal-event 避借用冲突。12/12 wire 测试绿含 3 个退出卫生回归测试（双线程端到端 EOF 证据）。
+
+**工单 C — mux 断连重连 + 会话重同步**（3e44ca1）：`MuxConn` 状态机（Live{mux,events_sid,follow_sid} vs 重连中）；mux 死亡 → 退避自动重连 → 重开 `$events` → 重 follow 当前会话——**opening snapshot 本就是权威全量**，reducer snapshot 折叠前清空 rows 即天然正确的重同步语义。UI：Conn::Reconnecting、时间线日志行、waterfall 随连接作废清空、PageLoaded 过期守卫（through_seq 失配丢弃）。测试钩子 `DSH_SHELL_MUX_KILL_AFTER=<ms>`。附带修复：`Timeline::push` 公开化——直接 rows.push 的行 id 全 0 导致 view key 撞车。实证：kill at 12s 中段 → 重连 0 失败 → 重同步 → turn completed exit 0；capture 恰好 2 个快照。24/24 reducer 测试。
+
+**工单 D — host 崩溃 UX**（c3dd65e）：重连尝试前检查 host 活性（try_wait）——检出即走重生链（reap → 重 spawn 参数单源 → 重认证新 port/token → port/cookie 热更新）；重认证失败杀新生 host 回退整链（不留未认证半态）；NetEvent::HostRestarting/HostRestarted。dsh-host 新增 `pid()` 供精确故障注入。**真实 taskkill 实证**（非测试钩子）：pid 39224 被杀 → mux transport-error 10054 → 死亡检测 → respawn pid 50728 port 63626 → re-auth → 重连 → 重 follow → **turn/end reason.kind=interrupted** → exit 1。关键实证发现：host 重启后为中断的 turn 落 interrupted 终局——turn 不无声悬挂，客户端无需干预；会话数据由 $DSH_HOME 落盘保住。
+
+**工单 E — user-questions waterfall UI**（f0a08d9）：wire 形状实证（探针 capture）——`request.questions[]` 每项 `{id,question,header?,detail?,options?[{label,description?}],multiSelect?}`，signal 不可序列化不下行。waterfall 无 callId 无法锚定时间线行 → composer 上方独立卡片区，eventId 键控。每题：header chip + 题面 + detail + 选项行 toggle（单选替换/多选累积）+ 自定义文本输入（host answerSchema 的 custom 自由文本路径）；提交门控每题至少一项。应答 `{answers:[{id,selected,custom?}]}` 走泛化后的同一 `$events/result` 路径。生命周期复用审批语义（cancel 清除/失败恢复/mux 死清空）。smoke 自动应答 `DSH_SHELL_SMOKE_QA`。**live 双跑实证**：auto-next 时工具收 NO_PROVIDER；实现后 tool/result `isError:false` 内容为真实答案 `{"answers":[{"id":"favorite_color","selected":["红色"]}]}` → turn completed exit 0。
+
+**round-3 收尾状态**：全 workspace 编译零警告；reducer 24/24 + wire 12/12 测试绿。计划文档列出的 round-3 工单只剩 **dsh-session crate 抽取**（headless 状态机与 UI 分离——架构工单，非阻塞性 parity 缺口）。

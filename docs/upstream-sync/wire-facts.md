@@ -147,3 +147,16 @@
 ## $events/result 错误路径（2026-11-29 R）
 
 - bogus clientId/eventId → `gateway/internal: typert gateway: Remote event result identifies no active event stream`——端点可达性实证；正确性闭环（approve）已由 Spike 0.1 + wire_probe 证实
+
+## user-questions waterfall（2026-11-29 深夜探针实证 + host 源码核对）
+
+- 下行帧：`{type:"waterfall",event:"user-questions/request",eventId,agentId,request:{questions:[{id,question,header?,detail?,options?[{label,description?}],multiSelect?}]}}`——`signal`（AbortSignal）不可序列化**不下行**；`multiSelect`/`detail`/`description` 缺席即默认（false/无），serde 必须 Option；**request 里无 callId**（host `ask()` 只传 `{questions,agent?,signal}`）——客户端无法靠 waterfall 关联时间线 tool/call 行
+- 应答值形状（host dsh-user-questions `answerSchema`/`answerBatchSchema`）：`outcome {kind:"result",value:{answers:[{id,selected:[label…],custom?}]}}`——selected 是 label 字符串数组（多选多个）；custom 是 "Other" 自由文本路径，与 selected 可并存
+- auto-next 语义实证：`{kind:"next"}` 无其他 listener → 工具收 `UserQuestionError NO_PROVIDER`（tool/result isError:true）→ turn 带病继续——fail-safe 但非用户体验路径
+- 正确应答实证：tool/result `isError:false`，content 为 `{"answers":[…]}` 原文——模型收到真实用户答案继续 turn
+
+## mux 重连与 host 崩溃恢复（2026-11-29 深夜实证）
+
+- mux 死亡后重连同端口即可（host 存活时）：重开 `$events` 流拿新 clientId + 重 follow 会话，**opening snapshot 是权威全量**——重同步语义 = 替换而非合并；重连期间 eventId 键控的 waterfall 句柄随旧连接作废
+- **host 崩溃恢复链**：重 spawn（新 port/token）→ 重新 authenticate → mux 重连走同一路径。实证：taskkill 中段 → respawn → re-auth → 重连 0 失败 → 重 follow 全量快照
+- **关键实证：host 重启后为中断的 turn 落 `turn/end reason.kind=interrupted`**——客户端不会遇到无声悬挂的 turn；会话事件数据由 host $DSH_HOME 落盘保住，重 follow 快照完整含终局
