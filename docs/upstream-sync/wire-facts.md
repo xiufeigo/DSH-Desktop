@@ -54,3 +54,12 @@
 - 工具循环事件：`tool/call`、`tool/result`（各 ×5，模型写了 ocean-essay.md）
 - `workspace/changes` 事件存在
 - **reducer 设计含义**：客户端无需处理 token delta；按 step 渲染完整消息，可选按 dt 重放打字机效果。切片难度大幅下降
+
+## 模型选择（2026-11-29 R 实证）
+
+- `session/modelCatalog`（无参数）→ `{default:{provider,model,reasoningEffort}, routableProviders, groups[]}`
+- `session/selectModel` `{sessionId,provider,model,reasoningEffort?}` — 未配置的 provider 报 `session/model-unavailable`
+- **profile 机制**：`--profile desktop` 被 Electron 独占（不可 bare 启动）；自定义 profile 需 `dsh plugin --profile <name> add` 创建；web/desktop 均基于 `dsh-base`+`dsh-web-app` bundle
+- 自定义 provider 经 cordis.patch.yml 的 `llm-pi-ai` 条目 config.providers 注入；`agent-default-model` 条目设默认
+- **YAML 陷阱**：`reasoningEfforts` 的 `off` 键在 YAML 1.1 解析器中变布尔 false（挪威问题）——PyYAML round-trip 会破坏它导致适配器不注册（报 `no adapter registered for provider`）。必须手写 YAML 或用引号
+- stepfun/step-5-preview 全链路实证：selectModel ok → prompt → `assistant/message provider=stepfun` → turn/end completed。API key 解析链未完全摸清但工作正常

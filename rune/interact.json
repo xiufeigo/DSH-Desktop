@@ -1,0 +1,10 @@
+[
+  {"t": 0.2, "type": "click", "key": "composer"},
+  {"t": 0.4, "type": "type", "text": "hello rune"},
+  {"t": 1.0, "type": "key", "name": "Enter"},
+  {"t": 1.4, "type": "click", "key": "session-1"},
+  {"t": 1.8, "type": "click", "key": "new-session"},
+  {"t": 2.2, "type": "click", "key": "refresh"},
+  {"t": 2.6, "type": "click", "key": "send"},
+  {"t": 3.0, "type": "mark", "name": "end"}
+]

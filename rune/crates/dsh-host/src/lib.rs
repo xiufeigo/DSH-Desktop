@@ -22,6 +22,8 @@ pub struct SpawnOptions<'a> {
     pub node: &'a str,
     /// DSH_HOME；None 用宿主默认（真实用户 home）。
     pub dsh_home: Option<&'a str>,
+    /// dsh profile（web/desktop）；默认 web。
+    pub profile: Option<&'a str>,
     pub boot_timeout: Duration,
 }
 
@@ -29,7 +31,7 @@ impl HostProcess {
     pub fn spawn(opts: &SpawnOptions) -> std::io::Result<HostProcess> {
         let mut cmd = Command::new(opts.node);
         cmd.arg(opts.bin_js)
-            .args(["--profile", "web", "--no-open", "--host", "127.0.0.1", "--port", "0"])
+            .args(["--profile", opts.profile.unwrap_or("web"), "--no-open", "--host", "127.0.0.1", "--port", "0"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .stdin(Stdio::null());

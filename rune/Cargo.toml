@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "apps/dsh-shell",
     "apps/spike-shell",
     "crates/dsh-host",
     "crates/dsh-wire",

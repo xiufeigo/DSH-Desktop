@@ -810,6 +810,17 @@ name = "dsh-host"
 version = "0.1.0"
 
 [[package]]
+name = "dsh-shell"
+version = "0.1.0"
+dependencies = [
+ "dsh-host",
+ "dsh-wire",
+ "rune",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "dsh-wire"
 version = "0.1.0"
 dependencies = [
