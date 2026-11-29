@@ -137,6 +137,8 @@ pub enum NetEvent {
     SessionRunning { session_id: String, running: bool },
     /// `api-session/removed` emit：args[0]=sessionId——dispose 即移除（归档不触发）。
     SessionRemoved { session_id: String },
+    /// `api-session/activity` emit：args=[sessionId, epochMillis]——活跃脉冲，排序键。
+    SessionActivity { session_id: String, at: u64 },
     Sessions(Vec<SessionInfo>),
     SessionCreated(String),
     FollowItem { session_id: String, value: Value },
@@ -203,6 +205,9 @@ pub struct SessionInfo {
     pub running: bool,
     /// 会话工作目录：summary 的 cwd 键（可能缺席——空串语义=未知/host 默认）。
     pub cwd: String,
+    /// 最近活跃时间戳（epoch millis）：sidebar 排序键——api-session/added 的
+    /// updatedAt 实证是数字（1795958638010）；session/list 防御容忍 ISO 字符串。
+    pub updated_at: u64,
 }
 
 /// mux item 帧 payload 解包，容忍两种 wire 形状：
@@ -220,6 +225,13 @@ pub fn payload(frame: &Value) -> Value {
 /// 从 session/list 的返回里防御式抠出会话数组。
 /// 真实形状未 documentation-driven 确认过：可能是数组本身，也可能包在
 /// `sessions`/`items`/`list`/`value` 之类的键下。
+/// updatedAt 解析：session/list 与 api-session/added 双路实证都是 epoch millis
+/// 数字（1795958284035）——ISO 字符串形状只在 workspace baseline items 见过，
+/// 不属此类型域。防御缺席归 0（排最后，不错误）。
+fn parse_updated_at(v: &Value) -> u64 {
+    v.as_u64().unwrap_or(0)
+}
+
 pub fn parse_session_list(value: &Value) -> Vec<SessionInfo> {
     eprintln!("[dsh-shell] session/list raw value: {}", preview(value, 600));
     let array = if let Some(a) = value.as_array() {
@@ -252,7 +264,8 @@ pub fn parse_session_list(value: &Value) -> Vec<SessionInfo> {
                 .to_string();
             let running = it.get("running").and_then(Value::as_bool) == Some(true);
             let cwd = it.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
-            Some(SessionInfo { id, title, running, cwd })
+            let updated_at = it.get("updatedAt").map(parse_updated_at).unwrap_or(0);
+            Some(SessionInfo { id, title, running, cwd, updated_at })
         })
         .collect()
 }
@@ -993,9 +1006,10 @@ pub fn run(
                                                     .to_string();
                                                 let running = summary.get("running").and_then(Value::as_bool) == Some(true);
                                                 let cwd = summary.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
+                                                let updated_at = summary.get("updatedAt").map(parse_updated_at).unwrap_or(0);
                                                 if !id.is_empty() {
                                                     eprintln!("[dsh-shell] emit: session added {id} title={title:?} running={running}");
-                                                    send(&ui, &waker, NetEvent::SessionUpsert { info: SessionInfo { id, title, running, cwd } });
+                                                    send(&ui, &waker, NetEvent::SessionUpsert { info: SessionInfo { id, title, running, cwd, updated_at } });
                                                 }
                                             }
                                         }
@@ -1016,7 +1030,20 @@ pub fn run(
                                                 send(&ui, &waker, NetEvent::SessionRemoved { session_id: id.to_string() });
                                             }
                                         }
-                                        // activity/其他家族：噪声或未知——计数进 Global 不逐帧打扰。
+                                        "api-session/activity" => {
+                                            // args=[sessionId, epochMillis]——活跃脉冲驱动 sidebar
+                                            // 排序（最近活跃上浮）；不含其他状态，只 bump 时间戳。
+                                            if let Some(a) = args
+                                                && a.len() >= 2
+                                            {
+                                                let id = a[0].as_str().unwrap_or("").to_string();
+                                                let at = a[1].as_u64().unwrap_or(0);
+                                                if !id.is_empty() && at > 0 {
+                                                    send(&ui, &waker, NetEvent::SessionActivity { session_id: id, at });
+                                                }
+                                            }
+                                        }
+                                        // 其他家族：噪声或未知——计数进 Global 不逐帧打扰。
                                         _ => send(&ui, &waker, NetEvent::Global(inner)),
                                     }
                                 }

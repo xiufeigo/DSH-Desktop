@@ -181,4 +181,6 @@ round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话
 
 **时间线降噪**（round-5）：机械会话配置事件（permission/preset、sandbox/mode、approval/policy、request/header、inbox/spliced、workspace/changes 等 7-8 类）从日志行改显式静默——round-2 协议透明度时代已完成使命，capture 文件才是调试真相源；每会话恒定静态事实在时间线是纯噪声。agent/inbox/spliced 额外是 user/message 的队列回声（内容重复）。关键陷阱钉死：必须显式空臂而非删臂（删了落 other 兜底重新成行）；未知新事件类型的漂移透明度靠 other 兜底仍在。系统提示词/host 注入行保留（log_once 每会话一次，信号量合格）。replay 快照前后对照实证：8 行 JSON 噪声清零，对话成主体。
 
+**sidebar 活跃排序**（round-5）：SessionInfo 加 updated_at（session/list 与 api-session/added 双路实证都是 epoch millis 数字——ISO 担忧属 workspace baseline 另一类型域，实证后简化解析）；api-session/activity emit（args=[id,epochMillis]）接线脉冲 bump。渲染时 Reverse(updated_at) 排序，键保持位置序（重排=原位内容更新非元素搬迁）。实证：demo 场景递变时间戳乱序输入快照——插入序最后的 demo0004(400) 正确上浮至顶；live capture 实证 activity 帧真实到达 + exit 0。顺带文档实证教训：defensive 代码的注释必须基于实证而非想象（初版 ISO 解析分支是没有证据的死重，实证后删简）。
+
 **模型选择 UI**（d1c20c5）：mux 连通即查 `session/modelCatalog`（重连重查），rune-kit Select 分组下拉嵌入标题栏。关键设计：当前值双源——会话 snapshot 的 `modelSelection` 投影（next ?? lastUsed，host projection wire view）+ 增量 `model/selection` 事件；选择确认无显式回显，事件流被动确认（selectModel 写事件进会话日志）。实证：live catalog 3 groups 到达、headless modelsel 场景快照（trigger 显示投影值而非 default、分组 overlay 正确）、26/26 reducer 测试。

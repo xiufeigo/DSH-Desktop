@@ -648,6 +648,13 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.archived = newly;
                 s.archive_armed = None;
             }
+            NetEvent::SessionActivity { session_id, at } => {
+                if let Some(x) = s.sessions.iter_mut().find(|x| x.id == session_id)
+                    && at > x.updated_at
+                {
+                    x.updated_at = at;
+                }
+            }
             NetEvent::SessionRenamed { session_id, result } => {
                 match result {
                     Ok(title) => {
@@ -689,6 +696,9 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     }
                     if !info.cwd.is_empty() {
                         x.cwd = info.cwd.clone();
+                    }
+                    if info.updated_at > x.updated_at {
+                        x.updated_at = info.updated_at;
                     }
                     x.running = info.running;
                 } else {
@@ -1532,12 +1542,18 @@ fn sidebar(s: &State) -> El {
     let t = tok::theme(true);
     let mut list = col().w_full().px(8.0).py(6.0).gap(2.0);
     let mut visible = 0usize;
-    for (i, info) in s.sessions.iter().enumerate() {
+    // 最近活跃降序：api-session/activity 脉冲 + added 的 updatedAt 驱动——
+    // 官方客户端同构行为，正在生成/刚用过的会话自然上浮。
+    // 键保持位置序（session-{位置}）：重排=原位内容更新而非元素搬迁，无跳变。
+    let mut order: Vec<usize> = (0..s.sessions.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(s.sessions[i].updated_at));
+    for (row_i, &i) in order.iter().enumerate() {
+        let info = &s.sessions[i];
         if s.archived.contains(&info.id) {
             continue;
         }
         visible += 1;
-        list = list.child(session_row(s, info, i));
+        list = list.child(session_row(s, info, row_i));
     }
     if visible == 0 {
         list = list.child(
@@ -1884,8 +1900,8 @@ fn model_select(s: &State, layers: &mut Vec<El>) -> El {
 fn replay_scene(s: &mut State) {
     s.conn = Conn::Ready(65278);
     s.sessions = vec![
-        SessionInfo { id: "session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into(), title: "Count from 1 to 30".into(), running: false, cwd: String::new() },
-        SessionInfo { id: "session-207516fa-99f6-44da-9b09-50c9d2864eb4".into(), title: "Ocean essay writing request".into(), running: false, cwd: String::new() },
+        SessionInfo { id: "session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into(), title: "Count from 1 to 30".into(), running: false, cwd: String::new(), updated_at: 100 },
+        SessionInfo { id: "session-207516fa-99f6-44da-9b09-50c9d2864eb4".into(), title: "Ocean essay writing request".into(), running: false, cwd: String::new(), updated_at: 100 },
     ];
     s.selected = Some("session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into());
     let path = std::env::temp_dir().join("dsh-shell-capture.jsonl");
@@ -1917,10 +1933,10 @@ fn demo_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
     s.sessions = vec![
-        SessionInfo { id: "01JZX4A1demo0001".into(), title: "重构 wire 客户端".into(), running: true, cwd: "C:/projects/dsh-desktop".into() },
-        SessionInfo { id: "01JZX4A1demo0002".into(), title: "Rust 里怎么写状态机".into(), running: false, cwd: String::new() },
-        SessionInfo { id: "01JZX4A1demo0003".into(), title: String::new(), running: false, cwd: String::new() },
-        SessionInfo { id: "01JZX4A1demo0004".into(), title: "老标题：布线整理".into(), running: false, cwd: String::new() },
+        SessionInfo { id: "01JZX4A1demo0001".into(), title: "重构 wire 客户端".into(), running: true, cwd: "C:/projects/dsh-desktop".into(), updated_at: 300 },
+        SessionInfo { id: "01JZX4A1demo0002".into(), title: "Rust 里怎么写状态机".into(), running: false, cwd: String::new(), updated_at: 100 },
+        SessionInfo { id: "01JZX4A1demo0003".into(), title: String::new(), running: false, cwd: String::new(), updated_at: 100 },
+        SessionInfo { id: "01JZX4A1demo0004".into(), title: "老标题：布线整理".into(), running: false, cwd: String::new(), updated_at: 400 },
     ];
     s.selected = Some("01JZX4A1demo0001".into());
     let ev = |ety: &str, data: serde_json::Value| {
@@ -2023,8 +2039,8 @@ fn markdown_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
     s.sessions = vec![
-        SessionInfo { id: "01JZX4A1md000001".into(), title: "keep-alive 改造方案".into(), running: false, cwd: String::new() },
-        SessionInfo { id: "01JZX4A1md000002".into(), title: "海洋长文".into(), running: false, cwd: String::new() },
+        SessionInfo { id: "01JZX4A1md000001".into(), title: "keep-alive 改造方案".into(), running: false, cwd: String::new(), updated_at: 100 },
+        SessionInfo { id: "01JZX4A1md000002".into(), title: "海洋长文".into(), running: false, cwd: String::new(), updated_at: 100 },
     ];
     s.selected = Some("01JZX4A1md000001".into());
     let ev = |ety: &str, data: serde_json::Value| {
@@ -2139,7 +2155,7 @@ impl Pool {
 fn modelsel_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
-    s.sessions = vec![SessionInfo { id: "01JZX4A1ms000001".into(), title: "模型选择验证".into(), running: false, cwd: String::new() }];
+    s.sessions = vec![SessionInfo { id: "01JZX4A1ms000001".into(), title: "模型选择验证".into(), running: false, cwd: String::new(), updated_at: 100 }];
     s.selected = Some("01JZX4A1ms000001".into());
     s.catalog = Some(net::CatalogInfo {
         default_spec: Some("stepfun/step-5-preview".into()),
