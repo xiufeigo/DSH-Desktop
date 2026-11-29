@@ -2216,6 +2216,11 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     if let Some(id) = s.timeline.rows.iter().find(|r| r.tool.as_ref().is_some_and(|t| t.call_id == "call-demo-1")).map(|r| r.id) {
         s.expanded_tools.insert(id);
     }
+    // 上下文压缩视觉实证：summary 落信息行（start/end 机械静默）。
+    s.timeline.fold(&ev("compaction/summary", json!({
+        "compactionId": "cmp-demo", "shadowedTokenCount": 45000,
+        "summary": [{"type": "text", "text": "用户要求重构 wire 客户端的连接管理为 keep-alive 复用"}],
+    })));
     // 任务清单视觉实证：三态混合（completed 淡 / in_progress accent / pending）。
     s.timeline.fold(&ev("todo/write", json!({"todos": [
         {"content": "复用连接改造设计", "status": "completed"},

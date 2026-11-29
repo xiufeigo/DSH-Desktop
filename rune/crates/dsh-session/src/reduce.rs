@@ -696,6 +696,21 @@ impl Timeline {
                 self.last_approval_policy = if v.is_empty() { None } else { Some(v.to_string()) };
             }
             "sandbox/mode" => {}
+            // compaction 机械边界静默——summary 才是信息量载体（shadowedTokenCount + 摘要文本）。
+            "compaction/start" | "compaction/end" => {}
+            "compaction/summary" => {
+                // 上下文压缩是重要会话时刻：N tokens 被折叠为摘要——用户需要知道
+                // 上文不再是原文。schema 实证：shadowedTokenCount/summary(ContentBlock[])。
+                let tokens = data.get("shadowedTokenCount").and_then(Value::as_u64).unwrap_or(0);
+                let summary_text = blocks_text(data.get("summary"), "text");
+                let first_line = summary_text.lines().next().unwrap_or("");
+                let brief = compact(&Value::String(first_line.to_string()), 100);
+                if brief.is_empty() {
+                    self.push(RowKind::Log, format!("上下文压缩：{tokens} tokens 已折叠为摘要"));
+                } else {
+                    self.push(RowKind::Log, format!("上下文压缩：{tokens} tokens 折叠——{brief}"));
+                }
+            }
             "todo/write" => {
                 // 全量重写语义：data.todos 是当前完整清单（非增量补丁）——整体替换。
                 // 不落行：todos 是状态而非事件，UI 常驻条渲染（与 inbox 同哲学）。
@@ -1650,6 +1665,28 @@ mod tests {
         assert_eq!(tl.todos[1].1, "completed");
         // 不落行：todos 是状态不是事件。
         assert!(tl.rows.is_empty(), "todo/write 不产生时间线行");
+    }
+
+    #[test]
+    fn compaction_summary_fold() {
+        // summary 落信息行（token 计数 + 摘要首行）；start/end 机械静默。
+        let mut tl = Timeline::default();
+        let ev = |ety: &str, data: serde_json::Value| {
+            serde_json::json!({"type":"event","event":{"type":ety,"seq":1,"time":0,"data":data}})
+        };
+        tl.fold(&ev("compaction/start", serde_json::json!({"compactionId": "c1", "turn": 3})));
+        assert!(tl.rows.is_empty(), "start 静默");
+        tl.fold(&ev("compaction/summary", serde_json::json!({
+            "compactionId": "c1", "shadowedTokenCount": 45000,
+            "shadowedRange": {"start": 1, "end": 40}, "shadowedSeqs": [],
+            "provider": "stepfun", "model": "step-5-preview",
+            "summary": [{"type": "text", "text": "用户要求重构 wire 客户端连接管理"}],
+        })));
+        assert_eq!(tl.rows.len(), 1, "summary 落一行");
+        assert!(tl.rows[0].text.contains("45000"), "got: {}", tl.rows[0].text);
+        assert!(tl.rows[0].text.contains("重构 wire"), "摘要首行入行");
+        tl.fold(&ev("compaction/end", serde_json::json!({"compactionId": "c1", "turn": 3})));
+        assert_eq!(tl.rows.len(), 1, "end 静默");
     }
 
     #[test]

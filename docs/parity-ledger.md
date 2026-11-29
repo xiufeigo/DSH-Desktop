@@ -230,3 +230,11 @@ round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话
   UI 常驻条渲染于 composer 上方（☑/◐/☐ 三态 + 完成计数 header）。
 - live 实证：smoke prompt 显式要求 todo_write——capture 真实帧 `{research oceans: in_progress, …}` 
   解析正确，turn completed exit 0。视觉实证：emit-demo.png 三态清单条。
+
+### compaction 事件可见性（round-6）
+
+- schema 实证三事件：`compaction/start {compactionId,turn}`、`compaction/summary {shadowedTokenCount,
+  summary:ContentBlock[],shadowedRange,…}`、`compaction/end`——start/end 机械边界静默，
+  summary 落信息行（token 计数 + 摘要首行）：上下文压缩是用户必须知道的时刻（上文不再是原文）。
+- 触发依赖真实上下文填满，live smoke 不可行——验证三层：schema 实证 + 单测（静默/落行/首行截取）
+  + demo 视觉。
