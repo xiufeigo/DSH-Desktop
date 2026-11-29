@@ -107,3 +107,29 @@
 | 空闲内存（不含 sidecar） | < 150 MB | **83 MB** | ✅ 绿 |
 | 冷启动（shell 自身） | < 1.5 s | 待精确测量（headless debug: gpu init 880ms + first frame 744ms；release 更快） | 观察中 |
 | 用户感知启动 | — | host 启动主导（node boot 2-10s）；但窗口先出现再连接，感知良好 | 架构性缓解 |
+
+## Round-2 进展（2026-11-29 下午，双轨并行）
+
+### wire/host 轨道（已提交 7f3922f）
+
+- **重大事实纠正**：waterfall 批准值是字符串词汇表 `"allowed-once"/"rejected"/"cancelled"`，非布尔——spike-0.1 的 `true` 实证是假阳性（fail-closed 归一化为 unavailable）。wire-facts.md 已就地纠正。
+- typed Client 全覆盖：rename/cancel/fork/page/search/modelCatalog/selectModel/skills/list/workspace CRUD+follow，全部 live 实证。
+- session/page 语义钉死：throughSeq 含端点、beforeSeq 排他、分页配方 beforeSeq=当前页最老 seq、chain==full 验证。
+- session/search 部署默认关闭，overlay `--patch` 可启；真实 home 因新版事件中毒不可索引（Phase 2 search UX 受阻）。
+- mux 终结事件+通道断开、keepalive 可选、connect_retry 退避；host stderr ring buffer、spawn_ext。
+- codegen 结论：**可行，建议做**（53/72 机械，原型 live 验证，覆盖表集中）。
+- 第二 waterfall 家族发现：`user-questions/request`（ask_user_question 工具）——需要独立 UI，应答形状未探。
+
+### shell UX 轨道（已提交 09a5501/a5e016b/c3ff3ff/cc1ddfa）
+
+- 审批卡 UI 全链路：waterfall 帧 → 时间线卡片（工具名/理由/Approve/Deny）→ `$events/result` 应答 → approval/decided 就地折叠。headless 视觉证据 round2-approve/deny.png。
+- working indicator：step/start→end 生命周期，工具相位切换。
+- tool-call 去重（assistant 内容块 vs tool/call 事件双向合并）、稳定行键、分页 prepend + 顶部自动加载。
+- turn-abort 语义实证（cancel-probe）：aborted 双层嵌套 reason；assistant/attempt 两种实证变体记录。
+- 22/22 reducer 测试（round-1 为 9）。
+- **未完成**：markdown 渲染（task 7）；live UI 审批闭环的人工点击验证（协议层已实证，UI 层 headless 已证）。
+
+### Round-2 集成验证（smoke live，2026-11-29 18:01）
+
+- 启动链全绿：host-ready→auth→booted→mux-ready→48 会话列表→建会话→prompt accepted→snapshot→**完整 turn 生命周期事件全部到达**（tool/result、step/start+end、assistant/message、turn/end）。
+- **已知问题（round-3 工单）**：turn 完成后长时间空闲，mux 被对端 reset（os error 10054）。wire 层实证过 100s 裸连接无超时，但挂 stream 的连接在 60s+ 空闲后被重置——需查证 host 侧 stream 空闲回收策略；smoke 进程未自行退出（writer 线程阻塞已知问题）。 reconnect/keepalive/退出卫生是 round-3 核心工单。
