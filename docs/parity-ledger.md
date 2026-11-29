@@ -98,3 +98,12 @@
 |---|---|---|---|---|
 | 2026-11-29 | 会话核心链路垂直切片 | 0.2.0-rc.2/alpha | same（切片级） | rune/replay-final.png |
 | 2026-11-29 | 权限 waterfall wire 闭环 | 0.2.0-rc.2 | same（协议级） | probe 日志 approval/decided→completed |
+
+## 性能基线（2026-11-29，release build，Intel Arc Pro B50 / Dx12）
+
+| 指标 | 预算 | 实测 | 状态 |
+|---|---|---|---|
+| 单文件 exe 体积 | — | 24.4 MB | 参照用（无运行时依赖，sidecar 外置） |
+| 空闲内存（不含 sidecar） | < 150 MB | **83 MB** | ✅ 绿 |
+| 冷启动（shell 自身） | < 1.5 s | 待精确测量（headless debug: gpu init 880ms + first frame 744ms；release 更快） | 观察中 |
+| 用户感知启动 | — | host 启动主导（node boot 2-10s）；但窗口先出现再连接，感知良好 | 架构性缓解 |
