@@ -646,7 +646,8 @@ fn md_style() -> MarkdownStyle {
 /// streaming 行（open step 内，仍被同 step 重发替换）在工具执行/指示动画节拍期间
 /// 内容不变同样命中，不会被 3fps tick 拖着重建。
 /// 不设 on_link 等处理器：纯数据子树，链接只染色不响应点击（round-3 范围）。
-/// key("md")：多个 markdown 根同屏时各自命名（memo/行 key 路径已隔离，双保险）。
+/// memo 会把根元素 key 命名为 md-{row.id}——正好满足 markdown 文档「多个同屏时
+/// 给每个 Markdown 根自己的 key」的要求，无需再手动 key。
 fn assistant_md(r: &reduce::Row, streaming: bool) -> El {
     rune::memo::memo(
         format!("md-{}", r.id),
@@ -658,7 +659,6 @@ fn assistant_md(r: &reduce::Row, streaming: bool) -> El {
                 .selectable(true)
                 .wrap_anywhere(true)
                 .render(&style)
-                .key("md")
                 .min_w(0.0)
         },
     )
@@ -1055,12 +1055,133 @@ fn demo_scene(s: &mut State) {
     // 这正是 live 审批等待时的真实相位（step/end 未到，working 不清除）。
 }
 
+/// markdown 场景：fold 合成事件走真实 reducer 路径，覆盖 round-3 的 markdown 渲染要素——
+/// 标题/加粗/行内代码/有序无序列表/表格/引用/链接、带中文注释的 rust 代码块（语法高亮）、
+/// 50KB+ 长文（memo+parse 缓存的性能 sanity）、以及 open step 内 streaming 行的
+/// 未闭合标记尾巴（** 不收尾，streaming 渲染不画裸星号）。
+/// 末尾 tool-call 块让 working 停在 Tool 相位：frames dump 期间 3fps tick 持续触发
+/// view 重建——行级 memo 命中则帧耗平稳（性能断言的观察口）。
+fn markdown_scene(s: &mut State) {
+    use serde_json::json;
+    s.conn = Conn::Ready(57760);
+    s.sessions = vec![
+        SessionInfo { id: "01JZX4A1md000001".into(), title: "keep-alive 改造方案".into() },
+        SessionInfo { id: "01JZX4A1md000002".into(), title: "海洋长文".into() },
+    ];
+    s.selected = Some("01JZX4A1md000001".into());
+    let ev = |ety: &str, data: serde_json::Value| {
+        json!({"type":"event","event":{"type":ety,"seq":1,"time":0,"data":data}})
+    };
+
+    // ── turn 1：50KB+ 长文（定稿，step/end 已闭）——memo/parse 缓存的性能压测负载。
+    let chunk = "深海覆盖了地球表面三分之二以上的面积，然而人类真正探索过的部分不足百分之五。**马里亚纳海沟** 的最深处接近一万一千米，足以淹没整座珠穆朗玛峰。在那样的压力与黑暗中，生命依然找到了自己的方式：化能合成细菌围绕热液喷口形成群落，端足类、盲虾与狮子鱼在其中穿行，`hydrothermal vent` 周围的温度梯度跨越数百度。\n\n海洋并不遥远。我们呼吸的氧气大约有一半来自海洋中的浮游植物——一片看不见的森林，漂流在光里。海洋调节着空气的温度，储存热量再缓慢释放，这就是为什么沿海城市比内陆城市更温和。当我们谈论气候的时候，很大程度上就是在谈论海洋。\n\n";
+    let mut long = String::new();
+    let mut sec = 0;
+    while long.len() < 52_000 {
+        if sec % 5 == 0 {
+            long.push_str(&format!("## 第 {} 节 深海速写\n\n", sec / 5 + 1));
+        }
+        long.push_str(chunk);
+        sec += 1;
+    }
+    s.timeline.fold(&json!({
+        "type": "snapshot", "header": {"version": 4}, "cursor": 4, "hasMore": false,
+        "projections": {"values": {"title": "keep-alive 改造方案"}},
+        "records": [
+            {"type":"event","event":{"type":"turn/start","seq":0,"time":0,"data":{"turn":1}}},
+            {"type":"event","event":{"type":"user/message","seq":1,"time":0,"data":{
+                "content":[{"type":"text","text":"把海洋那篇展开写成长文"}],
+                "source":{"kind":"user","rpcId":"r1"},"role":"user"}}},
+        ],
+    }));
+    s.timeline.fold(&ev("assistant/message", json!({
+        "turn": 1, "step": 1,
+        "message": {"role": "assistant", "content": [
+            {"type": "text", "text": long},
+        ]},
+    })));
+    s.timeline.fold(&ev("step/end", json!({"turn": 1, "step": 1})));
+
+    // ── turn 2：紧凑的富 markdown 答案（定稿）——标题/加粗/行内代码/两类列表/表格/引用/链接。
+    s.timeline.fold(&ev("turn/start", json!({"turn": 2})));
+    s.timeline.fold(&ev("user/message", json!({
+        "content": [{"type": "text", "text": "用 markdown 总结一下 keep-alive 的改造方案，带表格"}],
+        "source": {"kind": "user", "rpcId": "r2"}, "role": "user",
+    })));
+    let rich = r#"## 方案概览
+
+把 `rpc` 客户端改成 **keep-alive 复用**，核心收益：
+
+- 握手开销归零：loopback 上每次省 `1-2ms`
+- 内核连接表压力下降一个数量级
+- 实现集中在 `pool.rs`，**不影响**上层调用方
+
+### 实施步骤
+
+1. 新增 `Pool` 结构管理空闲连接
+2. `send` 路径改为先取后还
+3. 空闲超时 30s 后台回收
+
+| 指标 | 现状 | 复用后 |
+|:-----|-----:|-------:|
+| p50 延迟 | 2.1ms | 0.3ms |
+| p99 延迟 | 9.8ms | 1.2ms |
+| 连接数/秒 | 1200 | 3 |
+
+> 注意：复用连接必须处理半开状态，否则会读到对端 RST。
+
+细节参考 [deepseek 文档](https://api-docs.deepseek.com/) 与 `rfc9110`。"#;
+    s.timeline.fold(&ev("step/start", json!({"turn": 2, "step": 1})));
+    s.timeline.fold(&ev("assistant/message", json!({
+        "turn": 2, "step": 1,
+        "message": {"role": "assistant", "content": [
+            {"type": "text", "text": rich},
+        ]},
+    })));
+    s.timeline.fold(&ev("step/end", json!({"turn": 2, "step": 1})));
+
+    // ── turn 3：streaming 中的回答（无 step/end，open step）——带中文注释的 rust 代码块
+    // （语法高亮）+ 未闭合加粗尾巴；tool-call 块让 working 停在 Tool 相位（3fps tick）。
+    s.timeline.fold(&ev("turn/start", json!({"turn": 3})));
+    s.timeline.fold(&ev("user/message", json!({
+        "content": [{"type": "text", "text": "连接池本身怎么实现？写个 rust 例子"}],
+        "source": {"kind": "user", "rpcId": "r3"}, "role": "user",
+    })));
+    s.timeline.fold(&ev("step/start", json!({"turn": 3, "step": 1})));
+    let streaming_text = r#"先看连接池的骨架实现：
+
+```rust
+// 复用连接：keep-alive 连接池
+pub struct Pool {
+    idle: Vec<Conn>,  // 空闲连接队列，后进先出
+}
+
+impl Pool {
+    /// 取一条连接：优先复用空闲连接，没有再新建
+    pub fn get(&mut self) -> Conn {
+        // 命中空闲则零握手成本；否则走 dial 新建
+        self.idle.pop().unwrap_or_else(Conn::dial)
+    }
+}
+```
+
+连接池的瓶颈在**空闲回收**策略：太深则占用 fd，太浅则失去复用意义。推荐配合 `tokio::time::interval` 做惰性回收，**正在展开"#;
+    s.timeline.fold(&ev("assistant/message", json!({
+        "turn": 3, "step": 1,
+        "message": {"role": "assistant", "content": [
+            {"type": "text", "text": streaming_text},
+            {"type": "tool-call", "id": "call-md-1", "name": "read", "arguments": "{\"file_path\":\"src/pool.rs\"}"},
+        ]},
+    })));
+    // 故意不折 step/end：open step 保持打开，文本行即 streaming 行。
+}
+
 fn main() {
     env_logger_init();
     let spec = AppSpec::<State> {
         setup: Some(setup),
         poll: Some(poll),
-        scenes: &[("demo", demo_scene), ("replay", replay_scene)],
+        scenes: &[("demo", demo_scene), ("replay", replay_scene), ("markdown", markdown_scene)],
         ..AppSpec::new("dsh — DeepSeek Harness", (1100.0, 760.0), State::new, view)
     };
     App::new(spec)

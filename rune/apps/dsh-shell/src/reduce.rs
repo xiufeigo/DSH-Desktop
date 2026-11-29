@@ -171,6 +171,9 @@ impl Timeline {
     /// 当前 open step 覆盖的行区间 [start, end)（rows 下标，None = 无打开的 step）。
     /// 这段行还会被同 step 重发整段替换、文本仍在流式增长——view 用它给
     /// markdown 行开 streaming 渲染（对未闭合标记的宽容尾巴）；区间外的行已定稿。
+    /// 注意 close_step 由 tool/call、turn/end 等后续事件触发而非 step/end（实证
+    /// 语义，容忍迟到的同 step 重发），所以 streaming 标记最晚在 turn/end 落下——
+    /// 定稿文本在 streaming 模式下渲染无差异，只有未闭合尾巴的宽容度不同。
     /// 只读访问器：折叠语义不变。
     pub fn open_rows(&self) -> Option<(usize, usize)> {
         self.open_step.map(|(_, _, start, end)| (start, end))
@@ -828,6 +831,34 @@ mod tests {
         }
         let logs: Vec<_> = tl.rows.iter().filter(|r| r.kind == RowKind::Log).collect();
         assert_eq!(logs.len(), 1, "未知类型每种只记一行");
+    }
+
+    #[test]
+    fn open_rows_tracks_step_lifecycle() {
+        // open_rows 是 view 的 streaming 标记来源：assistant/message 落行后区间覆盖
+        // 这些行；同 step 重发整段替换时区间跟随新区间。
+        // 注意 reducer 实证语义：step/end 只清 working 不关 step（容忍迟到的同 step
+        // 重发），close_step 由 tool/call、turn/end 等后续事件触发——streaming 标记
+        // 因此最晚在 turn/end 落下，期间的视觉差异只在未闭合尾巴上，定稿文本无感。
+        let mut tl = Timeline::default();
+        assert_eq!(tl.open_rows(), None);
+        tl.fold(&event("assistant/message", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"assistant","content":[{"type":"text","text":"上半截"}]},
+        })));
+        assert_eq!(tl.open_rows(), Some((0, 1)));
+        // 同 step 重发（内容增长，行数不变）：区间仍覆盖替换后的行。
+        tl.fold(&event("assistant/message", json!({
+            "turn": 1, "step": 1,
+            "message": {"role":"assistant","content":[{"type":"text","text":"上半截，下半截"}]},
+        })));
+        assert_eq!(tl.open_rows(), Some((0, 1)));
+        assert_eq!(tl.rows.len(), 1);
+        // step/end 不关 step（reducer 现存语义）；turn/end 才关。
+        tl.fold(&event("step/end", json!({"turn": 1, "step": 1})));
+        assert_eq!(tl.open_rows(), Some((0, 1)));
+        tl.fold(&event("turn/end", json!({"turn": 1, "reason": {"kind": "completed"}})));
+        assert_eq!(tl.open_rows(), None);
     }
 
     // ---------- round-2：稳定 id / 工具合并 / working / 审批 / 分页 ----------
