@@ -141,6 +141,10 @@ struct State {
     history_nav: Option<usize>,
     /// 召回开始时输入框的草稿（Down 越过最新条恢复——shell 语义）。
     history_draft: String,
+    /// 斜杠命令目录缓存：sessionId → (name, description) 列表——自动补全数据源。
+    command_catalogs: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// 已请求过目录的会话（懒加载去重——输入 `/` 才触发，失败不重复打扰）。
+    catalog_requested: std::collections::HashSet<String>,
 }
 
 fn smoke_enabled() -> bool {
@@ -207,6 +211,8 @@ impl State {
             history: std::collections::VecDeque::new(),
             history_nav: None,
             history_draft: String::new(),
+            command_catalogs: std::collections::HashMap::new(),
+            catalog_requested: std::collections::HashSet::new(),
         }
     }
 
@@ -720,6 +726,13 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 if let Err(e) = result {
                     let short = &session_id[..session_id.len().min(20)];
                     s.timeline.push(RowKind::Error, format!("移除排队失败（{short}）: {e}"));
+                }
+            }
+            NetEvent::CommandCatalog { session_id, result } => {
+                // 失败静默（catalog 是增强而非必需——下次输入 `/` 不重复请求由
+                // catalog_requested 已纳入保证）；成功缓存供 composer 过滤建议。
+                if let Ok(cmds) = result {
+                    s.command_catalogs.insert(session_id, cmds);
                 }
             }
             NetEvent::CommandResult { session_id, line, result } => {
@@ -1840,6 +1853,14 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .on_input_change(|s: &mut State, _tx| {
             // 键入即退出召回（编辑中的历史条目不再受 ↑↓ 走位绑架）。
             s.history_nav = None;
+            // 斜杠前缀懒触发命令目录拉取（去重：每会话一次，失败不重扰）。
+            if s.input.text.starts_with('/')
+                && let Some(id) = s.selected.clone()
+                && !s.catalog_requested.contains(&id)
+            {
+                s.catalog_requested.insert(id.clone());
+                s.send(Cmd::FetchCommands { session_id: id });
+            }
         })
         .on_submit(|s: &mut State, _tx| s.submit_prompt());
 
@@ -1866,6 +1887,46 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     } else {
         row().key("cancel-turn-absent").w(0.0).h(0.0)
     };
+
+    // 斜杠命令建议：输入 `/前缀`（未含空格）且有目录缓存时——过滤行渲染于
+    // composer 上方，点击补全命令名进输入框。发现性设计：空前缀列出全部。
+    let mut cmd_suggestions = col().w_full().px(12.0).py(2.0).gap(2.0);
+    let mut has_suggestions = false;
+    {
+        let input_text = s.input.text.trim_start_matches('/');
+        let slash_mode = s.input.text.starts_with('/') && !input_text.contains(' ') && !input_text.contains('\n');
+        if slash_mode
+            && let Some(id) = s.selected.as_deref()
+            && let Some(catalog) = s.command_catalogs.get(id)
+        {
+            let prefix = input_text.to_lowercase();
+            for (name, desc) in catalog.iter().filter(|(n, _)| prefix.is_empty() || n.to_lowercase().starts_with(&prefix)).take(6) {
+                has_suggestions = true;
+                let completion = format!("/{name} ");
+                let label_text = format!("/{name} — {desc}");
+                cmd_suggestions = cmd_suggestions.child(
+                    row()
+                        .key(format!("cmd-sug-{name}"))
+                        .role("button")
+                        .label(format!("补全 /{name}"))
+                        .focusable(true)
+                        .w_full()
+                        .h(24.0)
+                        .px(8.0)
+                        .radius(4.0)
+                        .center_y()
+                        .fill(tok::accent(0, true).alpha(0.08))
+                        .child(text(label_text).font(type_::LABEL).color(t.text_secondary).truncate())
+                        .on_press(move |s: &mut State| {
+                            // 整体置换 TextEdit（与历史召回同模式）——光标自然落末尾。
+                            let mut edit = TextEdit::default();
+                            edit.insert(&completion);
+                            s.input = edit;
+                        }),
+                );
+            }
+        }
+    }
 
     let composer = row()
         .w_full()
@@ -2024,6 +2085,9 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     if !queued.is_empty() {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(queue_area);
+    }
+    if has_suggestions {
+        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(cmd_suggestions);
     }
     root.child(el().h(1.0).w_full().fill(t.separator)).child(composer)
 }
@@ -2251,6 +2315,18 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
         ("01JZX4A1demo0001".into(), "…建议改成 keep-alive 复用：当前 rpc 每次新建 TCP 连接…".into()),
         ("session-stranger-9x".into(), "…这个连接复用问题在另一个项目也出现过…".into()),
     ]));
+    // 斜杠命令建议视觉实证：composer 输入 "/p" + 目录缓存——过滤行应只留 permission/plan。
+    s.command_catalogs.insert("01JZX4A1demo0001".into(), vec![
+        ("compact".into(), "Compact the session context".into()),
+        ("export".into(), "Export the session".into()),
+        ("feedback".into(), "Send feedback".into()),
+        ("goal".into(), "Set or show the session goal".into()),
+        ("permission".into(), "Switch the permission preset (sandbox mode + approval policy)".into()),
+        ("plan".into(), "Toggle plan mode".into()),
+    ]);
+    let mut ce = TextEdit::default();
+    ce.insert("/p");
+    s.input = ce;
     // 重命名编辑态视觉实证：demo0004 预置编辑中（键入一半的新标题）。
     s.renaming = Some("01JZX4A1demo0004".into());
     let mut edit = TextEdit::default();

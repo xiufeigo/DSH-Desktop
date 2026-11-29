@@ -125,6 +125,8 @@ pub enum Cmd {
     RemoveQueued { session_id: String, item_id: String },
     /// 执行斜杠命令（commands/execute）——line 含前导斜杠；NoMatch 时 UI 回退 prompt。
     RunCommand { session_id: String, line: String },
+    /// 拉取会话命令目录（commands/list）——自动补全数据源，UI 懒触发去重。
+    FetchCommands { session_id: String },
     RefreshSessions,
     /// 全文搜索会话内容：session/search {query} → {items:[{sessionId,snippet}],hasMore}。
     SearchSessions { query: String },
@@ -163,6 +165,8 @@ pub enum NetEvent {
     QueueUpdated { session_id: String, result: Result<(), String> },
     /// commands/execute 终局：line 回显供 NoMatch 回退（UI 重发为普通 prompt）。
     CommandResult { session_id: String, line: String, result: Result<CommandOutcome, String> },
+    /// commands/list 目录：自动补全数据源（(name, description) 对）。
+    CommandCatalog { session_id: String, result: Result<Vec<(String, String)>, String> },
     /// `api-session/added` emit：会话创建（本端或他端）——summary 全量上行。
     /// 形状实证：args[0] = {sessionId,updatedAt,agentAvailable,running,blank,cwd,
     /// projections{values{title|null,…}}}。标题初始常为 null（LLM 后补）。
@@ -1025,6 +1029,10 @@ pub fn run(
                         eprintln!("[dsh-shell] queue: remove FAILED: {e}");
                     }
                     send(&ui, &waker, NetEvent::QueueUpdated { session_id, result });
+                }
+                Cmd::FetchCommands { session_id } => {
+                    let result = list_commands(port, &cookie, &session_id);
+                    send(&ui, &waker, NetEvent::CommandCatalog { session_id, result });
                 }
                 Cmd::RunCommand { session_id, line } => {
                     eprintln!("[dsh-shell] command: executing {line:?} in {session_id}");
