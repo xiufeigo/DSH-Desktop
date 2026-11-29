@@ -133,7 +133,17 @@ fn blocks_text(content: Option<&Value>, want: &str) -> String {
 
 fn compact(v: &Value, max: usize) -> String {
     let s = if v.is_string() { v.as_str().unwrap_or("").to_string() } else { v.to_string() };
-    if s.len() <= max { s } else { format!("{}…", &s[..max]) }
+    if s.len() <= max { s } else { format!("{}…", floor_char_boundary(&s, max)) }
+}
+
+/// UTF-8 安全截断：byte index 落在多字节字符内部时回退到字符边界。
+/// （实证 panic 修复：中文 3 字节/字，`&s[..140]` 落在 '和' 139..142 内部。）
+pub(crate) fn floor_char_boundary(s: &str, idx: usize) -> &str {
+    let mut end = idx.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// 从参数 JSON 里抠一个适合单行展示的摘要。
@@ -1204,5 +1214,20 @@ mod tests {
         tl.fold(&serde_json::json!({"type":"event","event":{"type":"model/selection","seq":7,"time":0,"data":{"provider":"stepfun","model":"step-5-preview"}}}));
         assert_eq!(tl.model_spec.as_deref(), Some("stepfun/step-5-preview"));
         assert!(tl.rows.iter().any(|r| r.text.contains("stepfun/step-5-preview")));
+    }
+
+    #[test]
+    fn compact_multibyte_boundary_safe() {
+        // 中文 3 字节/字：max 落在 '和'（bytes 139..142）中间时不得 panic——
+        // 实证 panic：end byte index 140 is not a char boundary（reduce.rs:136）。
+        let mut s = String::new();
+        while s.len() < 200 {
+            s.push_str("和平与发展");
+        }
+        for max in [135, 136, 137, 138, 139, 140, 141, 142, 143] {
+            let v = serde_json::Value::String(s.clone());
+            let out = compact(&v, max);
+            assert!(out.len() <= max + 4, "max={max} len={}", out.len()); // … 3 字节 + 余量
+        }
     }
 }

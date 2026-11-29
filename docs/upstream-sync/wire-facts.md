@@ -178,3 +178,8 @@
 - `workspace/archiveSession` `{args:{request:{sessionId}}}` → `{archivedSessionIds[]}` **全集**——实证：归档后响应集 size 1 且含本会话。host 无真删除（durable 日志不销毁），归档即"删除"UX；`stopActivity:true` 可选强制（活跃会话否则 `workspace/session-active` 拒绝）；unarchive/pin/unpin 端点同 controller 存在未实证
 - `workspace/follow` baseline 实证：mux 零参流 `{args:{}}` 打开即收 `{type:'baseline',value:{…archivedSessionIds[]…}}` 全集——归档状态唯一权威来源（session/list items 不携带归档位）；增量 upsert/remove/order/archived/pinned 帧里 archived/pinned 同样携带全集数组
 - 会话管理端点拼图修正：session controller 无 delete/remove——**会话生命周期管理全在 workspace controller**（archive/pin 维度）+ session/rename（标题维度）
+
+## session/cancel 中断语义（2026-11-29 live 实证）
+
+- `{args:{request:{sessionId}}}` → `{accepted:true}`——accepted 是中断意图受理回执不是终局；终局 = follow 流 `turn/end reason.kind=aborted`（本次实证完整链：cancel 5s 后 → accepted → turn/end aborted）
+- idle 会话同样 accepted（早前实证）——UI 无需 running 预判，中断按钮可无脑可点

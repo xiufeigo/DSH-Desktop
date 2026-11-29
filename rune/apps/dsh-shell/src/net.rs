@@ -92,6 +92,8 @@ pub enum Cmd {
     SelectModel { session_id: String, provider: String, model: String },
     /// 归档会话（host 的"删除"语义是归档——durable 日志不销毁）。
     ArchiveSession { session_id: String },
+    /// 中断会话当前生成（session/cancel——idle 也返回 accepted，host 幂等）。
+    CancelSession { session_id: String },
     RefreshSessions,
     CreateSession,
     Follow(String),
@@ -120,6 +122,9 @@ pub enum NetEvent {
     ArchivedSessions(Vec<String>),
     /// archiveSession RPC 失败（成功时集合经 ArchivedSessions 到达）。
     ArchiveError { session_id: String, error: String },
+    /// session/cancel RPC 结果。accepted=true 只代表 host 受理中断意图——
+    /// 真正的终局确认是 follow 流的 turn/end reason（aborted 家族，wire-facts 实证）。
+    CancelResult { session_id: String, result: Result<(), String> },
     Sessions(Vec<SessionInfo>),
     SessionCreated(String),
     FollowItem { session_id: String, value: Value },
@@ -317,6 +322,16 @@ fn follow_request_payload(session_id: &str) -> Value {
         request["turnWindow"] = json!({"minMessages": n, "minTurns": 1});
     }
     json!({"args": {"request": request}})
+}
+
+/// session/cancel `{request:{sessionId}}` → `{accepted:true}`——idle 会话同样
+/// 受理（wire-facts 实证），UI 无需预判 running。accepted 是中断意图的受理回执，
+/// 不是终局：turn/end 的 aborted reason 才是。
+fn cancel_session(port: u16, cookie: &str, session_id: &str) -> Result<(), String> {
+    let payload = json!({"args":{"request":{"sessionId": session_id}}});
+    rpc(port, cookie, "session/cancel", payload)
+        .map(|v| eprintln!("[dsh-shell] cancel: response {}", preview(&v, 120)))
+        .map_err(|e| format!("session/cancel: {e}"))
 }
 
 /// workspace/archiveSession `{request:{sessionId}}` → `{archivedSessionIds[]}`
@@ -539,6 +554,12 @@ pub fn run(
     // smoke 的 turn/end 扫描只在「我们的 prompt 已被接受」后激活——follow-mode 与
     // smoke 同时设定时，历史会话快照里的旧 turn/end 不能误判成本次结果。
     let mut smoke_scan = false;
+    // DSH_SHELL_SMOKE_CANCEL=<ms>：prompt accepted 后 ms 毫秒发 session/cancel——
+    // 端到端验证中断链路。期望终局：turn/end reason kind=aborted（此时 exit 0
+    // 语义反转：aborted 正是本测试的成功判据）；completed 反而说明 cancel 没赶上。
+    let smoke_cancel_ms: Option<u64> = smoke.then(|| std::env::var("DSH_SHELL_SMOKE_CANCEL").ok().and_then(|v| v.parse().ok())).flatten();
+    let mut smoke_cancel_at: Option<Instant> = None;
+    let mut smoke_cancelled = false;
     // 测试钩子 DSH_SHELL_MUX_KILL_AFTER=<ms>：boot 后计时，到点强制走一次 mux 死亡
     // 转移（drop 连接→真实 socket 关闭，服务端看到真断连），验证重连+重同步链路。
     let mut mux_kill_at = std::env::var("DSH_SHELL_MUX_KILL_AFTER")
@@ -591,6 +612,10 @@ pub fn run(
                     Ok(v) => {
                         eprintln!("[dsh-shell] smoke: prompt accepted: {}", preview(&v, 200));
                         smoke_scan = true;
+                        if let Some(ms) = smoke_cancel_ms {
+                            smoke_cancel_at = Some(Instant::now() + Duration::from_millis(ms));
+                            eprintln!("[dsh-shell] smoke: cancel scheduled in {ms}ms");
+                        }
                     }
                     Err(e) => {
                         eprintln!("[dsh-shell] smoke: prompt FAILED: {e}");
@@ -611,6 +636,21 @@ pub fn run(
             && Instant::now() >= deadline
         {
             smoke_exit(&host, &mut capture, 2, "hard timeout — turn 未在时限内结束");
+        }
+
+        // smoke cancel 到期：发出中断（幂等——turn 若恰好先完结，idle cancel 也无害，
+        // host 对 idle 同样 accepted，wire-facts 实证）。
+        if let Some(at) = smoke_cancel_at
+            && Instant::now() >= at
+        {
+            smoke_cancel_at = None;
+            smoke_cancelled = true;
+            let sess = follow_session.clone().unwrap_or_default();
+            eprintln!("[dsh-shell] smoke: cancel firing for {sess}");
+            match cancel_session(port, &cookie, &sess) {
+                Ok(()) => eprintln!("[dsh-shell] smoke: cancel accepted"),
+                Err(e) => smoke_exit(&host, &mut capture, 1, &format!("cancel RPC 失败: {e}")),
+            }
         }
 
         // ── 重连尝试：到期才试。loopback 连接失败即时返回（connection refused），
@@ -756,6 +796,14 @@ pub fn run(
                     }
                     send(&ui, &waker, NetEvent::WaterfallAnswered { event_id, result });
                 }
+                Cmd::CancelSession { session_id } => {
+                    eprintln!("[dsh-shell] cancel: requesting {session_id}");
+                    let result = cancel_session(port, &cookie, &session_id);
+                    if let Err(e) = &result {
+                        eprintln!("[dsh-shell] cancel: FAILED: {e}");
+                    }
+                    send(&ui, &waker, NetEvent::CancelResult { session_id, result });
+                }
                 Cmd::ArchiveSession { session_id } => {
                     eprintln!("[dsh-shell] workspace: archiving {session_id}");
                     match archive_session(port, &cookie, &session_id) {
@@ -896,7 +944,15 @@ pub fn run(
                                     if smoke_scan
                                         && let Some(kind) = turn_end_kind(&inner)
                                     {
-                                        let code = if kind == "completed" { 0 } else { 1 };
+                                        // cancel 测试的成功判据反转：aborted 家族正是要验证的终局
+                                        //（completed 说明 cancel 没赶上——测试失败但非产品缺陷）。
+                                        let code = if smoke_cancelled {
+                                            if kind.starts_with("abort") || kind == "interrupted" { 0 } else { 1 }
+                                        } else if kind == "completed" {
+                                            0
+                                        } else {
+                                            1
+                                        };
                                         // DSH_SHELL_SMOKE_ARCHIVE：turn 完结（无活动——host 对活跃
                                         // 会话的归档会拒 session-active）后归档本会话并断言响应全集
                                         // 包含它，端到端验证 archiveSession RPC 形状。

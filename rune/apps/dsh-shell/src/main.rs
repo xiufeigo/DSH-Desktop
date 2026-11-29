@@ -624,6 +624,18 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 let short = &session_id[..session_id.len().min(20)];
                 s.timeline.push(RowKind::Error, format!("归档失败（{short}）: {error}"));
             }
+            NetEvent::CancelResult { session_id, result } => {
+                match result {
+                    Ok(()) => {
+                        // accepted 只是受理回执；turn/end aborted 到达前给即时反馈。
+                        s.timeline.push(RowKind::Log, "中断请求已受理，等待生成停止…".to_string());
+                    }
+                    Err(e) => {
+                        let short = &session_id[..session_id.len().min(20)];
+                        s.timeline.push(RowKind::Error, format!("中断失败（{short}）: {e}"));
+                    }
+                }
+            }
             NetEvent::MuxDied { reason } => {
                 eprintln!("[dsh-shell] ui: mux died — {reason}");
                 if let Conn::Ready(port) = s.conn {
@@ -639,7 +651,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
                 s.timeline.push(
                     RowKind::Log,
-                    format!("连接中断（{}）— 自动重连中…", if reason.len() > 60 { &reason[..60] } else { &reason }),
+                    format!("连接中断（{}）— 自动重连中…", if reason.len() > 60 { reduce::floor_char_boundary(&reason, 60) } else { &reason }),
                 );
             }
         }
@@ -1385,6 +1397,30 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .on_edit(|s: &mut State| &mut s.input)
         .on_submit(|s: &mut State, _tx| s.submit_prompt());
 
+    // 中断按钮：working 相位（turn 进行中）渲染在发送旁——红色实心方块语义=停止。
+    // 无脑可点：host 对 idle cancel 幂等 accepted（wire-facts），无需 running 预判。
+    let stop_btn = if s.timeline.working.is_some() && s.selected.is_some() {
+        let err = tok::accent(2, true);
+        row()
+            .key("cancel-turn")
+            .role("button")
+            .label("中断生成")
+            .focusable(true)
+            .h(28.0)
+            .px(10.0)
+            .radius(6.0)
+            .center_y()
+            .fill(err.alpha(0.75))
+            .child(text("■ 中断").font(type_::LABEL).color(Color::WHITE))
+            .on_press(|s: &mut State| {
+                if let Some(session_id) = s.selected.clone() {
+                    s.send(Cmd::CancelSession { session_id });
+                }
+            })
+    } else {
+        row().key("cancel-turn-absent").w(0.0).h(0.0)
+    };
+
     let composer = row()
         .w_full()
         .px(12.0)
@@ -1392,6 +1428,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .gap(8.0)
         .center_y()
         .child(field)
+        .child(stop_btn)
         .child(chip("send", "发送", true).on_press(|s: &mut State| s.submit_prompt()));
 
     let pending_approvals = s
