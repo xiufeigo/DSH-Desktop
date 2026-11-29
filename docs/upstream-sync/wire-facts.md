@@ -46,3 +46,11 @@
 | 端点/行为 | rc.2 | 0.2.3-alpha+ |
 |---|---|---|
 | /connect | 404 不存在 | 可用 |
+
+## 长生成实证（500 词 essay + 工具调用，2026-11-29 R）
+
+- **无逐 token 增量事件**：4 个 assistant/message 每个完整到达（多步 turn：step/start+end ×4）
+- 确认流式模型：complete 消息 + `stream[].text-chunks` 重放日志（单批 745 个文本碎片）
+- 工具循环事件：`tool/call`、`tool/result`（各 ×5，模型写了 ocean-essay.md）
+- `workspace/changes` 事件存在
+- **reducer 设计含义**：客户端无需处理 token delta；按 step 渲染完整消息，可选按 dt 重放打字机效果。切片难度大幅下降
