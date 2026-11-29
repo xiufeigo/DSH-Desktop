@@ -255,7 +255,7 @@ pub fn parse_session_list(value: &Value) -> Vec<SessionInfo> {
 
 pub fn preview(v: &Value, max: usize) -> String {
     let s = v.to_string();
-    if s.len() <= max { s } else { format!("{}…(+{} bytes)", crate::reduce::floor_char_boundary(&s, max), s.len() - max) }
+    if s.len() <= max { s } else { format!("{}…(+{} bytes)", dsh_session::reduce::floor_char_boundary(&s, max), s.len() - max) }
 }
 
 fn send(ui: &mpsc::Sender<NetEvent>, waker: &rune::Waker, ev: NetEvent) {

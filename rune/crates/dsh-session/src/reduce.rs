@@ -164,7 +164,7 @@ fn compact(v: &Value, max: usize) -> String {
 
 /// UTF-8 安全截断：byte index 落在多字节字符内部时回退到字符边界。
 /// （实证 panic 修复：中文 3 字节/字，`&s[..140]` 落在 '和' 139..142 内部。）
-pub(crate) fn floor_char_boundary(s: &str, idx: usize) -> &str {
+pub fn floor_char_boundary(s: &str, idx: usize) -> &str {
     let mut end = idx.min(s.len());
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;

@@ -171,4 +171,6 @@ round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话
 
 **composer 历史**（本轮）：shell 语义改造的输入框安全版——空输入框 ↑ 才进召回（多行光标导航权不被劫持的核心冲突回避），进入后 ↑/↓ 走位（顶端停住防穿出），↓ 越过最新条恢复草稿退出，键入即退出召回。入栈连续重复去重 + 100 上限滚动。关键 API 实证：rune `on_input_change` 文档明确「app 侧直接改 TextEdit 不重触发」——程序化替换文本不会误退召回。实证：33/33 测试（+3：空输入门槛/走位草稿恢复/去重上限）、live smoke 全链 exit 0 无回归。
 
+**dsh-session crate 抽取**（round-5 首项）：round-3 遗留的唯一架构工单落地。reduce.rs（1357 行 timeline reducer）本是纯数据状态机（serde_json 唯一依赖、零 UI 耦合）却长在 binary crate 里——headless 复用/未来 CLI 前端/协议工具被 binary 边界锁死。`git mv` 保历史迁入 `crates/dsh-session`（lib），lib.rs `pub use` 面钉死公共契约（Timeline/Row/RowKind/ApprovalInfo/ToolRowInfo/floor_char_boundary）；唯一语义调整：`pub(crate)` 在 lib 语境升级 `pub`。30/30 reducer 测试随文件迁移、shell 3/3 composer 历史测试留守 binary、live smoke exit 0 行为零回归。
+
 **模型选择 UI**（d1c20c5）：mux 连通即查 `session/modelCatalog`（重连重查），rune-kit Select 分组下拉嵌入标题栏。关键设计：当前值双源——会话 snapshot 的 `modelSelection` 投影（next ?? lastUsed，host projection wire view）+ 增量 `model/selection` 事件；选择确认无显式回显，事件流被动确认（selectModel 写事件进会话日志）。实证：live catalog 3 groups 到达、headless modelsel 场景快照（trigger 显示投影值而非 default、分组 overlay 正确）、26/26 reducer 测试。

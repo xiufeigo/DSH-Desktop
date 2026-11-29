@@ -11,10 +11,10 @@
 #![forbid(unsafe_code)]
 
 mod net;
-mod reduce;
 
 use net::{Cmd, NetEvent, SessionInfo};
-use reduce::{ApprovalInfo, RowKind, Timeline};
+use dsh_session::reduce;
+use dsh_session::reduce::{ApprovalInfo, RowKind, Timeline};
 use rune::tok::{self, type_};
 use rune::{
     App, AppSpec, Color, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col, el, row, spacer, text,

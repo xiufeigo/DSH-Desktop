@@ -811,10 +811,18 @@ name = "dsh-host"
 version = "0.1.0"
 
 [[package]]
+name = "dsh-session"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "dsh-shell"
 version = "0.1.0"
 dependencies = [
  "dsh-host",
+ "dsh-session",
  "dsh-wire",
  "rune",
  "rune-kit",

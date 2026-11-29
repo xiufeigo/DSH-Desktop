@@ -4,6 +4,7 @@ members = [
     "apps/dsh-shell",
     "apps/spike-shell",
     "crates/dsh-host",
+    "crates/dsh-session",
     "crates/dsh-wire",
 ]
 
