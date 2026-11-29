@@ -245,3 +245,10 @@ round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话
   目录拉取（每会话一次去重、失败静默不重扰）；composer 上方过滤建议行
   （`/前缀` 无前缀列全部、取前 6），点击整体置换 TextEdit 补全（与历史召回同模式）。
 - 视觉实证：demo 场景 `/p` 输入正确过滤出 permission/plan 两行带描述。
+
+### 排队项编辑 UI（round-6）
+
+- updateQueue edit 动作全链：`{kind:"edit",content:[{type:"text",text}]}` schema 实证；
+  ✎ 触发行内编辑（预填全文——reducer 存的即未截断全文）、Enter 提交、× 取消；
+  确认靠 splice 回声被动到达，与 remove/rename 同哲学不做乐观更新。
+- 视觉实证：demo 场景 q-demo-1 编辑态行 + q-demo-2 正常态双态快照。

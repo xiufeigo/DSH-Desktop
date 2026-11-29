@@ -123,6 +123,8 @@ pub enum Cmd {
     CancelSession { session_id: String },
     /// 移除排队输入（session/updateQueue remove）——确认经 splice 回声被动到达。
     RemoveQueued { session_id: String, item_id: String },
+    /// 编辑排队输入（session/updateQueue edit）——text 替换项全文；确认同经 splice 回声。
+    EditQueued { session_id: String, item_id: String, text: String },
     /// 执行斜杠命令（commands/execute）——line 含前导斜杠；NoMatch 时 UI 回退 prompt。
     RunCommand { session_id: String, line: String },
     /// 拉取会话命令目录（commands/list）——自动补全数据源，UI 懒触发去重。
@@ -419,6 +421,15 @@ fn remove_queued(port: u16, cookie: &str, session_id: &str, item_id: &str) -> Re
     let payload = json!({"args":{"request":{"sessionId": session_id, "itemId": item_id, "action": {"kind": "remove"}}}});
     rpc(port, cookie, "session/updateQueue", payload)
         .map(|v| eprintln!("[dsh-shell] queue: remove response {}", preview(&v, 120)))
+        .map_err(|e| format!("session/updateQueue: {e}"))
+}
+
+/// edit 动作：`{kind:"edit", content:[{type:"text",text}]}`——全文替换（schema 实证）。
+fn edit_queued(port: u16, cookie: &str, session_id: &str, item_id: &str, text: &str) -> Result<(), String> {
+    let payload = json!({"args":{"request":{"sessionId": session_id, "itemId": item_id,
+        "action": {"kind": "edit", "content": [{"type": "text", "text": text}]}}}});
+    rpc(port, cookie, "session/updateQueue", payload)
+        .map(|v| eprintln!("[dsh-shell] queue: edit response {}", preview(&v, 120)))
         .map_err(|e| format!("session/updateQueue: {e}"))
 }
 
@@ -1021,6 +1032,10 @@ pub fn run(
                         eprintln!("[dsh-shell] cancel: FAILED: {e}");
                     }
                     send(&ui, &waker, NetEvent::CancelResult { session_id, result });
+                }
+                Cmd::EditQueued { session_id, item_id, text } => {
+                    let result = edit_queued(port, &cookie, &session_id, &item_id, &text);
+                    send(&ui, &waker, NetEvent::QueueUpdated { session_id, result });
                 }
                 Cmd::RemoveQueued { session_id, item_id } => {
                     eprintln!("[dsh-shell] queue: removing {item_id} from {session_id}");

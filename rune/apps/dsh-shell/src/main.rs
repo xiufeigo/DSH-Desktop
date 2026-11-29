@@ -141,6 +141,9 @@ struct State {
     history_nav: Option<usize>,
     /// 召回开始时输入框的草稿（Down 越过最新条恢复——shell 语义）。
     history_draft: String,
+    /// 排队项编辑态：正在行内编辑的 itemId；queue_edit 是其文本模型。
+    queue_editing: Option<String>,
+    queue_edit: TextEdit,
     /// 斜杠命令目录缓存：sessionId → (name, description) 列表——自动补全数据源。
     command_catalogs: std::collections::HashMap<String, Vec<(String, String)>>,
     /// 已请求过目录的会话（懒加载去重——输入 `/` 才触发，失败不重复打扰）。
@@ -211,6 +214,8 @@ impl State {
             history: std::collections::VecDeque::new(),
             history_nav: None,
             history_draft: String::new(),
+            queue_editing: None,
+            queue_edit: TextEdit::default(),
             command_catalogs: std::collections::HashMap::new(),
             catalog_requested: std::collections::HashSet::new(),
         }
@@ -2000,6 +2005,59 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         let one_line = preview.lines().next().unwrap_or("");
         let preview_text = if one_line.chars().count() > 60 { format!("{}…", one_line.chars().take(60).collect::<String>()) } else { one_line.to_string() };
         let id = item_id.clone();
+        // 编辑态：行内替换为输入行（与重命名同模式）——Enter 提交走 updateQueue edit，
+        // 权威回写靠 splice 回声（host 落日志后折回），不做乐观更新。
+        if s.queue_editing.as_deref() == Some(item_id.as_str()) {
+            let id_commit = item_id.clone();
+            let edit_field = text_input(&s.queue_edit, type_::BODY)
+                .key(format!("queue-edit-{item_id}"))
+                .label("编辑排队输入")
+                .grow(1.0)
+                .color(t.text)
+                .on_edit(|s: &mut State| &mut s.queue_edit)
+                .on_submit(move |s: &mut State, _tx| {
+                    let text = s.queue_edit.text.trim().to_string();
+                    if !text.is_empty()
+                        && let Some(session_id) = s.selected.clone()
+                    {
+                        s.send(Cmd::EditQueued { session_id, item_id: id_commit.clone(), text });
+                    }
+                    s.queue_editing = None;
+                });
+            let id_cancel = item_id.clone();
+            queue_area = queue_area.child(
+                row()
+                    .key(format!("queued-{item_id}"))
+                    .w_full()
+                    .h(30.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(5.0)
+                    .fill(tok::accent(0, true).alpha(0.14))
+                    .child(edit_field)
+                    .child(
+                        row()
+                            .key(format!("queue-edit-cancel-{item_id}"))
+                            .role("button")
+                            .label("取消编辑")
+                            .focusable(true)
+                            .h(20.0)
+                            .px(6.0)
+                            .center_y()
+                            .radius(4.0)
+                            .child(text("×").font(type_::LABEL).color(t.text_secondary))
+                            .on_press(move |s: &mut State| {
+                                if s.queue_editing.as_deref() == Some(id_cancel.as_str()) {
+                                    s.queue_editing = None;
+                                }
+                            }),
+                    ),
+            );
+            continue;
+        }
+        let id_edit = item_id.clone();
+        let full_text = preview.clone();
         queue_area = queue_area.child(
             row()
                 .key(format!("queued-{item_id}"))
@@ -2013,6 +2071,25 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .child(text("⏳").font(type_::LABEL))
                 .child(text(preview_text).font(type_::LABEL).color(t.text_secondary).truncate())
                 .child(spacer())
+                .child(
+                    row()
+                        .key(format!("queued-edit-{item_id}"))
+                        .role("button")
+                        .label("编辑排队输入")
+                        .focusable(true)
+                        .h(20.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(4.0)
+                        .child(text("✎").font(type_::LABEL).color(t.text_secondary))
+                        .on_press(move |s: &mut State| {
+                            // 预填全文（reducer 存的就是未截断全文）进入编辑态。
+                            let mut edit = TextEdit::default();
+                            edit.insert(&full_text);
+                            s.queue_edit = edit;
+                            s.queue_editing = Some(id_edit.clone());
+                        }),
+                )
                 .child(
                     row()
                         .key(format!("queued-x-{item_id}"))
@@ -2303,6 +2380,11 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
         "target": "next-turn", "start": 1, "inserted": [
             {"id": "q-demo-2", "content": [{"type": "text", "text": "再把结果写到 C:/temp/out.md 里"}]},
     ]})));
+    // 排队编辑态视觉实证：q-demo-1 行内编辑中（预填全文改了一半）。
+    s.queue_editing = Some("q-demo-1".into());
+    let mut qe_edit = TextEdit::default();
+    qe_edit.insert("顺便把 ultrafly 的用法也总结一下，并对比替代方案");
+    s.queue_edit = qe_edit;
     let mut cwd_edit = TextEdit::default();
     cwd_edit.insert("C:/projects/other-repo");
     s.new_session_cwd = cwd_edit;
