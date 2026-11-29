@@ -165,4 +165,6 @@ round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话
 
 **会话列表实时化**（本轮）：`$events` emit 帧是 host 事件总线 relay——`api-session/added`（summary 全量，本端自建也收且重复两帧，upsert 幂等吸收）/`status`（running 脉冲）/`removed`。sidebar 自动add/标题后补/running 圆点指示/移除清选择，告别手动「刷新」。关键认知纠正：workspace/follow 的 items 是 path 容器不管 session 元数据——emit 才是正确通道。顺带修复 net.rs `preview()` 同类 UTF-8 字节切片隐患（中文 displayReason JSON 随时可能撞上）。实证：live smoke emit added 双帧到达 exit 0、headless demo 快照 running 圆点视觉正确、27/27 测试。
 
+**工具行展开**（本轮）：工具行点击 toggle 展开块——callId 标注 + args 全文 + result 全文（32KB 截断上限 UTF-8 安全，reducer `cap_full`）。数据模型双轨：摘要行进 row.text，展开负载进 `row.tool`（ToolRowInfo）——结果全文几十 KB 时行重算路径不重复搬运。重建存活经 tool_results 表（同 step 重发 assistant 的整段替换实证覆盖）。顺带修复两处实证 bug：main.rs reasoning 500 字节切片同类 UTF-8 panic 隐患；**replay 场景流甄别陷阱**——round-4 加 workspace/follow 后流编号漂移（实证 capture：s1=$events 5帧、s2=workspace 1帧、s3=session 22帧），硬编码 s2 导致 replay 静默渲染空/错误内容，改为按 payload type ∈ {snapshot,event} 内容甄别。实证：30/30 测试（+3 回归：负载填充/重建存活/UTF-8 截断）、headless demo 快照展开块视觉正确、replay 快照渲染真实会话时间线。
+
 **模型选择 UI**（d1c20c5）：mux 连通即查 `session/modelCatalog`（重连重查），rune-kit Select 分组下拉嵌入标题栏。关键设计：当前值双源——会话 snapshot 的 `modelSelection` 投影（next ?? lastUsed，host projection wire view）+ 增量 `model/selection` 事件；选择确认无显式回显，事件流被动确认（selectModel 写事件进会话日志）。实证：live catalog 3 groups 到达、headless modelsel 场景快照（trigger 显示投影值而非 default、分组 overlay 正确）、26/26 reducer 测试。

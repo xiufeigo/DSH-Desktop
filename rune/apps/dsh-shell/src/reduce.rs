@@ -49,6 +49,18 @@ pub struct ApprovalInfo {
     pub outcome: Option<String>,
 }
 
+/// 工具行的展开负载：全文（32KB 截断上限）args 与 result。
+/// 摘要行进 tool 文本，展开块从这里读——双轨因为结果全文可能几十 KB，
+/// 截断上限保证单行进不了 megabyte 级。
+#[derive(Debug, Clone)]
+pub struct ToolRowInfo {
+    pub call_id: String,
+    /// tool-call arguments 原文（JSON 字符串，截断大写注）。
+    pub args_full: String,
+    /// (result 全文, is_error)；None = 结果未达。
+    pub result_full: Option<(String, bool)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Row {
     /// 稳定单调行 id：fold 时分配，同 step 重发按位复用（见 fold_assistant）。
@@ -56,11 +68,13 @@ pub struct Row {
     pub kind: RowKind,
     pub text: String,
     pub approval: Option<Box<ApprovalInfo>>,
+    /// 工具行的展开负载（RowKind::Tool/Error 且来自工具调用时存在）。
+    pub tool: Option<ToolRowInfo>,
 }
 
 impl Row {
     pub fn new(kind: RowKind, text: impl Into<String>) -> Row {
-        Row { id: 0, kind, text: text.into(), approval: None }
+        Row { id: 0, kind, text: text.into(), approval: None, tool: None }
     }
 }
 
@@ -96,7 +110,7 @@ pub struct Timeline {
     tool_rows: std::collections::BTreeMap<String, u64>,
     /// callId → (结果摘要, is_error)：结果先存表，行重建（同 step 替换）时带出，
     /// 这样合并不因 assistant 重发丢失。
-    tool_results: std::collections::BTreeMap<String, (String, bool)>,
+    tool_results: std::collections::BTreeMap<String, (String, bool, String)>,
     /// 审批 id → outcome 的暂存：decided 先于 asked 折叠（跨页边界）时存这里，
     /// asked 到达时取出——避免跨页断链的卡片永远 pending。
     decided_outcomes: std::collections::BTreeMap<String, String>,
@@ -129,6 +143,18 @@ fn blocks_text(content: Option<&Value>, want: &str) -> String {
         }
     }
     out
+}
+
+/// 展开全文的上限截断：32KB——覆盖几乎全部工具结果（文件读取/命令输出），
+/// 超出部分注记截断。UTF-8 边界安全。
+fn cap_full(text: &str) -> String {
+    const CAP: usize = 32 * 1024;
+    if text.len() <= CAP {
+        text.to_string()
+    } else {
+        format!("{}
+…（全文 {} 字符，截断至 32KB）", floor_char_boundary(text, CAP), text.len())
+    }
 }
 
 fn compact(v: &Value, max: usize) -> String {
@@ -393,7 +419,7 @@ impl Timeline {
                 let msg = data.get("message").cloned().unwrap_or(Value::Null);
                 let is_error = msg.get("isError").and_then(Value::as_bool) == Some(true);
                 let text = blocks_text(msg.get("content"), "text");
-                let brief = compact(&Value::String(text), 160);
+                let brief = compact(&Value::String(text.clone()), 160);
                 // 实证：关联 id 在 message.toolCallId（source.callId 同值）。
                 let call_id = msg
                     .get("toolCallId")
@@ -402,12 +428,16 @@ impl Timeline {
                     .unwrap_or("")
                     .to_string();
                 if !call_id.is_empty() {
-                    self.tool_results.insert(call_id.clone(), (brief.clone(), is_error));
+                    let full = cap_full(&text);
+                    self.tool_results.insert(call_id.clone(), (brief.clone(), is_error, full.clone()));
                     // 已有渲染行则原位合并（行文本重算，id 不变——view 不重挂）。
                     if let Some(row_id) = self.tool_rows.get(&call_id).copied() {
                         if let Some(row) = self.rows.iter_mut().find(|r| r.id == row_id) {
                             row.text = Self::tool_row_text(&row.text, &brief, is_error);
                             row.kind = if is_error { RowKind::Error } else { RowKind::Tool };
+                            if let Some(ti) = row.tool.as_mut() {
+                                ti.result_full = Some((full, is_error));
+                            }
                         }
                         return;
                     }
@@ -464,6 +494,7 @@ impl Timeline {
                     kind: RowKind::Approval,
                     text: String::new(),
                     approval: Some(Box::new(info)),
+                    tool: None,
                 });
             }
             "approval/decided" => {
@@ -596,12 +627,23 @@ impl Timeline {
         }
         let call_line = format!("→ {name}  {}", args_brief(args));
         // 结果可能先到（跨 step 重发存活于 tool_results）：直接带出合并态。
-        let (text, is_error) = match self.tool_results.get(call_id) {
-            Some((brief, err)) => (Self::tool_row_text(&call_line, brief, *err), *err),
-            None => (call_line, false),
+        let (text, is_error, prior) = match self.tool_results.get(call_id) {
+            Some((brief, err, full)) => (Self::tool_row_text(&call_line, brief, *err), *err, Some((full.clone(), *err))),
+            None => (call_line, false, None),
+        };
+        let tool = ToolRowInfo {
+            call_id: call_id.to_string(),
+            args_full: cap_full(args),
+            result_full: prior,
         };
         let id = self.alloc_id();
-        self.rows.push(Row { id, kind: if is_error { RowKind::Error } else { RowKind::Tool }, text, approval: None });
+        self.rows.push(Row {
+            id,
+            kind: if is_error { RowKind::Error } else { RowKind::Tool },
+            text,
+            approval: None,
+            tool: Some(tool),
+        });
         if !call_id.is_empty() {
             self.tool_rows.insert(call_id.to_string(), id);
         }
@@ -660,11 +702,16 @@ impl Timeline {
                             self.seen_tool_calls.insert(id_key.to_string());
                         }
                         let call_line = format!("→ {name}  {}", args_brief(&args));
-                        let (text, is_error) = match self.tool_results.get(id_key) {
-                            Some((brief, err)) => (Self::tool_row_text(&call_line, brief, *err), *err),
-                            None => (call_line, false),
+                        let (text, is_error, prior) = match self.tool_results.get(id_key) {
+                            Some((brief, err, full)) => (Self::tool_row_text(&call_line, brief, *err), *err, Some((full.clone(), *err))),
+                            None => (call_line, false, None),
                         };
-                        let row = Row::new(if is_error { RowKind::Error } else { RowKind::Tool }, text);
+                        let mut row = Row::new(if is_error { RowKind::Error } else { RowKind::Tool }, text);
+                        row.tool = Some(ToolRowInfo {
+                            call_id: id_key.to_string(),
+                            args_full: cap_full(&args),
+                            result_full: prior,
+                        });
                         out.push(row);
                         if !id_key.is_empty() {
                             tool_regs.push((out.len() - 1, id_key.to_string()));
@@ -1229,5 +1276,82 @@ mod tests {
             let out = compact(&v, max);
             assert!(out.len() <= max + 4, "max={max} len={}", out.len()); // … 3 字节 + 余量
         }
+    }
+
+    #[test]
+    fn tool_row_expansion_payload() {
+        let mut tl = Timeline::default();
+        let ev = |ety: &str, data: serde_json::Value| {
+            serde_json::json!({"type":"event","event":{"type":ety,"seq":1,"time":0,"data":data}})
+        };
+        // assistant tool-call 块路径：args 全文进负载。
+        tl.fold(&ev("assistant/message", serde_json::json!({
+            "turn": 1, "step": 1,
+            "message": {"role": "assistant", "content": [
+                {"type": "tool-call", "id": "call-x1", "name": "read", "arguments": "{\"file_path\":\"src/main.rs\"}"},
+            ]},
+        })));
+        let row = tl.rows.iter().find(|r| r.tool.is_some()).expect("tool row");
+        let ti = row.tool.as_ref().unwrap();
+        assert_eq!(ti.call_id, "call-x1");
+        assert!(ti.args_full.contains("src/main.rs"));
+        assert!(ti.result_full.is_none());
+        let row_id = row.id;
+
+        // result 到达合并：全文进负载 + 摘要行进文本。
+        tl.fold(&ev("tool/result", serde_json::json!({
+            "turn": 1, "step": 1,
+            "message": {"role": "tool", "toolCallId": "call-x1",
+                "content": [{"type": "text", "text": "pub fn main() {}
+中文注释"}], "isError": false},
+        })));
+        let row = tl.rows.iter().find(|r| r.id == row_id).expect("row stable");
+        let ti = row.tool.as_ref().unwrap();
+        let (full, err) = ti.result_full.as_ref().expect("result merged");
+        assert!(!err);
+        assert!(full.contains("pub fn main()"));
+    }
+
+    #[test]
+    fn tool_expansion_survives_step_rebuild() {
+        // 同 step 重发整段替换时，结果合并经 tool_results 表存活（回归核心）。
+        let mut tl = Timeline::default();
+        let ev = |ety: &str, data: serde_json::Value| {
+            serde_json::json!({"type":"event","event":{"type":ety,"seq":1,"time":0,"data":data}})
+        };
+        tl.fold(&ev("assistant/message", serde_json::json!({
+            "turn": 1, "step": 1,
+            "message": {"role": "assistant", "content": [
+                {"type": "tool-call", "id": "call-rb", "name": "read", "arguments": "{\"path\":\"a\"}"},
+            ]},
+        })));
+        tl.fold(&ev("tool/result", serde_json::json!({
+            "turn": 1, "step": 1,
+            "message": {"role": "tool", "toolCallId": "call-rb",
+                "content": [{"type": "text", "text": "file-body"}], "isError": false},
+        })));
+        // 同 (turn,step) 重发 assistant——触发行重建。
+        tl.fold(&ev("assistant/message", serde_json::json!({
+            "turn": 1, "step": 1,
+            "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "grew"},
+                {"type": "tool-call", "id": "call-rb", "name": "read", "arguments": "{\"path\":\"a\"}"},
+            ]},
+        })));
+        let row = tl.rows.iter().find(|r| r.tool.as_ref().is_some_and(|t| t.call_id == "call-rb")).expect("rebuilt row");
+        let (full, _) = row.tool.as_ref().unwrap().result_full.as_ref().expect("result survives rebuild");
+        assert_eq!(full, "file-body");
+    }
+
+    #[test]
+    fn cap_full_utf8_safe() {
+        // 32KB 上限 + 中文边界：截断不 panic 且注记存在。
+        let mut big = String::new();
+        while big.len() < 40 * 1024 {
+            big.push_str("中文填充 sixteen bytes");
+        }
+        let capped = cap_full(&big);
+        assert!(capped.contains("截断至 32KB"));
+        assert!(capped.len() < big.len());
     }
 }

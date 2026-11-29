@@ -123,6 +123,8 @@ struct State {
     archived: std::collections::BTreeSet<String>,
     /// 行内二段确认的待归档会话 id（一点 ✕ armed，二点确认执行）。
     archive_armed: Option<String>,
+    /// 展开的工具行 id 集（row.id 键控——重同步换行 id 自然失效收起，语义正确）。
+    expanded_tools: std::collections::BTreeSet<u64>,
 }
 
 fn smoke_enabled() -> bool {
@@ -180,6 +182,7 @@ impl State {
             model_open: false,
             archived: std::collections::BTreeSet::new(),
             archive_armed: None,
+            expanded_tools: std::collections::BTreeSet::new(),
         }
     }
 
@@ -1230,13 +1233,70 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
     } else {
         // 思维链很长，切片里截断显示（原文在 capture/日志里）。
         let body = if r.kind == RowKind::Reasoning && r.text.len() > 500 {
-            format!("{}…（思考链共 {} 字符，截断显示）", &r.text[..500], r.text.len())
+            format!("{}…（思考链共 {} 字符，截断显示）", reduce::floor_char_boundary(&r.text, 500), r.text.len())
         } else {
             r.text.clone()
         };
         text(body).font(font).color(color).selectable(true).w_full().wrap()
     };
-    row()
+    // 工具行展开：点击摘要行 toggle——展开块给出 args/result 全文（32KB 上限，
+    // reducer 截断注记）。等宽字体感由 LABEL 小字号+第二色 approximating
+    //（rune 字体栈前尚无 mono token——round-4 范围不引新 token）。
+    let expanded = s.expanded_tools.contains(&r.id);
+    let mut body_col = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .radius(8.0)
+        .px(10.0)
+        .py(6.0)
+        .fill(fill)
+        .child(content);
+    if expanded
+        && let Some(ti) = &r.tool
+    {
+        let mono = type_::LABEL.lh(16.0);
+        let mut detail = col().w_full().gap(4.0).py(4.0);
+        // callId 小字标注：与 capture/日志排查关联的键。
+        if !ti.call_id.is_empty() {
+            detail = detail.child(
+                text(format!("callId: {}", ti.call_id)).font(mono).color(t.text_secondary.alpha(0.6)).selectable(true),
+            );
+        }
+        if !ti.args_full.trim().is_empty() && ti.args_full != "{}" {
+            detail = detail.child(
+                text(format!("args: {}", ti.args_full))
+                    .font(mono)
+                    .color(t.text_secondary)
+                    .selectable(true)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        match &ti.result_full {
+            Some((full, is_err)) => {
+                detail = detail.child(
+                    text(full.clone())
+                        .font(mono)
+                        .color(if *is_err { tok::accent(2, true) } else { t.text })
+                        .selectable(true)
+                        .w_full()
+                        .wrap(),
+                );
+            }
+            None => {
+                detail = detail.child(text("（结果未达）").font(mono).color(t.text_secondary));
+            }
+        }
+        body_col = body_col.child(
+            col()
+                .w_full()
+                .pt(6.0)
+                .child(el().h(1.0).w_full().fill(t.separator))
+                .child(detail),
+        );
+    }
+
+    let mut rowel = row()
         .key(format!("tl-{}", r.id))
         .w_full()
         .py(3.0)
@@ -1247,16 +1307,21 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
                 .color(t.text_secondary)
                 .w(28.0),
         )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .radius(8.0)
-                .px(10.0)
-                .py(6.0)
-                .fill(fill)
-                .child(content),
-        )
+        .child(body_col);
+    // 仅工具行（有展开负载的）可点 toggle；其余行无交互不装按钮语义。
+    if r.tool.is_some() {
+        let rid = r.id;
+        rowel = rowel
+            .role("button")
+            .label(if expanded { "收起工具详情" } else { "展开工具详情" })
+            .focusable(true)
+            .on_press(move |s: &mut State| {
+                if !s.expanded_tools.remove(&rid) {
+                    s.expanded_tools.insert(rid);
+                }
+            });
+    }
+    rowel
 }
 
 /// 工作指示行（尾部）：相位文案 + 三拍走点动画（tick 由 poll 按 clock 推进）。
@@ -1592,14 +1657,18 @@ fn replay_scene(s: &mut State) {
     };
     for line in text.lines() {
         let Ok(frame) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        if frame.get("streamId").and_then(serde_json::Value::as_str) != Some("s2") {
-            continue;
-        }
         if frame.get("type").and_then(serde_json::Value::as_str) != Some("item") {
             continue;
         }
         // 与 net 层同一解包助手：内外层形状都容忍。
         let inner = net::payload(&frame);
+        // 流甄别按内容而非 streamId：round-4 加了 workspace/follow 后流编号漂移
+        //（s1=$events、s2=workspace、s3=session 是典型序但依赖建流时序），
+        // 会话时间线帧的判别特征是 payload type ∈ {snapshot, event}。
+        let ty = inner.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+        if ty != "snapshot" && ty != "event" {
+            continue;
+        }
         s.timeline.fold(&inner);
     }
 }
@@ -1646,7 +1715,18 @@ fn demo_scene(s: &mut State) {
     s.timeline.fold(&ev("tool/result", json!({
         "turn": 1, "step": 1,
         "message": {"role": "tool", "toolCallId": "call-demo-1",
-            "content": [{"type": "text", "text": "pub fn get(port: u16, path: &str) -> …"}], "isError": false},
+            "content": [{"type": "text", "text": "use std::net::TcpStream;
+use std::io::{Read, Write};
+
+/// 每次调用新建连接的朴素实现。
+pub fn get(port: u16, path: &str) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect((\"127.0.0.1\", port))?;
+    let req = format!(\"GET {} HTTP/1.0\r\n\r\n\", path);
+    stream.write_all(req.as_bytes())?;
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf)?;
+    Ok(buf)
+}"}], "isError": false},
     })));
     s.timeline.fold(&ev("step/end", json!({"turn": 1, "step": 1})));
     // 待决审批（live 交互）：seed 对应 waterfall 句柄，按钮可点。
@@ -1680,6 +1760,10 @@ fn demo_scene(s: &mut State) {
     // demo0002 armed（行内二段确认态：「归档？ [归档] [×]」）。
     s.archived.insert("01JZX4A1demo0003".into());
     s.archive_armed = Some("01JZX4A1demo0002".into());
+    // 展开视觉实证：read 工具行预置展开——args/result 全文块应可见。
+    if let Some(id) = s.timeline.rows.iter().find(|r| r.tool.as_ref().is_some_and(|t| t.call_id == "call-demo-1")).map(|r| r.id) {
+        s.expanded_tools.insert(id);
+    }
 }
 
 /// markdown 场景：fold 合成事件走真实 reducer 路径，覆盖 round-3 的 markdown 渲染要素——
