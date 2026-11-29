@@ -1151,7 +1151,7 @@ fn markdown_scene(s: &mut State) {
     let streaming_text = r#"先看连接池的骨架实现：
 
 ```rust
-// 复用连接：keep-alive 连接池
+// 复用连接：keep-alive 连接池。这是一行故意写得特别特别长的中文注释，用来验证超出卡片宽度的代码行在默认配置下会软换行而不是溢出卡片边缘或者横向滚动
 pub struct Pool {
     idle: Vec<Conn>,  // 空闲连接队列，后进先出
 }
