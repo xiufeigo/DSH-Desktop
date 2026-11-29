@@ -179,7 +179,9 @@ impl Timeline {
         self.open_step.map(|(_, _, start, end)| (start, end))
     }
 
-    fn push(&mut self, kind: RowKind, text: impl Into<String>) {
+    /// 追加一行并分配单调 id——view key 依赖唯一性，UI 层推日志/错误行
+    /// 必须走这里而不是直接 rows.push（Row::new 的 id 恒 0 会撞 key）。
+    pub fn push(&mut self, kind: RowKind, text: impl Into<String>) {
         let id = self.alloc_id();
         self.rows.push(Row { id, ..Row::new(kind, text) });
     }
@@ -198,7 +200,14 @@ impl Timeline {
     pub fn fold(&mut self, value: &Value) {
         let ty = value.get("type").and_then(Value::as_str).unwrap_or("?");
         match ty {
-            "snapshot" => self.fold_snapshot(value),
+            // snapshot 是 follow opening 的权威全量（重连重同步的语义基础）：
+            // 先清空再折叠——首次 follow 时时间线本就为空（clear 是无操作），
+            // 重连重 follow 时这正是丢弃断连期间不确定状态、按快照重建的正确语义。
+            // 更老的历史不丢：hasMore/cut 由快照重设，分页可重新回翻。
+            "snapshot" => {
+                self.clear();
+                self.fold_snapshot(value);
+            }
             "event" => self.fold_record(value),
             other => self.log_once(
                 format!("frame:{other}"),
@@ -1106,5 +1115,38 @@ mod tests {
         tl.fold(&event("step/start", json!({"turn": 1, "step": 1})));
         tl.fold(&event("step/end", json!({"turn": 1, "step": 1})));
         assert!(tl.rows.is_empty(), "step 事件不落行: {:?}", tl.rows);
+    }
+
+    #[test]
+    fn resync_snapshot_replaces_prior_rows() {
+        // round-3 工单 C 核心语义：重连后的 opening snapshot 是权威全量——
+        // 断连前折叠的行必须被替换而不是合并（否则重连一次行翻倍）。
+        let mut tl = Timeline::default();
+        tl.fold(&json!({
+            "type": "snapshot", "header": {}, "cursor": 2, "hasMore": false,
+            "projections": {"values": {"title": "t"}},
+            "records": [
+                {"type":"event","event":{"type":"user/message","seq":1,"time":0,"data":{
+                    "content":[{"type":"text","text":"第一条"}],"source":{"kind":"user"},"role":"user"}}},
+            ],
+        }));
+        tl.fold(&event("user/message", json!({
+            "content":[{"type":"text","text":"断连前的增量"}],"source":{"kind":"user"},"role":"user",
+        })));
+        assert_eq!(tl.rows.iter().filter(|r| r.kind == RowKind::User).count(), 2);
+        // 重连重同步：opening snapshot 只含权威窗口（此处故意不含「断连前的增量」）。
+        tl.fold(&json!({
+            "type": "snapshot", "header": {}, "cursor": 3, "hasMore": false,
+            "projections": {"values": {"title": "t"}},
+            "records": [
+                {"type":"event","event":{"type":"user/message","seq":1,"time":0,"data":{
+                    "content":[{"type":"text","text":"第一条"}],"source":{"kind":"user"},"role":"user"}}},
+                {"type":"event","event":{"type":"user/message","seq":2,"time":0,"data":{
+                    "content":[{"type":"text","text":"断连前的增量"}],"source":{"kind":"user"},"role":"user"}}},
+            ],
+        }));
+        let texts: Vec<&str> = tl.rows.iter().filter(|r| r.kind == RowKind::User).map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, vec!["第一条", "断连前的增量"], "重同步必须替换而非叠加: {texts:?}");
+        assert_eq!(tl.cut, Some(3), "分页 cut 由新快照重设");
     }
 }

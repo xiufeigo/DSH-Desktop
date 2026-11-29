@@ -91,10 +91,41 @@ pub enum NetEvent {
     WaterfallAnswered { event_id: String, result: Result<(), String> },
     PromptResult { session_id: String, result: Result<Value, String> },
     /// session/page 成功：records 与增量帧同形（`{type:"event",event}`）。
-    PageLoaded { session_id: String, records: Vec<Value>, has_more: bool },
+    /// through_seq 回显请求时的 cut——重同步会重设 cut，UI 借此丢弃过期页。
+    PageLoaded { session_id: String, records: Vec<Value>, has_more: bool, through_seq: i64 },
     PageError { session_id: String, error: String },
     Error(String),
-    MuxDied,
+    /// mux 死亡（终止事件或 channel 断开），net 进入自动重连——UI 转降级态，
+    /// 待决 waterfall 句柄随连接作废应清除。reason 是诊断串（close code/io error）。
+    MuxDied { reason: String },
+}
+
+/// mux 连接状态机：Live 持全部按连接有效的句柄（流 id 随连接作废），
+/// Dead 只记重试节拍。follow_session 是跨连接存活的**期望状态**——重连成功后
+/// 按期望重新 open follow 流，opening snapshot 驱动 UI 侧权威重同步。
+struct Live {
+    mux: Mux,
+    events_sid: String,
+    follow_sid: Option<String>,
+}
+
+enum MuxConn {
+    Live(Live),
+    Dead { attempt: u32, next_attempt: Instant },
+}
+
+/// 重连退避：200ms 起步 ×2，封顶 3.2s（attempt≥4 后恒定）。loopback 连接失败
+/// 是即时的（connection refused），退避只为不在 host 重启窗口内空转刷日志。
+fn backoff(attempt: u32) -> Duration {
+    Duration::from_millis(200u64 << attempt.min(4))
+}
+
+/// 在 live 连接上按期望状态开 follow 流（先 cancel 旧流）。期望本身由调用方维护。
+fn open_follow(live: &mut Live, session_id: &str) {
+    if let Some(old) = live.follow_sid.take() {
+        live.mux.cancel_stream(&old);
+    }
+    live.follow_sid = Some(live.mux.open_stream("session/follow", follow_request_payload(session_id)));
 }
 
 #[derive(Debug, Clone)]
@@ -384,6 +415,7 @@ pub fn run(
     let events_sid = mux.open_stream("$events", dsh_wire::mux::events_payload());
     eprintln!("[dsh-shell] lifecycle: mux-ready $events={events_sid}");
     send(&ui, &waker, NetEvent::MuxReady);
+    let mut mux_conn = MuxConn::Live(Live { mux, events_sid, follow_sid: None });
 
     match list_sessions(port, &cookie) {
         Ok(list) => {
@@ -396,13 +428,22 @@ pub fn run(
         }
     }
 
-    let mut follow_sid: Option<String> = None;
+    // 期望状态：要 follow 的会话。跨连接存活——mux 死亡时流句柄作废，重连后按期望重开。
     let mut follow_session: Option<String> = None;
-    // $events ready 帧的 clientId——waterfall 应答的必填键。
+    // $events ready 帧的 clientId——waterfall 应答的必填键。按连接有效：重连后清空等新 ready。
     let mut client_id = String::new();
     // smoke 的 turn/end 扫描只在「我们的 prompt 已被接受」后激活——follow-mode 与
     // smoke 同时设定时，历史会话快照里的旧 turn/end 不能误判成本次结果。
     let mut smoke_scan = false;
+    // 测试钩子 DSH_SHELL_MUX_KILL_AFTER=<ms>：boot 后计时，到点强制走一次 mux 死亡
+    // 转移（drop 连接→真实 socket 关闭，服务端看到真断连），验证重连+重同步链路。
+    let mut mux_kill_at = std::env::var("DSH_SHELL_MUX_KILL_AFTER")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|ms| {
+            eprintln!("[dsh-shell] TEST-HOOK: mux kill scheduled in {ms}ms");
+            Instant::now() + Duration::from_millis(ms)
+        });
 
     // smoke 的可选覆盖：prompt 文本、模型选择（provider/model）。
     let smoke_prompt = std::env::var("DSH_SHELL_SMOKE_PROMPT").unwrap_or_else(|_| {
@@ -415,9 +456,11 @@ pub fn run(
     // 用真实历史验证 snapshot 折叠与渲染，无需可用模型。
     if let Ok(follow_id) = std::env::var("DSH_SHELL_FOLLOW") {
         if !follow_id.is_empty() {
-            follow_sid = Some(mux.open_stream("session/follow", follow_request_payload(&follow_id)));
+            if let MuxConn::Live(live) = &mut mux_conn {
+                open_follow(live, &follow_id);
+            }
             follow_session = Some(follow_id.clone());
-            eprintln!("[dsh-shell] follow-mode: following {follow_id} as {:?}", follow_sid);
+            eprintln!("[dsh-shell] follow-mode: following {follow_id}");
             send(&ui, &waker, NetEvent::SessionCreated(follow_id));
         }
     } else if smoke {
@@ -425,9 +468,11 @@ pub fn run(
         match create_session(port, &cookie) {
             Ok(id) => {
                 eprintln!("[dsh-shell] smoke: session created {id}");
-                follow_sid = Some(mux.open_stream("session/follow", follow_request_payload(&id)));
+                if let MuxConn::Live(live) = &mut mux_conn {
+                    open_follow(live, &id);
+                }
                 follow_session = Some(id.clone());
-                eprintln!("[dsh-shell] smoke: following {} as {:?}", id, follow_sid);
+                eprintln!("[dsh-shell] smoke: following {id}");
                 send(&ui, &waker, NetEvent::SessionCreated(id.clone()));
                 // 可选：先切模型（实证模型 stepfun/step-5-preview）。
                 if let Some(spec) = smoke_model.as_deref()
@@ -457,13 +502,43 @@ pub fn run(
     }
 
     loop {
-        // smoke 硬超时：每圈检查（recv_timeout 100ms 保证粒度足够）。
+        // smoke 硬超时：每圈检查（recv 100ms / dead 50ms 节拍保证粒度足够）。
         if let Some(deadline) = smoke_deadline
             && Instant::now() >= deadline
         {
             smoke_exit(&host, &mut capture, 2, "hard timeout — turn 未在时限内结束");
         }
-        // 命令全部是非阻塞排空；RPC 本身很快（loopback）。
+
+        // ── 重连尝试：到期才试。loopback 连接失败即时返回（connection refused），
+        // 不会阻塞命令处理；成功后按期望状态重开流——$events 先开（clientId 等
+        // 新 ready 帧），follow 重开的 opening snapshot 驱动 UI 权威重同步。
+        if let MuxConn::Dead { attempt, next_attempt } = mux_conn
+            && Instant::now() >= next_attempt
+        {
+            match Mux::connect(port, &cookie) {
+                Ok(mux) => {
+                    eprintln!("[dsh-shell] reconnect: mux reconnected (after {attempt} failed attempts)");
+                    let events_sid = mux.open_stream("$events", dsh_wire::mux::events_payload());
+                    let mut live = Live { mux, events_sid, follow_sid: None };
+                    if let Some(sess) = follow_session.clone() {
+                        open_follow(&mut live, &sess);
+                        eprintln!("[dsh-shell] reconnect: re-following {sess}（snapshot 权威重同步）");
+                    }
+                    mux_conn = MuxConn::Live(live);
+                    client_id.clear();
+                    send(&ui, &waker, NetEvent::MuxReady);
+                }
+                Err(e) => {
+                    let attempt = attempt + 1;
+                    eprintln!("[dsh-shell] reconnect: attempt {attempt} failed: {e}");
+                    mux_conn = MuxConn::Dead { attempt, next_attempt: Instant::now() + backoff(attempt) };
+                }
+            }
+        }
+
+        // 命令全部是非阻塞排空；RPC 走 HTTP 不走 mux——Dead 期间照常可用
+        // （host 活着时 prompt/page 等 unary 调用不受 mux 死亡影响；
+        // 重同步后快照自然包含断连期间的全部进展）。
         while let Ok(c) = cmd.try_recv() {
             match c {
                 Cmd::RefreshSessions => match list_sessions(port, &cookie) {
@@ -475,11 +550,9 @@ pub fn run(
                 },
                 Cmd::CreateSession => match create_session(port, &cookie) {
                     Ok(id) => {
-                        if let Some(old) = follow_sid.take() {
-                            mux.cancel_stream(&old);
+                        if let MuxConn::Live(live) = &mut mux_conn {
+                            open_follow(live, &id);
                         }
-                        follow_sid =
-                            Some(mux.open_stream("session/follow", follow_request_payload(&id)));
                         follow_session = Some(id.clone());
                         // DSH_SHELL_MODEL=provider/model：新会话创建后切模型（实证流程用
                         // stepfun/step-5-preview；不设则沿用 host/profile 默认）。
@@ -498,11 +571,10 @@ pub fn run(
                 },
                 Cmd::Follow(id) => {
                     if follow_session.as_deref() != Some(id.as_str()) {
-                        if let Some(old) = follow_sid.take() {
-                            mux.cancel_stream(&old);
+                        if let MuxConn::Live(live) = &mut mux_conn {
+                            open_follow(live, &id);
                         }
-                        follow_sid =
-                            Some(mux.open_stream("session/follow", follow_request_payload(&id)));
+                        // Dead 期间只记期望：重连成功后按期望重开（快照重同步）。
                         follow_session = Some(id);
                     }
                 }
@@ -515,10 +587,10 @@ pub fn run(
                 }
                 Cmd::AnswerWaterfall { event_id, approve } => {
                     if client_id.is_empty() {
-                        eprintln!("[dsh-shell] approval: no clientId yet（events ready 未到），拒答");
+                        eprintln!("[dsh-shell] approval: no clientId yet（events ready 未到/重连中），拒答");
                         send(&ui, &waker, NetEvent::WaterfallAnswered {
                             event_id,
-                            result: Err("events 流 ready 未到，无 clientId".into()),
+                            result: Err("events 流 ready 未到（或重连中），无 clientId".into()),
                         });
                         continue;
                     }
@@ -533,7 +605,7 @@ pub fn run(
                     match load_page(port, &cookie, &session_id, through_seq, before_seq) {
                         Ok((records, has_more)) => {
                             eprintln!("[dsh-shell] page: {} records, hasMore={has_more}", records.len());
-                            send(&ui, &waker, NetEvent::PageLoaded { session_id, records, has_more });
+                            send(&ui, &waker, NetEvent::PageLoaded { session_id, records, has_more, through_seq });
                         }
                         Err(e) => send(&ui, &waker, NetEvent::PageError { session_id, error: e }),
                     }
@@ -544,102 +616,136 @@ pub fn run(
                 }
             }
         }
-        match mux.rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(ev) => {
-                if let Some(cap) = capture.as_mut() {
-                    use std::io::Write;
-                    let _ = writeln!(cap, "{}", ev.value);
-                }
-                let inner = payload(&ev.value);
-                if ev.stream_id == events_sid {
-                    let ty = inner.get("type").and_then(Value::as_str).unwrap_or("");
-                    match ty {
-                        "ready" => {
-                            client_id = inner
-                                .get("clientId")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            eprintln!("[dsh-shell] events: ready clientId={client_id}");
-                            send(&ui, &waker, NetEvent::Global(inner));
+
+        // ── 死亡检测聚合：终止事件（空 streamId + Error kind，先于 channel 断开
+        // 到达且带诊断细节）、channel 断开、测试钩子强制。统一在圈尾做死亡转移。
+        let mut death: Option<String> = None;
+        if let Some(kill_at) = mux_kill_at
+            && Instant::now() >= kill_at
+        {
+            mux_kill_at = None;
+            if matches!(mux_conn, MuxConn::Live(_)) {
+                eprintln!("[dsh-shell] TEST-HOOK: forcing mux death (DSH_SHELL_MUX_KILL_AFTER)");
+                death = Some("test-hook forced kill".into());
+            }
+        }
+        if death.is_none() {
+            if let MuxConn::Live(live) = &mux_conn {
+                match live.mux.rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(ev) => {
+                        if let Some(cap) = capture.as_mut() {
+                            use std::io::Write;
+                            let _ = writeln!(cap, "{}", ev.value);
                         }
-                        "waterfall" => {
-                            let event = inner.get("event").and_then(Value::as_str).unwrap_or("?");
-                            let event_id = inner.get("eventId").and_then(Value::as_str).unwrap_or("").to_string();
-                            eprintln!(
-                                "[dsh-shell] approval: waterfall {event} eventId={event_id} agent={}",
-                                inner.get("agentId").and_then(Value::as_str).unwrap_or("?"),
-                            );
-                            if event == "approval/request" {
-                                send(&ui, &waker, NetEvent::Waterfall(inner));
-                            } else {
-                                // 非审批类 waterfall（user-questions/request 等）：round-2 不处理——
-                                // 立即答 {kind:"next"} 传给下一个 listener，避免阻塞整条瀑布链
-                                //（host 无其他 handler 时落到默认 fail-closed，语义正确）。
-                                if !client_id.is_empty() {
-                                    let payload = json!({"args":{
-                                        "clientId": client_id,
-                                        "eventId": event_id,
-                                        "outcome": {"kind": "next"},
-                                    }});
-                                    match rpc(port, &cookie, "$events/result", payload) {
-                                        Ok(_) => eprintln!("[dsh-shell] waterfall {event}: answered next（未实现类型，传递）"),
-                                        Err(e) => eprintln!("[dsh-shell] waterfall {event}: next answer FAILED: {e}"),
+                        let inner = payload(&ev.value);
+                        // mux 终止事件：空 stream_id + Error kind（type 区分 close/error）。
+                        if ev.stream_id.is_empty() && ev.kind == StreamKind::Error {
+                            death = Some(format!(
+                                "{}: {}",
+                                inner.get("type").and_then(Value::as_str).unwrap_or("transport"),
+                                preview(&inner, 200)
+                            ));
+                        } else if ev.stream_id == live.events_sid {
+                            let ty = inner.get("type").and_then(Value::as_str).unwrap_or("");
+                            match ty {
+                                "ready" => {
+                                    client_id = inner
+                                        .get("clientId")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    eprintln!("[dsh-shell] events: ready clientId={client_id}");
+                                    send(&ui, &waker, NetEvent::Global(inner));
+                                }
+                                "waterfall" => {
+                                    let event = inner.get("event").and_then(Value::as_str).unwrap_or("?");
+                                    let event_id = inner.get("eventId").and_then(Value::as_str).unwrap_or("").to_string();
+                                    eprintln!(
+                                        "[dsh-shell] approval: waterfall {event} eventId={event_id} agent={}",
+                                        inner.get("agentId").and_then(Value::as_str).unwrap_or("?"),
+                                    );
+                                    if event == "approval/request" {
+                                        send(&ui, &waker, NetEvent::Waterfall(inner));
+                                    } else {
+                                        // 非审批类 waterfall（user-questions/request 等）：round-2 不处理——
+                                        // 立即答 {kind:"next"} 传给下一个 listener，避免阻塞整条瀑布链
+                                        //（host 无其他 handler 时落到默认 fail-closed，语义正确）。
+                                        if !client_id.is_empty() {
+                                            let payload = json!({"args":{
+                                                "clientId": client_id,
+                                                "eventId": event_id,
+                                                "outcome": {"kind": "next"},
+                                            }});
+                                            match rpc(port, &cookie, "$events/result", payload) {
+                                                Ok(_) => eprintln!("[dsh-shell] waterfall {event}: answered next（未实现类型，传递）"),
+                                                Err(e) => eprintln!("[dsh-shell] waterfall {event}: next answer FAILED: {e}"),
+                                            }
+                                        }
                                     }
+                                }
+                                "cancel" => {
+                                    let event_id = inner
+                                        .get("eventId")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    eprintln!("[dsh-shell] approval: cancel eventId={event_id}");
+                                    send(&ui, &waker, NetEvent::WaterfallCancel { event_id });
+                                }
+                                _ => send(&ui, &waker, NetEvent::Global(inner)),
+                            }
+                        } else if Some(&ev.stream_id) == live.follow_sid.as_ref() {
+                            let session_id = follow_session.clone().unwrap_or_default();
+                            match ev.kind {
+                                StreamKind::Item => {
+                                    // smoke 结果判定：turn/end 是终局语义——completed 成功，
+                                    // 其余 reason kind（error/aborted/未知）都是失败。帧已落 capture，
+                                    // 进程随即退出，UI 渲染与否无关紧要（回放场景离线复核）。
+                                    if smoke_scan
+                                        && let Some(kind) = turn_end_kind(&inner)
+                                    {
+                                        let code = if kind == "completed" { 0 } else { 1 };
+                                        smoke_exit(&host, &mut capture, code, &format!("turn/end reason.kind={kind}"));
+                                    }
+                                    send(&ui, &waker, NetEvent::FollowItem { session_id, value: inner })
+                                }
+                                StreamKind::End => {
+                                    send(&ui, &waker, NetEvent::FollowEnd { session_id })
+                                }
+                                StreamKind::Error => {
+                                    send(&ui, &waker, NetEvent::FollowError {
+                                        session_id,
+                                        error: preview(&inner, 300),
+                                    })
                                 }
                             }
                         }
-                        "cancel" => {
-                            let event_id = inner
-                                .get("eventId")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            eprintln!("[dsh-shell] approval: cancel eventId={event_id}");
-                            send(&ui, &waker, NetEvent::WaterfallCancel { event_id });
-                        }
-                        _ => send(&ui, &waker, NetEvent::Global(inner)),
+                        // 不再跟踪的旧 follow 流的尾帧：丢掉。
                     }
-                    continue;
-                }
-                if Some(&ev.stream_id) == follow_sid.as_ref() {
-                    let session_id = follow_session.clone().unwrap_or_default();
-                    match ev.kind {
-                        StreamKind::Item => {
-                            // smoke 结果判定：turn/end 是终局语义——completed 成功，
-                            // 其余 reason kind（error/aborted/未知）都是失败。帧已落 capture，
-                            // 进程随即退出，UI 渲染与否无关紧要（回放场景离线复核）。
-                            if smoke_scan
-                                && let Some(kind) = turn_end_kind(&inner)
-                            {
-                                let code = if kind == "completed" { 0 } else { 1 };
-                                smoke_exit(&host, &mut capture, code, &format!("turn/end reason.kind={kind}"));
-                            }
-                            send(&ui, &waker, NetEvent::FollowItem { session_id, value: inner })
-                        }
-                        StreamKind::End => {
-                            send(&ui, &waker, NetEvent::FollowEnd { session_id })
-                        }
-                        StreamKind::Error => {
-                            send(&ui, &waker, NetEvent::FollowError {
-                                session_id,
-                                error: preview(&inner, 300),
-                            })
-                        }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        death = Some("channel disconnected without terminal event".into());
                     }
-                    continue;
                 }
-                // 不再跟踪的旧 follow 流的尾帧：丢掉。
+            } else {
+                // Dead 状态不空转：50ms 节拍（命令延迟上限可忽略）。
+                std::thread::sleep(Duration::from_millis(50));
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                eprintln!("[dsh-shell] net: mux disconnected");
-                send(&ui, &waker, NetEvent::MuxDied);
-                if smoke {
-                    smoke_exit(&host, &mut capture, 3, "mux died mid-run");
-                }
-                return;
+        }
+
+        // ── 统一死亡转移：drop 连接（写线程 disconnect 退出→socket shutdown→读线程
+        // 退出，工单 B 卫生保证无泄漏）、clientId 作废、UI 转降级态、重连排起。
+        if let Some(reason) = death {
+            let prev = std::mem::replace(
+                &mut mux_conn,
+                MuxConn::Dead { attempt: 0, next_attempt: Instant::now() + backoff(0) },
+            );
+            if let MuxConn::Live(live) = prev {
+                drop(live);
             }
+            client_id.clear();
+            eprintln!("[dsh-shell] net: mux died — {reason}；自动重连已排起");
+            send(&ui, &waker, NetEvent::MuxDied { reason });
         }
     }
 }

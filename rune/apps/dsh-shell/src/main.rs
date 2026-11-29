@@ -31,6 +31,8 @@ use std::time::Duration;
 enum Conn {
     Booting,
     Ready(u16),
+    /// host 在但 mux 死亡，net 层自动重连中（重连后 follow 快照权威重同步）。
+    Reconnecting(u16),
     Failed(String),
 }
 
@@ -150,10 +152,10 @@ impl State {
             return;
         }
         let Some(session_id) = self.selected.clone() else {
-            self.timeline.rows.push(reduce::Row::new(
+            self.timeline.push(
                 RowKind::Error,
                 "未选择会话：先点左侧会话或「+ 新会话」",
-            ));
+            );
             return;
         };
         self.input.clear();
@@ -274,7 +276,13 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             NetEvent::BootFailed(e) => {
                 s.conn = Conn::Failed(e);
             }
-            NetEvent::MuxReady => {}
+            NetEvent::MuxReady => {
+                // 重连成功：降级态回到 Ready，时间线留重连证据（首次 boot 的 MuxReady 不落行）。
+                if let Conn::Reconnecting(port) = s.conn {
+                    s.conn = Conn::Ready(port);
+                    s.timeline.push(RowKind::Log, "已重连 — 会话按最新快照重同步");
+                }
+            }
             NetEvent::Sessions(list) => {
                 s.sessions = list;
                 // 还没选中任何会话时自动选第一个，让首屏有内容。
@@ -304,14 +312,12 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
             NetEvent::FollowEnd { session_id } => {
                 if s.selected.as_deref() == Some(session_id.as_str()) {
-                    s.timeline.rows.push(reduce::Row::new(RowKind::Log, "follow 流结束"));
+                    s.timeline.push(RowKind::Log, "follow 流结束");
                 }
             }
             NetEvent::FollowError { session_id, error } => {
                 if s.selected.as_deref() == Some(session_id.as_str()) {
-                    s.timeline
-                        .rows
-                        .push(reduce::Row::new(RowKind::Error, format!("follow 流错误: {error}")));
+                    s.timeline.push(RowKind::Error, format!("follow 流错误: {error}"));
                 }
             }
             NetEvent::Global(value) => {
@@ -351,14 +357,19 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 if s.selected.as_deref() == Some(session_id.as_str())
                     && let Err(e) = result
                 {
-                    s.timeline
-                        .rows
-                        .push(reduce::Row::new(RowKind::Error, format!("prompt 被拒: {e}")));
+                    s.timeline.push(RowKind::Error, format!("prompt 被拒: {e}"));
                 }
             }
-            NetEvent::PageLoaded { session_id, records, has_more } => {
+            NetEvent::PageLoaded { session_id, records, has_more, through_seq } => {
                 if s.selected.as_deref() == Some(session_id.as_str()) {
-                    if records.is_empty() {
+                    // 过期页守卫：请求发出后发生过重同步（cut 被快照重设）时整页丢弃——
+                    // 页记录是与旧 cut 对齐的窗口，prepend 会与新快照时间线重叠/错位。
+                    // page_loading 无论如何都复位：在途请求已了结，不阻塞后续翻页。
+                    let stale = s.timeline.cut != Some(through_seq as u64);
+                    if stale {
+                        eprintln!("[dsh-shell] ui: page STALE (cut moved by resync), dropped");
+                        s.page_anchor = None;
+                    } else if records.is_empty() {
                         // 空页防死循环：视为没有更多。
                         eprintln!("[dsh-shell] ui: page empty — pagination exhausted");
                         s.page_exhausted = true;
@@ -380,10 +391,22 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
             }
             NetEvent::Error(e) => {
-                s.timeline.rows.push(reduce::Row::new(RowKind::Error, e));
+                s.timeline.push(RowKind::Error, e);
             }
-            NetEvent::MuxDied => {
-                s.conn = Conn::Failed("mux 连接断开".into());
+            NetEvent::MuxDied { reason } => {
+                eprintln!("[dsh-shell] ui: mux died — {reason}");
+                if let Conn::Ready(port) = s.conn {
+                    s.conn = Conn::Reconnecting(port);
+                }
+                // 待决 waterfall 句柄按连接有效——连接死了全部作废；host 若仍持有
+                // 未决审批会在重连后的新 events 流上重投（实证问题，重投则卡片重建）。
+                if !s.waterfalls.is_empty() {
+                    s.waterfalls.clear();
+                }
+                s.timeline.push(
+                    RowKind::Log,
+                    format!("连接中断（{}）— 自动重连中…", if reason.len() > 60 { &reason[..60] } else { &reason }),
+                );
             }
         }
     }
@@ -451,6 +474,7 @@ fn conn_label(s: &State) -> String {
     match &s.conn {
         Conn::Booting => "连接 host 中…".to_string(),
         Conn::Ready(port) => format!("已连接 · 127.0.0.1:{port}"),
+        Conn::Reconnecting(_) => "连接中断 · 自动重连中…".to_string(),
         Conn::Failed(e) => format!("连接失败: {e}"),
     }
 }
@@ -964,7 +988,7 @@ fn replay_scene(s: &mut State) {
     s.selected = Some("session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into());
     let path = std::env::temp_dir().join("dsh-shell-capture.jsonl");
     let Ok(text) = std::fs::read_to_string(&path) else {
-        s.timeline.rows.push(reduce::Row::new(RowKind::Error, format!("无 capture 文件: {}", path.display())));
+        s.timeline.push(RowKind::Error, format!("无 capture 文件: {}", path.display()));
         return;
     };
     for line in text.lines() {
