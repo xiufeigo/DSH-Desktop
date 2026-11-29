@@ -103,16 +103,17 @@
 
 ## 4. 阶段总览
 
-> **进度快照（2026-11-29，round-5 第二批后）**：
-> - **Phase 1 垂直切片 + round-2/3/4 完成**——round-4 七项全实证（模型选择/归档/中断/实时化/工具展开/重命名/composer 历史），详见 parity-ledger。
-> - **round-5 已落地七项**：dsh-session crate 抽取（`16eae16`）、会话 cwd（`53ea7fd`）、token 用量（`d9ac20b`）、上下文占用百分比（`1ee6ebe` 系）、时间线降噪（`5f76735` 系）、sidebar 活跃排序（`5926048`）、会话全文搜索（`2d94c11`——`--patch` overlay 部署层启用机制）。
-> - **round-5 剩余候选**：
->   1. **审批/权限模式设置 UI**——`permission/preset`/`approval/policy` 投影实证存在，但 session RPC 面无显式 setter；设置通道疑在 `session/control`（schema 未深挖，调查引线已留——typert 描述符在 `dsh-api-session-controller/lib/typert.host.js`）
->   2. prompt 队列可见性——排队本就工作（`mode:"queue"` 实证），`inbox` 投影（`{next-turn,next-step}`）在 session/list 实证可见；纯 UI surfacing 工单
->   3. 交互式 UI 人工验收（等人工）
->   4. net.rs 入 crate 架构评估
-> - **真实 home 搜索限制**：新版 harness `job/registered` 日志触发索引严格性拒绝（`dsh-session-persistence` 故意设计、无容忍开关）——随上游版本同步自然消解；UI 降级为时间线错误行。
-> - 51/51 测试绿，workspace 零警告，`rune-native` 树净。
+> **进度快照（2026-11-29，round-5 收官）**：
+> - **Phase 1 垂直切片 + round-2/3/4 完成**——round-4 七项全实证，详见 parity-ledger。
+> - **round-5 九项全落地**：dsh-session crate 抽取、会话 cwd、token 用量、上下文占用百分比、
+>   时间线降噪、sidebar 活跃排序、会话全文搜索（`--patch` overlay 部署启用）、prompt 队列可见性+移除控制
+>   （`21a63c2`）、斜杠命令支持+权限预设切换（`8a81fdf`——host 命令系统 commands/execute 实证打通，
+>   `/permission` `/compact` `/goal` 等 6 命令可用）。
+> - **round-5 候选清零**：审批设置缺口经斜杠命令系统闭环（独立 picker UI 降级为 nice-to-have）；
+>   队列显式化已落地；剩余仅交互式人工验收（等人工）与 net.rs 架构评估（可选）。
+> - **round-6 候选**：todo 投影显示（`todo/write`+todos 投影 schema 已实证）、compaction 事件可见性、
+>   斜杠命令自动补全菜单（commands/list 目录已通）、session/fork、交互式 UI 人工验收。
+> - 55/55 测试绿（session 36+shell 3+wire 12+host 4），workspace 零警告，`rune-native` 树净。
 
 > - **Phase 0 全部通过** ✅ —— 0.1 协议（72/72 端点可达、双认证、mux、waterfall 闭环）、0.2 IME（一票否决解除，微信/微软拼音双验证）、0.3 sidecar（Rust 探针实证生命周期）
 > - **Phase 1 垂直切片完成** ✅ —— `rune/apps/dsh-shell` 端到端跑通：真实 home、stepfun/step-5-preview、工具调用渲染、9/9 reducer 单测、headless 快照验证
