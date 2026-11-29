@@ -400,6 +400,9 @@ pub fn run(
     let mut follow_session: Option<String> = None;
     // $events ready 帧的 clientId——waterfall 应答的必填键。
     let mut client_id = String::new();
+    // smoke 的 turn/end 扫描只在「我们的 prompt 已被接受」后激活——follow-mode 与
+    // smoke 同时设定时，历史会话快照里的旧 turn/end 不能误判成本次结果。
+    let mut smoke_scan = false;
 
     // smoke 的可选覆盖：prompt 文本、模型选择（provider/model）。
     let smoke_prompt = std::env::var("DSH_SHELL_SMOKE_PROMPT").unwrap_or_else(|_| {
@@ -436,7 +439,10 @@ pub fn run(
                     }
                 }
                 match send_prompt(port, &cookie, &id, &smoke_prompt) {
-                    Ok(v) => eprintln!("[dsh-shell] smoke: prompt accepted: {}", preview(&v, 200)),
+                    Ok(v) => {
+                        eprintln!("[dsh-shell] smoke: prompt accepted: {}", preview(&v, 200));
+                        smoke_scan = true;
+                    }
                     Err(e) => {
                         eprintln!("[dsh-shell] smoke: prompt FAILED: {e}");
                         smoke_exit(&host, &mut capture, 3, "prompt rejected");
@@ -451,6 +457,12 @@ pub fn run(
     }
 
     loop {
+        // smoke 硬超时：每圈检查（recv_timeout 100ms 保证粒度足够）。
+        if let Some(deadline) = smoke_deadline
+            && Instant::now() >= deadline
+        {
+            smoke_exit(&host, &mut capture, 2, "hard timeout — turn 未在时限内结束");
+        }
         // 命令全部是非阻塞排空；RPC 本身很快（loopback）。
         while let Ok(c) = cmd.try_recv() {
             match c {
@@ -594,6 +606,15 @@ pub fn run(
                     let session_id = follow_session.clone().unwrap_or_default();
                     match ev.kind {
                         StreamKind::Item => {
+                            // smoke 结果判定：turn/end 是终局语义——completed 成功，
+                            // 其余 reason kind（error/aborted/未知）都是失败。帧已落 capture，
+                            // 进程随即退出，UI 渲染与否无关紧要（回放场景离线复核）。
+                            if smoke_scan
+                                && let Some(kind) = turn_end_kind(&inner)
+                            {
+                                let code = if kind == "completed" { 0 } else { 1 };
+                                smoke_exit(&host, &mut capture, code, &format!("turn/end reason.kind={kind}"));
+                            }
                             send(&ui, &waker, NetEvent::FollowItem { session_id, value: inner })
                         }
                         StreamKind::End => {
@@ -614,6 +635,9 @@ pub fn run(
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 eprintln!("[dsh-shell] net: mux disconnected");
                 send(&ui, &waker, NetEvent::MuxDied);
+                if smoke {
+                    smoke_exit(&host, &mut capture, 3, "mux died mid-run");
+                }
                 return;
             }
         }

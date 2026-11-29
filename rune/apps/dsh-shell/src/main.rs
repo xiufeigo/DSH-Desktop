@@ -57,7 +57,7 @@ struct State {
     selected: Option<String>,
     timeline: Timeline,
     global_events: u64,
-    host: Option<dsh_host::HostProcess>,
+    host: Option<net::SharedHost>,
     smoke: bool,
     ui_rx: mpsc::Receiver<NetEvent>,
     ui_tx: mpsc::Sender<NetEvent>,
@@ -1186,8 +1186,10 @@ fn main() {
     };
     App::new(spec)
         .on_close(|s: &mut State, _tx| {
-            // Drop HostProcess → 杀 sidecar 子进程树。
-            s.host = None;
+            // 共享槽取走 host 并杀子进程树（幂等——net 的 smoke 退出可能已先杀）。
+            if let Some(host) = s.host.take() {
+                net::kill_shared_host(&host);
+            }
             s.send(Cmd::Shutdown);
         })
         .run();

@@ -28,10 +28,10 @@
 
 use crate::{Result, WireError};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::{Message, WebSocket};
 
@@ -99,62 +99,83 @@ impl Mux {
 
         let write_sock = reader_ws.get_ref().try_clone()?;
         let keepalive = config.keepalive;
-        thread::spawn(move || {
-            // 注意：写线程刻意不持有 event_tx——socket 死亡时读线程必然先于/同时感知
-            // （Close 帧或读错误）并发终止事件；若写线程也持有克隆，channel 在 mux 死后
-            // 永不断开（写线程阻塞在 recv），消费方无法靠 disconnect 判死。
-            let mut writer = WebSocket::from_raw_socket(write_sock, tungstenite::protocol::Role::Client, None);
-            loop {
-                // keepalive 开启时用 recv_timeout 空闲发 ping；否则无限阻塞等帧。
-                let next = match keepalive {
-                    Some(interval) => match write_rx.recv_timeout(interval) {
-                        Ok(text) => Some(text),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if writer.send(Message::Ping(Vec::new().into())).is_err() || writer.flush().is_err() {
+        // 死亡信号：读线程检测到 socket 死亡（Close/读错误）时置位并 shutdown 底层
+        // socket——写线程借此在 250ms 内退出，而不是继续阻塞在 channel recv 上等
+        // 消费方 drop。没有它，mux 死后写线程是握着死 socket 的僵尸（重连场景下
+        // 每次重连泄漏一个线程 + 一个 fd）。
+        let dead = Arc::new(AtomicBool::new(false));
+        {
+            let dead = Arc::clone(&dead);
+            thread::spawn(move || {
+                // 注意：写线程刻意不持有 event_tx——socket 死亡时读线程必然先于/同时感知
+                // （Close 帧或读错误）并发终止事件；若写线程也持有克隆，channel 在 mux 死后
+                // 永不断开（写线程阻塞在 recv），消费方无法靠 disconnect 判死。
+                let mut writer = WebSocket::from_raw_socket(write_sock, tungstenite::protocol::Role::Client, None);
+                // idle 计时服务 keepalive：只在「无流量超过 interval」时 ping（原语义），
+                // recv_timeout 的 250ms 节拍同时承担 dead 轮询，ping 时机最多滑移一个节拍。
+                let mut idle = Instant::now();
+                loop {
+                    match write_rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(text) => {
+                            if writer.send(Message::Text(text.into())).is_err() || writer.flush().is_err() {
                                 break;
                             }
-                            continue;
+                            idle = Instant::now();
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if dead.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Some(interval) = keepalive
+                                && idle.elapsed() >= interval
+                            {
+                                if writer.send(Message::Ping(Vec::new().into())).is_err() || writer.flush().is_err() {
+                                    break;
+                                }
+                                idle = Instant::now();
+                            }
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    },
-                    None => match write_rx.recv() {
-                        Ok(text) => Some(text),
-                        Err(_) => break,
-                    },
-                };
-                let Some(text) = next else { break };
-                if writer.send(Message::Text(text.into())).is_err() || writer.flush().is_err() {
-                    break;
-                }
-            }
-        });
-
-        thread::spawn(move || loop {
-            match reader_ws.read() {
-                Ok(Message::Text(text)) => {
-                    if debug_enabled() {
-                        eprintln!("[mux-reader] frame {} bytes: {}", text.len(), &text[..text.len().min(150)]);
                     }
-                    if let Some((stream_id, kind, value)) = decode_frame(&text) {
-                        if event_tx.send(MuxEvent { stream_id, kind, value }).is_err() {
-                            break;
+                }
+            });
+        }
+
+        thread::spawn(move || {
+            let terminal = loop {
+                match reader_ws.read() {
+                    Ok(Message::Text(text)) => {
+                        if debug_enabled() {
+                            eprintln!("[mux-reader] frame {} bytes: {}", text.len(), &text[..text.len().min(150)]);
+                        }
+                        if let Some((stream_id, kind, value)) = decode_frame(&text) {
+                            if event_tx.send(MuxEvent { stream_id, kind, value }).is_err() {
+                                break None;
+                            }
                         }
                     }
+                    Ok(Message::Ping(_) | Message::Pong(_)) => {}
+                    Ok(Message::Close(frame)) => {
+                        let detail = match &frame {
+                            Some(f) => serde_json::json!({"code": f.code.to_string(), "reason": f.reason.to_string()}),
+                            None => serde_json::json!({}),
+                        };
+                        break Some(terminal_event("close-frame", "transport-close", detail));
+                    }
+                    Err(e) => {
+                        break Some(terminal_event("read", "transport-error", serde_json::json!({"error": e.to_string()})));
+                    }
+                    _ => {}
                 }
-                Ok(Message::Ping(_) | Message::Pong(_)) => {}
-                Ok(Message::Close(frame)) => {
-                    let detail = match &frame {
-                        Some(f) => serde_json::json!({"code": f.code.to_string(), "reason": f.reason.to_string()}),
-                        None => serde_json::json!({}),
-                    };
-                    let _ = event_tx.send(terminal_event("close-frame", "transport-close", detail));
-                    break;
-                }
-                Err(e) => {
-                    let _ = event_tx.send(terminal_event("read", "transport-error", serde_json::json!({"error": e.to_string()})));
-                    break;
-                }
-                _ => {}
+            };
+            // 终止收尾：置 dead 让写线程在 250ms 节拍内退出；shutdown 底层 socket 使
+            // 写线程任何在途 send/flush 立即失败，也让对端尽快收到 FIN（Close 帧路径下
+            // 不回 close 应答就直接断 TCP——abrupt 但语义明确，服务端按连接死亡处理）。
+            // 终止事件在 channel 断开前送达（event_tx 随本线程退出才 drop）。
+            dead.store(true, Ordering::Relaxed);
+            let _ = reader_ws.get_ref().shutdown(std::net::Shutdown::Both);
+            if let Some(ev) = terminal {
+                let _ = event_tx.send(ev);
             }
         });
 
