@@ -20,7 +20,7 @@ use rune::{
     App, AppSpec, Color, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col, el, row, spacer, text,
     text_input,
 };
-use rune_kit::{Markdown, MarkdownStyle};
+use rune_kit::{Kit, Markdown, MarkdownStyle, Select};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -115,6 +115,10 @@ struct State {
     /// smoke 自动翻页剩余次数（DSH_SHELL_SMOKE_PAGE=<n>）：snapshot hasMore 时自动
     /// 触发 load_older，端到端验证翻页链路；0 = 不自动。
     smoke_pages_left: u8,
+    /// modelCatalog 的 UI 投影：mux 连通后到达（重连重查覆盖）。
+    catalog: Option<net::CatalogInfo>,
+    /// 模型选择下拉的开合（Select widget 的 open 归 app 所有）。
+    model_open: bool,
 }
 
 fn smoke_enabled() -> bool {
@@ -168,6 +172,8 @@ impl State {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
+            catalog: None,
+            model_open: false,
         }
     }
 
@@ -582,6 +588,17 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     *p = port;
                 }
                 s.timeline.push(RowKind::Log, format!("host 已重启（端口 {port}）— 重连中…"));
+            }
+            NetEvent::ModelCatalog(c) => {
+                eprintln!("[dsh-shell] ui: catalog {} groups default {:?}", c.groups.len(), c.default_spec);
+                s.catalog = Some(c);
+            }
+            NetEvent::ModelSelected { session_id, result } => {
+                if let Err(e) = result {
+                    s.timeline.push(RowKind::Error, format!("selectModel 失败（{session_id}）: {e}"));
+                }
+                // 成功无显式确认：selectModel 写 model/selection 事件进会话日志，
+                // follow 流折进 reducer（model_spec 更新 + Log 行）即被动确认。
             }
             NetEvent::MuxDied { reason } => {
                 eprintln!("[dsh-shell] ui: mux died — {reason}");
@@ -1182,7 +1199,7 @@ fn sidebar(s: &State) -> El {
         )
 }
 
-fn main_area(s: &State) -> El {
+fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     let t = tok::theme(true);
     let title = if !s.timeline.title.is_empty() {
         s.timeline.title.clone()
@@ -1307,6 +1324,7 @@ fn main_area(s: &State) -> El {
                 .center_y()
                 .child(text(title).font(type_::TITLE).color(t.text).truncate())
                 .child(spacer())
+                .child(model_select(s, layers))
                 .child(text(status).font(type_::LABEL).color(t.text_secondary)),
         )
         .child(el().h(1.0).w_full().fill(t.separator))
@@ -1319,7 +1337,10 @@ fn main_area(s: &State) -> El {
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let t = tok::theme(true);
-    col()
+    // overlay 层模式（rune-kit root）：Select 的下拉 listbox 是模态 overlay，
+    // build 时收集进 layers，root 把层叠在 base 之上。
+    let mut layers = Vec::new();
+    let base = col()
         .w_full()
         .h_full()
         .fill(t.bg)
@@ -1330,8 +1351,52 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .min_h(0.0)
                 .child(sidebar(s))
                 .child(el().w(1.0).h_full().fill(t.separator))
-                .child(main_area(s)),
-        )
+                .child(main_area(s, &mut layers)),
+        );
+    rune_kit::root(base, layers)
+}
+
+/// 模型选择下拉（rune-kit Select）：catalog 未到/无会话时降级为空占位。
+/// 选项值 = "provider/model" 组合串（唯一且能拆回 selectModel 的两半实参），
+/// 按 provider 组分组显示。当前值 = 会话投影（timeline.model_spec）或 catalog default。
+fn model_select(s: &State, layers: &mut Vec<El>) -> El {
+    let Some(cat) = &s.catalog else {
+        return el().w(0.0).h(0.0).into();
+    };
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for g in &cat.groups {
+        for (mid, _mname) in &g.models {
+            pairs.push((g.name.clone(), format!("{}/{mid}", g.id)));
+        }
+    }
+    if pairs.is_empty() {
+        return el().w(0.0).h(0.0).into();
+    }
+    let refs: Vec<(&str, &str)> = pairs.iter().map(|(g, o)| (g.as_str(), o.as_str())).collect();
+    let current = s.timeline.model_spec.as_deref().or(cat.default_spec.as_deref());
+    let kit = Kit::neutral(true);
+    let has_session = s.selected.is_some();
+    Select::grouped("model-select", &refs)
+        .placeholder("选择模型")
+        .width(210.0)
+        .menu_width(280.0)
+        .current(current)
+        .open(s.model_open)
+        .disabled(!has_session)
+        .on_toggle(|s: &mut State| s.model_open = !s.model_open)
+        .on_close(|s: &mut State| s.model_open = false)
+        .on_choose(|s: &mut State, v: &str, _tx| {
+            s.model_open = false;
+            let Some(session_id) = s.selected.clone() else { return };
+            let Some((provider, model)) = v.split_once('/') else { return };
+            s.send(Cmd::SelectModel {
+                session_id,
+                provider: provider.to_string(),
+                model: model.to_string(),
+            });
+        })
+        .build(&kit, layers)
+        .into()
 }
 
 /// 回放 smoke 捕获的真实帧（%TEMP%/dsh-shell-capture.jsonl 里 follow 流的 item），
@@ -1557,12 +1622,61 @@ impl Pool {
     // 故意不折 step/end：open step 保持打开，文本行即 streaming 行。
 }
 
+/// modelsel 场景：seed catalog（实证形状：3 groups + default）+ model_open=true，
+/// headless 快照渲染出开着的 listbox overlay——验证 root/layers 接线与分组选项形状。
+fn modelsel_scene(s: &mut State) {
+    use serde_json::json;
+    s.conn = Conn::Ready(57760);
+    s.sessions = vec![SessionInfo { id: "01JZX4A1ms000001".into(), title: "模型选择验证".into() }];
+    s.selected = Some("01JZX4A1ms000001".into());
+    s.catalog = Some(net::CatalogInfo {
+        default_spec: Some("stepfun/step-5-preview".into()),
+        groups: vec![
+            net::CatalogGroup {
+                id: "stepfun".into(),
+                name: "StepFun".into(),
+                models: vec![
+                    ("step-5-preview".into(), "Step 5 Preview".into()),
+                    ("step-5".into(), "Step 5".into()),
+                ],
+            },
+            net::CatalogGroup {
+                id: "deepseek-official".into(),
+                name: "DeepSeek 官方".into(),
+                models: vec![
+                    ("deepseek-chat".into(), "DeepSeek Chat".into()),
+                    ("deepseek-reasoner".into(), "DeepSeek Reasoner".into()),
+                ],
+            },
+            net::CatalogGroup {
+                id: "deepseek-account".into(),
+                name: "DeepSeek 账户".into(),
+                models: vec![("deepseek-v4-pro".into(), "DeepSeek V4 Pro".into())],
+            },
+        ],
+    });
+    s.model_open = true;
+    // 会话投影有当前值：trigger 应显示它而非 default。
+    s.timeline.fold(&json!({
+        "type": "snapshot", "header": {"version": 4}, "cursor": 1, "hasMore": false,
+        "projections": {"values": {
+            "title": "模型选择验证",
+            "modelSelection": {"lastUsed": null, "next": {"provider": "deepseek-official", "model": "deepseek-chat"}}
+        }},
+        "records": [
+            {"type":"event","event":{"type":"user/message","seq":1,"time":0,"data":{
+                "content":[{"type":"text","text":"你好"}],
+                "source":{"kind":"user","rpcId":"r1"},"role":"user"}}},
+        ],
+    }));
+}
+
 fn main() {
     env_logger_init();
     let spec = AppSpec::<State> {
         setup: Some(setup),
         poll: Some(poll),
-        scenes: &[("demo", demo_scene), ("replay", replay_scene), ("markdown", markdown_scene)],
+        scenes: &[("demo", demo_scene), ("replay", replay_scene), ("markdown", markdown_scene), ("modelsel", modelsel_scene)],
         ..AppSpec::new("dsh — DeepSeek Harness", (1100.0, 760.0), State::new, view)
     };
     App::new(spec)

@@ -110,6 +110,10 @@ pub struct Timeline {
     /// log cut，分页游标走 beforeSeq；throughSeq 超过当前日志 cursor 会被拒绝）。
     pub cut: Option<u64>,
     pub title: String,
+    /// 会话当前模型 "provider/model"：snapshot 的 projections.values.modelSelection
+    ///（next ?? lastUsed，host 投影定义）与增量 model/selection 事件维护；
+    /// None = 未选择（新会话继承 host catalog default）。
+    pub model_spec: Option<String>,
     next_id: u64,
 }
 
@@ -234,6 +238,17 @@ impl Timeline {
             .and_then(Value::as_str)
         {
             self.title = t.to_string();
+        }
+        // 模型选择投影：next（待生效/已选）优先，回落 lastUsed（最近实际使用）。
+        // host modelSelectionProjection wire view = {lastUsed, next}（dsh-api-session-controller）。
+        let ms = value.get("projections").and_then(|p| p.get("values")).and_then(|v| v.get("modelSelection"));
+        if let Some(ms) = ms {
+            let pick = ms.get("next").filter(|n| !n.is_null()).or_else(|| ms.get("lastUsed"));
+            self.model_spec = pick.and_then(|sel| {
+                let p = sel.get("provider").and_then(Value::as_str)?;
+                let m = sel.get("model").and_then(Value::as_str)?;
+                Some(format!("{p}/{m}"))
+            });
         }
         let Some(records) = value.get("records").and_then(Value::as_array) else {
             let keys = value
@@ -521,8 +536,18 @@ impl Timeline {
             "session/title-llm-request" => {}
             "permission/preset" | "sandbox/mode" | "approval/policy" | "request/header"
             | "request/context" | "session-log-deepseek/delivery-accepted" | "session/end-seed"
-            | "agent/inbox/spliced" | "workspace/changes" | "model/selection" | "snapshot" => {
+            | "agent/inbox/spliced" | "workspace/changes" | "snapshot" => {
                 self.log_once(ety.to_string(), format!("{ety}: {}", compact(data, 140)));
+            }
+            "model/selection" => {
+                // data = {provider, model, reasoningEffort?}（host projection apply 同款读取）。
+                let spec = data.get("provider").and_then(Value::as_str).and_then(|p| {
+                    data.get("model").and_then(Value::as_str).map(|m| format!("{p}/{m}"))
+                });
+                if let Some(spec) = spec {
+                    self.model_spec = Some(spec.clone());
+                    self.push(RowKind::Log, format!("模型已选择: {spec}"));
+                }
             }
             other => {
                 let streamy = other.contains("delta")
@@ -1148,5 +1173,36 @@ mod tests {
         let texts: Vec<&str> = tl.rows.iter().filter(|r| r.kind == RowKind::User).map(|r| r.text.as_str()).collect();
         assert_eq!(texts, vec!["第一条", "断连前的增量"], "重同步必须替换而非叠加: {texts:?}");
         assert_eq!(tl.cut, Some(3), "分页 cut 由新快照重设");
+    }
+
+    #[test]
+    fn snapshot_model_selection_projection() {
+        let mut tl = Timeline::default();
+        tl.fold(&serde_json::json!({
+            "type": "snapshot", "cursor": 3, "hasMore": false,
+            "projections": {"values": {
+                "title": "t",
+                "modelSelection": {"lastUsed": {"provider": "stepfun", "model": "step-5"}, "next": {"provider": "deepseek-official", "model": "deepseek-chat"}}
+            }},
+            "records": [],
+        }));
+        // next 优先于 lastUsed
+        assert_eq!(tl.model_spec.as_deref(), Some("deepseek-official/deepseek-chat"));
+
+        let mut tl2 = Timeline::default();
+        tl2.fold(&serde_json::json!({
+            "type": "snapshot", "cursor": 3, "hasMore": false,
+            "projections": {"values": {"modelSelection": {"lastUsed": {"provider": "stepfun", "model": "step-5"}, "next": null}}},
+            "records": [],
+        }));
+        assert_eq!(tl2.model_spec.as_deref(), Some("stepfun/step-5"));
+    }
+
+    #[test]
+    fn incremental_model_selection_event() {
+        let mut tl = Timeline::default();
+        tl.fold(&serde_json::json!({"type":"event","event":{"type":"model/selection","seq":7,"time":0,"data":{"provider":"stepfun","model":"step-5-preview"}}}));
+        assert_eq!(tl.model_spec.as_deref(), Some("stepfun/step-5-preview"));
+        assert!(tl.rows.iter().any(|r| r.text.contains("stepfun/step-5-preview")));
     }
 }

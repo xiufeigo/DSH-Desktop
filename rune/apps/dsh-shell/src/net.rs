@@ -67,9 +67,29 @@ fn spawn_host() -> std::io::Result<HostProcess> {
     })
 }
 
+/// modelCatalog 的一组（provider 维度）模型。serde 全字段解析实证见 wire-facts。
+#[derive(Debug, Clone)]
+pub struct CatalogGroup {
+    pub id: String,
+    pub name: String,
+    /// (model id, 显示名)
+    pub models: Vec<(String, String)>,
+}
+
+/// session/modelCatalog 的 UI 侧投影：default 是 host 级默认（新会话继承），
+/// groups 是全部可选模型（按 provider 分组）。
+#[derive(Debug, Clone)]
+pub struct CatalogInfo {
+    /// "provider/model" 组合串（selectModel 需要拆开的两半）。
+    pub default_spec: Option<String>,
+    pub groups: Vec<CatalogGroup>,
+}
+
 /// UI → net 命令。
 #[derive(Debug)]
 pub enum Cmd {
+    /// 选择会话模型：provider/model 两半（catalog 的 group.id / model.id）。
+    SelectModel { session_id: String, provider: String, model: String },
     RefreshSessions,
     CreateSession,
     Follow(String),
@@ -89,6 +109,10 @@ pub enum NetEvent {
     Booted { port: u16, host: SharedHost },
     BootFailed(String),
     MuxReady,
+    /// modelCatalog 查询结果（每次 mux 连通后重查——host 重启后配置可能变）。
+    ModelCatalog(CatalogInfo),
+    /// selectModel RPC 结果。
+    ModelSelected { session_id: String, result: Result<(), String> },
     Sessions(Vec<SessionInfo>),
     SessionCreated(String),
     FollowItem { session_id: String, value: Value },
@@ -285,6 +309,45 @@ fn follow_request_payload(session_id: &str) -> Value {
     json!({"args": {"request": request}})
 }
 
+/// session/modelCatalog：零参数端点（payload `{args:{}}`，wire-facts 实证）。
+/// 防御解析：default/groups 缺席容忍，models 畸形项跳过。
+fn query_catalog(port: u16, cookie: &str) -> Result<CatalogInfo, String> {
+    let v = rpc(port, cookie, "session/modelCatalog", json!({"args":{}}))
+        .map_err(|e| format!("session/modelCatalog: {e}"))?;
+    let default_spec = v.get("default").and_then(|d| {
+        let p = d.get("provider").and_then(Value::as_str)?;
+        let m = d.get("model").and_then(Value::as_str)?;
+        Some(format!("{p}/{m}"))
+    });
+    let groups = v
+        .get("groups")
+        .and_then(Value::as_array)
+        .map(|gs| {
+            gs.iter()
+                .filter_map(|g| {
+                    let id = g.get("id").and_then(Value::as_str)?.to_string();
+                    let name = g.get("name").and_then(Value::as_str).unwrap_or(&id).to_string();
+                    let models = g
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .map(|ms| {
+                            ms.iter()
+                                .filter_map(|m| {
+                                    let mid = m.get("id").and_then(Value::as_str)?.to_string();
+                                    let mname = m.get("name").and_then(Value::as_str).unwrap_or(&mid).to_string();
+                                    Some((mid, mname))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(CatalogGroup { id, name, models })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(CatalogInfo { default_spec, groups })
+}
+
 fn select_model(port: u16, cookie: &str, session_id: &str, provider: &str, model: &str) -> Result<(), String> {
     let payload = json!({"args":{"request":{
         "sessionId": session_id,
@@ -425,6 +488,13 @@ pub fn run(
     let events_sid = mux.open_stream("$events", dsh_wire::mux::events_payload());
     eprintln!("[dsh-shell] lifecycle: mux-ready $events={events_sid}");
     send(&ui, &waker, NetEvent::MuxReady);
+    match query_catalog(port, &cookie) {
+        Ok(c) => {
+            eprintln!("[dsh-shell] catalog: {} groups, default {:?}", c.groups.len(), c.default_spec);
+            send(&ui, &waker, NetEvent::ModelCatalog(c));
+        }
+        Err(e) => eprintln!("[dsh-shell] catalog: query FAILED: {e}"),
+    }
     let mut mux_conn = MuxConn::Live(Live { mux, events_sid, follow_sid: None });
 
     match list_sessions(port, &cookie) {
@@ -584,6 +654,10 @@ pub fn run(
                     mux_conn = MuxConn::Live(live);
                     client_id.clear();
                     send(&ui, &waker, NetEvent::MuxReady);
+                    match query_catalog(port, &cookie) {
+                        Ok(c) => send(&ui, &waker, NetEvent::ModelCatalog(c)),
+                        Err(e) => eprintln!("[dsh-shell] catalog: requery FAILED: {e}"),
+                    }
                 }
                 Err(e) => {
                     let attempt = attempt + 1;
@@ -656,6 +730,14 @@ pub fn run(
                         eprintln!("[dsh-shell] approval: answer FAILED: {e}");
                     }
                     send(&ui, &waker, NetEvent::WaterfallAnswered { event_id, result });
+                }
+                Cmd::SelectModel { session_id, provider, model } => {
+                    eprintln!("[dsh-shell] model: selecting {provider}/{model} for {session_id}");
+                    let result = select_model(port, &cookie, &session_id, &provider, &model);
+                    if let Err(e) = &result {
+                        eprintln!("[dsh-shell] model: selectModel FAILED: {e}");
+                    }
+                    send(&ui, &waker, NetEvent::ModelSelected { session_id, result });
                 }
                 Cmd::LoadOlder { session_id, through_seq, before_seq } => {
                     eprintln!("[dsh-shell] page: loading older cut={through_seq} before={before_seq} for {session_id}");
