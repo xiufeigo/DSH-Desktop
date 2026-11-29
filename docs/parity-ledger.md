@@ -173,4 +173,6 @@ round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话
 
 **dsh-session crate 抽取**（round-5 首项）：round-3 遗留的唯一架构工单落地。reduce.rs（1357 行 timeline reducer）本是纯数据状态机（serde_json 唯一依赖、零 UI 耦合）却长在 binary crate 里——headless 复用/未来 CLI 前端/协议工具被 binary 边界锁死。`git mv` 保历史迁入 `crates/dsh-session`（lib），lib.rs `pub use` 面钉死公共契约（Timeline/Row/RowKind/ApprovalInfo/ToolRowInfo/floor_char_boundary）；唯一语义调整：`pub(crate)` 在 lib 语境升级 `pub`。30/30 reducer 测试随文件迁移、shell 3/3 composer 历史测试留守 binary、live smoke exit 0 行为零回归。
 
+**会话 cwd 指定**（round-5）：编码助手基本面——会话指向哪个项目目录决定 agent 视野。typert schema 实证 `session/create` request 全 optional `{workspaceId?,cwd?,sessionId?,agentPreset?}`。sidebar cwd 输入行（空=host 默认）→ create 携带；emit added 的 summary.cwd 进 SessionInfo（list/emit 双源、空不覆盖合并规则同 title）；标题栏标题旁小字常显选中会话 cwd。实证：`DSH_SHELL_SMOKE_CWD` live 钩子——request 携带 → capture 里 emit added summary cwd 精确回流 `C:\sensorsdata\main\program\DSH-Desktop` + exit 0；headless 快照标题栏 cwd 小字 + sidebar 输入行视觉正确。
+
 **模型选择 UI**（d1c20c5）：mux 连通即查 `session/modelCatalog`（重连重查），rune-kit Select 分组下拉嵌入标题栏。关键设计：当前值双源——会话 snapshot 的 `modelSelection` 投影（next ?? lastUsed，host projection wire view）+ 增量 `model/selection` 事件；选择确认无显式回显，事件流被动确认（selectModel 写事件进会话日志）。实证：live catalog 3 groups 到达、headless modelsel 场景快照（trigger 显示投影值而非 default、分组 overlay 正确）、26/26 reducer 测试。

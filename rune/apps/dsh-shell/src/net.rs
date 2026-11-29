@@ -96,7 +96,8 @@ pub enum Cmd {
     /// 中断会话当前生成（session/cancel——idle 也返回 accepted，host 幂等）。
     CancelSession { session_id: String },
     RefreshSessions,
-    CreateSession,
+    /// 建新会话：cwd 空串 = host 默认（spawn 目录）——wire schema 全 optional。
+    CreateSession { cwd: String },
     Follow(String),
     Prompt { session_id: String, text: String },
     /// 回答 waterfall：value 是 outcome 的返回值——审批用词汇表字符串
@@ -200,6 +201,8 @@ pub struct SessionInfo {
     pub title: String,
     /// 生成中标记：session/list 的 running 键与 api-session/status emit 双源。
     pub running: bool,
+    /// 会话工作目录：summary 的 cwd 键（可能缺席——空串语义=未知/host 默认）。
+    pub cwd: String,
 }
 
 /// mux item 帧 payload 解包，容忍两种 wire 形状：
@@ -248,7 +251,8 @@ pub fn parse_session_list(value: &Value) -> Vec<SessionInfo> {
                 .unwrap_or("")
                 .to_string();
             let running = it.get("running").and_then(Value::as_bool) == Some(true);
-            Some(SessionInfo { id, title, running })
+            let cwd = it.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
+            Some(SessionInfo { id, title, running, cwd })
         })
         .collect()
 }
@@ -270,8 +274,13 @@ fn list_sessions(port: u16, cookie: &str) -> Result<Vec<SessionInfo>, String> {
     Ok(parse_session_list(&v))
 }
 
-fn create_session(port: u16, cookie: &str) -> Result<String, String> {
-    let v = rpc(port, cookie, "session/create", json!({"args":{"request":{}}}))
+fn create_session(port: u16, cookie: &str, cwd: Option<&str>) -> Result<String, String> {
+    // cwd 缺席=host 默认（spawn 目录）——wire schema 全 optional（typert 实证）。
+    let request = match cwd {
+        Some(c) if !c.trim().is_empty() => json!({"cwd": c.trim()}),
+        _ => json!({}),
+    };
+    let v = rpc(port, cookie, "session/create", json!({"args":{"request": request}}))
         .map_err(|e| format!("session/create: {e}"))?;
     v.get("sessionId")
         .or_else(|| v.get("id"))
@@ -613,9 +622,12 @@ pub fn run(
         }
     } else if smoke {
         // smoke：自动建会话 + 一条罐头 prompt，验证流式链路。
-        match create_session(port, &cookie) {
+        // DSH_SHELL_SMOKE_CWD：传 cwd 建会话——验证 wire 形状后由 emit added
+        // 回流的 summary.cwd 与标题栏显示闭环。
+        let smoke_cwd = std::env::var("DSH_SHELL_SMOKE_CWD").ok().filter(|v| !v.is_empty() && v != "0");
+        match create_session(port, &cookie, smoke_cwd.as_deref()) {
             Ok(id) => {
-                eprintln!("[dsh-shell] smoke: session created {id}");
+                eprintln!("[dsh-shell] smoke: session created {id} cwd={smoke_cwd:?}");
                 if let MuxConn::Live(live) = &mut mux_conn {
                     open_follow(live, &id);
                 }
@@ -767,7 +779,7 @@ pub fn run(
                     }
                     Err(e) => send(&ui, &waker, NetEvent::Error(e)),
                 },
-                Cmd::CreateSession => match create_session(port, &cookie) {
+                Cmd::CreateSession { cwd } => match create_session(port, &cookie, if cwd.trim().is_empty() { None } else { Some(cwd.as_str()) }) {
                     Ok(id) => {
                         if let MuxConn::Live(live) = &mut mux_conn {
                             open_follow(live, &id);
@@ -980,9 +992,10 @@ pub fn run(
                                                     .unwrap_or("")
                                                     .to_string();
                                                 let running = summary.get("running").and_then(Value::as_bool) == Some(true);
+                                                let cwd = summary.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
                                                 if !id.is_empty() {
                                                     eprintln!("[dsh-shell] emit: session added {id} title={title:?} running={running}");
-                                                    send(&ui, &waker, NetEvent::SessionUpsert { info: SessionInfo { id, title, running } });
+                                                    send(&ui, &waker, NetEvent::SessionUpsert { info: SessionInfo { id, title, running, cwd } });
                                                 }
                                             }
                                         }

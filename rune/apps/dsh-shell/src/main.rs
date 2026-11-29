@@ -128,6 +128,8 @@ struct State {
     /// 重命名中的会话 id（行内编辑态）；rename_edit 是其文本模型。
     renaming: Option<String>,
     rename_edit: TextEdit,
+    /// 「+ 新会话」的工作目录输入（空 = host 默认 cwd）。
+    new_session_cwd: TextEdit,
     /// composer 历史：已发 prompt（新→旧 push 尾，上限 100 滚动）。
     history: std::collections::VecDeque<String>,
     /// 召回导航位：None = 未在召回；Some(i) = history[i] 正在输入框。
@@ -194,6 +196,7 @@ impl State {
             expanded_tools: std::collections::BTreeSet::new(),
             renaming: None,
             rename_edit: TextEdit::default(),
+            new_session_cwd: TextEdit::default(),
             history: std::collections::VecDeque::new(),
             history_nav: None,
             history_draft: String::new(),
@@ -683,6 +686,9 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     // 标题后补（null→LLM 生成）是主要更新路径；空标题不覆盖已有的。
                     if !info.title.is_empty() {
                         x.title = info.title;
+                    }
+                    if !info.cwd.is_empty() {
+                        x.cwd = info.cwd.clone();
                     }
                     x.running = info.running;
                 } else {
@@ -1567,7 +1573,31 @@ fn sidebar(s: &State) -> El {
                 )
                 .child(
                     chip("new-session", "+ 新会话", true)
-                        .on_press(|s: &mut State| s.send(Cmd::CreateSession)),
+                        .on_press(|s: &mut State| {
+                            let cwd = s.new_session_cwd.text.trim().to_string();
+                            s.send(Cmd::CreateSession { cwd });
+                        }),
+                ),
+        )
+        .child(
+            // 新会话工作目录：单行输入，空 = host 默认。编码助手的基本面——
+            // 会话指向哪个项目目录决定 agent 能看见什么。
+            row()
+                .w_full()
+                .h(30.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .child(text("cwd").font(type_::LABEL).color(t.text_secondary))
+                .child(
+                    text_input(&s.new_session_cwd, type_::LABEL)
+                        .key("new-session-cwd")
+                        .label("新会话工作目录")
+                        .single_line()
+                        .grow(1.0)
+                        .color(t.text)
+                        .placeholder("新会话目录（空=默认）", t.text_secondary.alpha(0.6))
+                        .on_edit(|s: &mut State| &mut s.new_session_cwd),
                 ),
         )
         .child(el().h(1.0).w_full().fill(t.separator))
@@ -1591,6 +1621,14 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     } else {
         "未选择会话".to_string()
     };
+    // 选中会话的 cwd（emit/list 双源汇总于 sessions 表）——标题栏右侧小字，
+    // 一眼确认 agent 在哪个项目目录里干活。
+    let selected_cwd = s
+        .selected
+        .as_deref()
+        .and_then(|id| s.sessions.iter().find(|i| i.id == id))
+        .map(|i| i.cwd.clone())
+        .unwrap_or_default();
 
     let mut rows_el = col().w_full().px(12.0).py(10.0).gap(4.0);
 
@@ -1740,6 +1778,12 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .gap(10.0)
                 .center_y()
                 .child(text(title).font(type_::TITLE).color(t.text).truncate())
+                .child(
+                    text(if selected_cwd.is_empty() { String::new() } else { selected_cwd })
+                        .font(type_::LABEL)
+                        .color(t.text_secondary.alpha(0.7))
+                        .truncate(),
+                )
                 .child(spacer())
                 .child(model_select(s, layers))
                 .child(text(status).font(type_::LABEL).color(t.text_secondary)),
@@ -1821,8 +1865,8 @@ fn model_select(s: &State, layers: &mut Vec<El>) -> El {
 fn replay_scene(s: &mut State) {
     s.conn = Conn::Ready(65278);
     s.sessions = vec![
-        SessionInfo { id: "session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into(), title: "Count from 1 to 30".into(), running: false },
-        SessionInfo { id: "session-207516fa-99f6-44da-9b09-50c9d2864eb4".into(), title: "Ocean essay writing request".into(), running: false },
+        SessionInfo { id: "session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into(), title: "Count from 1 to 30".into(), running: false, cwd: String::new() },
+        SessionInfo { id: "session-207516fa-99f6-44da-9b09-50c9d2864eb4".into(), title: "Ocean essay writing request".into(), running: false, cwd: String::new() },
     ];
     s.selected = Some("session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into());
     let path = std::env::temp_dir().join("dsh-shell-capture.jsonl");
@@ -1854,10 +1898,10 @@ fn demo_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
     s.sessions = vec![
-        SessionInfo { id: "01JZX4A1demo0001".into(), title: "重构 wire 客户端".into(), running: true },
-        SessionInfo { id: "01JZX4A1demo0002".into(), title: "Rust 里怎么写状态机".into(), running: false },
-        SessionInfo { id: "01JZX4A1demo0003".into(), title: String::new(), running: false },
-        SessionInfo { id: "01JZX4A1demo0004".into(), title: "老标题：布线整理".into(), running: false },
+        SessionInfo { id: "01JZX4A1demo0001".into(), title: "重构 wire 客户端".into(), running: true, cwd: "C:/projects/dsh-desktop".into() },
+        SessionInfo { id: "01JZX4A1demo0002".into(), title: "Rust 里怎么写状态机".into(), running: false, cwd: String::new() },
+        SessionInfo { id: "01JZX4A1demo0003".into(), title: String::new(), running: false, cwd: String::new() },
+        SessionInfo { id: "01JZX4A1demo0004".into(), title: "老标题：布线整理".into(), running: false, cwd: String::new() },
     ];
     s.selected = Some("01JZX4A1demo0001".into());
     let ev = |ety: &str, data: serde_json::Value| {
@@ -1940,6 +1984,9 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     if let Some(id) = s.timeline.rows.iter().find(|r| r.tool.as_ref().is_some_and(|t| t.call_id == "call-demo-1")).map(|r| r.id) {
         s.expanded_tools.insert(id);
     }
+    let mut cwd_edit = TextEdit::default();
+    cwd_edit.insert("C:/projects/other-repo");
+    s.new_session_cwd = cwd_edit;
     // 重命名编辑态视觉实证：demo0004 预置编辑中（键入一半的新标题）。
     s.renaming = Some("01JZX4A1demo0004".into());
     let mut edit = TextEdit::default();
@@ -1957,8 +2004,8 @@ fn markdown_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
     s.sessions = vec![
-        SessionInfo { id: "01JZX4A1md000001".into(), title: "keep-alive 改造方案".into(), running: false },
-        SessionInfo { id: "01JZX4A1md000002".into(), title: "海洋长文".into(), running: false },
+        SessionInfo { id: "01JZX4A1md000001".into(), title: "keep-alive 改造方案".into(), running: false, cwd: String::new() },
+        SessionInfo { id: "01JZX4A1md000002".into(), title: "海洋长文".into(), running: false, cwd: String::new() },
     ];
     s.selected = Some("01JZX4A1md000001".into());
     let ev = |ety: &str, data: serde_json::Value| {
@@ -2073,7 +2120,7 @@ impl Pool {
 fn modelsel_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
-    s.sessions = vec![SessionInfo { id: "01JZX4A1ms000001".into(), title: "模型选择验证".into(), running: false }];
+    s.sessions = vec![SessionInfo { id: "01JZX4A1ms000001".into(), title: "模型选择验证".into(), running: false, cwd: String::new() }];
     s.selected = Some("01JZX4A1ms000001".into());
     s.catalog = Some(net::CatalogInfo {
         default_spec: Some("stepfun/step-5-preview".into()),

@@ -192,3 +192,9 @@
   - `api-session/activity` args = `[sessionId, timestamp]`——噪声级
   - `api-session/removed` args[0] = sessionId 字符串——dispose 触发（归档不触发）
 - **workspace/follow 不管 session 元数据**（items 是 path 容器非会话）——sidebar 实时性的正确通道就是 emit 帧；标题后补事件名未实证（fast smoke 里 LLM 标题来不及生成），防御按 added 同形 upsert 吸收
+
+## session/create 请求 schema（2026-11-29 typert.host.js 实证 + live 闭环）
+
+- request 全 optional：`{workspaceId?, cwd?, sessionId?, agentPreset?}`——cwd 指定会话工作目录，缺席=host spawn 目录
+- result：`{sessionId, agentPreset?}`
+- live 闭环实证：cwd 随 create 下行后，`api-session/added` emit 的 summary.cwd 精确回流同值——UI 侧以 emit/list 的 summary 为 cwd 显示数据源（create result 不含 cwd）
