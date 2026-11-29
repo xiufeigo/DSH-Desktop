@@ -149,6 +149,10 @@ pub struct Timeline {
     /// 排队输入（next-step 箱）：语义同上。next-step 项在当前 step 间隙即消费，
     /// next-turn 项等下个 turn——UI 合并显示但保留箱位语义供 remove 精确寻址。
     pub inbox_next_step: Vec<(String, String)>,
+    /// agent 任务清单：todo/write 全量重写语义（非增量）+ snapshot todos 投影——
+    /// 项 = (content, status)；status ∈ completed/pending/in_progress（schema 实证）。
+    /// 是"当前状态"而非历史事件——UI 渲染为常驻条而非时间线行。
+    pub todos: Vec<(String, String)>,
     next_id: u64,
 }
 
@@ -205,6 +209,18 @@ fn parse_inbox_item(v: &Value) -> (String, String) {
 
 fn parse_inbox_box(arr: Option<&Value>) -> Vec<(String, String)> {
     arr.and_then(Value::as_array).map(|a| a.iter().map(parse_inbox_item).collect()).unwrap_or_default()
+}
+
+/// todo 项数组解析：(content, status)——schema 实证 {content, status∈completed|pending|in_progress}；
+/// 防御：非数组/null 得空清单，畸形项跳过。
+fn parse_todos(v: &Value) -> Vec<(String, String)> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(|it| {
+            let content = it.get("content").and_then(Value::as_str)?.to_string();
+            let status = it.get("status").and_then(Value::as_str).unwrap_or("pending").to_string();
+            Some((content, status))
+        }).collect())
+        .unwrap_or_default()
 }
 
 /// 从参数 JSON 里抠一个适合单行展示的摘要。
@@ -265,6 +281,7 @@ impl Timeline {
         self.title.clear();
         self.inbox_next_turn.clear();
         self.inbox_next_step.clear();
+        self.todos.clear();
         // next_id 不清零：id 只需稳定唯一，跨会话单调无妨。
     }
 
@@ -355,6 +372,10 @@ impl Timeline {
         if let Some(inbox) = value.get("projections").and_then(|p| p.get("values")).and_then(|v| v.get("inbox")) {
             self.inbox_next_turn = parse_inbox_box(inbox.get("next-turn"));
             self.inbox_next_step = parse_inbox_box(inbox.get("next-step"));
+        }
+        // todos 投影：nullable——null/缺席视为空清单。
+        if let Some(tv) = value.get("projections").and_then(|p| p.get("values")).and_then(|v| v.get("todos")) {
+            self.todos = parse_todos(tv);
         }
         let Some(records) = value.get("records").and_then(Value::as_array) else {
             let keys = value
@@ -675,6 +696,13 @@ impl Timeline {
                 self.last_approval_policy = if v.is_empty() { None } else { Some(v.to_string()) };
             }
             "sandbox/mode" => {}
+            "todo/write" => {
+                // 全量重写语义：data.todos 是当前完整清单（非增量补丁）——整体替换。
+                // 不落行：todos 是状态而非事件，UI 常驻条渲染（与 inbox 同哲学）。
+                if let Some(tv) = data.get("todos") {
+                    self.todos = parse_todos(tv);
+                }
+            }
             "command/run" => {
                 // 登记名称供 done 配对；执行行本身静默——done 是唯一反馈行。
                 if let (Some(id), Some(name)) = (
@@ -1597,6 +1625,31 @@ mod tests {
         tl.fold(&ev("auto"));
         assert_eq!(tl.rows.len(), 1, "变更落行");
         assert!(tl.rows[0].text.contains("auto"));
+    }
+
+    #[test]
+    fn todo_write_full_rewrite() {
+        // 全量重写语义：每次 todo/write 携带完整清单——替换非合并。
+        let mut tl = Timeline::default();
+        let ev = |todos: serde_json::Value| {
+            serde_json::json!({"type":"event","event":{"type":"todo/write","seq":1,"time":0,"data":{"todos": todos}}})
+        };
+        tl.fold(&ev(serde_json::json!([
+            {"content": "设计 schema", "status": "completed"},
+            {"content": "实现解析", "status": "in_progress"},
+            {"content": "写测试", "status": "pending"},
+        ])));
+        assert_eq!(tl.todos.len(), 3);
+        assert_eq!(tl.todos[1].1, "in_progress");
+        // 重写：清单整体替换（完成推进）。
+        tl.fold(&ev(serde_json::json!([
+            {"content": "设计 schema", "status": "completed"},
+            {"content": "实现解析", "status": "completed"},
+        ])));
+        assert_eq!(tl.todos.len(), 2, "重写替换而非合并");
+        assert_eq!(tl.todos[1].1, "completed");
+        // 不落行：todos 是状态不是事件。
+        assert!(tl.rows.is_empty(), "todo/write 不产生时间线行");
     }
 
     #[test]

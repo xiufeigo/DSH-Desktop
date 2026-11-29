@@ -221,3 +221,12 @@ round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话
 - 误诊记录：初期 NO MATCH 归因 agent 未就绪——真凶是 Git Bash MSYS 路径转换 mangling
   （`/permission` → `C:/Program Files/Git/permission`），已录 wire-facts 防再犯。
 - 视觉实证：emit-demo.png 命令反馈行。36/36+2 reducer 测试（命令生命周期/preset 变更可见性）。
+
+### todo 任务清单显示（round-6 首项）
+
+- schema 实证：`todo/write` 全量重写语义（`{todos:[{content,status∈completed|pending|in_progress}]}`）
+  + snapshot todos 投影 nullable 同构。
+- reducer：事件/投影双源折叠——不落行（todos 是状态而非事件，与 inbox 同哲学）；
+  UI 常驻条渲染于 composer 上方（☑/◐/☐ 三态 + 完成计数 header）。
+- live 实证：smoke prompt 显式要求 todo_write——capture 真实帧 `{research oceans: in_progress, …}` 
+  解析正确，turn completed exit 0。视觉实证：emit-demo.png 三态清单条。

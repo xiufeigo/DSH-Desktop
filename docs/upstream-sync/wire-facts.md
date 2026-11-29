@@ -239,3 +239,11 @@
   preset 变更产生 `permission/preset`/`approval/policy` 事件（capture 实证 workspace-write→read-only 序列）。
 - **Git Bash 陷阱**：`DSH_SHELL_SMOKE_COMMAND="/permission"` 被 MSYS 路径转换 mangling 成
   `C:/Program Files/Git/permission`——smoke 传参斜杠命令必须 `MSYS_NO_PATHCONV=1`。
+
+## todo/write 任务清单（round-6 schema 实证）
+
+- 会话事件 `todo/write`：data = `{todos: [{content, status}]}`——**全量重写**语义（非增量补丁），
+  每次携带当前完整清单。
+- status ∈ `completed | pending | in_progress`（schema 字面量实证）。
+- snapshot 投影 `projections.values.todos`：nullable 数组同构——重同步权威源。
+- 是"当前状态"而非历史事件——UI 应常驻渲染而非时间线行（与 inbox 投影同哲学）。

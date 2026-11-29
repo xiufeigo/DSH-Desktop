@@ -1901,6 +1901,36 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         }
     }
 
+    // 任务清单条：todo/write 全量重写的当前状态——常驻条而非时间线行（与 inbox 同哲学）。
+    // 状态符号：☑ completed（淡）/ ◐ in_progress（accent 高亮）/ ☐ pending。
+    let mut todo_area = col().w_full().px(12.0).py(4.0).gap(2.0);
+    let mut todo_done = 0usize;
+    for (content, status) in &s.timeline.todos {
+        let (icon, alpha) = match status.as_str() {
+            "completed" => { todo_done += 1; ("☑", 0.45) }
+            "in_progress" => ("◐", 1.0),
+            _ => ("☐", 0.8),
+        };
+        let one_line = content.lines().next().unwrap_or("");
+        todo_area = todo_area.child(
+            row()
+                .key(format!("todo-{content}"))
+                .w_full()
+                .h(20.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .child(text(icon).font(type_::LABEL).color(if status == "in_progress" { tok::accent(0, true) } else { t.text_secondary.alpha(alpha) }))
+                .child(text(one_line).font(type_::LABEL).color(t.text_secondary.alpha(alpha)).truncate()),
+        );
+    }
+    if !s.timeline.todos.is_empty() {
+        let header = format!("任务清单 {}/{}", todo_done, s.timeline.todos.len());
+        todo_area = col().w_full().px(12.0).pt(4.0).child(
+            text(header).font(type_::LABEL).color(t.text_secondary.alpha(0.6)),
+        ).child(todo_area);
+    }
+
     // 排队输入区：inbox 投影非空时一行一项（⏳ 预览 + ✕ 移除）。
     // next-step 在前（step 间隙即消费）——箱位语义只影响排序，remove 按 itemId 寻址。
     let queued: Vec<&(String, String)> = s.timeline.inbox_next_step.iter().chain(s.timeline.inbox_next_turn.iter()).collect();
@@ -1988,6 +2018,9 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .child(timeline);
     if has_qa {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(qa_area);
+    }
+    if !s.timeline.todos.is_empty() {
+        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(todo_area);
     }
     if !queued.is_empty() {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(queue_area);
@@ -2183,6 +2216,12 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     if let Some(id) = s.timeline.rows.iter().find(|r| r.tool.as_ref().is_some_and(|t| t.call_id == "call-demo-1")).map(|r| r.id) {
         s.expanded_tools.insert(id);
     }
+    // 任务清单视觉实证：三态混合（completed 淡 / in_progress accent / pending）。
+    s.timeline.fold(&ev("todo/write", json!({"todos": [
+        {"content": "复用连接改造设计", "status": "completed"},
+        {"content": "实现 keep-alive 连接池", "status": "in_progress"},
+        {"content": "补回归测试", "status": "pending"},
+    ]})));
     // 命令反馈视觉实证：/permission 查询的 run+done 生命周期（run 静默、done 成行）。
     s.timeline.fold(&ev("command/run", json!({"commandId": "cmd-demo-1", "name": "permission", "args": "", "source": {"kind": "user"}})));
     s.timeline.fold(&ev("command/done", json!({"commandId": "cmd-demo-1", "kind": "success", "text": "current preset workspace-write (available: read-only, workspace-write, danger-full-access)"})));
