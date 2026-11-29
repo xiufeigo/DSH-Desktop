@@ -20,6 +20,7 @@ use rune::{
     App, AppSpec, Color, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col, el, row, spacer, text,
     text_input,
 };
+use rune_kit::{Markdown, MarkdownStyle};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -630,7 +631,40 @@ fn approval_card(s: &State, r: &reduce::Row, info: &ApprovalInfo) -> El {
         .child(card)
 }
 
-fn timeline_row(s: &State, r: &reduce::Row) -> El {
+/// markdown 渲染样式：neutral 派生自同一套 tok::theme(true)（shell 硬编码 dark），
+/// 颜色/字体与 shell 其余部分同源。纯数据构造，thread_local 缓存一份避免逐行重建。
+fn md_style() -> MarkdownStyle {
+    thread_local! {
+        static STYLE: MarkdownStyle = MarkdownStyle::neutral(true);
+    }
+    STYLE.with(Clone::clone)
+}
+
+/// 助手文本行的 markdown 渲染。行级 memo：版本 = (文本, streaming)——
+/// 定稿行内容不变时跨提交零重建（rune-kit 内部还有 parse_cached/语法高亮缓存二级兜底，
+/// markdown 自己的 render  memo 只覆盖非 streaming 行，行级 memo 对两者一致生效）；
+/// streaming 行（open step 内，仍被同 step 重发替换）在工具执行/指示动画节拍期间
+/// 内容不变同样命中，不会被 3fps tick 拖着重建。
+/// 不设 on_link 等处理器：纯数据子树，链接只染色不响应点击（round-3 范围）。
+/// key("md")：多个 markdown 根同屏时各自命名（memo/行 key 路径已隔离，双保险）。
+fn assistant_md(r: &reduce::Row, streaming: bool) -> El {
+    rune::memo::memo(
+        format!("md-{}", r.id),
+        (&r.text, streaming),
+        || {
+            let style = md_style();
+            Markdown::new(r.text.as_str())
+                .streaming(streaming)
+                .selectable(true)
+                .wrap_anywhere(true)
+                .render(&style)
+                .key("md")
+                .min_w(0.0)
+        },
+    )
+}
+
+fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
     let t = tok::theme(true);
     let accent = tok::accent(0, true);
     // 审批卡片是完全自定义行，提前分叉。
@@ -663,11 +697,18 @@ fn timeline_row(s: &State, r: &reduce::Row) -> El {
         RowKind::Log | RowKind::Reasoning | RowKind::Tool => type_::LABEL.lh(17.0),
         _ => type_::BODY.lh(20.0),
     };
-    // 思维链很长，切片里截断显示（原文在 capture/日志里）。
-    let body = if r.kind == RowKind::Reasoning && r.text.len() > 500 {
-        format!("{}…（思考链共 {} 字符，截断显示）", &r.text[..500], r.text.len())
+    // 助手行走 markdown 渲染（streaming 标记来自 open step 区间，见 main_area）；
+    // 其余行保持纯文本。markdown 行不做 reasoning 式截断——长文由 memo+parse 缓存扛。
+    let content = if r.kind == RowKind::Assistant {
+        assistant_md(r, streaming)
     } else {
-        r.text.clone()
+        // 思维链很长，切片里截断显示（原文在 capture/日志里）。
+        let body = if r.kind == RowKind::Reasoning && r.text.len() > 500 {
+            format!("{}…（思考链共 {} 字符，截断显示）", &r.text[..500], r.text.len())
+        } else {
+            r.text.clone()
+        };
+        text(body).font(font).color(color).selectable(true).w_full().wrap()
     };
     row()
         .key(format!("tl-{}", r.id))
@@ -688,7 +729,7 @@ fn timeline_row(s: &State, r: &reduce::Row) -> El {
                 .px(10.0)
                 .py(6.0)
                 .fill(fill)
-                .child(text(body).font(font).color(color).selectable(true).w_full().wrap()),
+                .child(content),
         )
 }
 
@@ -805,8 +846,12 @@ fn main_area(s: &State) -> El {
         rows_el = rows_el.child(r);
     }
 
-    for r in s.timeline.rows.iter() {
-        rows_el = rows_el.child(timeline_row(s, r));
+    // open step 区间内的行仍在流式增长（同 step 重发整段替换）——markdown 开
+    // streaming 渲染，未闭合的强调/代码/表格尾巴按「即将成为的样子」画。
+    let open = s.timeline.open_rows();
+    for (i, r) in s.timeline.rows.iter().enumerate() {
+        let streaming = open.is_some_and(|(start, end)| i >= start && i < end);
+        rows_el = rows_el.child(timeline_row(s, r, streaming));
     }
     // 工作指示行：tail 派生行（不占 reducer 行——它不是历史的一部分）。
     if s.timeline.working.is_some() {

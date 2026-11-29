@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 rune = { workspace = true }
+# rune-kit 与 rune 同 repo 同 rev（workspace 已声明）；markdown feature 追加启用
+# Markdown/MarkdownStyle（内含 syntax 高亮 lexers），不含 mermaid/math。
+rune-kit = { workspace = true, features = ["markdown"] }
 dsh-host = { path = "../../crates/dsh-host" }
 dsh-wire = { path = "../../crates/dsh-wire" }
 serde_json = { version = "1", features = ["preserve_order"] }

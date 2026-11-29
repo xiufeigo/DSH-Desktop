@@ -168,6 +168,14 @@ impl Timeline {
         self.next_id
     }
 
+    /// 当前 open step 覆盖的行区间 [start, end)（rows 下标，None = 无打开的 step）。
+    /// 这段行还会被同 step 重发整段替换、文本仍在流式增长——view 用它给
+    /// markdown 行开 streaming 渲染（对未闭合标记的宽容尾巴）；区间外的行已定稿。
+    /// 只读访问器：折叠语义不变。
+    pub fn open_rows(&self) -> Option<(usize, usize)> {
+        self.open_step.map(|(_, _, start, end)| (start, end))
+    }
+
     fn push(&mut self, kind: RowKind, text: impl Into<String>) {
         let id = self.alloc_id();
         self.rows.push(Row { id, ..Row::new(kind, text) });
