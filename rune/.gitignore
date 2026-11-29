@@ -1,3 +1,9 @@
 
 # waterfall-test debris (ACL backups from sandbox permission probes)
 .dsh-acl-recovery/
+
+# headless 快照验证产物（一次性证据，不入库；emit-demo.png 等正式证据除外）
+noise-check.png
+replay-verify.png
+replay-check.png
+*-verify.png
