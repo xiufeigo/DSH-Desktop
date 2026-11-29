@@ -52,6 +52,35 @@ struct Waterfall {
     answer_error: Option<String>,
 }
 
+/// user-questions waterfall 的单个问题（host dsh-user-questions questionSchema 形状）。
+#[derive(Debug, Clone)]
+struct Question {
+    id: String,
+    question: String,
+    header: Option<String>,
+    detail: Option<String>,
+    /// (label, description?) 选项对；空数组 = 纯文本回答题。
+    options: Vec<(String, Option<String>)>,
+    multi_select: bool,
+}
+
+/// 一个进行中的 user-questions waterfall 卡片。与审批不同：waterfall 请求里
+/// 没有 callId（host ask() 只传 {questions,agent?,signal}），无法可靠关联
+/// 时间线行——渲染为 composer 上方的独立卡片区，按 eventId 管理生命周期。
+#[derive(Debug)]
+struct QuestionCard {
+    event_id: String,
+    /// waterfall 帧的 agentId（同审批，实证等于 session id）。
+    session_id: String,
+    questions: Vec<Question>,
+    /// 与 questions 同索引的作答状态：已选 label 集。
+    selections: Vec<Vec<String>>,
+    /// 与 questions 同索引的自定义文本输入（"Other" 自由文本路径）。
+    customs: Vec<TextEdit>,
+    submitted: bool,
+    answer_error: Option<String>,
+}
+
 struct State {
     input: TextEdit,
     conn: Conn,
@@ -67,6 +96,10 @@ struct State {
     cmd_rx: Option<mpsc::Receiver<Cmd>>,
     /// 进行中的 waterfall（eventId 索引扫描即可，同时挂起的审批个位数）。
     waterfalls: Vec<Waterfall>,
+    /// 进行中的 user-questions 卡片（同 waterfall 生命周期：连接死即作废）。
+    question_cards: Vec<QuestionCard>,
+    /// 已移除卡片的编辑孤儿接收槽（on_edit 必须返回 &mut TextEdit，无处可写时落这里）。
+    orphan_edit: TextEdit,
     /// smoke 自动应答：approve=true / deny=false（DSH_SHELL_SMOKE_ANSWER）。
     smoke_answer: Option<bool>,
     /// 工作指示动画节拍（poll 按 clock 推进）。
@@ -87,6 +120,12 @@ struct State {
 fn smoke_enabled() -> bool {
     std::env::var("DSH_SHELL_SMOKE").is_ok_and(|v| v != "0")
         || rune::extra_args().iter().any(|a| a == "--smoke")
+}
+
+/// smoke 问题自动应答开关（DSH_SHELL_SMOKE_QA）：question 卡片到达即选
+/// 每题第一个选项（无选项题落固定自定义文本）并提交，走与按钮相同的路径。
+fn smoke_qa() -> bool {
+    std::env::var("DSH_SHELL_SMOKE_QA").is_ok_and(|v| v != "0")
 }
 
 fn smoke_answer() -> Option<bool> {
@@ -116,6 +155,8 @@ impl State {
             cmd_tx,
             cmd_rx: Some(cmd_rx),
             waterfalls: Vec::new(),
+            question_cards: Vec::new(),
+            orphan_edit: TextEdit::new(""),
             smoke_answer: smoke_answer(),
             tick: 0,
             scroll_off: Rc::new(Cell::new(0.0)),
@@ -171,7 +212,59 @@ impl State {
             w.answered = Some(approve);
             w.answer_error = None;
         }
-        self.send(Cmd::AnswerWaterfall { event_id: event_id.to_string(), approve });
+        let value = serde_json::Value::String(if approve { "allowed-once" } else { "rejected" }.into());
+        self.send(Cmd::AnswerWaterfall { event_id: event_id.to_string(), value });
+    }
+
+    /// 切换问题选项选中态。单选替换整个选中集，多选 toggle。
+    fn toggle_option(&mut self, event_id: &str, question_id: &str, label: &str) {
+        let Some(card) = self.question_cards.iter_mut().find(|c| c.event_id == event_id) else { return };
+        if card.submitted {
+            return;
+        }
+        let Some(qi) = card.questions.iter().position(|q| q.id == question_id) else { return };
+        let sel = &mut card.selections[qi];
+        if card.questions[qi].multi_select {
+            if let Some(p) = sel.iter().position(|l| l == label) {
+                sel.remove(p);
+            } else {
+                sel.push(label.to_string());
+            }
+        } else {
+            *sel = vec![label.to_string()];
+        }
+    }
+
+    /// 提交问题卡片回答：每题聚合 selected + custom 为 `{answers:[…]}` 批次
+    /// （host answerSchema 形状），与按钮处理器/smoke 自动应答共用同一入口。
+    fn answer_questions(&mut self, event_id: &str) {
+        let Some(card) = self.question_cards.iter_mut().find(|c| c.event_id == event_id) else { return };
+        if card.submitted {
+            return;
+        }
+        let answers: Vec<serde_json::Value> = card
+            .questions
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let mut a = serde_json::json!({"id": q.id, "selected": card.selections[i]});
+                let custom = card.customs[i].text.trim();
+                if !custom.is_empty() {
+                    a["custom"] = serde_json::json!(custom);
+                }
+                a
+            })
+            .collect();
+        card.submitted = true;
+        card.answer_error = None;
+        self.send(Cmd::AnswerWaterfall { event_id: event_id.to_string(), value: serde_json::json!({"answers": answers}) });
+    }
+
+    /// 卡片可提交性：每题至少有一个选中或一段自定义文本。
+    fn questions_answerable(card: &QuestionCard) -> bool {
+        card.questions.iter().enumerate().all(|(i, _q)| {
+            !card.selections[i].is_empty() || !card.customs[i].text.trim().is_empty()
+        })
     }
 
     /// 顶部分页触发（手动按钮与滚到顶自动都走这里）。
@@ -223,6 +316,51 @@ fn waterfall_for<'a>(s: &'a State, info: &ApprovalInfo) -> Option<&'a Waterfall>
         .filter(|w| w.session_id == session && w.answered.is_none())
         .collect();
     if unans.len() == 1 { Some(unans[0]) } else { None }
+}
+
+/// user-questions waterfall 帧 → QuestionCard。wire 形状（host dsh-user-questions +
+/// 探针实证）：`request.questions[]` 每项 `{id,question,header?,detail?,options?
+/// [{label,description?}],multiSelect?}`。防御解析：questions 缺失/为空/畸形 → None，
+/// 调用方回落 net 层的 auto-next（fail-safe，不阻塞瀑布链）。
+fn parse_questions(v: &serde_json::Value) -> Option<QuestionCard> {
+    let event_id = v.get("eventId").and_then(serde_json::Value::as_str)?.to_string();
+    let session_id = v.get("agentId").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+    let arr = v.get("request")?.get("questions")?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut questions = Vec::new();
+    for q in arr {
+        let id = q.get("id").and_then(serde_json::Value::as_str)?.to_string();
+        let question = q.get("question").and_then(serde_json::Value::as_str)?.to_string();
+        let header = q.get("header").and_then(serde_json::Value::as_str).map(str::to_string);
+        let detail = q.get("detail").and_then(serde_json::Value::as_str).map(str::to_string);
+        let options = q
+            .get("options")
+            .and_then(serde_json::Value::as_array)
+            .map(|os| {
+                os.iter()
+                    .filter_map(|o| {
+                        let label = o.get("label").and_then(serde_json::Value::as_str)?.to_string();
+                        let desc = o.get("description").and_then(serde_json::Value::as_str).map(str::to_string);
+                        Some((label, desc))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let multi_select = q.get("multiSelect").and_then(serde_json::Value::as_bool) == Some(true);
+        questions.push(Question { id, question, header, detail, options, multi_select });
+    }
+    let n = questions.len();
+    Some(QuestionCard {
+        event_id,
+        session_id,
+        questions,
+        selections: vec![Vec::new(); n],
+        customs: (0..n).map(|_| TextEdit::new("")).collect(),
+        submitted: false,
+        answer_error: None,
+    })
 }
 
 fn setup(s: &mut State, waker: Waker) {
@@ -329,7 +467,43 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
             NetEvent::Waterfall(value) => {
                 eprintln!("[dsh-shell] ui: waterfall frame {}", net::preview(&value, 200));
-                if let Some(w) = parse_waterfall(&value) {
+                let event = value.get("event").and_then(|e| e.as_str()).unwrap_or("");
+                if event == "user-questions/request" {
+                    if let Some(card) = parse_questions(&value) {
+                        s.question_cards.retain(|c| c.event_id != card.event_id);
+                        let eid = card.event_id.clone();
+                        let auto = smoke_qa();
+                        s.question_cards.push(card);
+                        if auto {
+                            eprintln!("[dsh-shell] smoke: auto-answering questions {eid}（首选项路径）");
+                            // 每题选第一个 option（无选项则落自定义文本）后走同一提交路径。
+                            let picks: Vec<(String, String)> = s
+                                .question_cards
+                                .iter()
+                                .find(|c| c.event_id == eid)
+                                .map(|c| {
+                                    c.questions
+                                        .iter()
+                                        .filter_map(|q| q.options.first().map(|(l, _)| (q.id.clone(), l.clone())))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for (qid, label) in picks {
+                                s.toggle_option(&eid, &qid, &label);
+                            }
+                            if let Some(c) = s.question_cards.iter_mut().find(|c| c.event_id == eid) {
+                                for (i, q) in c.questions.iter().enumerate() {
+                                    if q.options.is_empty() && c.selections[i].is_empty() {
+                                        c.customs[i].text = "smoke 自动回答".into();
+                                    }
+                                }
+                            }
+                            s.answer_questions(&eid);
+                        }
+                    } else {
+                        eprintln!("[dsh-shell] ui: user-questions frame 畸形，忽略（net 层未答将悬挂——probe capture 复核）");
+                    }
+                } else if let Some(w) = parse_waterfall(&value) {
                     // 去重：同 eventId 重投（重连重建）覆盖而不是堆积。
                     s.waterfalls.retain(|x| x.event_id != w.event_id);
                     let eid = w.event_id.clone();
@@ -343,13 +517,18 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
             NetEvent::WaterfallCancel { event_id } => {
                 s.waterfalls.retain(|w| w.event_id != event_id);
+                s.question_cards.retain(|c| c.event_id != event_id);
             }
             NetEvent::WaterfallAnswered { event_id, result } => {
                 if let Err(e) = result {
                     eprintln!("[dsh-shell] ui: waterfall answer failed: {e}");
                     if let Some(w) = s.waterfalls.iter_mut().find(|w| w.event_id == event_id) {
-                        w.answer_error = Some(e);
+                        w.answer_error = Some(e.clone());
                         w.answered = None; // 失败则恢复可答状态，允许重试
+                    }
+                    if let Some(c) = s.question_cards.iter_mut().find(|c| c.event_id == event_id) {
+                        c.answer_error = Some(e);
+                        c.submitted = false;
                     }
                 }
             }
@@ -413,6 +592,9 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 // 未决审批会在重连后的新 events 流上重投（实证问题，重投则卡片重建）。
                 if !s.waterfalls.is_empty() {
                     s.waterfalls.clear();
+                }
+                if !s.question_cards.is_empty() {
+                    s.question_cards.clear();
                 }
                 s.timeline.push(
                     RowKind::Log,
@@ -548,6 +730,157 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
 /// 审批卡片：strip（状态色）+ 原因正文 + 交互按钮。
 /// 状态机：pending + waterfall 在 → 可答；answered → 已发送等待决议；
 /// outcome 到 → 决议态定色。无 waterfall 的 pending（历史/竞态）：只读提示。
+/// user-questions 卡片：waterfall 无 callId 无法锚定时间线行，
+/// 渲染为 composer 上方的交互卡片区（host 等待回答期间 turn 暂停）。
+fn question_card_view(s: &State, card: &QuestionCard) -> El {
+    let t = tok::theme(true);
+    let accent = tok::accent(5, true);
+    let warn = tok::accent(3, true);
+    let err = tok::accent(2, true);
+
+    let mut body = col().w_full().px(10.0).py(6.0).gap(10.0);
+    for (qi, q) in card.questions.iter().enumerate() {
+        let mut qb = col().w_full().gap(4.0);
+        // 题面：header chip（host 约定 ≤12 字符）+ 问题正文。
+        let mut head = row().w_full().gap(6.0).center_y();
+        if let Some(h) = &q.header {
+            head = head.child(
+                row()
+                    .px(6.0)
+                    .py(1.0)
+                    .radius(4.0)
+                    .fill(accent.alpha(0.18))
+                    .child(text(h.clone()).font(type_::LABEL).color(accent)),
+            );
+        }
+        if q.multi_select {
+            head = head.child(text("（可多选）").font(type_::LABEL).color(t.text_secondary));
+        }
+        qb = qb.child(head);
+        qb = qb.child(text(q.question.clone()).font(type_::BODY.lh(19.0)).color(t.text).selectable(true).w_full().wrap());
+        if let Some(d) = &q.detail {
+            qb = qb.child(text(d.clone()).font(type_::LABEL.lh(16.0)).color(t.text_secondary).selectable(true).w_full().wrap());
+        }
+        // 选项：纵向行列表（描述换行友好），点击 toggle；选中态填充 + ✓。
+        for (oi, (label, desc)) in q.options.iter().enumerate() {
+            let selected = card.selections[qi].iter().any(|l| l == label);
+            let eid = card.event_id.clone();
+            let qid = q.id.clone();
+            let lab = label.clone();
+            let mark = if selected { "✓ " } else { "" };
+            let mut rowtext = format!("{mark}{label}");
+            if let Some(d) = desc {
+                rowtext.push_str(&format!(" — {d}"));
+            }
+            let opt = row()
+                .key(format!("qa-{}-{qi}-{oi}", card.event_id))
+                .role("button")
+                .label(label.clone())
+                .focusable(true)
+                .w_full()
+                .min_h(24.0)
+                .px(10.0)
+                .py(3.0)
+                .radius(6.0)
+                .center_y()
+                .fill(if selected { accent.alpha(0.35) } else { t.control_off.alpha(0.5) })
+                .child(text(rowtext).font(type_::LABEL.lh(17.0)).color(if selected { t.text } else { t.text_secondary }).wrap());
+            if !card.submitted {
+                qb = qb.child(opt.on_press(move |s: &mut State| s.toggle_option(&eid, &qid, &lab)));
+            } else {
+                qb = qb.child(opt);
+            }
+        }
+        // 自定义文本输入：所选选项之外总有 "Other" 自由文本路径（host answerSchema custom）。
+        if !card.submitted {
+            let eid2 = card.event_id.clone();
+            let qid2 = q.id.clone();
+            let input = text_input(&card.customs[qi], type_::LABEL.lh(18.0))
+                .key(format!("qa-input-{}-{qi}", card.event_id))
+                .label("自定义回答")
+                .w_full()
+                .color(t.text)
+                .placeholder("补充说明或自定义回答（可选）…", t.text_secondary)
+                .on_edit(move |s: &mut State| {
+                    let pos = s
+                        .question_cards
+                        .iter()
+                        .position(|c| c.event_id == eid2)
+                        .and_then(|ci| {
+                            s.question_cards[ci].questions.iter().position(|q| q.id == qid2).map(|qi2| (ci, qi2))
+                        });
+                    match pos {
+                        Some((ci, qi2)) => &mut s.question_cards[ci].customs[qi2],
+                        None => &mut s.orphan_edit,
+                    }
+                });
+            qb = qb.child(input);
+        } else if !card.customs[qi].text.trim().is_empty() {
+            qb = qb.child(
+                text(format!("自定义：{}", card.customs[qi].text.trim()))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        }
+        body = body.child(qb);
+    }
+
+    // 尾条：提交按钮 / 已提交状态 / 错误提示。
+    let mut foot = row().w_full().px(10.0).py(6.0).gap(8.0).center_y();
+    if card.submitted {
+        foot = foot.child(text("已提交回答，等待生效…").font(type_::LABEL).color(t.text_secondary));
+    } else {
+        if let Some(e) = &card.answer_error {
+            foot = foot.child(text(format!("应答失败: {e}")).font(type_::LABEL).color(err));
+        }
+        let ok = tok::accent(4, true);
+        let answerable = State::questions_answerable(card);
+        let eid = card.event_id.clone();
+        let mut btn = row()
+            .key(format!("qa-submit-{}", card.event_id))
+            .role("button")
+            .label("提交回答")
+            .focusable(true)
+            .h(26.0)
+            .px(12.0)
+            .radius(6.0)
+            .center_y()
+            .fill(if answerable { ok.alpha(0.85) } else { t.control_off.alpha(0.5) })
+            .child(text("提交回答").font(type_::LABEL).color(if answerable { Color::WHITE } else { t.text_secondary }));
+        if answerable {
+            btn = btn.on_press(move |s: &mut State| s.answer_questions(&eid));
+        }
+        foot = foot.child(btn);
+        if !answerable {
+            foot = foot.child(text("每题至少选择一项或填写自定义回答").font(type_::LABEL).color(t.text_secondary));
+        }
+    }
+
+    let _ = s;
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .radius(8.0)
+        .fill(t.card)
+        .child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .gap(6.0)
+                .center_y()
+                .fill(warn.alpha(0.22))
+                .child(
+                    text(format!("❓ 用户提问 · {} 个问题", card.questions.len()))
+                        .font(type_::LABEL)
+                        .color(warn),
+                ),
+        )
+        .child(body)
+        .child(foot)
+        .into()
+}
+
 fn approval_card(s: &State, r: &reduce::Row, info: &ApprovalInfo) -> El {
     let t = tok::theme(true);
     let warn = tok::accent(3, true);
@@ -950,7 +1283,18 @@ fn main_area(s: &State) -> El {
         if s.smoke { " · smoke" } else { "" },
     );
 
-    col()
+    // user-questions 卡片区：当前会话的进行中卡片（waterfall 无 callId，
+    // 不锚定时间线行——composer 上方独立区域，eventId 键控生命周期）。
+    let mut qa_area = col().w_full().px(12.0).py(6.0).gap(6.0);
+    let mut has_qa = false;
+    for card in &s.question_cards {
+        if card.session_id == s.selected.as_deref().unwrap_or("") {
+            has_qa = true;
+            qa_area = qa_area.child(question_card_view(s, card));
+        }
+    }
+
+    let mut root = col()
         .grow(1.0)
         .h_full()
         .min_w(0.0)
@@ -966,9 +1310,11 @@ fn main_area(s: &State) -> El {
                 .child(text(status).font(type_::LABEL).color(t.text_secondary)),
         )
         .child(el().h(1.0).w_full().fill(t.separator))
-        .child(timeline)
-        .child(el().h(1.0).w_full().fill(t.separator))
-        .child(composer)
+        .child(timeline);
+    if has_qa {
+        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(qa_area);
+    }
+    root.child(el().h(1.0).w_full().fill(t.separator)).child(composer)
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {

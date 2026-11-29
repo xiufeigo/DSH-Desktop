@@ -74,8 +74,9 @@ pub enum Cmd {
     CreateSession,
     Follow(String),
     Prompt { session_id: String, text: String },
-    /// 回答 waterfall 审批：approve=true 批准（value:"allowed-once"），false 拒绝（"rejected"）。
-    AnswerWaterfall { event_id: String, approve: bool },
+    /// 回答 waterfall：value 是 outcome 的返回值——审批用词汇表字符串
+    ///（"allowed-once"/"rejected"），user-questions 用 `{"answers":[…]}` 对象。
+    AnswerWaterfall { event_id: String, value: Value },
     /// 翻更老一页历史：through_seq = follow opening 的固定 cursor（cut），
     /// before_seq = 已加载最老 seq（排他——页覆盖严格更老的事件）。
     LoadOlder { session_id: String, through_seq: i64, before_seq: i64 },
@@ -236,20 +237,19 @@ fn send_prompt(port: u16, cookie: &str, session_id: &str, text: &str) -> Result<
     rpc(port, cookie, "session/prompt", payload).map_err(|e| format!("session/prompt: {e}"))
 }
 
-/// `$events/result`：回答 waterfall 审批。
-/// approve → outcome `{kind:"result",value:"allowed-once"}`；
-/// deny    → outcome `{kind:"result",value:"rejected"}`。
-/// （词汇表之外的值会被 host 归一化成 "unavailable"=fail closed，见模块文档。）
-fn answer_waterfall(port: u16, cookie: &str, client_id: &str, event_id: &str, approve: bool) -> Result<(), String> {
-    let outcome_value = if approve { "allowed-once" } else { "rejected" };
+/// `$events/result`：回答 waterfall。outcome 一律 `{kind:"result",value}`——
+/// 审批的 value 是词汇表字符串（之外归一化 "unavailable"=fail closed，见模块文档）；
+/// user-questions 的 value 是 `{"answers":[{id,selected,custom?}]}`（host
+/// dsh-user-questions answerSchema 形状）。
+fn answer_waterfall(port: u16, cookie: &str, client_id: &str, event_id: &str, value: &Value) -> Result<(), String> {
     let payload = json!({"args":{
         "clientId": client_id,
         "eventId": event_id,
-        "outcome": {"kind": "result", "value": outcome_value},
+        "outcome": {"kind": "result", "value": value},
     }});
-    eprintln!("[dsh-shell] approval: answering eventId={event_id} outcome={outcome_value}");
+    eprintln!("[dsh-shell] waterfall: answering eventId={event_id} value={}", preview(value, 120));
     rpc(port, cookie, "$events/result", payload)
-        .map(|v| eprintln!("[dsh-shell] approval: answer accepted, response {}", preview(&v, 160)))
+        .map(|v| eprintln!("[dsh-shell] waterfall: answer accepted, response {}", preview(&v, 160)))
         .map_err(|e| format!("$events/result: {e}"))
 }
 
@@ -642,16 +642,16 @@ pub fn run(
                     }
                     send(&ui, &waker, NetEvent::PromptResult { session_id, result });
                 }
-                Cmd::AnswerWaterfall { event_id, approve } => {
+                Cmd::AnswerWaterfall { event_id, value } => {
                     if client_id.is_empty() {
-                        eprintln!("[dsh-shell] approval: no clientId yet（events ready 未到/重连中），拒答");
+                        eprintln!("[dsh-shell] waterfall: no clientId yet（events ready 未到/重连中），拒答");
                         send(&ui, &waker, NetEvent::WaterfallAnswered {
                             event_id,
                             result: Err("events 流 ready 未到（或重连中），无 clientId".into()),
                         });
                         continue;
                     }
-                    let result = answer_waterfall(port, &cookie, &client_id, &event_id, approve);
+                    let result = answer_waterfall(port, &cookie, &client_id, &event_id, &value);
                     if let Err(e) = &result {
                         eprintln!("[dsh-shell] approval: answer FAILED: {e}");
                     }
@@ -721,7 +721,7 @@ pub fn run(
                                         "[dsh-shell] approval: waterfall {event} eventId={event_id} agent={}",
                                         inner.get("agentId").and_then(Value::as_str).unwrap_or("?"),
                                     );
-                                    if event == "approval/request" {
+                                    if event == "approval/request" || event == "user-questions/request" {
                                         send(&ui, &waker, NetEvent::Waterfall(inner));
                                     } else {
                                         // 非审批类 waterfall（user-questions/request 等）：round-2 不处理——
