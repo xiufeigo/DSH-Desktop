@@ -134,3 +134,9 @@
 - 启动链全绿：host-ready→auth→booted→mux-ready→48 会话列表→建会话→prompt accepted→snapshot→**完整 turn 生命周期事件全部到达**（tool/result、step/start+end、assistant/message、turn/end）。
 - **初判误报，已纠正**：日志尾部的 `transport-error os error 10054` 不是空闲重置——smoke 模式本无自动退出（源码确认无 exit 逻辑），90s timeout 强杀进程树 → host 被 drop 杀掉 → mux 在 teardown 中报 reset，属正常关闭时序。**完整 turn 生命周期在 kill 前早已全部到达，集成无缺陷**。
 - round-3 真实工单（不变）：mux 断连重连+会话重同步（真实网络/host 故障场景）、writer 线程退出卫生（wire agent 已记录阻塞形态）、host 崩溃 UX。
+
+### Round-3 首批：markdown 渲染（2026-11-29 晚，已落地）
+
+- rune-kit `markdown` feature 集成（pulldown-cmark 后端）；assistant 文本行全面 markdown 化，reasoning/user 保持纯文本。
+- 视觉证据 `rune/round2-markdown.png`：标题、有序/无序列表、**表格**（表头底色）、行内 code、代码块（深底+正确软换行）、blockquote、链接、中文混排全部正确。
+- 23/23 测试绿，编译零警告；memo 键修复防止重渲染。
