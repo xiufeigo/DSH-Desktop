@@ -159,4 +159,6 @@
 
 round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话管理（重命名/删除/归档/搜索）、工具卡片全集、diff 渲染、附件、@引用/斜杠、composer 增强、subagent 可视化、**设置面（模型选择已落地）**、通知、窗口状态持久化。
 
+**会话归档**（本轮）：host 无真删除——归档即"删除"UX（durable 日志保全）。net：mux 连通即开 `workspace/follow` 流（boot+重连双点），baseline/增量帧的 archivedSessionIds 全集为唯一权威；`workspace/archiveSession` RPC + 失败错误行。UI：sidebar 行 ✕ 触发器 + 行内二段确认（避免 overlay dialog 成本、原位替换保留位置上下文）、归档会话过滤、选中会话被归档（含他端）自动清选择防幻影。实证：live smoke `DSH_SHELL_SMOKE_ARCHIVE` 钩子——baseline set size 0 解析正确、turn 完结后归档响应全集含本会话、exit 0；headless demo 场景快照 armed 行/过滤/✕ 触发器视觉全对（`rune/archive-demo.png`）。
+
 **模型选择 UI**（d1c20c5）：mux 连通即查 `session/modelCatalog`（重连重查），rune-kit Select 分组下拉嵌入标题栏。关键设计：当前值双源——会话 snapshot 的 `modelSelection` 投影（next ?? lastUsed，host projection wire view）+ 增量 `model/selection` 事件；选择确认无显式回显，事件流被动确认（selectModel 写事件进会话日志）。实证：live catalog 3 groups 到达、headless modelsel 场景快照（trigger 显示投影值而非 default、分组 overlay 正确）、26/26 reducer 测试。

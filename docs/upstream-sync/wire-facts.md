@@ -172,3 +172,9 @@
 - `session/rename` 请求 `{args:{request:{sessionId,title}}}`（request 包装层，strict codec）→ 返回 `{title, seq}`——seq 是写入的标题事件序号
 - `session/remove`：client.js 内部引用存在但 typert.host.js 描述符未直接命中（可能动态注册或别名）——**实现前需 live 探针实证形状**；删除后 host 广播 `api-session/removed(sessionId)` 事件
 - 备录：round-4 会话管理工单（删除/重命名 UI）的 wire 起点；删除 UI 建议行内二段确认（✕ → 行内确认态）避免 overlay dialog 成本
+
+## 会话归档（2026-11-29 live 实证）
+
+- `workspace/archiveSession` `{args:{request:{sessionId}}}` → `{archivedSessionIds[]}` **全集**——实证：归档后响应集 size 1 且含本会话。host 无真删除（durable 日志不销毁），归档即"删除"UX；`stopActivity:true` 可选强制（活跃会话否则 `workspace/session-active` 拒绝）；unarchive/pin/unpin 端点同 controller 存在未实证
+- `workspace/follow` baseline 实证：mux 零参流 `{args:{}}` 打开即收 `{type:'baseline',value:{…archivedSessionIds[]…}}` 全集——归档状态唯一权威来源（session/list items 不携带归档位）；增量 upsert/remove/order/archived/pinned 帧里 archived/pinned 同样携带全集数组
+- 会话管理端点拼图修正：session controller 无 delete/remove——**会话生命周期管理全在 workspace controller**（archive/pin 维度）+ session/rename（标题维度）

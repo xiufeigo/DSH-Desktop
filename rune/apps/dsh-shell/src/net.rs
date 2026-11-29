@@ -90,6 +90,8 @@ pub struct CatalogInfo {
 pub enum Cmd {
     /// 选择会话模型：provider/model 两半（catalog 的 group.id / model.id）。
     SelectModel { session_id: String, provider: String, model: String },
+    /// 归档会话（host 的"删除"语义是归档——durable 日志不销毁）。
+    ArchiveSession { session_id: String },
     RefreshSessions,
     CreateSession,
     Follow(String),
@@ -113,6 +115,11 @@ pub enum NetEvent {
     ModelCatalog(CatalogInfo),
     /// selectModel RPC 结果。
     ModelSelected { session_id: String, result: Result<(), String> },
+    /// 归档会话全集更新：workspace/follow baseline、增量 archived 帧与
+    /// archiveSession RPC 响应同形（全量集合语义，直接替换）。
+    ArchivedSessions(Vec<String>),
+    /// archiveSession RPC 失败（成功时集合经 ArchivedSessions 到达）。
+    ArchiveError { session_id: String, error: String },
     Sessions(Vec<SessionInfo>),
     SessionCreated(String),
     FollowItem { session_id: String, value: Value },
@@ -146,6 +153,9 @@ pub enum NetEvent {
 struct Live {
     mux: Mux,
     events_sid: String,
+    /// workspace/follow 流：baseline 给 archivedSessionIds/pinnedSessionIds 全集
+    ///（wire-facts 实证形状），归档状态的唯一权威来源。
+    workspace_sid: String,
     follow_sid: Option<String>,
 }
 
@@ -307,6 +317,19 @@ fn follow_request_payload(session_id: &str) -> Value {
         request["turnWindow"] = json!({"minMessages": n, "minTurns": 1});
     }
     json!({"args": {"request": request}})
+}
+
+/// workspace/archiveSession `{request:{sessionId}}` → `{archivedSessionIds[]}`
+///（typert 描述符形状；host 的"删除"语义是归档——durable 日志不销毁）。
+/// 活跃会话会被 `workspace/session-active` 拒绝，stopActivity 可强制——shell 不强制，
+/// 归档失败原样报给 UI（用户先停止生成再归档，语义更清晰）。
+fn archive_session(port: u16, cookie: &str, session_id: &str) -> Result<Vec<String>, String> {
+    let payload = json!({"args":{"request":{"sessionId": session_id}}});
+    let v = rpc(port, cookie, "workspace/archiveSession", payload).map_err(|e| format!("workspace/archiveSession: {e}"))?;
+    Ok(v.get("archivedSessionIds")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default())
 }
 
 /// session/modelCatalog：零参数端点（payload `{args:{}}`，wire-facts 实证）。
@@ -486,7 +509,8 @@ pub fn run(
         }
     };
     let events_sid = mux.open_stream("$events", dsh_wire::mux::events_payload());
-    eprintln!("[dsh-shell] lifecycle: mux-ready $events={events_sid}");
+    let workspace_sid = mux.open_stream("workspace/follow", json!({"args":{}}));
+    eprintln!("[dsh-shell] lifecycle: mux-ready $events={events_sid} workspace={workspace_sid}");
     send(&ui, &waker, NetEvent::MuxReady);
     match query_catalog(port, &cookie) {
         Ok(c) => {
@@ -495,7 +519,7 @@ pub fn run(
         }
         Err(e) => eprintln!("[dsh-shell] catalog: query FAILED: {e}"),
     }
-    let mut mux_conn = MuxConn::Live(Live { mux, events_sid, follow_sid: None });
+    let mut mux_conn = MuxConn::Live(Live { mux, events_sid, workspace_sid, follow_sid: None });
 
     match list_sessions(port, &cookie) {
         Ok(list) => {
@@ -646,7 +670,8 @@ pub fn run(
                 Ok(mux) => {
                     eprintln!("[dsh-shell] reconnect: mux reconnected (after {attempt} failed attempts)");
                     let events_sid = mux.open_stream("$events", dsh_wire::mux::events_payload());
-                    let mut live = Live { mux, events_sid, follow_sid: None };
+                    let workspace_sid = mux.open_stream("workspace/follow", json!({"args":{}}));
+                    let mut live = Live { mux, events_sid, workspace_sid, follow_sid: None };
                     if let Some(sess) = follow_session.clone() {
                         open_follow(&mut live, &sess);
                         eprintln!("[dsh-shell] reconnect: re-following {sess}（snapshot 权威重同步）");
@@ -731,6 +756,19 @@ pub fn run(
                     }
                     send(&ui, &waker, NetEvent::WaterfallAnswered { event_id, result });
                 }
+                Cmd::ArchiveSession { session_id } => {
+                    eprintln!("[dsh-shell] workspace: archiving {session_id}");
+                    match archive_session(port, &cookie, &session_id) {
+                        Ok(ids) => {
+                            eprintln!("[dsh-shell] workspace: archived ok, set size {}", ids.len());
+                            send(&ui, &waker, NetEvent::ArchivedSessions(ids));
+                        }
+                        Err(e) => {
+                            eprintln!("[dsh-shell] workspace: archive FAILED: {e}");
+                            send(&ui, &waker, NetEvent::ArchiveError { session_id, error: e });
+                        }
+                    }
+                }
                 Cmd::SelectModel { session_id, provider, model } => {
                     eprintln!("[dsh-shell] model: selecting {provider}/{model} for {session_id}");
                     let result = select_model(port, &cookie, &session_id, &provider, &model);
@@ -784,6 +822,21 @@ pub fn run(
                                 inner.get("type").and_then(Value::as_str).unwrap_or("transport"),
                                 preview(&inner, 200)
                             ));
+                        } else if ev.stream_id == live.workspace_sid {
+                            // workspace/follow 帧：首帧 baseline `{type:'baseline',value:{items,
+                            // archivedSessionIds[],pinnedSessionIds[]}}`，之后 upsert/remove/order/
+                            // archived/pinned 增量（wire-facts 实证）。归档集合的权威来源——
+                            // 凡帧内出现 archivedSessionIds 数组即作全集替换（baseline 与
+                            // archived 增量帧同形携带全集，官方客户端同语义）。
+                            let preview_ty = inner.get("type").and_then(Value::as_str).unwrap_or("?");
+                            let carrier = inner.get("value").unwrap_or(&inner);
+                            if let Some(ids) = carrier.get("archivedSessionIds").and_then(Value::as_array) {
+                                let ids: Vec<String> = ids.iter().filter_map(Value::as_str).map(str::to_string).collect();
+                                eprintln!("[dsh-shell] workspace: {preview_ty} archived set size {}", ids.len());
+                                send(&ui, &waker, NetEvent::ArchivedSessions(ids));
+                            } else {
+                                eprintln!("[dsh-shell] workspace: frame {} {}", preview_ty, preview(&inner, 140));
+                            }
                         } else if ev.stream_id == live.events_sid {
                             let ty = inner.get("type").and_then(Value::as_str).unwrap_or("");
                             match ty {
@@ -844,6 +897,24 @@ pub fn run(
                                         && let Some(kind) = turn_end_kind(&inner)
                                     {
                                         let code = if kind == "completed" { 0 } else { 1 };
+                                        // DSH_SHELL_SMOKE_ARCHIVE：turn 完结（无活动——host 对活跃
+                                        // 会话的归档会拒 session-active）后归档本会话并断言响应全集
+                                        // 包含它，端到端验证 archiveSession RPC 形状。
+                                        if code == 0
+                                            && std::env::var("DSH_SHELL_SMOKE_ARCHIVE").is_ok_and(|v| v != "0")
+                                        {
+                                            match archive_session(port, &cookie, &session_id) {
+                                                Ok(ids) if ids.iter().any(|i| i == &session_id) => {
+                                                    eprintln!("[dsh-shell] smoke: archive verified — set size {}", ids.len());
+                                                }
+                                                Ok(ids) => {
+                                                    smoke_exit(&host, &mut capture, 1, &format!("archive 响应全集（{} 项）不含本会话", ids.len()));
+                                                }
+                                                Err(e) => {
+                                                    smoke_exit(&host, &mut capture, 1, &format!("archive RPC 失败: {e}"));
+                                                }
+                                            }
+                                        }
                                         smoke_exit(&host, &mut capture, code, &format!("turn/end reason.kind={kind}"));
                                     }
                                     send(&ui, &waker, NetEvent::FollowItem { session_id, value: inner })

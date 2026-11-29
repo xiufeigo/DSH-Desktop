@@ -119,6 +119,10 @@ struct State {
     catalog: Option<net::CatalogInfo>,
     /// 模型选择下拉的开合（Select widget 的 open 归 app 所有）。
     model_open: bool,
+    /// 归档会话全集（workspace/follow baseline / archive 响应同语义替换）。
+    archived: std::collections::BTreeSet<String>,
+    /// 行内二段确认的待归档会话 id（一点 ✕ armed，二点确认执行）。
+    archive_armed: Option<String>,
 }
 
 fn smoke_enabled() -> bool {
@@ -174,6 +178,8 @@ impl State {
                 .unwrap_or(0),
             catalog: None,
             model_open: false,
+            archived: std::collections::BTreeSet::new(),
+            archive_armed: None,
         }
     }
 
@@ -600,6 +606,24 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 // 成功无显式确认：selectModel 写 model/selection 事件进会话日志，
                 // follow 流折进 reducer（model_spec 更新 + Log 行）即被动确认。
             }
+            NetEvent::ArchivedSessions(ids) => {
+                let newly: std::collections::BTreeSet<String> = ids.into_iter().collect();
+                // 当前选中的会话被归档（本端或他端）：清选择与时间线，避免编辑幻影会话。
+                if let Some(sel) = &s.selected
+                    && newly.contains(sel)
+                {
+                    eprintln!("[dsh-shell] ui: selected session archived — clearing selection");
+                    s.selected = None;
+                    s.timeline = Timeline::default();
+                }
+                s.archived = newly;
+                s.archive_armed = None;
+            }
+            NetEvent::ArchiveError { session_id, error } => {
+                s.archive_armed = None;
+                let short = &session_id[..session_id.len().min(20)];
+                s.timeline.push(RowKind::Error, format!("归档失败（{short}）: {error}"));
+            }
             NetEvent::MuxDied { reason } => {
                 eprintln!("[dsh-shell] ui: mux died — {reason}");
                 if let Conn::Ready(port) = s.conn {
@@ -713,6 +737,60 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
         info.title.clone()
     };
     let id = info.id.clone();
+
+    // 行内二段确认（避免 overlay dialog 成本）：✕ 一点 armed——行变确认态，
+    // 「归档」执行 / 「×」撤回；二段同时是防误触（归档虽可逆，列表即时空缺仍惊扰）。
+    if s.archive_armed.as_deref() == Some(info.id.as_str()) {
+        let id_yes = info.id.clone();
+        let warn = tok::accent(2, true);
+        return row()
+            .key(format!("session-{index}"))
+            .w_full()
+            .h(34.0)
+            .px(8.0)
+            .gap(6.0)
+            .radius(6.0)
+            .center_y()
+            .fill(warn.alpha(0.18))
+            .child(text("归档？").font(type_::LABEL).color(warn))
+            .child(spacer())
+            .child(
+                row()
+                    .key(format!("arch-yes-{index}"))
+                    .role("button")
+                    .label("确认归档")
+                    .focusable(true)
+                    .h(22.0)
+                    .px(8.0)
+                    .radius(4.0)
+                    .center_y()
+                    .fill(warn.alpha(0.75))
+                    .child(text("归档").font(type_::LABEL).color(Color::WHITE))
+                    .on_press(move |s: &mut State| {
+                        s.archive_armed = None;
+                        s.send(Cmd::ArchiveSession { session_id: id_yes.clone() });
+                    }),
+            )
+            .child(
+                row()
+                    .key(format!("arch-no-{index}"))
+                    .role("button")
+                    .label("取消归档")
+                    .focusable(true)
+                    .h(22.0)
+                    .px(8.0)
+                    .radius(4.0)
+                    .center_y()
+                    .fill(t.control_off.alpha(0.6))
+                    .child(text("×").font(type_::LABEL).color(t.text_secondary))
+                    .on_press(|s: &mut State| s.archive_armed = None),
+            )
+            .into();
+    }
+
+    let id_sel = info.id.clone();
+    let id_arm = info.id.clone();
+    let _ = id;
     row()
         .key(format!("session-{index}"))
         .role("button")
@@ -741,7 +819,25 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
                         .color(if on { Color::WHITE.alpha(0.7) } else { t.text_secondary.alpha(0.7) }),
                 ),
         )
-        .on_press(move |s: &mut State| s.select_session(id.clone()))
+        .child(
+            // 归档触发器：嵌套 pressable——rune hit-test 最深层优先，不冒泡到行选择。
+            text("✕")
+                .font(type_::LABEL)
+                .color(if on { Color::WHITE.alpha(0.75) } else { t.text_secondary.alpha(0.6) })
+                .key(format!("arch-arm-{index}"))
+                .role("button")
+                .label("归档会话")
+                .focusable(true)
+                .on_press(move |s: &mut State| {
+                    // 多点同钮撤回（toggle），点别行移动 armed。
+                    if s.archive_armed.as_deref() == Some(id_arm.as_str()) {
+                        s.archive_armed = None;
+                    } else {
+                        s.archive_armed = Some(id_arm.clone());
+                    }
+                }),
+        )
+        .on_press(move |s: &mut State| s.select_session(id_sel.clone()))
 }
 
 /// 审批卡片：strip（状态色）+ 原因正文 + 交互按钮。
@@ -1153,12 +1249,23 @@ fn working_row(s: &State) -> El {
 fn sidebar(s: &State) -> El {
     let t = tok::theme(true);
     let mut list = col().w_full().px(8.0).py(6.0).gap(2.0);
+    let mut visible = 0usize;
     for (i, info) in s.sessions.iter().enumerate() {
+        if s.archived.contains(&info.id) {
+            continue;
+        }
+        visible += 1;
         list = list.child(session_row(s, info, i));
     }
-    if s.sessions.is_empty() {
+    if visible == 0 {
         list = list.child(
-            text(if matches!(s.conn, Conn::Ready(_)) { "没有会话" } else { "加载中…" })
+            text(if !s.sessions.is_empty() {
+                "全部已归档"
+            } else if matches!(s.conn, Conn::Ready(_)) {
+                "没有会话"
+            } else {
+                "加载中…"
+            })
                 .font(type_::LABEL)
                 .color(t.text_secondary)
                 .px(4.0)
@@ -1499,6 +1606,10 @@ fn demo_scene(s: &mut State) {
     });
     // 工作指示保持在 Tool 相位：assistant 已交付 tool-call，审批未决、工具未执行——
     // 这正是 live 审批等待时的真实相位（step/end 未到，working 不清除）。
+    // 归档视觉要素：demo0003 已在归档集（sidebar 过滤证据——它不应出现）；
+    // demo0002 armed（行内二段确认态：「归档？ [归档] [×]」）。
+    s.archived.insert("01JZX4A1demo0003".into());
+    s.archive_armed = Some("01JZX4A1demo0002".into());
 }
 
 /// markdown 场景：fold 合成事件走真实 reducer 路径，覆盖 round-3 的 markdown 渲染要素——
