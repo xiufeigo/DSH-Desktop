@@ -844,12 +844,17 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     s.timeline.push(RowKind::Error, format!("移除排队失败（{short}）: {e}"));
                 }
             }
-            NetEvent::FeedbackRatings { session_id: _, ratings } => {
-            for (mid, rating, ver) in ratings {
-                s.feedback.insert(mid, (rating, ver));
+            NetEvent::FeedbackRatings { session_id, ratings } => {
+            // 过期守卫：list 是慢 RPC，返回时用户可能已切换会话——uuid 全局唯一
+            // 虽无串扰，但无谓写表；更重要的是语义明晰（归属当前观察会话）。
+            if s.selected.as_deref() == Some(session_id.as_str()) {
+                for (mid, rating, ver) in ratings {
+                    s.feedback.insert(mid, (rating, ver));
+                }
             }
         }
-        NetEvent::FeedbackDone { session_id: _, message_id, result } => {
+        NetEvent::FeedbackDone { session_id, message_id, result } => {
+            if s.selected.as_deref() == Some(session_id.as_str()) {
             match result {
                 Ok(Some((rating, ver))) => {
                     s.feedback.insert(message_id, (rating, ver));
@@ -861,6 +866,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     // 版本冲突等失败落日志行——评价是增强，不打断时间线主流。
                     s.timeline.push(RowKind::Log, format!("评价提交失败：{e}"));
                 }
+            }
             }
         }
         NetEvent::CommandCatalog { session_id, result } => {
@@ -1147,7 +1153,7 @@ fn chip<'a>(key: &'static str, label: &'static str, accent: bool, dark: bool) ->
         .px(10.0)
         .radius(6.0)
         .center_y()
-        .fill(if accent { tok::accent(0, true).alpha(0.85) } else { t.control_off.alpha(0.75) })
+        .fill(if accent { tok::accent(0, dark).alpha(0.85) } else { t.control_off.alpha(0.75) })
         .child(text(label).font(type_::LABEL).color(if accent { Color::WHITE } else { t.text }))
 }
 
@@ -1221,7 +1227,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
     // 「归档」执行 / 「×」撤回；二段同时是防误触（归档虽可逆，列表即时空缺仍惊扰）。
     if s.archive_armed.as_deref() == Some(info.id.as_str()) {
         let id_yes = info.id.clone();
-        let warn = tok::accent(2, true);
+        let warn = tok::accent(2, s.dark);
         return row()
             .key(format!("session-{index}"))
             .w_full()
@@ -1270,7 +1276,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
     // 行内重命名编辑态：text_input 原位替换标题 + [✓]提交/[×]撤回——
     // 与归档确认同一 idioms（行内二段、无 overlay 成本）。Enter 经 on_submit 提交。
     if s.renaming.as_deref() == Some(info.id.as_str()) {
-        let accent = tok::accent(0, true);
+        let accent = tok::accent(0, s.dark);
         let id_commit = info.id.clone();
         let id_commit2 = info.id.clone();
         let field = text_input(&s.rename_edit, type_::BODY)
@@ -1335,7 +1341,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
         .gap(8.0)
         .radius(6.0)
         .center_y()
-        .fill(if on { tok::accent(0, true).alpha(0.85) } else { Color::TRANSPARENT });
+        .fill(if on { tok::accent(0, s.dark).alpha(0.85) } else { Color::TRANSPARENT });
     if is_child {
         // subagent 徽标：↳ 派生符号——一眼区分「我开的会话」与「任务派生的子会话」。
         r = r.child(
@@ -1349,7 +1355,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
             // 会话级忙碌态一览（哪个会话还在跑）不靠点进去看。
             text(if info.running { "●" } else { "" })
                 .font(type_::LABEL)
-                .color(if on { Color::WHITE } else { tok::accent(4, true) })
+                .color(if on { Color::WHITE } else { tok::accent(4, s.dark) })
                 .w(10.0),
         )
         .child(
@@ -1416,9 +1422,9 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
 /// 渲染为 composer 上方的交互卡片区（host 等待回答期间 turn 暂停）。
 fn question_card_view(s: &State, card: &QuestionCard) -> El {
     let t = tok::theme(s.dark);
-    let accent = tok::accent(5, true);
-    let warn = tok::accent(3, true);
-    let err = tok::accent(2, true);
+    let accent = tok::accent(5, s.dark);
+    let warn = tok::accent(3, s.dark);
+    let err = tok::accent(2, s.dark);
 
     let mut body = col().w_full().px(10.0).py(6.0).gap(10.0);
     for (qi, q) in card.questions.iter().enumerate() {
@@ -1515,7 +1521,7 @@ fn question_card_view(s: &State, card: &QuestionCard) -> El {
         if let Some(e) = &card.answer_error {
             foot = foot.child(text(format!("应答失败: {e}")).font(type_::LABEL).color(err));
         }
-        let ok = tok::accent(4, true);
+        let ok = tok::accent(4, s.dark);
         let answerable = State::questions_answerable(card);
         let eid = card.event_id.clone();
         let mut btn = row()
@@ -1565,9 +1571,9 @@ fn question_card_view(s: &State, card: &QuestionCard) -> El {
 
 fn approval_card(s: &State, r: &reduce::Row, info: &ApprovalInfo) -> El {
     let t = tok::theme(s.dark);
-    let warn = tok::accent(3, true);
-    let ok = tok::accent(4, true);
-    let err = tok::accent(2, true);
+    let warn = tok::accent(3, s.dark);
+    let ok = tok::accent(4, s.dark);
+    let err = tok::accent(2, s.dark);
     let wf = waterfall_for(s, info);
 
     let (strip, strip_color) = match &info.outcome {
@@ -1757,7 +1763,7 @@ fn assistant_md(r: &reduce::Row, streaming: bool, dark: bool) -> El {
 
 fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
     let t = tok::theme(s.dark);
-    let accent = tok::accent(0, true);
+    let accent = tok::accent(0, s.dark);
     // 审批卡片是完全自定义行，提前分叉。
     if r.kind == RowKind::Approval
         && let Some(info) = r.approval.as_ref()
@@ -1768,8 +1774,8 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
         RowKind::User => ("你", t.text, accent.alpha(0.18)),
         RowKind::Assistant => ("dsh", t.text, t.control_off.alpha(0.35)),
         RowKind::Reasoning => ("思考", t.text_secondary, Color::TRANSPARENT),
-        RowKind::Tool => ("工具", tok::accent(4, true), Color::TRANSPARENT),
-        RowKind::Error => ("错误", tok::accent(2, true), Color::TRANSPARENT),
+        RowKind::Tool => ("工具", tok::accent(4, s.dark), Color::TRANSPARENT),
+        RowKind::Error => ("错误", tok::accent(2, s.dark), Color::TRANSPARENT),
         RowKind::Boundary => ("", t.text_secondary.alpha(0.8), Color::TRANSPARENT),
         RowKind::Log => ("·", t.text_secondary.alpha(0.75), Color::TRANSPARENT),
         RowKind::Approval => unreachable!(),
@@ -1870,7 +1876,7 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
                 detail = detail.child(
                     text(full.clone())
                         .font(mono)
-                        .color(if *is_err { tok::accent(2, true) } else { t.text })
+                        .color(if *is_err { tok::accent(2, s.dark) } else { t.text })
                         .selectable(true)
                         .w_full()
                         .wrap(),
@@ -1976,7 +1982,7 @@ fn sidebar(s: &State) -> El {
                     .gap(4.0)
                     .radius(6.0)
                     .center_y()
-                    .fill(if on { tok::accent(0, true).alpha(0.85) } else { Color::TRANSPARENT })
+                    .fill(if on { tok::accent(0, s.dark).alpha(0.85) } else { Color::TRANSPARENT })
                     .child(
                         col()
                             .grow(1.0).gap(1.0).min_w(0.0)
@@ -2295,7 +2301,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     // 中断按钮：working 相位（turn 进行中）渲染在发送旁——红色实心方块语义=停止。
     // 无脑可点：host 对 idle cancel 幂等 accepted（wire-facts），无需 running 预判。
     let stop_btn = if s.timeline.working.is_some() && s.selected.is_some() {
-        let err = tok::accent(2, true);
+        let err = tok::accent(2, s.dark);
         row()
             .key("cancel-turn")
             .role("button")
@@ -2339,7 +2345,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                     .px(8.0)
                     .radius(4.0)
                     .center_y()
-                    .fill(tok::accent(0, true).alpha(0.08))
+                    .fill(tok::accent(0, s.dark).alpha(0.08))
                     .child(text(label_text).font(type_::LABEL).color(t.text_secondary).truncate())
                     .on_press(move |s: &mut State| {
                         // 回填：token 整体置换为格式化 mention + 尾随空格（token 是末尾
@@ -2394,7 +2400,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                         .px(8.0)
                         .radius(4.0)
                         .center_y()
-                        .fill(tok::accent(0, true).alpha(0.08))
+                        .fill(tok::accent(0, s.dark).alpha(0.08))
                         .child(text(label_text).font(type_::LABEL).color(t.text_secondary).truncate())
                         .on_press(move |s: &mut State| {
                             // 整体置换 TextEdit（与历史召回同模式）——光标自然落末尾。
@@ -2491,7 +2497,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .px(8.0)
                 .gap(6.0)
                 .center_y()
-                .child(text(icon).font(type_::LABEL).color(if status == "in_progress" { tok::accent(0, true) } else { t.text_secondary.alpha(alpha) }))
+                .child(text(icon).font(type_::LABEL).color(if status == "in_progress" { tok::accent(0, s.dark) } else { t.text_secondary.alpha(alpha) }))
                 .child(text(one_line).font(type_::LABEL).color(t.text_secondary.alpha(alpha)).truncate()),
         );
     }
@@ -2533,7 +2539,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             .child(
                 text(icon)
                     .font(type_::LABEL)
-                    .color(if live { tok::accent(0, true) } else { t.text_secondary.alpha(alpha) }),
+                    .color(if live { tok::accent(0, s.dark) } else { t.text_secondary.alpha(alpha) }),
             )
             .child(text(line).font(type_::LABEL).color(t.text_secondary.alpha(alpha)).truncate());
         // 展开/收起 chevron：点击切换 job/follow 输出观察（kill 并列不嵌套——行本身非按钮）。
@@ -2756,7 +2762,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                     .gap(6.0)
                     .center_y()
                     .radius(5.0)
-                    .fill(tok::accent(0, true).alpha(0.14))
+                    .fill(tok::accent(0, s.dark).alpha(0.14))
                     .child(edit_field)
                     .child(
                         row()
@@ -2789,7 +2795,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .gap(6.0)
                 .center_y()
                 .radius(5.0)
-                .fill(tok::accent(0, true).alpha(0.10))
+                .fill(tok::accent(0, s.dark).alpha(0.10))
                 .child(text("⏳").font(type_::LABEL))
                 .child(text(preview_text).font(type_::LABEL).color(t.text_secondary).truncate())
                 .child(spacer())
@@ -2822,7 +2828,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                         .px(6.0)
                         .center_y()
                         .radius(4.0)
-                        .fill(tok::accent(2, true).alpha(0.55))
+                        .fill(tok::accent(2, s.dark).alpha(0.55))
                         .child(text("✕").font(type_::LABEL).color(Color::WHITE))
                         .on_press(move |s: &mut State| {
                             if let Some(session_id) = s.selected.clone() {
@@ -2882,7 +2888,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                         .px(8.0)
                         .radius(6.0)
                         .center_y()
-                        .fill(if s.settings_open { tok::accent(0, true).alpha(0.25) } else { Color::TRANSPARENT })
+                        .fill(if s.settings_open { tok::accent(0, s.dark).alpha(0.25) } else { Color::TRANSPARENT })
                         .child(text("⚙").font(type_::BODY).color(t.text_secondary))
                         .on_press(|s: &mut State| s.settings_open = !s.settings_open),
                 )
@@ -2950,7 +2956,7 @@ fn settings_panel(s: &State, layers: &mut Vec<El>) {
     let t = tok::theme(s.dark);
     let kit = Kit::neutral(true);
     let toggle_label = if s.compat_enabled { "● 已启用" } else { "○ 已关闭" };
-    let toggle_color = if s.compat_enabled { tok::accent(0, true) } else { t.text_secondary };
+    let toggle_color = if s.compat_enabled { tok::accent(0, s.dark) } else { t.text_secondary };
     let can_open = s.compat_enabled && s.web_url.is_some();
     let status_text = if s.web_url.is_none() {
         "host 未就绪——连接后可打开".to_string()
@@ -3002,7 +3008,7 @@ fn settings_panel(s: &State, layers: &mut Vec<El>) {
                         .px(12.0)
                         .radius(6.0)
                         .center_y()
-                        .fill(if can_open { tok::accent(0, true).alpha(0.75) } else { t.separator.alpha(0.4) })
+                        .fill(if can_open { tok::accent(0, s.dark).alpha(0.75) } else { t.separator.alpha(0.4) })
                         .child(text("在浏览器中打开").font(type_::LABEL).color(if can_open { Color::WHITE } else { t.text_secondary }))
                         .on_press(move |s: &mut State| {
                             if !s.compat_enabled {
