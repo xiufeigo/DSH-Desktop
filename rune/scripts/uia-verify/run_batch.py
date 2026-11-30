@@ -4,7 +4,8 @@
 import subprocess, sys, io, os, time
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 ROOT = r'C:\sensorsdata\main\program\DSH-Desktop'
-RUNE = ROOT + r'une'
+RUNE = ROOT + r'
+une'
 os.chdir(RUNE)
 
 def run(cmd, timeout=600):
@@ -51,7 +52,9 @@ if rc == 0:
     # 4. 全量交互回归
     rc, out = run('python scripts/uia-verify/interact_full.py', 600)
     summ = [l for l in out.splitlines() if 'SUMMARY' in l]
-    rec('interact_full regression', summ and '12 / 13' in summ[0].replace(' ', '') or (summ and '13' in summ[0]), summ[0] if summ else out[-120:])
+    # 基线 12/13 或 13/13 视为守住（A1/F1 为虚拟化/数据噪声——文档已录）。
+    ratio_ok = bool(summ) and any(f'{n}/13' in summ[0].replace(' ', '') for n in (12, 13))
+    rec('interact_full regression', ratio_ok, summ[0] if summ else out[-120:])
 
 print()
 print('=' * 40)
