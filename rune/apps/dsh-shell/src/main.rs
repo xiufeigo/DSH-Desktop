@@ -1634,7 +1634,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
         .gap(8.0)
         .radius(6.0)
         .center_y()
-        .fill(if on { tok::accent(0, s.dark).alpha(0.85) } else { Color::TRANSPARENT });
+        .fill(if on { if s.dark { tok::accent(0, s.dark).alpha(0.85) } else { t.hover } } else { Color::TRANSPARENT });
     if is_child {
         // subagent 徽标：↳ 派生符号——一眼区分「我开的会话」与「任务派生的子会话」。
         r = r.child(
@@ -1647,13 +1647,13 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
     r.child(
             text(if info.running { "●" } else { "" })
                 .font(type_::LABEL)
-                .color(if on { Color::WHITE } else { tok::accent(4, s.dark) })
+                .color(if on && s.dark { Color::WHITE } else { tok::accent(4, s.dark) })
                 .w(10.0),
         )
         .child(
             text(title)
                 .font(type_::BODY)
-                .color(if on { Color::WHITE } else { t.text })
+                .color(if on && s.dark { Color::WHITE } else { t.text })
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
@@ -1661,7 +1661,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
         .child(
             text(rel_time(info.updated_at))
                 .font(type_::LABEL)
-                .color(if on { Color::WHITE.alpha(0.65) } else { t.text_secondary.alpha(0.6) }),
+                .color(if on && s.dark { Color::WHITE.alpha(0.65) } else { t.text_secondary.alpha(0.6) }),
         )
         .child({
             // pin 态合并指显（📌 dim=未 pin/bright=已 pin，点击翻转）——
@@ -1693,7 +1693,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
             // 重命名触发器：✎ 进入行内编辑态，预填当前标题并全选（键入即替换）。
             text("✎")
                 .font(type_::LABEL)
-                .color(if on { Color::WHITE.alpha(0.75) } else { t.text_secondary.alpha(0.15) })
+                .color(if on && s.dark { Color::WHITE.alpha(0.75) } else { t.text_secondary.alpha(if on { 0.7 } else { 0.15 }) })
                 .key(format!("rename-arm-{index}"))
                 .role("button")
                 .label("重命名会话")
@@ -1712,7 +1712,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
             // 归档触发器：嵌套 pressable——rune hit-test 最深层优先，不冒泡到行选择。
             text("✕")
                 .font(type_::LABEL)
-                .color(if on { Color::WHITE.alpha(0.75) } else { t.text_secondary.alpha(0.15) })
+                .color(if on && s.dark { Color::WHITE.alpha(0.75) } else { t.text_secondary.alpha(if on { 0.7 } else { 0.15 }) })
                 .key(format!("arch-arm-{index}"))
                 .role("button")
                 .label("归档会话")
@@ -2087,7 +2087,7 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
     // 官方形态裁决：user=右对齐蓝灰气泡（无角色签）；assistant=白底直排零填充；
     // 工具/错误/日志无签小字。label 仅作 a11y 名（视觉不渲染）。
     let (_label, color, fill) = match r.kind {
-        RowKind::User => ("你", t.text, accent.alpha(0.13)),
+        RowKind::User => ("你", t.text, if s.dark { accent.alpha(0.13) } else { t.hover }),
         RowKind::Assistant => ("dsh", t.text, Color::TRANSPARENT),
         RowKind::Reasoning => ("思考", t.text_secondary, Color::TRANSPARENT),
         RowKind::Tool => ("工具", tok::accent(4, s.dark), Color::TRANSPARENT),
@@ -2098,12 +2098,13 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
     };
     if r.kind == RowKind::Boundary {
         // 官方完成徽章：居中灰小字，无分隔线（画布呼吸感）。
+        // 官方完成徽章：左对齐灰小字+展开箭头（点击展开 turn 明细为后续余地）。
         return row()
             .key(format!("tl-{}", r.id))
             .w_full()
             .py(6.0)
-            .center()
-            .child(text(r.text.clone()).font(type_::LABEL).color(t.text_secondary.alpha(0.65)));
+            .px(4.0)
+            .child(text(format!("{} ⌄", r.text)).font(type_::LABEL).color(t.text_secondary.alpha(0.65)));
     }
     let font = match r.kind {
         RowKind::Log | RowKind::Reasoning | RowKind::Tool => type_::LABEL.lh(17.0),
@@ -2385,11 +2386,11 @@ fn sidebar(s: &State) -> El {
                     .gap(4.0)
                     .radius(6.0)
                     .center_y()
-                    .fill(if on { tok::accent(0, s.dark).alpha(0.85) } else { Color::TRANSPARENT })
+                    .fill(if on { if s.dark { tok::accent(0, s.dark).alpha(0.85) } else { t.hover } } else { Color::TRANSPARENT })
                     .child(
                         col()
                             .grow(1.0).gap(1.0).min_w(0.0)
-                            .child(text(title).font(type_::BODY).color(if on { Color::WHITE } else { t.text }).truncate())
+                            .child(text(title).font(type_::BODY).color(if on && s.dark { Color::WHITE } else { t.text }).truncate())
                             .child(text(snip).font(type_::LABEL).color(if on { Color::WHITE.alpha(0.7) } else { t.text_secondary.alpha(0.8) }).truncate()),
                     )
                     .on_press(move |s: &mut State| s.select_session(id_sel.clone())),
@@ -3234,11 +3235,16 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     let composer = col()
         .w_full()
         .px(12.0)
-        .pb(10.0)
+        .pb(6.0)
         .pt(2.0)
         .child(
+            row()
+                .w_full()
+                .center()
+                .child(
             col()
                 .w_full()
+                .max_w(760.0)
                 .radius(14.0)
                 .fill(t.card)
                 .border(1.0, t.card_border)
@@ -3371,6 +3377,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         )
         .child(stop_btn)
         .child(spacer())
+        .child(model_select(s, layers))
         .child(
             // 圆形发送钮（官方实心蓝圆+白↑）：正方形+半径减半即圆。
             row()
@@ -3386,6 +3393,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .child(text("↑").font(type_::TITLE).color(Color::WHITE))
                 .on_press(|s: &mut State| s.submit_prompt()),
         )
+                ),
                 ),
         );
 
@@ -3900,7 +3908,6 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                     .font(type_::LABEL)
                     .color(t.text_secondary.alpha(0.75)),
                 )
-                .child(model_select(s, layers))
                 .child({
                     // reasoning effort chip——当前模型 catalog 带 efforts 才显形；
                     // 显示当前档（timeline.model_effort 或默认档或「Default」）。
@@ -4223,9 +4230,10 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         }
         root = root.child(el().w_full().child(menu_row));
     }
-    // 指标 chip 行（官方时间线尾部居中形态）：有数据才现身。
+    // 指标 chip 行：官方在 composer 下方居中（⏱ 轮步/tok · 用量 · 上下文簇）。
+    let mut root_final = root.child(el().h(1.0).w_full().fill(t.separator)).child(composer);
     if !metrics.is_empty() {
-        root = root.child(
+        root_final = root_final.child(
             row()
                 .w_full()
                 .h(22.0)
@@ -4233,7 +4241,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .child(text(metrics.clone()).font(type_::LABEL).color(t.text_secondary.alpha(0.75))),
         );
     }
-    root.child(el().h(1.0).w_full().fill(t.separator)).child(composer)
+    root_final
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
