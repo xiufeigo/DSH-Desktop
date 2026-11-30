@@ -2133,7 +2133,16 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
             })
     };
     if r.kind == RowKind::User {
-        body_col = body_col.child(row().pt(2.0).child(copy_btn(r.id, r.text.clone())));
+        let mut urow = row().pt(2.0).gap(6.0).center_y().child(copy_btn(r.id, r.text.clone()));
+        // 消息时刻（官方每条消息带时间）——rel_time 与侧栏同构（"5 分钟前"），
+        // 扫描历史比绝对时刻更实用；epoch millis wire 帧实证。
+        if let Some(ms) = r.time {
+            let rel = rel_time(ms);
+            if !rel.is_empty() {
+                urow = urow.child(text(rel).font(type_::LABEL).color(t.text_secondary.alpha(0.55)));
+            }
+        }
+        body_col = body_col.child(urow);
     }
     // messageFeedback thumbs：assistant 行且带 message.id 时渲染——
     // 小按钮常驻（hover 显隐在 rune 无成熟机制，常驻低成本可发现）。
@@ -2182,6 +2191,12 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
                     )
                     .on_press(move |s: &mut State| s.toggle_feedback(mid_c.clone(), rating)),
             );
+        }
+        if let Some(ms) = r.time {
+            let rel = rel_time(ms);
+            if !rel.is_empty() {
+                fb = fb.child(text(rel).font(type_::LABEL).color(t.text_secondary.alpha(0.55)));
+            }
         }
         body_col = body_col.child(fb);
     }

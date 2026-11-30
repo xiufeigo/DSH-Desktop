@@ -76,11 +76,14 @@ pub struct Row {
     /// 事件 seq（wire 实证帧级单调）——session/fork atSeq 的分支点坐标；
     /// 仅 assistant 文本行携带（branch 按钮的 fork 精度来源）。
     pub seq: Option<u64>,
+    /// 事件 time（epoch millis）——消息时间戳渲染（官方每条消息带时刻）。
+    /// user/assistant 行携带；epoch millis 本地时区格式化 HH:MM。
+    pub time: Option<u64>,
 }
 
 impl Row {
     pub fn new(kind: RowKind, text: impl Into<String>) -> Row {
-        Row { id: 0, kind, text: text.into(), approval: None, tool: None, message_id: None, seq: None }
+        Row { id: 0, kind, text: text.into(), approval: None, tool: None, message_id: None, seq: None, time: None }
     }
 }
 
@@ -539,6 +542,11 @@ impl Timeline {
                 }
                 if kind == "user" {
                     self.push(RowKind::User, text);
+                    if time > 0 {
+                        if let Some(last) = self.rows.last_mut() {
+                            last.time = Some(time);
+                        }
+                    }
                 } else {
                     self.log_once(
                         format!("user/message:{kind}"),
@@ -558,7 +566,7 @@ impl Timeline {
                     );
                 }
             }
-            "assistant/message" => self.fold_assistant(data, seq),
+            "assistant/message" => self.fold_assistant(data, seq, time),
             "tool/call" => {
                 self.close_step();
                 let call_id = data.get("callId").and_then(Value::as_str).unwrap_or("");
@@ -694,6 +702,7 @@ impl Timeline {
                     tool: None,
                     message_id: None,
                     seq: None,
+                    time: None,
                 });
             }
             "approval/decided" => {
@@ -963,6 +972,7 @@ impl Timeline {
             tool: Some(tool),
             message_id: None,
             seq: None,
+            time: None,
         });
         if !call_id.is_empty() {
             self.tool_rows.insert(call_id.to_string(), id);
@@ -972,7 +982,7 @@ impl Timeline {
 
     /// assistant/message：同一 (turn,step) 重发整段替换；新 step 追加。
     /// content 分块：reasoning → Reasoning 行，text → Assistant 行，tool-call → Tool 行。
-    fn fold_assistant(&mut self, data: &Value, seq: u64) {
+    fn fold_assistant(&mut self, data: &Value, seq: u64, time: u64) {
         let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
         let step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
         // token 用量：data.usage 直取（host usageOf 实证首选路径）——按 (turn,step)
@@ -1014,6 +1024,9 @@ impl Timeline {
                                 r.message_id = Some(msg_id.clone());
                             }
                             r.seq = Some(seq);
+                            if time > 0 {
+                                r.time = Some(time);
+                            }
                             out.push(r);
                         }
                     }
