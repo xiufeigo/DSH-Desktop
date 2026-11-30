@@ -3377,16 +3377,12 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     // 时间线投影（TrajectoryTimeline 紧凑等价面）：回合时长横条——
     // 段序=边界序，段宽∝时长，悬停标签=回合序+毫秒。
-    let bounds: Vec<(u64, u64)> = s.timeline.rows.iter()
+    // 段=边界行自带 turn_dur（reducer 实证时长）——单回合也成段。
+    let segs: Vec<(u64, u64, bool)> = s.timeline.rows.iter()
         .filter(|r| r.kind == RowKind::Boundary)
-        .filter_map(|r| r.time.map(|t| (r.id, t)))
+        .filter_map(|r| r.turn_dur.map(|d| (r.id, d, false)))
         .collect();
-    if bounds.len() >= 2 {
-        let mut segs: Vec<(u64, u64, bool)> = Vec::new();
-        for w in bounds.windows(2) {
-            let dur = w[1].1.saturating_sub(w[0].1);
-            segs.push((w[1].0, dur, false));
-        }
+    if !segs.is_empty() {
         let total: u64 = segs.iter().map(|s| s.1).sum::<u64>().max(1);
         let mut bar = row().w_full().h(14.0).pb(8.0).gap(1.0);
         for (i, (bid, dur, err)) in segs.iter().enumerate() {

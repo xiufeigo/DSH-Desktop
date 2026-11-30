@@ -79,6 +79,8 @@ pub struct Row {
     /// 事件 time（epoch millis）——消息时间戳渲染（官方每条消息带时刻）。
     /// user/assistant 行携带；epoch millis 本地时区格式化 HH:MM。
     pub time: Option<u64>,
+    /// 回合时长毫秒（仅 Boundary 行，turn/end 实证时长）——轨迹投影段宽数据源。
+    pub turn_dur: Option<u64>,
     /// 本行所属 step 的输入 token 数（官方 meta 行「用量 12.2K tok」数据源）——
     /// assistant/message 的 data.usage.inputTokens 直取，同 step 重发随替换更新。
     pub usage_input: Option<u64>,
@@ -86,7 +88,7 @@ pub struct Row {
 
 impl Row {
     pub fn new(kind: RowKind, text: impl Into<String>) -> Row {
-        Row { id: 0, kind, text: text.into(), approval: None, tool: None, message_id: None, seq: None, time: None, usage_input: None }
+        Row { id: 0, kind, text: text.into(), approval: None, tool: None, message_id: None, seq: None, time: None, usage_input: None, turn_dur: None }
     }
 }
 
@@ -683,6 +685,7 @@ impl Timeline {
                     self.push(RowKind::Boundary, format!("{head}{suffix}"));
                 if let Some(row) = self.rows.last_mut() {
                     row.time = if time > 0 { Some(time) } else { None };
+                    row.turn_dur = dur;
                 }
                 }
             }
@@ -705,6 +708,7 @@ impl Timeline {
                     message_id: None,
                     seq: None,
                     time: None,
+                    turn_dur: None,
                     usage_input: None,
                 });
             }
@@ -976,6 +980,7 @@ impl Timeline {
             message_id: None,
             seq: None,
             time: None,
+            turn_dur: None,
             usage_input: None,
         });
         if !call_id.is_empty() {
