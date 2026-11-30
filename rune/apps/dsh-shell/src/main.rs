@@ -134,6 +134,8 @@ struct State {
     rename_edit: TextEdit,
     /// 「+ 新会话」的工作目录输入（空 = host 默认 cwd）。
     new_session_cwd: TextEdit,
+    /// 侧栏显隐（Ctrl+Alt+B——官方 Collapse sidebar 等价面）。
+    sidebar_hidden: bool,
     /// 会话搜索输入框模型；非空且已提交时 search_results 承载结果集。
     search_edit: TextEdit,
     /// 搜索结果 (sessionId, snippet)——Some 时 sidebar 切结果模式；
@@ -255,6 +257,7 @@ impl State {
             renaming: None,
             rename_edit: TextEdit::default(),
             new_session_cwd: TextEdit::default(),
+            sidebar_hidden: false,
             search_edit: TextEdit::default(),
             search_results: None,
             history: std::collections::VecDeque::new(),
@@ -1294,6 +1297,35 @@ fn commit_rename(s: &mut State, session_id: &str) {
         return;
     }
     s.send(Cmd::RenameSession { session_id: session_id.to_string(), title });
+}
+
+/// 全局快捷键族（官方 keyshortcuts 实测：Ctrl+Alt+N/B/K/, 与 Ctrl+Shift+O）。
+/// 纯函数匹配——单测可构造 KeyEvent 直验（UIA 禁全局键盘注入：
+/// 会落进用户活跃窗口）。
+enum Shortcut {
+    NewSession,
+    ToggleSidebar,
+    FocusSearch,
+    ToggleSettings,
+    OpenExplorer,
+}
+
+fn shortcut_of(ev: &rune::KeyEvent) -> Option<Shortcut> {
+    let alt = ev.mods.alt;
+    let shift = ev.mods.shift;
+    if ev.is_command('n') && alt && !shift {
+        Some(Shortcut::NewSession)
+    } else if ev.is_command('b') && alt && !shift {
+        Some(Shortcut::ToggleSidebar)
+    } else if ev.is_command('k') && alt && !shift {
+        Some(Shortcut::FocusSearch)
+    } else if ev.is_command(',') && alt {
+        Some(Shortcut::ToggleSettings)
+    } else if ev.is_command('o') && shift && !alt {
+        Some(Shortcut::OpenExplorer)
+    } else {
+        None
+    }
 }
 
 /// 相对时间（官方侧栏行形态：12min/2d——中文化）：epoch millis → 刚刚/N 分钟前…
@@ -2391,7 +2423,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .label("输入消息")
         .grow(1.0)
         .color(t.text)
-        .placeholder("输入消息，Enter 发送，Shift+Enter 换行…", t.text_secondary)
+        .placeholder("输入消息，/ 命令，@ 文件——Enter 发送，Shift+Enter 换行", t.text_secondary)
         .on_edit(|s: &mut State| &mut s.input)
         .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx| match ev.key {
             rune::Key::Up => history_key(s, true),
@@ -3448,19 +3480,63 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     // overlay 层模式（rune-kit root）：Select 的下拉 listbox 是模态 overlay，
     // build 时收集进 layers，root 把层叠在 base 之上。
     let mut layers = Vec::new();
+    // 键鼠分屏行：侧栏可经 Ctrl+Alt+B 收起（官方 Collapse sidebar 等价面——
+    // 宽 timeline 优先场景）。
+    let mut split = row().w_full().grow(1.0).min_h(0.0);
+    if !s.sidebar_hidden {
+        split = split.child(sidebar(s)).child(el().w(1.0).h_full().fill(t.separator));
+    }
+    split = split.child(main_area(s, &mut layers));
     let base = col()
         .w_full()
         .h_full()
         .fill(t.bg)
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(sidebar(s))
-                .child(el().w(1.0).h_full().fill(t.separator))
-                .child(main_area(s, &mut layers)),
-        );
+        .child(split)
+        .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if tx.key_repeat() {
+                return false;
+            }
+            match shortcut_of(ev) {
+                Some(Shortcut::NewSession) => {
+                    let cwd = s.new_session_cwd.text.trim().to_string();
+                    s.send(Cmd::CreateSession { cwd });
+                    true
+                }
+                Some(Shortcut::ToggleSidebar) => {
+                    s.sidebar_hidden = !s.sidebar_hidden;
+                    true
+                }
+                Some(Shortcut::FocusSearch) => {
+                    if s.sidebar_hidden {
+                        s.sidebar_hidden = false;
+                    }
+                    tx.focus("session-search", false);
+                    true
+                }
+                Some(Shortcut::ToggleSettings) => {
+                    s.settings_open = !s.settings_open;
+                    true
+                }
+                Some(Shortcut::OpenExplorer) => {
+                    let cwd = s
+                        .sessions
+                        .iter()
+                        .find(|x| Some(&x.id) == s.selected.as_ref())
+                        .map(|x| x.cwd.clone())
+                        .unwrap_or_default();
+                    if cwd.is_empty() {
+                        return false;
+                    }
+                    #[cfg(windows)]
+                    {
+                        let native = cwd.replace('/', "\\");
+                        let _ = std::process::Command::new("explorer.exe").arg(&native).spawn();
+                    }
+                    true
+                }
+                None => false,
+            }
+        });
     rune_kit::root(base, layers)
 }
 
@@ -4173,6 +4249,41 @@ fn env_logger_init() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keyev(key: rune::Key, shift: bool, cmd: bool, alt: bool, ctrl: bool) -> rune::KeyEvent {
+        rune::KeyEvent { key, mods: rune::Mods { shift, cmd, alt, ctrl, logo: false } }
+    }
+
+    #[test]
+    fn shortcut_chords_match_official_set() {
+        // Ctrl+Alt+N/B/K 与 Ctrl+Shift+O、Ctrl+Alt+, ——is_command 对 Windows
+        // 的 Command(char) 与 ctrl-text 双形兼容。
+        let n = keyev(rune::Key::Command('n'), false, true, true, true);
+        assert!(matches!(shortcut_of(&n), Some(Shortcut::NewSession)));
+        let b = keyev(rune::Key::Command('b'), false, true, true, true);
+        assert!(matches!(shortcut_of(&b), Some(Shortcut::ToggleSidebar)));
+        let k = keyev(rune::Key::Command('k'), false, true, true, true);
+        assert!(matches!(shortcut_of(&k), Some(Shortcut::FocusSearch)));
+        let comma = keyev(rune::Key::Command(','), false, true, true, true);
+        assert!(matches!(shortcut_of(&comma), Some(Shortcut::ToggleSettings)));
+        let o = keyev(rune::Key::Command('o'), true, true, false, true);
+        assert!(matches!(shortcut_of(&o), Some(Shortcut::OpenExplorer)));
+    }
+
+    #[test]
+    fn shortcut_rejects_wrong_mods() {
+        // 无 alt 的 Ctrl+N 不是新会话（避免误占浏览器惯用键）；裸键不触发。
+        let plain_n = keyev(rune::Key::Command('n'), false, true, false, true);
+        assert!(shortcut_of(&plain_n).is_none());
+        let text_n = keyev(rune::Key::Text("n".into()), false, false, false, false);
+        assert!(shortcut_of(&text_n).is_none());
+        // Ctrl+Alt+Shift+N 不触发（修饰键精确匹配防串扰）。
+        let shifted = keyev(rune::Key::Command('n'), true, true, true, true);
+        assert!(shortcut_of(&shifted).is_none());
+        // Ctrl+Shift+O 带 alt 不触发 explorer（无此官方键）。
+        let alt_o = keyev(rune::Key::Command('o'), true, true, true, true);
+        assert!(shortcut_of(&alt_o).is_none());
+    }
 
     fn state_with_history(items: &[&str]) -> State {
         let mut s = State::new();

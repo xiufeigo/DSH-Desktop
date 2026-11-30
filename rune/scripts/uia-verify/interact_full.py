@@ -15,12 +15,26 @@ def step(name, ok, detail=''):
     R.append((name, bool(ok)))
     print(('PASS' if ok else 'FAIL'), name, ('— ' + str(detail)[:100]) if detail else '', flush=True)
 
+def shell_pid():
+    """dsh-shell.exe 的精确 PID——绝不回退标题匹配：Devin 桌面端/浏览器预览
+    等窗口标题同样含 dsh，误连会把测试按键打进用户正在用的应用（实证事故）。"""
+    import subprocess
+    out = subprocess.run(
+        ['powershell', '-NoProfile', '-Command',
+         '(Get-Process dsh-shell -ErrorAction SilentlyContinue | Select-Object -First 1).Id'],
+        capture_output=True, text=True)
+    pid = (out.stdout or '').strip()
+    return int(pid) if pid.isdigit() else 0
+
 def connect():
-    elems = fw.find_elements(backend='uia')
-    cands = [e for e in elems if 'dsh' in (e.name or '').lower() and e.visible]
-    if not cands: raise RuntimeError('no window')
-    app = Application(backend='uia').connect(process=cands[0].process_id)
-    return app, app.window(handle=cands[0].handle)
+    pid = shell_pid()
+    if not pid:
+        raise RuntimeError('dsh-shell.exe 未运行——先启动再跑套件')
+    elems = fw.find_elements(process=pid, backend='uia')
+    vis = [e for e in elems if e.visible]
+    if not vis: raise RuntimeError('shell 进程无可见窗口')
+    app = Application(backend='uia').connect(process=pid)
+    return app, app.window(handle=vis[0].handle)
 
 app, win = connect()
 

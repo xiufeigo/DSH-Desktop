@@ -6,8 +6,16 @@ TMP = os.path.join(os.environ['LOCALAPPDATA'], 'Temp', 'dsh-verify')
 os.makedirs(TMP, exist_ok=True)
 out = io.open(os.path.join(TMP, 'phase-a.json'), 'w', encoding='utf-8')
 result = {}
-app = Application(backend='uia').connect(process=11560)
-win = app.window(title_re='.*DeepSeek.*')
+import subprocess
+_out = subprocess.run(['powershell', '-NoProfile', '-Command',
+    '(Get-Process dsh-shell -ErrorAction SilentlyContinue | Select-Object -First 1).Id'],
+    capture_output=True, text=True)
+_pid = int(_out.stdout.strip() or 0)
+assert _pid, 'dsh-shell.exe 未运行'
+app = Application(backend='uia').connect(process=_pid)
+import pywinauto.findwindows as _fw
+_vis = [e for e in _fw.find_elements(process=_pid, backend='uia') if e.visible]
+win = app.window(handle=_vis[0].handle)
 
 all_els = []
 for d in win.descendants():
