@@ -102,3 +102,26 @@ minimax/sensorsdata 等全部 model-unavailable，唯一注册的 stepfun 订阅
 
 **实证**：`smoke exit 0 turn/end completed`——带 override 与默认模型双路径全通。
 smoke 验证基建全面解禁，所有模型依赖的积压验证解锁。
+
+### round-11 验证季收官 + 正确性补丁
+
+**live 验收清零**（模型修复后全面补验）：
+- 审批链：越 cwd 写 → 拒绝/允许一次 → 批准 → 工具执行 → 文件真实落地
+- 问题卡瀑布：ask 多选渲染 → 点选 → 提交回答 → ✓ 回声
+- 排队编辑全环：生成中排队 → 编辑预填 → 修改 → ✓ 确认 → splice 回声更新
+- phase_full 核心链 5/6 绿（create-session FAIL 系探针陈旧非缺陷）
+
+**正确性补丁**：
+- 排队编辑加 ✓ 确认钮（`3487bbe`）——Enter-only 鼠标不可达 + 不可验证
+- subagent 会话屏蔽 skill 候选（上游 input-trigger return [] 实证）
+
+**skill 链裁决（无缺口）**：上游 onPick 插入纯文本 `/name `——与我们逐字一致；
+host 侧解析非客户端责任面。
+
+**裁决记录**：reasoning 块渲染早已覆盖（reduce.rs:919）；composer 多行/Enter 语义
+与官方一致（Enter 发送 Shift+Enter 换行）。
+
+**下一 frontier（按价值）**：
+1. 文件预览/quicklook——官方右侧栏资源预览；原生优势：本地直读无需 RPC
+2. 设置面板族 P2（设计决策：深设置委托浏览器兼容层）
+3. trajectory——价值存疑（capture 已是开发者等价物）

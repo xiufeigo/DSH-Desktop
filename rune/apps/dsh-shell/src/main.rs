@@ -2421,7 +2421,14 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 );
             }
         }
+        // subagent 子会话屏蔽 skill 候选（上游 input-trigger return [] 实证——
+        // 子会话 skill 不可引）。parent_id 非空即子会话。
+        let is_subagent = s.selected.as_deref()
+            .and_then(|id| s.sessions.iter().find(|x| x.id == id))
+            .map(|x| !x.parent_id.is_empty())
+            .unwrap_or(false);
         if slash_mode
+            && !is_subagent
             && let Some(id) = s.selected.as_deref()
             && let Some(skills) = s.skill_catalogs.get(id)
         {
