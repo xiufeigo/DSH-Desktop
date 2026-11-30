@@ -1490,7 +1490,8 @@ fn md_style() -> MarkdownStyle {
 /// markdown 自己的 render  memo 只覆盖非 streaming 行，行级 memo 对两者一致生效）；
 /// streaming 行（open step 内，仍被同 step 重发替换）在工具执行/指示动画节拍期间
 /// 内容不变同样命中，不会被 3fps tick 拖着重建。
-/// 不设 on_link 等处理器：纯数据子树，链接只染色不响应点击（round-3 范围）。
+/// 链接点击走 on_link——http/https 白名单外不开（LLM 输出是不可信输入，
+/// javascript:/file: 等 scheme 必须拦截）；handler 无捕获，memo 纯数据子树性质不变。
 /// memo 会把根元素 key 命名为 md-{row.id}——正好满足 markdown 文档「多个同屏时
 /// 给每个 Markdown 根自己的 key」的要求，无需再手动 key。
 fn assistant_md(r: &reduce::Row, streaming: bool) -> El {
@@ -1503,6 +1504,13 @@ fn assistant_md(r: &reduce::Row, streaming: bool) -> El {
                 .streaming(streaming)
                 .selectable(true)
                 .wrap_anywhere(true)
+                .on_link(|_s: &mut State, url: &str| {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        open_in_browser(url);
+                    } else {
+                        eprintln!("[dsh-shell] 拦截非 http(s) 链接: {}", &url[..url.len().min(80)]);
+                    }
+                })
                 .render(&style)
                 .min_w(0.0)
         },
