@@ -152,6 +152,8 @@ struct State {
     compat_enabled: bool,
     /// 本次运行内是否开过浏览器（状态行显示用，不持久化）。
     compat_opened_once: bool,
+    /// 系统主题：启动时注册表检测（true=dark）。helper 渲染统一 tok::theme(s.dark)。
+    dark: bool,
     /// 待发送图片附件（composer 粘贴捕获）——发送后清空。
     pending_images: Vec<PendingImage>,
     /// 排队项编辑态：正在行内编辑的 itemId；queue_edit 是其文本模型。
@@ -231,6 +233,7 @@ impl State {
             settings_open: false,
             compat_enabled: load_settings().compat_enabled,
             compat_opened_once: false,
+            dark: system_dark(),
             pending_images: Vec::new(),
             queue_editing: None,
             queue_edit: TextEdit::default(),
@@ -924,6 +927,24 @@ fn save_settings(s: &State) {
     }
 }
 
+/// Windows 系统主题检测：HKCU\…\Personalize\AppsUseLightTheme（rune 内部 titlebar
+/// 同款真相源）。用 `reg query` 免依赖——一次进程代价换 winreg crate 不值。
+/// 读失败/非 Windows 默认 dark（原硬编码行为，保守回归）。启动时读一次：
+/// 会话中翻转主题是稀有事件，重启即跟随——live 监听不值那点复杂度。
+fn system_dark() -> bool {
+    let out = std::process::Command::new("reg")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "/v", "AppsUseLightTheme"])
+        .output();
+    match out {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            // 形如 "    AppsUseLightTheme    REG_DWORD    0x1"——0x1=light 则非 dark。
+            !text.contains("0x1")
+        }
+        Err(_) => true,
+    }
+}
+
 /// RFC 4648 标准 base64——依赖树里没有现成 encoder，30 行手写比引 crate 便宜。
 fn base64_encode(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -979,8 +1000,8 @@ fn conn_label(s: &State) -> String {
     }
 }
 
-fn chip<'a>(key: &'static str, label: &'static str, accent: bool) -> El {
-    let t = tok::theme(true);
+fn chip<'a>(key: &'static str, label: &'static str, accent: bool, dark: bool) -> El {
+    let t = tok::theme(dark);
     row()
         .key(key)
         .role("button")
@@ -1052,7 +1073,7 @@ fn commit_rename(s: &mut State, session_id: &str) {
 }
 
 fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
-    let t = tok::theme(true);
+    let t = tok::theme(s.dark);
     let on = s.selected.as_deref() == Some(info.id.as_str());
     let title = if info.title.is_empty() {
         format!("会话 {}", &info.id[..info.id.len().min(8)])
@@ -1249,7 +1270,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
 /// user-questions 卡片：waterfall 无 callId 无法锚定时间线行，
 /// 渲染为 composer 上方的交互卡片区（host 等待回答期间 turn 暂停）。
 fn question_card_view(s: &State, card: &QuestionCard) -> El {
-    let t = tok::theme(true);
+    let t = tok::theme(s.dark);
     let accent = tok::accent(5, true);
     let warn = tok::accent(3, true);
     let err = tok::accent(2, true);
@@ -1398,7 +1419,7 @@ fn question_card_view(s: &State, card: &QuestionCard) -> El {
 }
 
 fn approval_card(s: &State, r: &reduce::Row, info: &ApprovalInfo) -> El {
-    let t = tok::theme(true);
+    let t = tok::theme(s.dark);
     let warn = tok::accent(3, true);
     let ok = tok::accent(4, true);
     let err = tok::accent(2, true);
@@ -1517,11 +1538,9 @@ fn approval_card(s: &State, r: &reduce::Row, info: &ApprovalInfo) -> El {
 
 /// markdown 渲染样式：neutral 派生自同一套 tok::theme(true)（shell 硬编码 dark），
 /// 颜色/字体与 shell 其余部分同源。纯数据构造，thread_local 缓存一份避免逐行重建。
-fn md_style() -> MarkdownStyle {
-    thread_local! {
-        static STYLE: MarkdownStyle = MarkdownStyle::neutral(true);
-    }
-    STYLE.with(Clone::clone)
+fn md_style(dark: bool) -> MarkdownStyle {
+    // dark 启动时定型（system_dark 一次性检测），每次构造代价可忽略——调用点在 memo 内。
+    MarkdownStyle::neutral(dark)
 }
 
 /// 助手文本行的 markdown 渲染。行级 memo：版本 = (文本, streaming)——
@@ -1533,12 +1552,12 @@ fn md_style() -> MarkdownStyle {
 /// javascript:/file: 等 scheme 必须拦截）；handler 无捕获，memo 纯数据子树性质不变。
 /// memo 会把根元素 key 命名为 md-{row.id}——正好满足 markdown 文档「多个同屏时
 /// 给每个 Markdown 根自己的 key」的要求，无需再手动 key。
-fn assistant_md(r: &reduce::Row, streaming: bool) -> El {
+fn assistant_md(r: &reduce::Row, streaming: bool, dark: bool) -> El {
     rune::memo::memo(
         format!("md-{}", r.id),
         (&r.text, streaming),
         || {
-            let style = md_style();
+            let style = md_style(dark);
             Markdown::new(r.text.as_str())
                 .streaming(streaming)
                 .selectable(true)
@@ -1557,7 +1576,7 @@ fn assistant_md(r: &reduce::Row, streaming: bool) -> El {
 }
 
 fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
-    let t = tok::theme(true);
+    let t = tok::theme(s.dark);
     let accent = tok::accent(0, true);
     // 审批卡片是完全自定义行，提前分叉。
     if r.kind == RowKind::Approval
@@ -1592,7 +1611,7 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
     // 助手行走 markdown 渲染（streaming 标记来自 open step 区间，见 main_area）；
     // 其余行保持纯文本。markdown 行不做 reasoning 式截断——长文由 memo+parse 缓存扛。
     let content = if r.kind == RowKind::Assistant {
-        assistant_md(r, streaming)
+        assistant_md(r, streaming, s.dark)
     } else {
         // 思维链很长，切片里截断显示（原文在 capture/日志里）。
         let body = if r.kind == RowKind::Reasoning && r.text.len() > 500 {
@@ -1689,7 +1708,7 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
 
 /// 工作指示行（尾部）：相位文案 + 三拍走点动画（tick 由 poll 按 clock 推进）。
 fn working_row(s: &State) -> El {
-    let t = tok::theme(true);
+    let t = tok::theme(s.dark);
     let label = s.timeline.working.as_ref().map(|w| w.label()).unwrap_or_else(|| "正在工作".to_string());
     let dots = match s.tick % 4 {
         0 => "   ",
@@ -1720,7 +1739,7 @@ fn working_row(s: &State) -> El {
 }
 
 fn sidebar(s: &State) -> El {
-    let t = tok::theme(true);
+    let t = tok::theme(s.dark);
     let mut list = col().w_full().px(8.0).py(6.0).gap(2.0);
     let mut visible = 0usize;
     // 搜索模式：结果集驱动行（snippet 取代 id 行——内容匹配的上下文证据）。
@@ -1800,11 +1819,11 @@ fn sidebar(s: &State) -> El {
                 .child(text("会话").font(type_::TITLE).color(t.text))
                 .child(spacer())
                 .child(
-                    chip("refresh", "刷新", false)
+                    chip("refresh", "刷新", false, s.dark)
                         .on_press(|s: &mut State| s.send(Cmd::RefreshSessions)),
                 )
                 .child(
-                    chip("new-session", "+ 新会话", true)
+                    chip("new-session", "+ 新会话", true, s.dark)
                         .on_press(|s: &mut State| {
                             let cwd = s.new_session_cwd.text.trim().to_string();
                             s.send(Cmd::CreateSession { cwd });
@@ -1879,7 +1898,7 @@ fn sidebar(s: &State) -> El {
 }
 
 fn main_area(s: &State, layers: &mut Vec<El>) -> El {
-    let t = tok::theme(true);
+    let t = tok::theme(s.dark);
     let title = if !s.timeline.title.is_empty() {
         s.timeline.title.clone()
     } else if let Some(id) = &s.selected {
@@ -2065,7 +2084,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .center_y()
         .child(field)
         .child(stop_btn)
-        .child(chip("send", "发送", true).on_press(|s: &mut State| s.submit_prompt()));
+        .child(chip("send", "发送", true, s.dark).on_press(|s: &mut State| s.submit_prompt()));
 
     let pending_approvals = s
         .waterfalls
@@ -2355,7 +2374,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
-    let t = tok::theme(true);
+    let t = tok::theme(s.dark);
     // overlay 层模式（rune-kit root）：Select 的下拉 listbox 是模态 overlay，
     // build 时收集进 layers，root 把层叠在 base 之上。
     let mut layers = Vec::new();
@@ -2380,7 +2399,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 /// 官方 React web GUI，兼容层 = 系统浏览器打开 token URL，零额外进程；
 /// 按需加载——只有点击「在浏览器中打开」才产生浏览器进程，不用则零内存占用。
 fn settings_panel(s: &State, layers: &mut Vec<El>) {
-    let t = tok::theme(true);
+    let t = tok::theme(s.dark);
     let kit = Kit::neutral(true);
     let toggle_label = if s.compat_enabled { "● 已启用" } else { "○ 已关闭" };
     let toggle_color = if s.compat_enabled { tok::accent(0, true) } else { t.text_secondary };
