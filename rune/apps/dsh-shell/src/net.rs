@@ -129,6 +129,9 @@ pub enum Cmd {
     SelectModel { session_id: String, provider: String, model: String, effort: Option<String> },
     /// 归档会话（host 的"删除"语义是归档——durable 日志不销毁）。
     ArchiveSession { session_id: String },
+    UnarchiveSession { session_id: String },
+    PinSession { session_id: String },
+    UnpinSession { session_id: String },
     RenameSession { session_id: String, title: String },
     /// messageFeedback/put：评价 assistant 消息。rating: "positive"|"negative"；
     /// version 是乐观并发键——首评 None（wire ifVersion=null），改评带现版本。
@@ -202,6 +205,9 @@ pub enum NetEvent {
     /// 归档会话全集更新：workspace/follow baseline、增量 archived 帧与
     /// archiveSession RPC 响应同形（全量集合语义，直接替换）。
     ArchivedSessions(Vec<String>),
+    /// pin 全集更新：workspace/follow baseline/pinned 增量与 pin/unpin echo
+    /// 同形携带全集（most-recently-pinned-first——排序键即数组序）。
+    PinnedSessions(Vec<String>),
     /// archiveSession RPC 失败（成功时集合经 ArchivedSessions 到达）。
     ArchiveError { session_id: String, error: String },
     /// session/cancel RPC 结果。accepted=true 只代表 host 受理中断意图——
@@ -631,6 +637,36 @@ fn edit_queued(port: u16, cookie: &str, session_id: &str, item_id: &str, text: &
 fn archive_session(port: u16, cookie: &str, session_id: &str) -> Result<Vec<String>, String> {
     let payload = json!({"args":{"request":{"sessionId": session_id}}});
     let v = rpc(port, cookie, "workspace/archiveSession", payload).map_err(|e| format!("workspace/archiveSession: {e}"))?;
+    Ok(v.get("archivedSessionIds")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default())
+}
+
+/// pin/unpin 同形：echo 全量 pinnedSessionIds（最新 pin 在前——数组序即排序键）。
+fn pin_session(port: u16, cookie: &str, session_id: &str) -> Result<Vec<String>, String> {
+    let payload = json!({"args":{"request":{"sessionId": session_id}}});
+    let v = rpc(port, cookie, "workspace/pinSession", payload).map_err(|e| format!("workspace/pinSession: {e}"))?;
+    Ok(v.get("pinnedSessionIds")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default())
+}
+
+fn unpin_session(port: u16, cookie: &str, session_id: &str) -> Result<Vec<String>, String> {
+    let payload = json!({"args":{"request":{"sessionId": session_id}}});
+    let v = rpc(port, cookie, "workspace/unpinSession", payload).map_err(|e| format!("workspace/unpinSession: {e}"))?;
+    Ok(v.get("pinnedSessionIds")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default())
+}
+
+/// unarchive 与 archive 同形（echo 全量 archivedSessionIds——单 RPC 即权威，
+/// 无需 workspace/follow 流）。
+fn unarchive_session(port: u16, cookie: &str, session_id: &str) -> Result<Vec<String>, String> {
+    let payload = json!({"args":{"request":{"sessionId": session_id}}});
+    let v = rpc(port, cookie, "workspace/unarchiveSession", payload).map_err(|e| format!("workspace/unarchiveSession: {e}"))?;
     Ok(v.get("archivedSessionIds")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
@@ -1499,6 +1535,30 @@ pub fn run(
                 };
                 send(&ui, &waker, NetEvent::FeedbackDone { session_id, message_id, result: done });
             }
+            Cmd::PinSession { session_id } => {
+                    match pin_session(port, &cookie, &session_id) {
+                        Ok(ids) => send(&ui, &waker, NetEvent::PinnedSessions(ids)),
+                        Err(e) => eprintln!("[dsh-shell] workspace: pin FAILED: {e}"),
+                    }
+            }
+            Cmd::UnpinSession { session_id } => {
+                    match unpin_session(port, &cookie, &session_id) {
+                        Ok(ids) => send(&ui, &waker, NetEvent::PinnedSessions(ids)),
+                        Err(e) => eprintln!("[dsh-shell] workspace: unpin FAILED: {e}"),
+                    }
+            }
+            Cmd::UnarchiveSession { session_id } => {
+                    eprintln!("[dsh-shell] workspace: unarchiving {session_id}");
+                    match unarchive_session(port, &cookie, &session_id) {
+                        Ok(ids) => {
+                            eprintln!("[dsh-shell] workspace: unarchived ok, set size {}", ids.len());
+                            send(&ui, &waker, NetEvent::ArchivedSessions(ids));
+                        }
+                        Err(e) => {
+                            eprintln!("[dsh-shell] workspace: unarchive FAILED: {e}");
+                        }
+                    }
+            }
             Cmd::ArchiveSession { session_id } => {
                     eprintln!("[dsh-shell] workspace: archiving {session_id}");
                     match archive_session(port, &cookie, &session_id) {
@@ -1592,7 +1652,13 @@ pub fn run(
                                 let ids: Vec<String> = ids.iter().filter_map(Value::as_str).map(str::to_string).collect();
                                 eprintln!("[dsh-shell] workspace: {preview_ty} archived set size {}", ids.len());
                                 send(&ui, &waker, NetEvent::ArchivedSessions(ids));
-                            } else {
+                            }
+                            if let Some(ids) = carrier.get("pinnedSessionIds").and_then(Value::as_array) {
+                                let ids: Vec<String> = ids.iter().filter_map(Value::as_str).map(str::to_string).collect();
+                                eprintln!("[dsh-shell] workspace: {preview_ty} pinned set size {}", ids.len());
+                                send(&ui, &waker, NetEvent::PinnedSessions(ids));
+                            }
+                            if carrier.get("archivedSessionIds").is_none() && carrier.get("pinnedSessionIds").is_none() {
                                 eprintln!("[dsh-shell] workspace: frame {} {}", preview_ty, preview(&inner, 140));
                             }
                         } else if ev.stream_id == live.events_sid {

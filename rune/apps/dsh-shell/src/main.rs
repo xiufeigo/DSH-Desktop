@@ -139,6 +139,14 @@ struct State {
     /// 收起的 cwd 分组（官方 workspace 树折叠等价面——分组键是 cwd 本体，
     /// 持久化刻意不做：折叠是临时导航态不是偏好）。
     collapsed_groups: std::collections::HashSet<String>,
+    /// 归档箱展开态（底部「已归档 (N)」节）。
+    archive_bin_open: bool,
+    /// 归档元数据缓存：id → (title, updated_at)——archive/unarchive echo 只有
+    /// id 集合（wire 实证），标题在归档动作发生时从列表快照留档；持久化到
+    /// ~/.dsh/dsh-shell/archive-cache.json 跨重启存活。
+    archive_meta: std::collections::HashMap<String, (String, u64)>,
+    /// pin 集合（最新 pin 在前——workspace echo/baseline 数组序即排序键）。
+    pinned: Vec<String>,
     /// 会话搜索输入框模型；非空且已提交时 search_results 承载结果集。
     search_edit: TextEdit,
     /// 搜索结果 (sessionId, snippet)——Some 时 sidebar 切结果模式；
@@ -262,6 +270,9 @@ impl State {
             new_session_cwd: TextEdit::default(),
             sidebar_hidden: false,
             collapsed_groups: std::collections::HashSet::new(),
+            archive_bin_open: false,
+            archive_meta: load_archive_meta(),
+            pinned: Vec::new(),
             search_edit: TextEdit::default(),
             search_results: None,
             history: std::collections::VecDeque::new(),
@@ -808,6 +819,16 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
             NetEvent::ArchivedSessions(ids) => {
                 let newly: std::collections::BTreeSet<String> = ids.into_iter().collect();
+                // 留档新归档项的标题快照（恢复后缓存条目顺势清除——集合差分双向维护）。
+                for id in newly.iter() {
+                    if !s.archive_meta.contains_key(id) {
+                        if let Some(info) = s.sessions.iter().find(|x| &x.id == id) {
+                            s.archive_meta.insert(id.clone(), (info.title.clone(), info.updated_at));
+                        }
+                    }
+                }
+                s.archive_meta.retain(|id, _| newly.contains(id));
+                save_archive_meta(&s.archive_meta);
                 // 当前选中的会话被归档（本端或他端）：清选择与时间线，避免编辑幻影会话。
                 if let Some(sel) = &s.selected
                     && newly.contains(sel)
@@ -818,6 +839,9 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
                 s.archived = newly;
                 s.archive_armed = None;
+            }
+            NetEvent::PinnedSessions(ids) => {
+                s.pinned = ids;
             }
             NetEvent::SearchResults { query, result } => {
                 // 过期守卫：结果只对当前输入框文本负责——用户已改 query 则丢弃。
@@ -1332,6 +1356,39 @@ fn shortcut_of(ev: &rune::KeyEvent) -> Option<Shortcut> {
     }
 }
 
+/// 归档元数据缓存路径：~/.dsh/dsh-shell/archive-cache.json。
+fn archive_cache_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).ok()?;
+    Some(std::path::PathBuf::from(home).join(".dsh").join("dsh-shell"))
+}
+
+fn load_archive_meta() -> std::collections::HashMap<String, (String, u64)> {
+    let mut out = std::collections::HashMap::new();
+    let Some(dir) = archive_cache_path() else { return out };
+    let Ok(text) = std::fs::read_to_string(dir.join("archive-cache.json")) else { return out };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return out };
+    if let Some(obj) = v.as_object() {
+        for (id, val) in obj {
+            let title = val.get("title").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+            let ts = val.get("updated_at").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            out.insert(id.clone(), (title, ts));
+        }
+    }
+    out
+}
+
+fn save_archive_meta(meta: &std::collections::HashMap<String, (String, u64)>) {
+    let Some(dir) = archive_cache_path() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let obj: serde_json::Map<String, serde_json::Value> = meta
+        .iter()
+        .map(|(id, (title, ts))| (id.clone(), serde_json::json!({"title": title, "updated_at": ts})))
+        .collect();
+    if let Ok(text) = serde_json::to_string(&serde_json::Value::Object(obj)) {
+        let _ = std::fs::write(dir.join("archive-cache.json"), text);
+    }
+}
+
 /// 相对时间（官方侧栏行形态：12min/2d——中文化）：epoch millis → 刚刚/N 分钟前…
 fn rel_time(epoch_ms: u64) -> String {
     let now = std::time::SystemTime::now()
@@ -1525,6 +1582,32 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
                         .color(if on { Color::WHITE.alpha(0.7) } else { t.text_secondary.alpha(0.7) }),
                 ),
         )
+        .child({
+            // pin 态合并指显（📌 dim=未 pin/bright=已 pin，点击翻转）——
+            // pin 的会话浮于组内最前（官方 pin 语义）。
+            let is_pinned = s.pinned.iter().any(|x| x == &info.id);
+            let id_pin = info.id.clone();
+            text("📌")
+                .font(type_::LABEL)
+                .color(if is_pinned {
+                    tok::accent(0, s.dark)
+                } else if on {
+                    Color::WHITE.alpha(0.35)
+                } else {
+                    t.text_secondary.alpha(0.25)
+                })
+                .key(format!("pin-arm-{index}"))
+                .role("button")
+                .label(if is_pinned { "取消置顶会话" } else { "置顶会话" })
+                .focusable(true)
+                .on_press(move |s: &mut State| {
+                    if is_pinned {
+                        s.send(Cmd::UnpinSession { session_id: id_pin.clone() });
+                    } else {
+                        s.send(Cmd::PinSession { session_id: id_pin.clone() });
+                    }
+                })
+        })
         .child(
             // 重命名触发器：✎ 进入行内编辑态，预填当前标题并全选（键入即替换）。
             text("✎")
@@ -2235,9 +2318,25 @@ fn sidebar(s: &State) -> El {
                 group_order.push(k);
             }
         }
+        // pin 排序键：pin 的会话浮于组内最前（pinned 数组序=权威次序）；
+        // 子会话继承父 rank 保持父子邻接，未 pin 为 MAX 稳定保 updated_at 序。
+        let pin_rank_of = |i: usize| -> usize {
+            let info = &s.sessions[i];
+            let self_rank = s.pinned.iter().position(|x| x == &info.id);
+            if let Some(r) = self_rank {
+                return r;
+            }
+            if !info.parent_id.is_empty() {
+                if let Some(r) = s.pinned.iter().position(|x| x == &info.parent_id) {
+                    return r;
+                }
+            }
+            usize::MAX
+        };
         let mut row_i = 0usize;
         for gk in &group_order {
-            let members: Vec<usize> = grouped.iter().copied().filter(|&i| group_key(i) == *gk).collect();
+            let mut members: Vec<usize> = grouped.iter().copied().filter(|&i| group_key(i) == *gk).collect();
+            members.sort_by_key(|&i| pin_rank_of(i));
             let collapsed = s.collapsed_groups.contains(gk);
             if multi_group {
                 let label = if gk.is_empty() {
@@ -2293,6 +2392,74 @@ fn sidebar(s: &State) -> El {
                 .px(4.0)
                 .py(6.0),
         );
+    }
+    // 归档箱（官方 archived 管理等价面）：底部折叠节——标题来自本地留档
+    // 缓存（wire 实证 echo 只有 id）；未知标题回退 id 片段仍可直接恢复。
+    if !s.archived.is_empty() {
+        let count = s.archived.len();
+        let arrow = if s.archive_bin_open { "▾" } else { "▸" };
+        list = list.child(
+            row()
+                .key("archive-bin")
+                .role("button")
+                .label(format!("已归档（{arrow} {count} 个会话）"))
+                .focusable(true)
+                .w_full()
+                .h(24.0)
+                .px(8.0)
+                .gap(6.0)
+                .radius(4.0)
+                .center_y()
+                .child(text(format!("{arrow} 已归档")).font(type_::LABEL).color(t.text_secondary))
+                .child(spacer())
+                .child(text(format!("{count}")).font(type_::LABEL).color(t.text_secondary.alpha(0.5)))
+                .on_press(|s: &mut State| s.archive_bin_open = !s.archive_bin_open),
+        );
+        if s.archive_bin_open {
+            for id in s.archived.iter() {
+                let (title, _) = s.archive_meta.get(id).cloned().unwrap_or_default();
+                let label = if title.is_empty() {
+                    format!("会话 {}", &id[..id.len().min(12)])
+                } else {
+                    title
+                };
+                let id_restore = id.clone();
+                list = list.child(
+                    row()
+                        .key(format!("archived-{id}"))
+                        .w_full()
+                        .h(28.0)
+                        .px(10.0)
+                        .gap(6.0)
+                        .radius(4.0)
+                        .center_y()
+                        .child(
+                            text(label)
+                                .font(type_::LABEL)
+                                .color(t.text_secondary)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            row()
+                                .key(format!("restore-{id}"))
+                                .role("button")
+                                .label("恢复归档会话")
+                                .focusable(true)
+                                .h(20.0)
+                                .px(6.0)
+                                .radius(4.0)
+                                .center_y()
+                                .fill(t.control_off.alpha(0.5))
+                                .child(text("恢复").font(type_::LABEL).color(tok::accent(0, s.dark)))
+                                .on_press(move |s: &mut State| {
+                                    s.send(Cmd::UnarchiveSession { session_id: id_restore.clone() });
+                                }),
+                        ),
+                );
+            }
+        }
     }
     col()
         .w(230.0)
