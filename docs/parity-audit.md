@@ -299,3 +299,34 @@ host 侧解析非客户端责任面。
 - workspace 端点全表：archive/create/delete/follow/initializeDefault/
   insertBefore/insertSessionBefore(拖拽排序)/pin/rename/unarchive/unpin
   ——拖拽排序 insertSessionBefore 是 workspace 子系统遗珠
+
+
+## round-14：官方会话视图勘察缺口清零（全部 live 实证）
+
+| 项 | 实证 | commit |
+|---|---|---|
+| 消息级 Copy（user/assistant） | 📋 双态渲染 | d8ff4ec |
+| 分支为新会话（session/fork） | `{sessionId,atSeq?}→{sessionId}` wire；fork 会话挂父链继承标题+transcript | d8ff4ec |
+| composer 占位符双态 | blank「描述你想构建的目标」vs 已启动「输入消息」 | d8ff4ec |
+| turn 时长 | `turn 1 结束 · completed · 3s`（官方 Completed in 3s 等价） | 358f990 |
+| tok/s 速率 | `1 转 1 步 · 4 tok/s`——官方首枚 chip 组件 | 6c064e6 |
+| 编辑器打开菜单 | 📂▾ 四族检测全中（Explorer/VSCode/Cursor/GitBash） | d81b822 |
+
+### wire 事实沉淀
+
+- `session/fork` 端点：请求 `{sessionId, atSeq?}`，响应 `{sessionId}`——fork 产物
+  以子会话身份入列表（parentSessionId 指原会话），标题继承原会话
+- 事件帧 `time` 字段：epoch millis，turn/start+end 配对即算时长；
+  跨页快照缺 start 时不显时长（防御性语义）
+- tok/s = turn 全部 step outputTokens 求和 / 时长秒；secs>0.5 防抖
+
+### 勘察残余（记录在案，价值递减）
+
+- 指标 chip 弹窗详情（官方 hasPopup=dialog 的用量分解）——信息性，marginal
+- 消息级时间戳——marginal
+- Usage per-message 弹窗——信息性
+- workspace 子系统本体（多 workspace/pin 官方语义/分组树）——专项立项决策，
+  wire 事实见 round-12；cwd 分组已覆盖实用面
+- Trajectory tab——capture 工具链已覆盖开发者需求，非优先
+
+验证基线：批量 4/4（build+pin/archive 8/8+@session+interact_full 13/13）+ 单测 41+8 绿。
