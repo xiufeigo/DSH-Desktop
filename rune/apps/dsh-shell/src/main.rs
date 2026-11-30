@@ -201,6 +201,8 @@ struct State {
     at_candidates: Vec<(String, bool)>,
     /// 主区视图 tab：false=对话 true=轨迹（官方双 tab——轨迹为执行账本视图）。
     view_trajectory: bool,
+    /// 轨迹账本折叠的回合集合（boundary 行 id）——官方组头折叠等价面。
+    collapsed_turns: std::collections::HashSet<u64>,
     /// 账号投影（侧栏底部用户卡片）——启动时 account/getProfile+getBalance 双查。
     account_name: String,
     account_contact: String,
@@ -319,6 +321,7 @@ impl State {
             at_token: String::new(),
             at_candidates: Vec::new(),
             view_trajectory: false,
+            collapsed_turns: std::collections::HashSet::new(),
             account_name: String::new(),
             account_contact: String::new(),
             account_balance: String::new(),
@@ -3168,7 +3171,25 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     // timeline rows——seq+绝对时间+种类签+单行摘要；工具行带工具名。
     // 与对话视图同源同序，零额外 wire 成本。
     let mut traj_rows = col().w_full().px(14.0).py(6.0).gap(2.0);
+    // 隐藏集：折叠回合的成员行——边界行收尾语义，成员是其之前的连续非边界行。
+    let mut hidden: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    {
+        let mut bucket: Vec<u64> = Vec::new();
+        for r in &s.timeline.rows {
+            if r.kind == RowKind::Boundary {
+                if s.collapsed_turns.contains(&r.id) {
+                    hidden.extend(bucket.iter().copied());
+                }
+                bucket.clear();
+            } else {
+                bucket.push(r.id);
+            }
+        }
+    }
     for r in &s.timeline.rows {
+        if hidden.contains(&r.id) {
+            continue;
+        }
         let (kind_label, kind_color) = match r.kind {
             RowKind::User => ("用户", tok::accent(0, s.dark)),
             RowKind::Assistant => ("助手", t.text_secondary),
@@ -3188,18 +3209,31 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         if r.kind == RowKind::Boundary {
             // 回合组头（v2 层级第一步）：边界行不再平铺——粗体摘要+顶距+底线，
             // 成员行视觉拱卫其下（官方 TrajectoryTurnHeader 的紧凑等价面）。
+            let bid = r.id;
+            let collapsed = s.collapsed_turns.contains(&bid);
+            let arrow = if collapsed { "▸" } else { "▾" };
             traj_rows = traj_rows.child(
                 col()
                     .w_full()
                     .pt(8.0)
                     .child(
                         row()
+                            .key(format!("traj-turn-{bid}"))
+                            .role("button")
+                            .label(format!("{arrow} {summary}"))
+                            .focusable(true)
                             .w_full()
                             .h(24.0)
                             .gap(8.0)
                             .center_y()
+                            .child(text(arrow).font(type_::LABEL).color(t.text_secondary).w(14.0))
                             .child(text(when).font(type_::LABEL).color(t.text_secondary.alpha(0.6)).w(64.0))
-                            .child(text(summary.clone()).font(type_::LABEL).color(t.text).truncate().grow(1.0).min_w(0.0)),
+                            .child(text(summary.clone()).font(type_::LABEL).color(t.text).truncate().grow(1.0).min_w(0.0))
+                            .on_press(move |s: &mut State| {
+                                if !s.collapsed_turns.remove(&bid) {
+                                    s.collapsed_turns.insert(bid);
+                                }
+                            }),
                     )
                     .child(el().w_full().h(1.0).fill(t.separator)),
             );
