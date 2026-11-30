@@ -134,6 +134,7 @@ pub enum Cmd {
     UnpinSession { session_id: String },
     RenameSession { session_id: String, title: String },
     RenameWorkspace { workspace_id: String, title: String },
+    CreateWorkspace { path: String },
     /// messageFeedback/put：评价 assistant 消息。rating: "positive"|"negative"；
     /// version 是乐观并发键——首评 None（wire ifVersion=null），改评带现版本。
     FeedbackPut { session_id: String, message_id: String, rating: String, version: Option<String> },
@@ -826,6 +827,14 @@ fn rename_session(port: u16, cookie: &str, session_id: &str, title: &str) -> Res
 fn rename_workspace(port: u16, cookie: &str, workspace_id: &str, title: &str) -> Result<(), String> {
     let payload = json!({"args":{"request":{"workspaceId": workspace_id, "title": title}}});
     rpc(port, cookie, "workspace/rename", payload).map_err(|e| format!("workspace/rename: {e}"))?;
+    Ok(())
+}
+
+/// workspace/create：`{args:{request:{path}}}`——create-or-resolve 幂等语义
+/// （commands.d.ts 实证：既存路径返回既有注册）。返回 workspaceId 供日志。
+fn create_workspace(port: u16, cookie: &str, path: &str) -> Result<(), String> {
+    let payload = json!({"args":{"request":{"path": path}}});
+    rpc(port, cookie, "workspace/create", payload).map_err(|e| format!("workspace/create: {e}"))?;
     Ok(())
 }
 
@@ -1653,6 +1662,12 @@ pub fn run(
                         eprintln!("[dsh-shell] workspace rename FAILED: {e}");
                     }
                 }
+                Cmd::CreateWorkspace { path } => {
+                    // 同上——upsert 增量即权威回声；invalid-path 错误族日志。
+                    if let Err(e) = create_workspace(port, &cookie, &path) {
+                        eprintln!("[dsh-shell] workspace create FAILED: {e}");
+                    }
+                }
                 Cmd::SelectModel { session_id, provider, model, effort } => {
                     eprintln!("[dsh-shell] model: selecting {provider}/{model} for {session_id}");
                     let result = select_model(port, &cookie, &session_id, &provider, &model, effort.as_deref());
@@ -1763,6 +1778,7 @@ pub fn run(
                                 }
                             }
                             if ws_dirty {
+                                eprintln!("[dsh-shell] workspace: {preview_ty} items now {} — {:?}", ws_items.len(), ws_items.iter().map(|w| w.title.clone()).collect::<Vec<_>>());
                                 send(&ui, &waker, NetEvent::Workspaces(ws_items.clone()));
                             }
                             if carrier.get("archivedSessionIds").is_none() && carrier.get("pinnedSessionIds").is_none() && !ws_dirty {

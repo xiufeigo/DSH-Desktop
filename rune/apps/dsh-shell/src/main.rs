@@ -2525,7 +2525,13 @@ fn sidebar(s: &State) -> El {
                     "其他".to_string()
                 } else if let Some(ws) = ws_for(gk) {
                     // workspace 注册标题（用户可 rename——官方 workspace 树形态）。
-                    ws.title.clone()
+                    // default-workspace 自动标题按官方 workspaceDisplayTitle 规则
+                    // 本地化显示（types 实证：自动标题在 UI 层读作本地化默认名）。
+                    if ws.title == "default-workspace" {
+                        "默认工作区".to_string()
+                    } else {
+                        ws.title.clone()
+                    }
                 } else {
                     let norm = gk.replace('\\', "/");
                     norm.rsplit('/').find(|x| !x.is_empty()).unwrap_or(&norm).to_string()
@@ -2616,6 +2622,22 @@ fn sidebar(s: &State) -> El {
                                     let len = edit.text.len();
                                     edit.set_selection(0, len);
                                     s.rename_edit = edit;
+                                }),
+                        );
+                    } else if !gk.is_empty() {
+                        // 未注册 cwd 组：＋ 注册为工作区（官方 Add workspace 的
+                        // 上下文等价面——create-or-resolve 幂等，upsert 回声即转正）。
+                        let path = gk.clone();
+                        hdr = hdr.child(
+                            row()
+                                .key(format!("wscreate-{gk}"))
+                                .role("button")
+                                .label("注册为工作区")
+                                .focusable(true)
+                                .h(16.0).px(3.0).radius(3.0).center_y()
+                                .child(text("＋").font(type_::LABEL).color(t.text_secondary.alpha(0.6)))
+                                .on_press(move |s: &mut State| {
+                                    s.send(Cmd::CreateWorkspace { path: path.clone() });
                                 }),
                         );
                     }
