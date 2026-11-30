@@ -277,6 +277,11 @@ host 侧解析非客户端责任面。
 - 编码单测对照 node 权威输出逐字节一致；escapeLabel 与上游正则 `[\\]]` 同形
 - **回声侧实证无需工作**：host parseSessionReferenceText 把 mention 替换为可读
   `@label` 进 transcript——时间线自然渲染干净文本，recall 渲染为 fast-follow 非必需
+- **上游包级 roundtrip 实证（16:30 前静默完成）**：node 直调
+  `@deepseek-ai/dsh-session-reference`——我编码的 URI decode 回原 id；
+  含转义标签 mention `@[标题\]x](…)` 经 host parseSessionReferenceText 正确提取
+  references[0].label=`标题]x`（反转义正确），transcript 文本化为 `@标题]x`。
+  **wire 兼容性在包级证明，live 验证只剩 UI 交互面**
 - pill chip 视觉裁决不做：rune 实证 `a_field_ignores_static_pills`——可编辑字段
   静态 pill 被忽略，动态区间追踪成本远高于美观收益；mention 文本本身自解释
 
