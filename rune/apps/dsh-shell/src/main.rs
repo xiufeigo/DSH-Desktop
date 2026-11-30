@@ -205,6 +205,8 @@ struct State {
     collapsed_turns: std::collections::HashSet<u64>,
     /// 轨迹账本展开全文的行集合——官方单元格展开等价面。
     expanded_traj_rows: std::collections::HashSet<u64>,
+    /// 自动化任务页（官方 nav 目的地）：true 时主区换为 jobs 全页视图。
+    view_jobs: bool,
     /// 账号投影（侧栏底部用户卡片）——启动时 account/getProfile+getBalance 双查。
     account_name: String,
     account_contact: String,
@@ -325,6 +327,7 @@ impl State {
             view_trajectory: false,
             collapsed_turns: std::collections::HashSet::new(),
             expanded_traj_rows: std::collections::HashSet::new(),
+            view_jobs: false,
             account_name: String::new(),
             account_contact: String::new(),
             account_balance: String::new(),
@@ -1354,6 +1357,12 @@ fn nav_row<'a>(key: &'static str, label: &'static str, glyph: &'static str, t: t
                 s.settings_nav = "内置插件".to_string();
                 s.settings_open = true;
             })
+    } else if key == "nav-tasks" {
+        // 自动化任务行 → 主区 jobs 全页视图（官方 nav 目的地语义）。
+        r.role("button")
+            .label(label)
+            .focusable(true)
+            .on_press(|s: &mut State| s.view_jobs = !s.view_jobs)
     } else {
         r
     }
@@ -3297,6 +3306,80 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         })
         .child(traj_rows);
 
+    // 自动化任务页 v1（官方 nav 目的地全页）：roster 行表——
+    // label+kind+status 色签+progress/detail；空态引导。返回钮退出。
+    let mut jobs_body = col().w_full().px(18.0).py(10.0).gap(6.0);
+    jobs_body = jobs_body.child(
+        row()
+            .w_full()
+            .h(30.0)
+            .center_y()
+            .child(text("自动化任务").font(type_::BODY).color(t.text))
+            .child(spacer())
+            .child(
+                row()
+                    .key("jobs-close")
+                    .role("button")
+                    .label("返回会话")
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(4.0)
+                    .center_y()
+                    .fill(t.control_off.alpha(0.5))
+                    .child(text("← 返回").font(type_::LABEL).color(t.text_secondary))
+                    .on_press(|s: &mut State| s.view_jobs = false),
+            ),
+    );
+    if s.jobs.is_empty() {
+        jobs_body = jobs_body.child(
+            text("暂无自动化任务——在 composer 用 / 指令或让 Agent 创建定时任务后在此管理")
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .py(12.0),
+        );
+    } else {
+        for j in &s.jobs {
+            let st_color = match j.status.as_str() {
+                "running" => tok::accent(0, s.dark),
+                "failed" | "error" => tok::accent(2, s.dark),
+                _ => t.text_secondary,
+            };
+            let mut line = format!("{}", j.label);
+            if line.is_empty() {
+                line = j.id.clone();
+            }
+            jobs_body = jobs_body.child(
+                row()
+                    .w_full()
+                    .h(30.0)
+                    .px(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(t.control_off.alpha(0.25))
+                    .child(text(line).font(type_::BODY).color(t.text).truncate().grow(1.0).min_w(0.0))
+                    .child(text(j.kind.clone()).font(type_::LABEL).color(t.text_secondary.alpha(0.7)))
+                    .child(
+                        row()
+                            .px(5.0)
+                            .py(1.0)
+                            .radius(3.0)
+                            .fill(st_color.alpha(0.14))
+                            .child(text(j.status.clone()).font(type_::LABEL).color(st_color)),
+                    )
+                    .child(text(j.progress.clone().unwrap_or_default()).font(type_::LABEL).color(t.text_secondary.alpha(0.7))),
+            );
+        }
+    }
+    let jobs_page = col()
+        .key("jobs-page")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(jobs_body);
+
     let off = Rc::clone(&s.scroll_off);
     let max = Rc::clone(&s.scroll_max);
     let timeline = col()
@@ -4415,7 +4498,13 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 ),
         )
         .child(el().h(1.0).w_full().fill(t.separator))
-        .child(if s.view_trajectory { trajectory } else { timeline });
+        .child(if s.view_jobs {
+            jobs_page
+        } else if s.view_trajectory {
+            trajectory
+        } else {
+            timeline
+        });
     if has_qa {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(qa_area);
     }
