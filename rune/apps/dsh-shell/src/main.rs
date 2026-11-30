@@ -3271,18 +3271,50 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         );
     }
 
+    // 会话层级面包屑（官方 Session hierarchy 导航等价面）：subagent 子会话
+    // 打开时头部渲染父会话回跳 chip；顶层会话无渲染零噪声。
+    let parent_crumb: Option<(String, String)> = s
+        .selected
+        .as_deref()
+        .and_then(|id| s.sessions.iter().find(|i| i.id == id))
+        .filter(|i| !i.parent_id.is_empty())
+        .and_then(|i| {
+            s.sessions
+                .iter()
+                .find(|p| p.id == i.parent_id)
+                .map(|p| (p.id.clone(), if p.title.is_empty() { format!("会话 {}", &p.id[..p.id.len().min(8)]) } else { p.title.clone() }))
+        });
+    let mut header = row()
+        .w_full()
+        .h(44.0)
+        .px(14.0)
+        .gap(10.0)
+        .center_y();
+    if let Some((pid, ptitle)) = parent_crumb {
+        header = header.child(
+            row()
+                .key("parent-crumb")
+                .role("button")
+                .label(format!("返回父会话 {ptitle}"))
+                .focusable(true)
+                .h(24.0)
+                .px(6.0)
+                .gap(3.0)
+                .radius(4.0)
+                .center_y()
+                .fill(t.control_off.alpha(0.4))
+                .child(text(format!("← {ptitle}")).font(type_::LABEL).color(t.text_secondary))
+                .on_press(move |s: &mut State| s.select_session(pid.clone())),
+        );
+    }
+    header = header.child(text(title).font(type_::TITLE).color(t.text).truncate());
+
     let mut root = col()
         .grow(1.0)
         .h_full()
         .min_w(0.0)
         .child(
-            row()
-                .w_full()
-                .h(44.0)
-                .px(14.0)
-                .gap(10.0)
-                .center_y()
-                .child(text(title).font(type_::TITLE).color(t.text).truncate())
+            header
                 .child(
                     text(if selected_cwd.is_empty() { String::new() } else { selected_cwd })
                         .font(type_::LABEL)
