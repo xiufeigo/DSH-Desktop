@@ -3375,6 +3375,44 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             }
         }));
     }
+    // 时间线投影（TrajectoryTimeline 紧凑等价面）：回合时长横条——
+    // 段序=边界序，段宽∝时长，悬停标签=回合序+毫秒。
+    let bounds: Vec<(u64, u64)> = s.timeline.rows.iter()
+        .filter(|r| r.kind == RowKind::Boundary)
+        .filter_map(|r| r.time.map(|t| (r.id, t)))
+        .collect();
+    if bounds.len() >= 2 {
+        let mut segs: Vec<(u64, u64, bool)> = Vec::new();
+        for w in bounds.windows(2) {
+            let dur = w[1].1.saturating_sub(w[0].1);
+            segs.push((w[1].0, dur, false));
+        }
+        let total: u64 = segs.iter().map(|s| s.1).sum::<u64>().max(1);
+        let mut bar = row().w_full().h(14.0).pb(8.0).gap(1.0);
+        for (i, (bid, dur, err)) in segs.iter().enumerate() {
+            let flex = (*dur).max(1) as f32 / total as f32;
+            let bid = *bid;
+            bar = bar.child(
+                row()
+                    .key(format!("traj-span-{bid}"))
+                    .role("button")
+                    .label(format!("回合 {}——用时 {}ms", i + 1, dur))
+                    .focusable(true)
+                    .grow(flex * 100.0)
+                    .min_w(6.0)
+                    .h(10.0)
+                    .radius(2.0)
+                    .fill(if *err { tok::accent(2, s.dark) } else { tok::accent(0, s.dark).alpha(0.55) })
+                    .on_press(move |s: &mut State| {
+                        if !s.collapsed_turns.remove(&bid) {
+                            s.collapsed_turns.insert(bid);
+                        }
+                    }),
+            );
+        }
+        traj_rows = traj_rows.child(bar);
+    }
+
     if s.timeline.rows.is_empty() {
         traj_rows = traj_rows.child(
             text(if s.selected.is_none() { "选择会话查看执行轨迹" } else { "本会话尚无执行记录" })
