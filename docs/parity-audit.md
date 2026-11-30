@@ -234,3 +234,44 @@ host 侧解析非客户端责任面。
 - 键盘快捷键族（Ctrl+Alt+N/B/K/O, Ctrl+Shift+B/O）：rune 热键支持度未勘察
 - 重要环境观察：官方 GUI 读旧会话报 `job/registered` unknown——host（npm 新版）
   写的事件官方发布版 GUI 不认识，印证版本漂移风险真实存在
+
+
+## round-13：@session 引用完整实施蓝图（2026-11-30 静默期考古）
+
+**结论修正：此特性不是多轮史诗——wire 编码极简，单机一轮可落地。**
+
+### wire 全链事实（dsh-session-reference 专用包实证）
+
+- **内联编码即全部**：`@[label](dsh-session:<base64url>)`，其中 payload =
+  base64url(JSON.stringify(sessionId))——markdown 风格 mention 直嵌 prompt 文本
+- host 侧 `parseSessionReferenceText` 在 prompt 时解析文本提取引用，
+  capture 引用会话内容（compacted/retained/omitted/truncated 预算管理全是
+  host 端职责），构造 `SessionReferenceSource` message source
+- **客户端无需任何特殊序列化**——mention 文本就是编码本体，content part
+  仍是纯 text
+- 裸 URI（无 @[]() 包装）也被识别，但须 canonical base64url
+- 渲染侧：recall 角色行，label 取 references[].label 连接
+
+### 客户端实现面（rune pills 原生支持）
+
+- rune `.pills([(range, PillStyle)])` 文本区间着色——测试样例字面就是
+  `@code-reviewer`/`@src/main.rs` mention chip。样式化 mention 区间即得
+  chip 视觉，无需富文本 token 基建
+- 上游「stale 检测」复杂机器是美观优化非正确性必需——mention 被编辑破坏后
+  host 自动降级为纯文本（parse 失败即普通内容），优雅容错
+- @ 选择器扩展：候选加 sessions 节（标题搜索），选中插入 mention 文本
+
+### 剩余工程量估算（一轮内）
+
+1. @ 补全源扩展 session 候选（sessions 列表已在本地——零新 RPC）
+2. mention 插入 + pill 区间样式（rune 原生）
+3. recall 行渲染（source.kind=session-reference → label 行）
+
+### 其他本轮考古发现
+
+- imageLimits 投影（maxImageBytes/maxImagesPerMessage/maxMessageImageBytes/
+  maxImagePixels/maxImageDimension/mediaTypes png|jpeg|webp|gif）随 session/list
+  投影下发——我们附件 20MB 硬编码可对齐 host 权威值
+- workspace 端点全表：archive/create/delete/follow/initializeDefault/
+  insertBefore/insertSessionBefore(拖拽排序)/pin/rename/unarchive/unpin
+  ——拖拽排序 insertSessionBefore 是 workspace 子系统遗珠
