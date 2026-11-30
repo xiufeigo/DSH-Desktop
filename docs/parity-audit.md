@@ -52,6 +52,21 @@ settings-general/account/models/agent-loop/shell/web-search/session-log/plugin-i
 3. message-feedback
 4. theme 跟随
 
+## Round-12 补丁（reasoning effort + @session 勘察裁决）
+
+- `4bd3cd0` reasoning effort 维度落地：catalog 驱动（ModelCatalogModel.reasoning=
+  {efforts[],defaultEffort?}）；selectModel 可选字段无独立 RPC；glm-5.3-flash 实证
+  Off/Low/High/Max 档集 + 选择回声帧级证据。**composer 选择器三缺口（access mode/
+  Standard mode/effort）至此全灭**。
+- @ 会话引用裁决**暂缓**（多轮工程实证）：
+  - `PromptContentPart = text|image|file`——prompt 无 session 引用块
+  - `SessionReferenceSource`（kind:session-reference, form:recall）是模型消息源——
+    host 侧上下文合成物，references[] 携带 capturedThroughSeq/compacted/retainedMessages
+    等摘要元数据；用户侧创建通道不在 prompt 路径（疑为 input-trigger 框架的
+    结构化 token 或独立 RPC）——需专项勘察
+- composer 选择器家族汇总（全部 live 验收）：access-mode 三档 / agent preset blank 门控 /
+  模型 Select / effort catalog 驱动
+
 ## Round-11 补丁（composer 选择器双连）
 
 - `89fed82` access-mode 权限选择器：chip+三档菜单；应用通道 = commands/execute 执行
