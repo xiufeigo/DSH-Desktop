@@ -118,9 +118,9 @@ type_composer('@car', settle=2.0)
 atc = texts(lambda n: 'Cargo.toml' in (n or ''))
 step('C1 @mention candidates', len(atc) >= 1, atc[:2])
 # 回填闭环
-atbtn = buttons(lambda n: 'rune' in (n or '') and 'Cargo' in (n or ''))
-if not atbtn:
-    atbtn = buttons(lambda n: 'Cargo' in (n or ''))
+# 前缀锁定补全候选（label 是「引用 <path>」）——宽松子串会误中时间线
+# 工具行文件 chip（实证：'Read the file Cargo.toml in' 抢走点击，C2 假败）。
+atbtn = buttons(lambda n: (n or '').startswith('引用') and 'Cargo' in n)
 if atbtn:
     invoke(atbtn[0]); time.sleep(0.8)
     v = composer_value() or ''

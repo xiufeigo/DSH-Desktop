@@ -136,6 +136,9 @@ struct State {
     new_session_cwd: TextEdit,
     /// 侧栏显隐（Ctrl+Alt+B——官方 Collapse sidebar 等价面）。
     sidebar_hidden: bool,
+    /// 收起的 cwd 分组（官方 workspace 树折叠等价面——分组键是 cwd 本体，
+    /// 持久化刻意不做：折叠是临时导航态不是偏好）。
+    collapsed_groups: std::collections::HashSet<String>,
     /// 会话搜索输入框模型；非空且已提交时 search_results 承载结果集。
     search_edit: TextEdit,
     /// 搜索结果 (sessionId, snippet)——Some 时 sidebar 切结果模式；
@@ -258,6 +261,7 @@ impl State {
             rename_edit: TextEdit::default(),
             new_session_cwd: TextEdit::default(),
             sidebar_hidden: false,
+            collapsed_groups: std::collections::HashSet::new(),
             search_edit: TextEdit::default(),
             search_results: None,
             history: std::collections::VecDeque::new(),
@@ -2205,9 +2209,74 @@ fn sidebar(s: &State) -> El {
                 grouped.push(i);
             }
         }
-        for (row_i, &i) in grouped.iter().enumerate() {
-            visible += 1;
-            list = list.child(session_row(s, &s.sessions[i], row_i));
+        // cwd 分组（官方 workspace 树的务实等价面）：分组键=顶层会话 cwd
+        // （子会话随父），组序=组内最新活跃，组内仍 updated_at 倒序。
+        // 仅一组时不渲染组头（零信息噪声）；空 cwd 落「其他」组尾。
+        let group_key = |i: usize| -> String {
+            let info = &s.sessions[i];
+            if !info.parent_id.is_empty() {
+                if let Some(p) = s.sessions.iter().find(|x| x.id == info.parent_id) {
+                    return p.cwd.clone();
+                }
+            }
+            info.cwd.clone()
+        };
+        let multi_group = {
+            let mut keys = std::collections::HashSet::new();
+            for &i in &grouped {
+                keys.insert(group_key(i));
+            }
+            keys.len() > 1
+        };
+        let mut group_order: Vec<String> = Vec::new();
+        for &i in &grouped {
+            let k = group_key(i);
+            if !group_order.contains(&k) {
+                group_order.push(k);
+            }
+        }
+        let mut row_i = 0usize;
+        for gk in &group_order {
+            let members: Vec<usize> = grouped.iter().copied().filter(|&i| group_key(i) == *gk).collect();
+            let collapsed = s.collapsed_groups.contains(gk);
+            if multi_group {
+                let label = if gk.is_empty() {
+                    "其他".to_string()
+                } else {
+                    let norm = gk.replace('\\', "/");
+                    norm.rsplit('/').find(|x| !x.is_empty()).unwrap_or(&norm).to_string()
+                };
+                let arrow = if collapsed { "▸" } else { "▾" };
+                let gk_c = gk.clone();
+                list = list.child(
+                    row()
+                        .key(format!("group-{gk}"))
+                        .role("button")
+                        .label(format!("{label}（{arrow} {count} 个会话）", count = members.len()))
+                        .focusable(true)
+                        .w_full()
+                        .h(24.0)
+                        .px(8.0)
+                        .gap(6.0)
+                        .radius(4.0)
+                        .center_y()
+                        .child(text(format!("{arrow} {label}")).font(type_::LABEL).color(t.text_secondary))
+                        .child(spacer())
+                        .child(text(format!("{}", members.len())).font(type_::LABEL).color(t.text_secondary.alpha(0.5)))
+                        .on_press(move |s: &mut State| {
+                            if !s.collapsed_groups.remove(&gk_c) {
+                                s.collapsed_groups.insert(gk_c.clone());
+                            }
+                        }),
+                );
+            }
+            if !collapsed {
+                for i in members {
+                    visible += 1;
+                    list = list.child(session_row(s, &s.sessions[i], row_i));
+                    row_i += 1;
+                }
+            }
         }
     }
     if visible == 0 {
