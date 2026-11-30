@@ -64,3 +64,9 @@ settings-general/account/models/agent-loop/shell/web-search/session-log/plugin-i
 ### 新 wire/rune 事实
 - `tok::accent(i, dark)`：dark/light 仅差 OKLCH 明度（0.66 vs 0.6），非色相差异
 - `ScrollSpec.stick_bottom`：smart stick——在底部跟随、上翻 anchor 保持；聊天正确行为的标准实现，memo.rs 文档明示 chat transcript 应启用
+
+### skill 引用（round-9 收尾，`/` 触发符合流）
+- 上游真相：skill 触发符是 `/` 非 `@`（dsh-client-ui-skill input-trigger 实证），候选来自 `skills/list` RPC
+- envelope：`{"args":{"request":{"sessionId"}}}`——request 命名参族（区别于 commands 的 agentId 位置参）
+- 实施：FetchSkills 与命令目录同生命周期懒拉取，候选合流斜杠建议条（标注 `skill ·` 前缀区分）
+- **live UIA 实证**：composer `/` → `/diagnose-windows-sandbox-acl`、`/gemini-frontend-design` 真实候选渲染；modelInvocable=false 的 "user only" 标注未做（v2 候选）

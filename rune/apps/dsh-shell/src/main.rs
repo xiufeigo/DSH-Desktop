@@ -177,6 +177,8 @@ struct State {
     queue_edit: TextEdit,
     /// 斜杠命令目录缓存：sessionId → (name, description) 列表——自动补全数据源。
     command_catalogs: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// skill 目录缓存：与命令同生命周期——合并进斜杠候选（上游 skill 触发符同为 "/"）。
+    skill_catalogs: std::collections::HashMap<String, Vec<(String, String)>>,
     /// 已请求过目录的会话（懒加载去重——输入 `/` 才触发，失败不重复打扰）。
     catalog_requested: std::collections::HashSet<String>,
 }
@@ -262,6 +264,7 @@ impl State {
             queue_editing: None,
             queue_edit: TextEdit::default(),
             command_catalogs: std::collections::HashMap::new(),
+            skill_catalogs: std::collections::HashMap::new(),
             catalog_requested: std::collections::HashSet::new(),
         }
     }
@@ -870,12 +873,17 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
         }
         NetEvent::CommandCatalog { session_id, result } => {
-                // 失败静默（catalog 是增强而非必需——下次输入 `/` 不重复请求由
-                // catalog_requested 已纳入保证）；成功缓存供 composer 过滤建议。
-                if let Ok(cmds) = result {
-                    s.command_catalogs.insert(session_id, cmds);
-                }
+            // 失败静默（catalog 是增强而非必需——下次输入 `/` 不重复请求由
+            // catalog_requested 已纳入保证）；成功缓存供 composer 过滤建议。
+            if let Ok(cmds) = result {
+                s.command_catalogs.insert(session_id, cmds);
             }
+        }
+        NetEvent::SkillCatalog { session_id, result } => {
+            if let Ok(skills) = result {
+                s.skill_catalogs.insert(session_id, skills);
+            }
+        }
             NetEvent::CommandResult { session_id, line, result } => {
                 match result {
                     // Matched 无操作：command/done 经 follow 流成行即规范反馈通道。
@@ -2293,7 +2301,8 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 && !s.catalog_requested.contains(&id)
             {
                 s.catalog_requested.insert(id.clone());
-                s.send(Cmd::FetchCommands { session_id: id });
+                s.send(Cmd::FetchCommands { session_id: id.clone() });
+                s.send(Cmd::FetchSkills { session_id: id });
             }
         })
         .on_submit(|s: &mut State, _tx| s.submit_prompt());
@@ -2411,6 +2420,37 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 );
             }
         }
+        if slash_mode
+            && let Some(id) = s.selected.as_deref()
+            && let Some(skills) = s.skill_catalogs.get(id)
+        {
+            let prefix = input_text.trim_start_matches('/').to_lowercase();
+            for (name, desc) in skills.iter().filter(|(n, _)| prefix.is_empty() || n.to_lowercase().starts_with(&prefix)).take(4) {
+                has_suggestions = true;
+                let completion = format!("/{name} ");
+                let label_text = format!("/{name} — skill · {desc}");
+                cmd_suggestions = cmd_suggestions.child(
+                    row()
+                        .key(format!("skill-sug-{name}"))
+                        .role("button")
+                        .label(format!("补全 skill /{name}"))
+                        .focusable(true)
+                        .w_full()
+                        .h(24.0)
+                        .px(8.0)
+                        .radius(4.0)
+                        .center_y()
+                        .fill(tok::accent(0, s.dark).alpha(0.08))
+                        .child(text(label_text).font(type_::LABEL).color(t.text_secondary).truncate())
+                        .on_press(move |s: &mut State| {
+                            let mut edit = TextEdit::default();
+                            edit.insert(&completion);
+                            s.input = edit;
+                        }),
+                );
+            }
+        }
+
     }
 
     let composer = row()

@@ -136,6 +136,8 @@ pub enum Cmd {
     RunCommand { session_id: String, line: String },
     /// 拉取会话命令目录（commands/list）——自动补全数据源，UI 懒触发去重。
     FetchCommands { session_id: String },
+    /// skills/list：会话可用 skill 目录（斜杠菜单候选源——上游 skill 触发符是 "/"）。
+    FetchSkills { session_id: String },
     RefreshSessions,
     /// 全文搜索会话内容：session/search {query} → {items:[{sessionId,snippet}],hasMore}。
     SearchSessions { query: String },
@@ -196,6 +198,7 @@ pub enum NetEvent {
     CommandResult { session_id: String, line: String, result: Result<CommandOutcome, String> },
     /// commands/list 目录：自动补全数据源（(name, description) 对）。
     CommandCatalog { session_id: String, result: Result<Vec<(String, String)>, String> },
+    SkillCatalog { session_id: String, result: Result<Vec<(String, String)>, String> },
     /// messageFeedback/list 终局：(messageId, rating, version) 三元组——评价归属态恢复。
     FeedbackRatings { session_id: String, ratings: Vec<(String, String, String)> },
     /// put/delete 终局：Some((rating,version))=put 成功版本回写；None=delete 成功。
@@ -638,6 +641,21 @@ fn list_commands(port: u16, cookie: &str, session_id: &str) -> Result<Vec<(Strin
             Some((name, desc))
         }).collect())
         .unwrap_or_default())
+}
+
+/// skills/list：`{"args":{"request":{"sessionId"}}}` → `{skills:[{name,description,modelInvocable}]}`
+///（typert：parameters wire name 是 request——与 feedback 同 envelope 族，区别于 commands 的
+/// agentId 位置参）。modelInvocable=false 的 skill 仅用户可引——上游菜单标注 "user only"，
+/// 此处只取 (name, description) 二元组，标注留给 UI 文案。
+fn list_skills(port: u16, cookie: &str, session_id: &str) -> Result<Vec<(String, String)>, String> {
+    let payload = json!({"args":{"request":{"sessionId": session_id}}});
+    let v = rpc(port, cookie, "skills/list", payload).map_err(|e| format!("skills/list: {e}"))?;
+    let arr = v.get("skills").and_then(Value::as_array).cloned().unwrap_or_default();
+    Ok(arr.iter().filter_map(|it| {
+        let name = it.get("name").and_then(Value::as_str)?.to_string();
+        let desc = it.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+        Some((name, desc))
+    }).collect())
 }
 
 /// commands/execute 终局：斜杠命令的执行裁决（host 实证形状——
@@ -1310,6 +1328,10 @@ pub fn run(
                 Cmd::FetchCommands { session_id } => {
                     let result = list_commands(port, &cookie, &session_id);
                     send(&ui, &waker, NetEvent::CommandCatalog { session_id, result });
+                }
+                Cmd::FetchSkills { session_id } => {
+                    let result = list_skills(port, &cookie, &session_id);
+                    send(&ui, &waker, NetEvent::SkillCatalog { session_id, result });
                 }
                 Cmd::RunCommand { session_id, line } => {
                     eprintln!("[dsh-shell] command: executing {line:?} in {session_id}");
