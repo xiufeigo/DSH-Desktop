@@ -200,3 +200,37 @@ host 侧解析非客户端责任面。
 1. ~~文件预览/quicklook~~ **已落地 round-10**（b4e37e3/2d4d142）——交付物 chip + 工具行文件引用双触发面
 2. 设置面板族 P2（设计决策：深设置委托浏览器兼容层）
 3. trajectory——价值存疑（capture 已是开发者等价物）
+
+
+## round-12：官方 0.2 会话视图实测勘察（2026-11-30）
+
+浏览器直连运行中 host 的官方 GUI，会话视图对照发现的缺口族与裁决：
+
+### 已落地（本仓实证）
+
+| 官方形态 | 我们的等价面 | 实证 |
+|---|---|---|
+| 底部指标 chip 族（3 turns 29 steps · 130 tok/s / 2M tok · Cache hit 83% / 9% of context） | 状态栏指标段：`N 转 M 步 · 入X/出Y · 缓存 Z% · 上下文 W%` | pv-check 会话 live 渲染 |
+| 侧栏行相对时间（12min/2d） | `刚刚/N 分钟前/N 小时前/N 天前 · #id` | 19 行渲染 |
+| 会话头 Open in File Explorer（Ctrl+Shift+O） | composer 📂 chip（cwd 直开，空 cwd 禁用态） | UIA 实证 |
+| risk gate「Enable Full access?」确认闸 | 菜单选 Full access → Dialog 确认才执行 | 端到端验收（b338c6b） |
+
+### 裁决：workspace 耦合族（推迟，需 workspace 子系统）
+
+**Pin session 是 workspace 域特性**（dsh-api-workspace-controller 实证）：
+- wire：`workspace/pinSession`/`workspace/unpinSession` RPC `{sessionId}` → 返回全量 `{pinnedSessionIds}`
+- pin 状态本体在 **workspace baseline 投影**——我们未消费 workspace 流
+- 本地乐观 pin 是 cosmetic-but-wrong（重启即失+与官方 GUI 状态分叉），不做
+- 同耦合族：workspace 分组侧栏树（tree「Sessions」按 workspace 分节）、Add workspace、
+  Choose workspace 选择器——均属 workspace 子系统工程，单独立项才值得动
+
+### 其余观测（低成本候选项）
+
+- Access mode 第 4 态「Custom」：权限组合不匹配标准 preset 时官方显示 Custom
+- 会话内 composer 占位符与 home 不同（"Message or run a task…" vs "Describe what you want to build…"）
+- 会话层级面包屑（Session hierarchy 导航）：subagent 父子导航面
+- Trajectory tab：第一公民标签页；我们有 capture 等价物，价值存疑
+- tok/s 速率：需流式计时，模糊收益
+- 键盘快捷键族（Ctrl+Alt+N/B/K/O, Ctrl+Shift+B/O）：rune 热键支持度未勘察
+- 重要环境观察：官方 GUI 读旧会话报 `job/registered` unknown——host（npm 新版）
+  写的事件官方发布版 GUI 不认识，印证版本漂移风险真实存在
