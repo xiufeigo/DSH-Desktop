@@ -82,6 +82,10 @@ settings-general/account/models/agent-loop/shell/web-search/session-log/plugin-i
 - `SessionCreateRequest = { workspaceId?, cwd?, sessionId?, agentPreset? }`——**无 sandbox 字段**，
   access mode 应用通道不在创建参（presets 体系独立，待挖）
 - preset label 显示规则：kebab-case → Title Case 逐词（displayPresetName）
+- **RPC 端点实证**（dsh-client-ui-agent-preset / permission-presets bundle）：
+  `agentPresets/list`、`agentPresets/read`、`agentPresets/select`（Standard mode 应用通道）；
+  `permissionPresets/catalog`（access mode 目录拉取）+ `permission-presets/catalog-changed` 失效事件
+- remote 调用约定：`ctx.remote.<ns>.<method>()` → wire `<ns>/<method>`；事件用 kebab-case 命名空间
 
 ## Round-10 补丁（文件预览面）
 
