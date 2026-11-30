@@ -409,3 +409,29 @@ ws-rename-probe.mjs 即模板——比独立 boot 探针强在直击运行实例
 ### 验证基线
 改动后必跑 `cd rune/scripts/uia-verify && python run_batch.py`（4/4 绿为门槛）。
 截图迭代法：启动 app → UIA 点 pinned 首行进会话 → capture_as_image 对照官方。
+
+
+## round-17 追加（账号卡/设置实数据化后）
+
+### 新实证 wire 事实
+- `account/getState` —— payload `{args:{}}`；返回 `{status:"credential-stored"|…, attempt, links:{usageUrl,topUpUrl}}`
+- `account/getProfile` —— payload `{args:{client:{version,locale,timezoneOffsetSeconds}}}`；
+  返回 `{status:"ready", value:{id, avatarUrl, name, contact}}`
+- `account/getBalance` —— 同 client 信封；返回 `{status:"ready", value:[{currency,balance}], bonusWallets:[…]}`，
+  balance 为多位小数字符串（展示截两位）
+- RPC payload 契约：**必须 `{args:{…}}` 包裹**（gateway 校验 "exactly one plain-object args field"）
+- follow 流错误帧内嵌 JSON：`{"error":{"code","message"}}`——渲染应提取 message 而非原始 JSON
+
+### 已落地（本 round）
+- 侧栏底部用户卡片：首字圆形头像+用户名+¥余额（account 双查投影）
+- 设置三区块实数据化：账号与余额（头像/用户名/联系/余额）、内置插件（兼容层实态）
+- follow 流错误/结束噪声清理：错误提取 message 短句、流结束行抑制
+- workspace 注册组头 📁 图标
+
+### 剩余差距目录（更新后）
+1. **轨迹 tab 内容**——官方执行轨迹树；数据在 timeline 行内已有，可观渲染派生（专项工程）
+2. composer chips 描边纤细化（官方更轻量的轮廓丸）
+3. 头像远程图片渲染（avatarUrl 拉取+解码——有 PNG 管线先例，中等成本）
+4. 打开配置文件入口（设置通用节）
+5. 插件/自动化任务页本体（独立大面）
+6. 麦克风语音输入（rune 无音频采集能力——上游阻塞）

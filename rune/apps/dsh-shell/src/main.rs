@@ -696,14 +696,23 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     s.timeline.fold(&value);
                 }
             }
-            NetEvent::FollowEnd { session_id } => {
-                if s.selected.as_deref() == Some(session_id.as_str()) {
-                    s.timeline.push(RowKind::Log, "follow 流结束");
-                }
+            NetEvent::FollowEnd { .. } => {
+                // 流生命周期噪声——官方 UI 从不显影流开闭，抑制。
             }
             NetEvent::FollowError { session_id, error } => {
                 if s.selected.as_deref() == Some(session_id.as_str()) {
-                    s.timeline.push(RowKind::Error, format!("follow 流错误: {error}"));
+                    // wire 实证错误帧是 JSON 串（{"error":{"code","message"}}）——
+                    // 提取 message 短句渲染；解析失败回退截断原文。
+                    let short = serde_json::from_str::<serde_json::Value>(&error)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(|m| m.as_str())
+                                .map(|s| s.to_string())
+                        })
+                        .unwrap_or_else(|| error.chars().take(120).collect());
+                    s.timeline.push(RowKind::Error, format!("流错误: {short}"));
                 }
             }
             NetEvent::Global(value) => {
@@ -1344,12 +1353,13 @@ fn chip<'a>(key: &'static str, label: &'static str, accent: bool, dark: bool) ->
         .role("button")
         .label(label)
         .focusable(true)
-        .h(26.0)
-        .px(10.0)
-        .radius(6.0)
+        .h(22.0)
+        .px(9.0)
+        .radius(11.0)
         .center_y()
-        .fill(if accent { tok::accent(0, dark).alpha(0.85) } else { t.control_off.alpha(0.75) })
-        .child(text(label).font(type_::LABEL).color(if accent { Color::WHITE } else { t.text }))
+        .fill(if accent { tok::accent(0, dark).alpha(0.85) } else { t.control_off.alpha(0.4) })
+        .border(1.0, if accent { tok::accent(0, dark).alpha(0.0) } else { t.separator })
+        .child(text(label).font(type_::LABEL).color(if accent { Color::WHITE } else { t.text_secondary }))
 }
 
 /// composer 历史召回（shell 语义改造的输入框安全版）：
