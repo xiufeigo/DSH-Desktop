@@ -281,6 +281,8 @@ pub enum NetEvent {
     Sessions(Vec<SessionInfo>),
     SessionCreated(String),
     FollowItem { session_id: String, value: Value },
+    /// session_id 保留 wire 对称性（handler 抑制流噪声后不读——语义锚留档）。
+    #[allow(dead_code)]
     FollowEnd { session_id: String },
     FollowError { session_id: String, error: String },
     Global(Value),

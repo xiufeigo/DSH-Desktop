@@ -1387,21 +1387,6 @@ fn nav_row<'a>(key: &'static str, label: &'static str, glyph: &'static str, t: t
     }
 }
 
-fn chip<'a>(key: &'static str, label: &'static str, accent: bool, dark: bool) -> El {
-    let t = tok::theme(dark);
-    row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .h(22.0)
-        .px(9.0)
-        .radius(11.0)
-        .center_y()
-        .fill(if accent { tok::accent(0, dark).alpha(0.85) } else { t.control_off.alpha(0.4) })
-        .border(1.0, if accent { tok::accent(0, dark).alpha(0.0) } else { t.separator })
-        .child(text(label).font(type_::LABEL).color(if accent { Color::WHITE } else { t.text_secondary }))
-}
 
 /// composer 历史召回（shell 语义改造的输入框安全版）：
 /// - 触发门槛：输入框为空时 ↑ 才进召回——多行光标导航权不被劫持（核心冲突回避）；
