@@ -330,3 +330,42 @@ host 侧解析非客户端责任面。
 - Trajectory tab——capture 工具链已覆盖开发者需求，非优先
 
 验证基线：批量 4/4（build+pin/archive 8/8+@session+interact_full 13/13）+ 单测 41+8 绿。
+
+
+## round-15：workspace 子系统落地（2026-11-30）
+
+### wire 考古全谱（dsh-api-workspace-controller/types.d.ts + commands.d.ts 实证）
+
+- **WorkspaceView**：`{workspaceId, path, title, sessionIds[], createdAt, updatedAt}`——
+  path 是 fs.realpath canonical；membership=会话 cwd 精确匹配自动归属；
+  sessionIds 手工序（新会话 prepend，insertSessionBefore 重排，activity 不重排）
+- **帧词汇**：`baseline{items[],archivedSessionIds[],pinnedSessionIds[]}` +
+  upsert/remove/order/archived/pinned 五族增量
+- **动词面**：create（create-or-resolve 幂等）/rename/delete/insertBefore/
+  insertSessionBefore/archive/pin 族；**无 list**——读取全靠 follow baseline
+- **default-workspace**：`<Documents>/deepseek-harness/default-workspace` 首用自动创建；
+  自动标题按 workspaceDisplayTitle 规则 UI 层本地化（我们显示「默认工作区」）
+- RPC 形状：`{args:{request:{...}}}`（ws-rename-probe 对运行中 host 实证）
+
+### 落地（全部 live 端到端实证）
+
+| 项 | 实证 | commit |
+|---|---|---|
+| workspace 感知侧栏分组 | rename RPC → upsert → 组标题实时翻转★/◇+恢复 | d239324 |
+| 组内成员 workspace 手工序 | session_ids 位次排序，子会话继承父 rank 保邻接 | d239324 |
+| workspace 重命名 UI | 组头 ✎ 行内编辑全链（UIA SetValue+确认→◇ 翻转） | 93c6958 |
+| workspace 注册（＋） | 未注册 cwd 组头＋钮→create→upsert→组翻✎（rune 组实证） | 8df94c2 |
+| default-workspace 本地化 | workspaceDisplayTitle 规则复刻 | 8df94c2 |
+
+### 裁决：insertSessionBefore 手动排序——rune 能力阻塞
+
+官方用拖放重排会话；rune 无内部拖放原语（仅 on_drop_files 外部文件）。
+move up/down 钮替代方案 UX 笨拙价值边际——**不做**，未来 rune 得拖拽再议。
+workspace delete/reorder 同理边际（注册本身无副作用，重命名覆盖管理需求）。
+
+### 验证方法沉淀（重要）
+
+**运行中 host 直连探针**：app 日志首行含 `http://127.0.0.1:PORT/?token=XXX`——
+GET 取 set-cookie 后即可对运行中 host 发任意 RPC（POST /api/{method}
+`{type:'client-request',rpcId,method,payload:{args:{request:{...}}}}`）。
+ws-rename-probe.mjs 即模板——比独立 boot 探针强在直击运行实例状态。
