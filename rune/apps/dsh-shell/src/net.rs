@@ -133,6 +133,7 @@ pub enum Cmd {
     PinSession { session_id: String },
     UnpinSession { session_id: String },
     RenameSession { session_id: String, title: String },
+    RenameWorkspace { workspace_id: String, title: String },
     /// messageFeedback/put：评价 assistant 消息。rating: "positive"|"negative"；
     /// version 是乐观并发键——首评 None（wire ifVersion=null），改评带现版本。
     FeedbackPut { session_id: String, message_id: String, rating: String, version: Option<String> },
@@ -817,6 +818,15 @@ fn rename_session(port: u16, cookie: &str, session_id: &str, title: &str) -> Res
     let v = rpc(port, cookie, "session/rename", payload).map_err(|e| format!("session/rename: {e}"))?;
     v.get("title").and_then(Value::as_str).map(str::to_string)
         .ok_or_else(|| format!("session/rename: 结果缺 title 字段: {v}"))
+}
+
+/// workspace/rename：`{args:{request:{workspaceId,title}}}`——形状经
+/// ws-rename-probe 对运行中 host 实证（upsert 增量经 follow 回流即确认）。
+/// 错误族：workspace/not-found、workspace/name-conflict（types.d.ts 词汇）。
+fn rename_workspace(port: u16, cookie: &str, workspace_id: &str, title: &str) -> Result<(), String> {
+    let payload = json!({"args":{"request":{"workspaceId": workspace_id, "title": title}}});
+    rpc(port, cookie, "workspace/rename", payload).map_err(|e| format!("workspace/rename: {e}"))?;
+    Ok(())
 }
 
 /// session/modelCatalog：零参数端点（payload `{args:{}}`，wire-facts 实证）。
@@ -1635,6 +1645,13 @@ pub fn run(
                         eprintln!("[dsh-shell] rename: FAILED: {e}");
                     }
                     send(&ui, &waker, NetEvent::SessionRenamed { session_id, result });
+                }
+                Cmd::RenameWorkspace { workspace_id, title } => {
+                    // 成功回声走 workspace/follow upsert（全集上行已实证）——
+                    // 仅错误需日志 surfacing（name-conflict/not-found 族）。
+                    if let Err(e) = rename_workspace(port, &cookie, &workspace_id, &title) {
+                        eprintln!("[dsh-shell] workspace rename FAILED: {e}");
+                    }
                 }
                 Cmd::SelectModel { session_id, provider, model, effort } => {
                     eprintln!("[dsh-shell] model: selecting {provider}/{model} for {session_id}");

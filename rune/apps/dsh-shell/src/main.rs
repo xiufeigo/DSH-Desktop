@@ -129,6 +129,9 @@ struct State {
     /// messageFeedback 归属态：messageId → (rating, version)——uuid 全局唯一，
     /// 跨会话不串（无需按会话分桶）；version 是乐观并发键（改评/撤销必带）。
     feedback: std::collections::HashMap<String, (String, String)>,
+    /// 重命名中的 workspace id（组头行内编辑态）——与会话重命名复用
+    /// rename_edit 文本模型（二者互斥：同一时刻只开一个编辑态）。
+    renaming_ws: Option<String>,
     /// 重命名中的会话 id（行内编辑态）；rename_edit 是其文本模型。
     renaming: Option<String>,
     rename_edit: TextEdit,
@@ -271,6 +274,7 @@ impl State {
             expanded_tools: std::collections::BTreeSet::new(),
             feedback: std::collections::HashMap::new(),
             renaming: None,
+            renaming_ws: None,
             rename_edit: TextEdit::default(),
             new_session_cwd: TextEdit::default(),
             sidebar_hidden: false,
@@ -1358,6 +1362,18 @@ fn commit_rename(s: &mut State, session_id: &str) {
         return;
     }
     s.send(Cmd::RenameSession { session_id: session_id.to_string(), title });
+}
+
+/// workspace 重命名提交：空标题拒发；权威回声走 workspace/follow upsert
+/// （全集上行——ws-rename-probe 实证链路），不做乐观更新。
+fn commit_ws_rename(s: &mut State, workspace_id: &str) {
+    let title = s.rename_edit.text.trim().to_string();
+    s.renaming_ws = None;
+    s.rename_edit = TextEdit::default();
+    if title.is_empty() {
+        return;
+    }
+    s.send(Cmd::RenameWorkspace { workspace_id: workspace_id.to_string(), title });
 }
 
 /// 全局快捷键族（官方 keyshortcuts 实测：Ctrl+Alt+N/B/K/, 与 Ctrl+Shift+O）。
@@ -2516,8 +2532,60 @@ fn sidebar(s: &State) -> El {
                 };
                 let arrow = if collapsed { "▸" } else { "▾" };
                 let gk_c = gk.clone();
-                list = list.child(
-                    row()
+                // workspace 组头的行内重命名（✎ 钮触发——官方 workspace 管理
+                // 等价面）。编辑态整行替换为输入框+✓/×（会话重命名同构）。
+                let ws_hit = ws_for(gk).map(|w| (w.id.clone(), w.title.clone()));
+                if let Some((ws_id, _)) = &ws_hit
+                    && s.renaming_ws.as_deref() == Some(ws_id.as_str())
+                {
+                    let id_commit = ws_id.clone();
+                    let id_commit2 = ws_id.clone();
+                    let field = text_input(&s.rename_edit, type_::BODY)
+                        .key(format!("wsrename-input-{gk}"))
+                        .label("重命名工作区")
+                        .grow(1.0)
+                        .color(t.text)
+                        .on_edit(|s: &mut State| &mut s.rename_edit)
+                        .on_submit(move |s: &mut State, _tx| {
+                            commit_ws_rename(s, &id_commit);
+                        });
+                    list = list.child(
+                        row()
+                            .key(format!("group-{gk}"))
+                            .w_full()
+                            .h(24.0)
+                            .px(8.0)
+                            .gap(4.0)
+                            .center_y()
+                            .child(field)
+                            .child(
+                                row()
+                                    .key(format!("wsrename-yes-{gk}"))
+                                    .role("button")
+                                    .label("确认重命名工作区")
+                                    .focusable(true)
+                                    .h(20.0).px(6.0).radius(3.0).center_y()
+                                    .fill(tok::accent(0, s.dark).alpha(0.75))
+                                    .child(text("✓").font(type_::LABEL).color(Color::WHITE))
+                                    .on_press(move |s: &mut State| commit_ws_rename(s, &id_commit2)),
+                            )
+                            .child(
+                                row()
+                                    .key(format!("wsrename-no-{gk}"))
+                                    .role("button")
+                                    .label("取消重命名工作区")
+                                    .focusable(true)
+                                    .h(20.0).px(6.0).radius(3.0).center_y()
+                                    .fill(t.control_off.alpha(0.6))
+                                    .child(text("×").font(type_::LABEL).color(t.text_secondary))
+                                    .on_press(|s: &mut State| {
+                                        s.renaming_ws = None;
+                                        s.rename_edit = TextEdit::default();
+                                    }),
+                            ),
+                    );
+                } else {
+                    let mut hdr = row()
                         .key(format!("group-{gk}"))
                         .role("button")
                         .label(format!("{label}（{arrow} {count} 个会话）", count = members.len()))
@@ -2528,15 +2596,39 @@ fn sidebar(s: &State) -> El {
                         .gap(6.0)
                         .radius(4.0)
                         .center_y()
-                        .child(text(format!("{arrow} {label}")).font(type_::LABEL).color(t.text_secondary))
-                        .child(spacer())
-                        .child(text(format!("{}", members.len())).font(type_::LABEL).color(t.text_secondary.alpha(0.5)))
-                        .on_press(move |s: &mut State| {
-                            if !s.collapsed_groups.remove(&gk_c) {
-                                s.collapsed_groups.insert(gk_c.clone());
-                            }
-                        }),
-                );
+                        .child(text(format!("{arrow} {label}")).font(type_::LABEL).color(t.text_secondary));
+                    // workspace 注册组才给 ✎——cwd 回落组无注册实体可改名。
+                    if let Some((ws_id, ws_title)) = &ws_hit {
+                        let ws_id2 = ws_id.clone();
+                        let seed = ws_title.clone();
+                        hdr = hdr.child(
+                            row()
+                                .key(format!("wsrename-arm-{gk}"))
+                                .role("button")
+                                .label("重命名工作区")
+                                .focusable(true)
+                                .h(16.0).px(3.0).radius(3.0).center_y()
+                                .child(text("✎").font(type_::LABEL).color(t.text_secondary.alpha(0.6)))
+                                .on_press(move |s: &mut State| {
+                                    s.renaming_ws = Some(ws_id2.clone());
+                                    let mut edit = TextEdit::default();
+                                    edit.insert(&seed);
+                                    let len = edit.text.len();
+                                    edit.set_selection(0, len);
+                                    s.rename_edit = edit;
+                                }),
+                        );
+                    }
+                    list = list.child(
+                        hdr.child(spacer())
+                            .child(text(format!("{}", members.len())).font(type_::LABEL).color(t.text_secondary.alpha(0.5)))
+                            .on_press(move |s: &mut State| {
+                                if !s.collapsed_groups.remove(&gk_c) {
+                                    s.collapsed_groups.insert(gk_c.clone());
+                                }
+                            }),
+                    );
+                }
             }
             if !collapsed {
                 for i in members {
