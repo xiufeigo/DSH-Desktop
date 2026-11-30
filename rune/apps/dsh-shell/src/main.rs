@@ -377,6 +377,9 @@ impl State {
     }
 
     fn select_session(&mut self, id: String) {
+        // 选中即退出 jobs/插件全页（页面是 nav 上下文，选会话=回会话语义）。
+        self.view_jobs = false;
+        self.view_plugins = false;
         if self.selected.as_deref() == Some(id.as_str()) {
             return;
         }
