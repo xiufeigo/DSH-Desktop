@@ -171,6 +171,8 @@ struct State {
     preset_menu_open: bool,
     /// effort 菜单开合——模型选择器旁的 reasoning 档 chip。
     effort_menu_open: bool,
+    /// 编辑器打开菜单（📂▾——官方 More ways to open 等价面）。
+    editor_menu_open: bool,
     /// danger-full-access 风险门挂起态：Some(line) = 待确认的 /permission 命令。
     perm_risk_pending: Option<String>,
     agent_presets: Vec<(String, String, String, bool)>,
@@ -284,6 +286,7 @@ impl State {
             perm_menu_open: false,
             preset_menu_open: false,
             effort_menu_open: false,
+            editor_menu_open: false,
             perm_risk_pending: None,
             agent_presets: Vec::new(),
             agent_presets_fetched: false,
@@ -3153,6 +3156,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .map(|x| x.cwd.clone())
                 .unwrap_or_default();
             let has_cwd = !cwd.is_empty();
+        let cwd_empty = cwd.is_empty();
             row()
                 .key("open-explorer")
                 .role("button")
@@ -3164,15 +3168,10 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .center_y()
                 .fill(t.control_off.alpha(0.35))
                 .help(if has_cwd { cwd.clone() } else { "会话工作目录未知".to_string() })
-                .child(text("📂").font(type_::LABEL).color(if has_cwd { t.text } else { t.text_secondary.alpha(0.4) }))
-                .on_press(move |_s: &mut State| {
-                    if cwd.is_empty() {
-                        return;
-                    }
-                    #[cfg(windows)]
-                    {
-                        let native = cwd.replace('/', "\\");
-                        let _ = std::process::Command::new("explorer.exe").arg(&native).spawn();
+                .child(text(if s.editor_menu_open { "📂⚑" } else { "📂▾" }).font(type_::LABEL).color(if has_cwd { t.text } else { t.text_secondary.alpha(0.4) }))
+                .on_press(move |s: &mut State| {
+                    if !cwd_empty {
+                        s.editor_menu_open = !s.editor_menu_open;
                     }
                 })
         })
@@ -3902,6 +3901,97 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     // access-mode 菜单——chip 上方内联三档（上游菜单语义；
     // danger-full-access 上游有额外风险门，v1 用警告色标注， gap 已录审计）。
+    if s.editor_menu_open && s.selected.is_some() {
+        // 编辑器打开菜单（官方 More ways to open 等价面：File Explorer/
+        // Cursor/VS Code/Git Bash 实证四族——Android Studio 受众过窄略）。
+        // 检测每次开菜单重算（轻量 PATH/定路径探测，启动期零成本）。
+        let cwd = s
+            .sessions
+            .iter()
+            .find(|x| Some(&x.id) == s.selected.as_ref())
+            .map(|x| x.cwd.clone())
+            .unwrap_or_default();
+        let cwd_spawn = cwd.clone();
+        let scan_path = |names: &[&str]| -> bool {
+            if let Ok(path_var) = std::env::var("PATH") {
+                for dir in path_var.split(';').filter(|d| !d.is_empty()) {
+                    for n in names {
+                        if std::path::Path::new(dir).join(n).exists() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+        let has_code = scan_path(&["code.cmd", "code.exe", "code"]);
+        let cursor_local = std::env::var("LOCALAPPDATA")
+            .map(|l| format!("{}\\Programs\\cursor\\Cursor.exe", l))
+            .unwrap_or_default();
+        let has_cursor = scan_path(&["cursor.cmd", "cursor.exe"])
+            || std::path::Path::new(&cursor_local).exists();
+        let gitbash = "C:\\Program Files\\Git\\git-bash.exe";
+        let has_gitbash = std::path::Path::new(gitbash).exists();
+
+        let mut menu_row = row().w_full().px(12.0).pb(4.0).gap(6.0).center_y();
+        // （值，标签，启动方式）——启动方式闭包内联分发。
+        let mut entries: Vec<(&str, &str)> = vec![("explorer", "文件资源管理器")];
+        if has_code {
+            entries.push(("code", "VS Code"));
+        }
+        if has_cursor {
+            entries.push(("cursor", "Cursor"));
+        }
+        if has_gitbash {
+            entries.push(("gitbash", "Git Bash"));
+        }
+        for (kind, label) in entries {
+            let cwd_one = cwd_spawn.clone();
+            let kind_s = kind.to_string();
+            menu_row = menu_row.child(
+                row()
+                    .key(format!("editor-opt-{kind}"))
+                    .role("button")
+                    .label(format!("在{label}中打开"))
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(4.0)
+                    .center_y()
+                    .fill(t.control_off.alpha(0.4))
+                    .child(text(label).font(type_::LABEL).color(t.text))
+                    .on_press(move |s: &mut State| {
+                        s.editor_menu_open = false;
+                        if cwd_one.is_empty() {
+                            return;
+                        }
+                        #[cfg(windows)]
+                        {
+                            let native = cwd_one.replace('/', "\\");
+                            let spawned = match kind_s.as_str() {
+                                "explorer" => std::process::Command::new("explorer.exe").arg(&native).spawn().is_ok(),
+                                // .cmd shim 需经 cmd 解释——/c 直执。
+                                "code" => std::process::Command::new("cmd").args(["/c", "code", &native]).spawn().is_ok(),
+                                "cursor" => std::process::Command::new("cmd").args(["/c", "cursor", &native]).spawn().is_ok(),
+                                // git-bash 以工作目录启动——current_dir 即生效。
+                                "gitbash" => std::process::Command::new("C:\\Program Files\\Git\\git-bash.exe")
+                                    .current_dir(&native)
+                                    .spawn()
+                                    .is_ok(),
+                                _ => false,
+                            };
+                            if !spawned {
+                                // 检测过但启动失败的罕见边缘——菜单按检测结果渲染，
+                                // 此处仅日志（State 无 flash 机制，不为此单点发明）。
+                                eprintln!("[editor] spawn {kind_s} failed");
+                            }
+                        }
+                    }),
+            );
+        }
+        root = root.child(el().w_full().child(menu_row));
+    }
+
     if s.perm_menu_open && s.selected.is_some() {
         let cur = s.timeline.permission_preset().unwrap_or("workspace-write").to_string();
         let mut menu_row = row().w_full().px(12.0).pb(4.0).gap(6.0).center_y();
