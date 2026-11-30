@@ -138,6 +138,9 @@ pub struct Timeline {
     pub working: Option<Working>,
     /// snapshot/page 分页状态：最老已加载 seq 与是否还有更早页。
     pub oldest_seq: Option<u64>,
+    /// turn 开始时刻（epoch millis，wire 帧 time 实证）——turn/end 算时长。
+    /// 快照折叠时历史 turn 可能只见 end 不见 start（页面窗口）——缺 start 则不显时长。
+    turn_starts: std::collections::HashMap<u64, u64>,
     pub has_more: bool,
     /// follow opening 的 cursor（含头日志切点）——session/page 的 throughSeq 实参，
     /// 整个分页过程固定不变（host 语义实证：throughSeq 是 follow 快照的 inclusive
@@ -320,6 +323,7 @@ impl Timeline {
         self.agent_preset = None;
         self.working = None;
         self.oldest_seq = None;
+        self.turn_starts.clear();
         self.has_more = false;
         self.cut = None;
         self.title.clear();
@@ -389,7 +393,8 @@ impl Timeline {
         let ety = ev.get("type").and_then(Value::as_str).unwrap_or("?");
         let data = ev.get("data").cloned().unwrap_or(Value::Null);
         let seq = ev.get("seq").and_then(Value::as_u64).unwrap_or(0);
-        self.fold_event(ety, &data, seq);
+        let time = ev.get("time").and_then(Value::as_u64).unwrap_or(0);
+        self.fold_event(ety, &data, seq, time);
     }
 
     fn fold_snapshot(&mut self, value: &Value) {
@@ -499,7 +504,7 @@ impl Timeline {
         self.has_more = has_more;
     }
 
-    fn fold_event(&mut self, ety: &str, data: &Value, seq: u64) {
+    fn fold_event(&mut self, ety: &str, data: &Value, seq: u64, time: u64) {
         match ety {
             "user/message" => {
                 self.close_step();
@@ -603,6 +608,9 @@ impl Timeline {
             "turn/start" => {
                 self.close_step();
                 let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
+                if time > 0 {
+                    self.turn_starts.insert(turn, time);
+                }
                 self.push(RowKind::Boundary, format!("turn {turn} 开始"));
             }
             "turn/end" => {
@@ -627,7 +635,25 @@ impl Timeline {
                 } else if reason == "aborted" {
                     self.push(RowKind::Boundary, format!("turn {turn} 已中止"));
                 } else {
-                    self.push(RowKind::Boundary, format!("turn {turn} 结束 · {reason}"));
+                    // 时长后缀（官方「Completed in 3s」等价面）——start 缺失
+                    //（跨页快照）则不显；<1s  granularity 抹平为 1s 防抖。
+                    let dur = if time > 0 {
+                        self.turn_starts.remove(&turn).and_then(|t0| {
+                            let ms = time.saturating_sub(t0);
+                            if ms == 0 { None } else { Some(ms) }
+                        })
+                    } else {
+                        None
+                    };
+                    let suffix = dur.map(|ms| {
+                        let secs = ms / 1000;
+                        if secs >= 60 {
+                            format!(" · {}m{}s", secs / 60, secs % 60)
+                        } else {
+                            format!(" · {}s", secs.max(1))
+                        }
+                    }).unwrap_or_default();
+                    self.push(RowKind::Boundary, format!("turn {turn} 结束 · {reason}{suffix}"));
                 }
             }
             "approval/asked" => {
