@@ -203,6 +203,8 @@ struct State {
     view_trajectory: bool,
     /// 轨迹账本折叠的回合集合（boundary 行 id）——官方组头折叠等价面。
     collapsed_turns: std::collections::HashSet<u64>,
+    /// 轨迹账本展开全文的行集合——官方单元格展开等价面。
+    expanded_traj_rows: std::collections::HashSet<u64>,
     /// 账号投影（侧栏底部用户卡片）——启动时 account/getProfile+getBalance 双查。
     account_name: String,
     account_contact: String,
@@ -322,6 +324,7 @@ impl State {
             at_candidates: Vec::new(),
             view_trajectory: false,
             collapsed_turns: std::collections::HashSet::new(),
+            expanded_traj_rows: std::collections::HashSet::new(),
             account_name: String::new(),
             account_contact: String::new(),
             account_balance: String::new(),
@@ -3239,25 +3242,38 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             );
             continue;
         }
-        traj_rows = traj_rows.child(
-            row()
-                .w_full()
-                .h(22.0)
-                .pl(12.0)
-                .gap(8.0)
-                .center_y()
-                .child(text(seq_label).font(type_::LABEL).color(t.text_secondary.alpha(0.5)).w(52.0))
-                .child(text(when).font(type_::LABEL).color(t.text_secondary.alpha(0.6)).w(64.0))
-                .child(
-                    row()
-                        .px(5.0)
-                        .py(1.0)
-                        .radius(3.0)
-                        .fill(kind_color.alpha(0.14))
-                        .child(text(kind_label).font(type_::LABEL).color(kind_color)),
-                )
-                .child(text(summary).font(type_::LABEL).color(t.text).truncate().grow(1.0).min_w(0.0)),
-        );
+        let rid = r.id;
+        let expanded = s.expanded_traj_rows.contains(&rid);
+        let body_text = if expanded { r.text.clone() } else { summary };
+        let mut member = row()
+            .key(format!("traj-row-{rid}"))
+            .role("button")
+            .label("轨迹行——点击展开或收起全文")
+            .focusable(true)
+            .w_full()
+            .pl(12.0)
+            .gap(8.0)
+            .center_y()
+            .child(text(seq_label).font(type_::LABEL).color(t.text_secondary.alpha(0.5)).w(52.0))
+            .child(text(when).font(type_::LABEL).color(t.text_secondary.alpha(0.6)).w(64.0))
+            .child(
+                row()
+                    .px(5.0)
+                    .py(1.0)
+                    .radius(3.0)
+                    .fill(kind_color.alpha(0.14))
+                    .child(text(kind_label).font(type_::LABEL).color(kind_color)),
+            );
+        member = if expanded {
+            member.child(text(body_text).font(type_::LABEL).color(t.text).w_full().wrap().selectable(true))
+        } else {
+            member.h(22.0).child(text(body_text).font(type_::LABEL).color(t.text).truncate().grow(1.0).min_w(0.0))
+        };
+        traj_rows = traj_rows.child(member.on_press(move |s: &mut State| {
+            if !s.expanded_traj_rows.remove(&rid) {
+                s.expanded_traj_rows.insert(rid);
+            }
+        }));
     }
     if s.timeline.rows.is_empty() {
         traj_rows = traj_rows.child(
