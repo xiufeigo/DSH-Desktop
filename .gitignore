@@ -19,3 +19,4 @@ pnpm-workspace.yaml
 
 # agent harness runtime state
 .omo/
+__pycache__/
