@@ -126,6 +126,9 @@ struct State {
     archive_armed: Option<String>,
     /// 展开的工具行 id 集（row.id 键控——重同步换行 id 自然失效收起，语义正确）。
     expanded_tools: std::collections::BTreeSet<u64>,
+    /// messageFeedback 归属态：messageId → (rating, version)——uuid 全局唯一，
+    /// 跨会话不串（无需按会话分桶）；version 是乐观并发键（改评/撤销必带）。
+    feedback: std::collections::HashMap<String, (String, String)>,
     /// 重命名中的会话 id（行内编辑态）；rename_edit 是其文本模型。
     renaming: Option<String>,
     rename_edit: TextEdit,
@@ -234,6 +237,7 @@ impl State {
             archived: std::collections::BTreeSet::new(),
             archive_armed: None,
             expanded_tools: std::collections::BTreeSet::new(),
+            feedback: std::collections::HashMap::new(),
             renaming: None,
             rename_edit: TextEdit::default(),
             new_session_cwd: TextEdit::default(),
@@ -266,6 +270,26 @@ impl State {
         let _ = self.cmd_tx.send(cmd);
     }
 
+    /// messageFeedback toggle：未评→put；已评同档→delete；已评异档→put 带版本改评。
+    /// 乐观并发键来自 feedback 表的 version（put 成功回写、list 恢复）。
+    fn toggle_feedback(&mut self, message_id: String, rating: &str) {
+        let sid = match self.selected.clone() {
+            Some(s) => s,
+            None => return,
+        };
+        match self.feedback.get(&message_id) {
+            Some((cur, ver)) if cur == rating => {
+                self.send(Cmd::FeedbackDelete { session_id: sid, message_id, version: ver.clone() });
+            }
+            Some((_, ver)) => {
+                self.send(Cmd::FeedbackPut { session_id: sid, message_id, rating: rating.to_string(), version: Some(ver.clone()) });
+            }
+            None => {
+                self.send(Cmd::FeedbackPut { session_id: sid, message_id, rating: rating.to_string(), version: None });
+            }
+        }
+    }
+
     fn select_session(&mut self, id: String) {
         if self.selected.as_deref() == Some(id.as_str()) {
             return;
@@ -276,6 +300,7 @@ impl State {
         self.page_loading = false;
         self.page_anchor = None;
         self.page_exhausted = false;
+        self.send(Cmd::FeedbackList { session_id: id.clone() });
         self.send(Cmd::Follow(id));
     }
 
@@ -814,7 +839,26 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     s.timeline.push(RowKind::Error, format!("移除排队失败（{short}）: {e}"));
                 }
             }
-            NetEvent::CommandCatalog { session_id, result } => {
+            NetEvent::FeedbackRatings { session_id: _, ratings } => {
+            for (mid, rating, ver) in ratings {
+                s.feedback.insert(mid, (rating, ver));
+            }
+        }
+        NetEvent::FeedbackDone { session_id: _, message_id, result } => {
+            match result {
+                Ok(Some((rating, ver))) => {
+                    s.feedback.insert(message_id, (rating, ver));
+                }
+                Ok(None) => {
+                    s.feedback.remove(&message_id);
+                }
+                Err(e) => {
+                    // 版本冲突等失败落日志行——评价是增强，不打断时间线主流。
+                    s.timeline.push(RowKind::Log, format!("评价提交失败：{e}"));
+                }
+            }
+        }
+        NetEvent::CommandCatalog { session_id, result } => {
                 // 失败静默（catalog 是增强而非必需——下次输入 `/` 不重复请求由
                 // catalog_requested 已纳入保证）；成功缓存供 composer 过滤建议。
                 if let Ok(cmds) = result {
@@ -1712,6 +1756,37 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
         .py(6.0)
         .fill(fill)
         .child(content);
+    // messageFeedback thumbs：assistant 行且带 message.id 时渲染——
+    // 小按钮常驻（hover 显隐在 rune 无成熟机制，常驻低成本可发现）。
+    if r.kind == RowKind::Assistant
+        && let Some(mid) = &r.message_id
+    {
+        let cur = s.feedback.get(mid).map(|(rating, _)| rating.as_str());
+        let mut fb = row().gap(4.0).pt(4.0);
+        for (glyph, rating, tip) in [("👍", "positive", "好评"), ("👎", "negative", "差评")] {
+            let on = cur == Some(rating);
+            let mid_c = mid.clone();
+            fb = fb.child(
+                row()
+                    .key(format!("fb-{rating}-{}", r.id))
+                    .role("button")
+                    .label(format!("{tip}此条回复"))
+                    .focusable(true)
+                    .h(20.0)
+                    .px(6.0)
+                    .radius(4.0)
+                    .center_y()
+                    .fill(if on { accent.alpha(0.5) } else { Color::TRANSPARENT })
+                    .child(
+                        text(glyph)
+                            .font(type_::LABEL)
+                            .color(if on { t.text } else { t.text_secondary.alpha(0.55) }),
+                    )
+                    .on_press(move |s: &mut State| s.toggle_feedback(mid_c.clone(), rating)),
+            );
+        }
+        body_col = body_col.child(fb);
+    }
     if expanded
         && let Some(ti) = &r.tool
     {
@@ -2956,7 +3031,7 @@ fn demo_scene(s: &mut State) {
     }));
     s.timeline.fold(&ev("assistant/message", json!({
         "turn": 1, "step": 1,
-        "message": {"role": "assistant", "content": [
+        "message": {"role": "assistant", "id": "demo-msg-1", "content": [
             {"type": "reasoning", "text": "用户想要复用连接。先看看 http.rs 里现在怎么写的……"},
             {"type": "text", "text": "好的。当前 `rpc` 每次新建 TCP 连接，开销在 loopback 上大约 1-2ms。\n\n建议改成 keep-alive 复用："},
             {"type": "tool-call", "id": "call-demo-1", "name": "read", "arguments": "{\"file_path\":\"src/http.rs\"}"},
@@ -3051,6 +3126,8 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     s.web_url = Some("http://127.0.0.1:57760/?token=demo-token".into());
     // 排队编辑态视觉实证：q-demo-1 行内编辑中（预填全文改了一半）。
     // 文件附件视觉实证：两条待发送文件行（名称 + ✕ 移除）。
+    // messageFeedback 视觉实证：demo-msg-1 已评 positive——thumbs 行渲染 + on 态填充。
+    s.feedback.insert("demo-msg-1".into(), ("positive".into(), "v7".into()));
     s.pending_files.push(("main.rs".into(), vec![0u8; 42_000].into()));
     s.pending_files.push(("design.pdf".into(), vec![0u8; 1_280_000].into()));
     // 任务输出展开视觉实证：bash-1 展开 + 多行输出尾（lossy 省略头注）。

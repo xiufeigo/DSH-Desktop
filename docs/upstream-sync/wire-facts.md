@@ -303,3 +303,25 @@
   父子关联的唯一权威通道是子会话 added 帧的 parentSessionId，反向（父→子枚举）需客户端自建索引。
 - `session/follow` 支持 subagent 寻址 `{kind:"subagent",parentSessionId,childSessionId,mode}`——
   one-shot/continuable 模式区分存在（subagents/prompt RPC 可对 continuable 子会话追加 prompt）。
+
+## messageFeedback 评价链（2026-12-01 live 实证 + 架构级 blocker）
+
+- `messageFeedback/list` `{sessionId}` / `put` `{sessionId,messageId,rating,ifVersion}` /
+  `delete` `{…,ifVersion}`——envelope 均为 `{"args":{"request":{…}}}`（list 实证通路）。
+- assistant/message 的 message.id 是稳定 uuid——回放与流式同形，评价目标键可靠。
+- rating 二值 positive/negative；put 成功回 value.version（改评/撤销的乐观并发键）。
+
+### ⚠ 架构级 blocker：write-handle 所有权 vs per-connection rpc()
+
+live 实证 put 被拒：`session … is already owned by an active write handle`。
+成因推断：follow 流在 mux 长连上持有会话写所有权，而我们的 rpc() 助手每次新开
+TCP 连接——host 按连接判所有权，新连接上的写操作被拒。官方客户端全量流量复用
+单一连接故无此问题。**凡是需要写所有权的 RPC 都必须走 mux 连接路由**——
+这是 net 层架构演进的下一个大工单（影响面：feedback、可能还有 updateQueue 等）。
+注意 session/prompt 不受限（ inbox 路径不写所有权？——待查为何 prompt 能过）。
+
+### ⚠ 子会话 follow bug（发现的另一缺陷）
+
+subagent 子会话点选后 follow 报 `session/a…` 错误——子会话需
+`{kind:"subagent",parentSessionId,childSessionId}` 寻址（schema 实证），
+当前 select_session 一律用 `{kind:"session"}`。修法：parent_id 非空时换寻址。

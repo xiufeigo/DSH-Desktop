@@ -119,6 +119,13 @@ pub enum Cmd {
     /// 归档会话（host 的"删除"语义是归档——durable 日志不销毁）。
     ArchiveSession { session_id: String },
     RenameSession { session_id: String, title: String },
+    /// messageFeedback/put：评价 assistant 消息。rating: "positive"|"negative"；
+    /// version 是乐观并发键——首评 None（wire ifVersion=null），改评带现版本。
+    FeedbackPut { session_id: String, message_id: String, rating: String, version: Option<String> },
+    /// messageFeedback/delete：撤销评价（同评分再点=toggle off 的官方语义）。
+    FeedbackDelete { session_id: String, message_id: String, version: String },
+    /// messageFeedback/list：会话打开时拉既有评价（刷新归属态）。
+    FeedbackList { session_id: String },
     /// 中断会话当前生成（session/cancel——idle 也返回 accepted，host 幂等）。
     CancelSession { session_id: String },
     /// 移除排队输入（session/updateQueue remove）——确认经 splice 回声被动到达。
@@ -187,6 +194,10 @@ pub enum NetEvent {
     CommandResult { session_id: String, line: String, result: Result<CommandOutcome, String> },
     /// commands/list 目录：自动补全数据源（(name, description) 对）。
     CommandCatalog { session_id: String, result: Result<Vec<(String, String)>, String> },
+    /// messageFeedback/list 终局：(messageId, rating, version) 三元组——评价归属态恢复。
+    FeedbackRatings { session_id: String, ratings: Vec<(String, String, String)> },
+    /// put/delete 终局：Some((rating,version))=put 成功版本回写；None=delete 成功。
+    FeedbackDone { session_id: String, message_id: String, result: Result<Option<(String, String)>, String> },
     /// `api-session/added` emit：会话创建（本端或他端）——summary 全量上行。
     /// 形状实证：args[0] = {sessionId,updatedAt,agentAvailable,running,blank,cwd,
     /// projections{values{title|null,…}}}。标题初始常为 null（LLM 后补）。
@@ -343,6 +354,19 @@ pub fn payload(frame: &Value) -> Value {
 /// updatedAt 解析：session/list 与 api-session/added 双路实证都是 epoch millis
 /// 数字（1795958284035）——ISO 字符串形状只在 workspace baseline items 见过，
 /// 不属此类型域。防御缺席归 0（排最后，不错误）。
+/// messageFeedback/list 条目扫描：(messageId, rating, version) 三元组——
+/// 三键缺一即跳过（容错：list 结果外壳形状未逐帧实证，数组定位靠多键试探）。
+fn scan_feedback_entries(arr: &[Value], out: &mut Vec<(String, String, String)>) {
+    for it in arr {
+        let mid = it.get("messageId").and_then(Value::as_str).unwrap_or("");
+        let rating = it.get("rating").and_then(Value::as_str).unwrap_or("");
+        let ver = it.get("version").and_then(Value::as_str).unwrap_or("");
+        if !mid.is_empty() && !rating.is_empty() {
+            out.push((mid.to_string(), rating.to_string(), ver.to_string()));
+        }
+    }
+}
+
 fn parse_updated_at(v: &Value) -> u64 {
     v.as_u64().unwrap_or(0)
 }
@@ -1282,7 +1306,63 @@ pub fn run(
                     }
                     send(&ui, &waker, NetEvent::CommandResult { session_id, line, result });
                 }
-                Cmd::ArchiveSession { session_id } => {
+                            Cmd::FeedbackList { session_id } => {
+                let r = rpc(port, &cookie, "messageFeedback/list", json!({"args": {"request": {"sessionId": session_id}}}));
+                match r {
+                    Ok(v) => {
+                        // list 结果形状容错遍历：找 entries/feedbacks/items 数组，
+                        // 每项 {messageId,rating,version}——三键缺一即跳过该行。
+                        let mut ratings = Vec::new();
+                        for key in ["entries", "feedbacks", "items", "value", "result"] {
+                            if let Some(arr) = v.get(key).and_then(Value::as_array) {
+                                scan_feedback_entries(arr, &mut ratings);
+                                break;
+                            }
+                        }
+                        if ratings.is_empty() {
+                            if let Some(arr) = v.as_array() { scan_feedback_entries(arr, &mut ratings); }
+                        }
+                        eprintln!("[dsh-shell] feedback list {}: {} entries", &session_id[..session_id.len().min(12)], ratings.len());
+                        send(&ui, &waker, NetEvent::FeedbackRatings { session_id, ratings });
+                    }
+                    Err(e) => {
+                        // list 失败静默——评价是增强而非必需（端点缺失的老 host 不应炸日志）。
+                        eprintln!("[dsh-shell] feedback list failed (non-fatal): {e}");
+                    }
+                }
+            }
+            Cmd::FeedbackPut { session_id, message_id, rating, version } => {
+                let ver = version.map(Value::from).unwrap_or(Value::Null);
+                let req = json!({"sessionId": session_id, "messageId": message_id, "rating": rating, "ifVersion": ver});
+                let r = rpc(port, &cookie, "messageFeedback/put", json!({"args": {"request": req}})).map_err(|e| e.to_string());
+                let done = match r {
+                    Ok(v) => {
+                        // 成功形状 {ok:true,value:{messageId,rating,version,…}}——版本回写供改评。
+                        let value = v.get("value").cloned().unwrap_or(v.clone());
+                        let new_ver = value.get("version").and_then(Value::as_str).unwrap_or("").to_string();
+                        let new_rating = value.get("rating").and_then(Value::as_str).unwrap_or(&rating).to_string();
+                        if new_ver.is_empty() { Err(format!("put: no version in {}", preview(&v, 200))) } else { Ok(Some((new_rating, new_ver))) }
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = &done {
+                    eprintln!("[dsh-shell] feedback put FAILED: {e}");
+                }
+                send(&ui, &waker, NetEvent::FeedbackDone { session_id, message_id, result: done });
+            }
+            Cmd::FeedbackDelete { session_id, message_id, version } => {
+                let req = json!({"sessionId": session_id, "messageId": message_id, "ifVersion": version});
+                let r = rpc(port, &cookie, "messageFeedback/delete", json!({"args": {"request": req}})).map_err(|e| e.to_string());
+                let done = match r {
+                    Ok(_) => Ok(None),
+                    Err(e) => {
+                        eprintln!("[dsh-shell] feedback delete FAILED: {e}");
+                        Err(e)
+                    }
+                };
+                send(&ui, &waker, NetEvent::FeedbackDone { session_id, message_id, result: done });
+            }
+            Cmd::ArchiveSession { session_id } => {
                     eprintln!("[dsh-shell] workspace: archiving {session_id}");
                     match archive_session(port, &cookie, &session_id) {
                         Ok(ids) => {

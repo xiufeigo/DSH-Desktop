@@ -70,11 +70,14 @@ pub struct Row {
     pub approval: Option<Box<ApprovalInfo>>,
     /// 工具行的展开负载（RowKind::Tool/Error 且来自工具调用时存在）。
     pub tool: Option<ToolRowInfo>,
+    /// assistant/message 的 message.id（wire 实证稳定 uuid）——messageFeedback
+    /// 的评价目标键；仅 Assistant 行携带，其余行 None。
+    pub message_id: Option<String>,
 }
 
 impl Row {
     pub fn new(kind: RowKind, text: impl Into<String>) -> Row {
-        Row { id: 0, kind, text: text.into(), approval: None, tool: None }
+        Row { id: 0, kind, text: text.into(), approval: None, tool: None, message_id: None }
     }
 }
 
@@ -597,6 +600,7 @@ impl Timeline {
                     text: String::new(),
                     approval: Some(Box::new(info)),
                     tool: None,
+                    message_id: None,
                 });
             }
             "approval/decided" => {
@@ -836,6 +840,7 @@ impl Timeline {
             text,
             approval: None,
             tool: Some(tool),
+            message_id: None,
         });
         if !call_id.is_empty() {
             self.tool_rows.insert(call_id.to_string(), id);
@@ -858,6 +863,14 @@ impl Timeline {
             self.usage_steps.insert((turn, step), (inp, out, cr, cw));
         }
         let content = data.get("message").and_then(|m| m.get("content"));
+        // messageFeedback 评价键：message.id 是 wire 实证稳定 uuid——同 step 流式
+        // 重发 id 不变（块内容变、身份不变），替换路径下行的评价归属不漂。
+        let msg_id = data
+            .get("message")
+            .and_then(|m| m.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
 
         // 组装这一 step 的渲染行：按 content 块的原始顺序（实证 [text, tool-call]）。
         // 行 id 先置 0，替换/追加时统一分配（替换路径按位复用旧 id 保稳定）。
@@ -874,7 +887,11 @@ impl Timeline {
                         if let Some(t) = b.get("text").and_then(Value::as_str)
                             && !t.is_empty()
                         {
-                            out.push(Row::new(RowKind::Assistant, t));
+                            let mut r = Row::new(RowKind::Assistant, t);
+                            if !msg_id.is_empty() {
+                                r.message_id = Some(msg_id.clone());
+                            }
+                            out.push(r);
                         }
                     }
                     "reasoning" => {
