@@ -188,6 +188,29 @@ pub enum Cmd {
 }
 
 /// net → UI 事件。
+/// workspace 投影条目（workspace/follow baseline.items/upsert 同形——
+/// wire 实证：path 是 canonical 目录，sessionIds 为手工序（新会话 prepend，
+/// insertSessionBefore 重排），membership 由 cwd 精确匹配裁决）。
+#[derive(Debug, Clone)]
+pub struct WorkspaceInfo {
+    pub id: String,
+    pub path: String,
+    pub title: String,
+    pub session_ids: Vec<String>,
+}
+
+fn parse_workspace(v: &Value) -> Option<WorkspaceInfo> {
+    let id = v.get("workspaceId").and_then(Value::as_str)?.to_string();
+    let path = v.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+    let title = v.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+    let session_ids = v
+        .get("sessionIds")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    Some(WorkspaceInfo { id, path, title, session_ids })
+}
+
 pub enum NetEvent {
     /// job/list roster 整集替换（空 vec = 无任务——条带隐藏信号）。
     JobsRoster { jobs: Vec<JobInfo> },
@@ -211,6 +234,9 @@ pub enum NetEvent {
     /// pin 全集更新：workspace/follow baseline/pinned 增量与 pin/unpin echo
     /// 同形携带全集（most-recently-pinned-first——排序键即数组序）。
     PinnedSessions(Vec<String>),
+    /// workspace 全集更新（durable order 语义——baseline.items 数组序 +
+    /// order 帧 workspaceIds 重排；upsert/remove 增量维护后全集上行）。
+    Workspaces(Vec<WorkspaceInfo>),
     /// archiveSession RPC 失败（成功时集合经 ArchivedSessions 到达）。
     ArchiveError { session_id: String, error: String },
     /// session/fork 终局：成功给新会话 id（UI 随即选中——分支即上下文）。
@@ -1638,6 +1664,9 @@ pub fn run(
         // ── 死亡检测聚合：终止事件（空 streamId + Error kind，先于 channel 断开
         // 到达且带诊断细节）、channel 断开、测试钩子强制。统一在圈尾做死亡转移。
         let mut death: Option<String> = None;
+        // workspace 注册表镜像（baseline 全集 + upsert/remove/order 增量维护）——
+        // 任何变化即全集上行（Pinned/Archived 同范式：消费端零 diff 逻辑）。
+        let mut ws_items: Vec<WorkspaceInfo> = Vec::new();
         if let Some(kill_at) = mux_kill_at
             && Instant::now() >= kill_at
         {
@@ -1681,7 +1710,45 @@ pub fn run(
                                 eprintln!("[dsh-shell] workspace: {preview_ty} pinned set size {}", ids.len());
                                 send(&ui, &waker, NetEvent::PinnedSessions(ids));
                             }
-                            if carrier.get("archivedSessionIds").is_none() && carrier.get("pinnedSessionIds").is_none() {
+                            // workspace 条目维护：baseline.items 全集 / upsert 替换或追加 /
+                            // remove 撤除 / order 重排（durable order——wire 词汇表实证）。
+                            let mut ws_dirty = false;
+                            if preview_ty == "baseline" {
+                                if let Some(items) = carrier.get("items").and_then(Value::as_array) {
+                                    ws_items = items.iter().filter_map(parse_workspace).collect();
+                                    ws_dirty = true;
+                                }
+                            } else if preview_ty == "upsert" {
+                                if let Some(w) = inner.get("workspace").and_then(parse_workspace) {
+                                    if let Some(slot) = ws_items.iter_mut().find(|x| x.id == w.id) {
+                                        *slot = w;
+                                    } else {
+                                        ws_items.push(w);
+                                    }
+                                    ws_dirty = true;
+                                }
+                            } else if preview_ty == "remove" {
+                                if let Some(id) = inner.get("workspaceId").and_then(Value::as_str) {
+                                    let before = ws_items.len();
+                                    ws_items.retain(|x| x.id != id);
+                                    ws_dirty = ws_items.len() != before;
+                                }
+                            } else if preview_ty == "order" {
+                                if let Some(ids) = inner.get("workspaceIds").and_then(Value::as_array) {
+                                    let rank: std::collections::HashMap<&str, usize> = ids
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .enumerate()
+                                        .map(|(i, s)| (s, i))
+                                        .collect();
+                                    ws_items.sort_by_key(|x| rank.get(x.id.as_str()).copied().unwrap_or(usize::MAX));
+                                    ws_dirty = true;
+                                }
+                            }
+                            if ws_dirty {
+                                send(&ui, &waker, NetEvent::Workspaces(ws_items.clone()));
+                            }
+                            if carrier.get("archivedSessionIds").is_none() && carrier.get("pinnedSessionIds").is_none() && !ws_dirty {
                                 eprintln!("[dsh-shell] workspace: frame {} {}", preview_ty, preview(&inner, 140));
                             }
                         } else if ev.stream_id == live.events_sid {

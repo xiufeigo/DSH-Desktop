@@ -136,6 +136,9 @@ struct State {
     new_session_cwd: TextEdit,
     /// 侧栏显隐（Ctrl+Alt+B——官方 Collapse sidebar 等价面）。
     sidebar_hidden: bool,
+    /// workspace 注册表镜像（workspace/follow 全集上行——net 层维护增量）。
+    /// 侧栏分组标题/成员序的权威来源；空=host 无注册 workspace（纯 cwd 回落）。
+    workspaces: Vec<net::WorkspaceInfo>,
     /// 收起的 cwd 分组（官方 workspace 树折叠等价面——分组键是 cwd 本体，
     /// 持久化刻意不做：折叠是临时导航态不是偏好）。
     collapsed_groups: std::collections::HashSet<String>,
@@ -272,6 +275,7 @@ impl State {
             new_session_cwd: TextEdit::default(),
             sidebar_hidden: false,
             collapsed_groups: std::collections::HashSet::new(),
+            workspaces: Vec::new(),
             archive_bin_open: false,
             archive_meta: load_archive_meta(),
             pinned: Vec::new(),
@@ -842,6 +846,9 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
                 s.archived = newly;
                 s.archive_armed = None;
+            }
+            NetEvent::Workspaces(ws) => {
+                s.workspaces = ws;
             }
             NetEvent::PinnedSessions(ids) => {
                 s.pinned = ids;
@@ -2412,6 +2419,18 @@ fn sidebar(s: &State) -> El {
         // cwd 分组（官方 workspace 树的务实等价面）：分组键=顶层会话 cwd
         // （子会话随父），组序=组内最新活跃，组内仍 updated_at 倒序。
         // 仅一组时不渲染组头（零信息噪声）；空 cwd 落「其他」组尾。
+        // workspace 查找（路径归一化比较——canonical path vs session cwd 的
+        // 斜杠/大小写/尾分隔差异防御；wire 实证 path 是 fs.realpath 结果）。
+        let norm_path = |p: &str| -> String {
+            p.replace('\\', "/").trim_end_matches('/').to_lowercase()
+        };
+        let ws_for = |cwd: &str| -> Option<&net::WorkspaceInfo> {
+            if cwd.is_empty() {
+                return None;
+            }
+            let n = norm_path(cwd);
+            s.workspaces.iter().find(|w| !w.path.is_empty() && norm_path(&w.path) == n)
+        };
         let group_key = |i: usize| -> String {
             let info = &s.sessions[i];
             if !info.parent_id.is_empty() {
@@ -2435,21 +2454,6 @@ fn sidebar(s: &State) -> El {
                 group_order.push(k);
             }
         }
-        // pin 排序键：pin 的会话浮于组内最前（pinned 数组序=权威次序）；
-        // 子会话继承父 rank 保持父子邻接，未 pin 为 MAX 稳定保 updated_at 序。
-        let pin_rank_of = |i: usize| -> usize {
-            let info = &s.sessions[i];
-            let self_rank = s.pinned.iter().position(|x| x == &info.id);
-            if let Some(r) = self_rank {
-                return r;
-            }
-            if !info.parent_id.is_empty() {
-                if let Some(r) = s.pinned.iter().position(|x| x == &info.parent_id) {
-                    return r;
-                }
-            }
-            usize::MAX
-        };
         let mut row_i = 0usize;
         // 📌 置顶专节（pin 的核心价值是快速可达——埋进低位 cwd 组等于没 pin，
         // row-93 实证教训）。pinned 数组序即权威次序（most-recent-first）。
@@ -2480,12 +2484,32 @@ fn sidebar(s: &State) -> El {
                 .copied()
                 .filter(|&i| group_key(i) == *gk && !s.pinned.iter().any(|x| x == &s.sessions[i].id))
                 .collect();
-            members.sort_by_key(|&i| pin_rank_of(i));
+            // workspace 成员序（手工序权威——insertSessionBefore/新会话 prepend
+            // 的宿主语义）；子会话继承父 rank 保邻接，未入列者 MAX 沉底。
+            if let Some(ws) = ws_for(gk) {
+                members.sort_by_key(|&i| {
+                    let info = &s.sessions[i];
+                    ws.session_ids
+                        .iter()
+                        .position(|x| x == &info.id)
+                        .or_else(|| {
+                            if info.parent_id.is_empty() {
+                                None
+                            } else {
+                                ws.session_ids.iter().position(|x| x == &info.parent_id)
+                            }
+                        })
+                        .unwrap_or(usize::MAX)
+                });
+            }
             // 单组不渲染组头——折叠态必须一并失效（否则成员全隐且无展开路径）。
             let collapsed = multi_group && s.collapsed_groups.contains(gk);
             if multi_group {
                 let label = if gk.is_empty() {
                     "其他".to_string()
+                } else if let Some(ws) = ws_for(gk) {
+                    // workspace 注册标题（用户可 rename——官方 workspace 树形态）。
+                    ws.title.clone()
                 } else {
                     let norm = gk.replace('\\', "/");
                     norm.rsplit('/').find(|x| !x.is_empty()).unwrap_or(&norm).to_string()
