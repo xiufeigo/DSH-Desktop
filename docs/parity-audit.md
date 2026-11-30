@@ -52,6 +52,37 @@ settings-general/account/models/agent-loop/shell/web-search/session-log/plugin-i
 3. message-feedback
 4. theme 跟随
 
+## Round-10 勘察（官方 0.2 GUI 实测——新缺口清单）
+
+实测运行中 host 的官方 web GUI（浏览器直连），主界面情报：
+
+### composer 三个缺失的选择器（按价值排序）
+
+1. **Access mode 权限选择器**（`Read Only / Workspace Write / Full access`）——
+   wire 事实：机器值 `'read-only' | 'workspace-write' | 'danger-full-access'`；
+   有专用包 `dsh-client-ui-permission-presets`；catalog 经 host 供给（事件
+   `permission-presets/catalog-changed` 通知失效刷新）；`danger-full-access`
+   需 GUI 风险门确认（FULL_ACCESS_PRESET 常量）。**这是审批策略的用户可控面——
+   我们当前完全缺失**，值得专项一轮。
+2. **Standard mode 选择器**——疑为 agentPreset 轴（行为预设）；`SessionCreateRequest`
+   有 `agentPreset` 字段（creation-time 参），两选择器关系待 wire 实证。
+3. **模型选择器含 reasoning effort**（`GLM-5.3-Flash Default` 两段）——effort 维度我们未实现。
+
+### 其他观察
+
+- @ 提及官方文案 `@ files or sessions`——**会话也可被 @ 引用**（我们仅文件）
+- 键盘快捷键：Ctrl+Alt+N 新会话 / Ctrl+Alt+K 搜索 / Ctrl+Alt+B 侧栏 / Ctrl+Shift+B 右侧栏 / Ctrl+Alt+, 设置
+- 布局：窄图标导轨（logo/+/discover/upload/search/settings），会话列表为可开闭面板；
+  右侧栏独立开合（Ctrl+Shift+B）——资源预览的原始容器
+- 占位符：`Describe what you want to build, / commands, @ files or sessions`
+
+### wire 事实沉淀
+
+- `SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'`（typert schema 实证）
+- `SessionCreateRequest = { workspaceId?, cwd?, sessionId?, agentPreset? }`——**无 sandbox 字段**，
+  access mode 应用通道不在创建参（presets 体系独立，待挖）
+- preset label 显示规则：kebab-case → Title Case 逐词（displayPresetName）
+
 ## Round-10 补丁（文件预览面）
 
 - `b4e37e3` 文件预览 overlay：交付物 chip 点击 → Dialog 内联预览（官方右侧栏资源预览等价）。
