@@ -1389,6 +1389,43 @@ fn save_archive_meta(meta: &std::collections::HashMap<String, (String, u64)>) {
     }
 }
 
+/// session 引用 mention 编码（dsh-session-reference 包实证格式）：
+/// `@[label](dsh-session:<base64url(JSON.stringify(sessionId))>)`——
+/// host 在 prompt 时解析文本提取引用，无需任何特殊序列化通道。
+fn encode_session_ref_uri(session_id: &str) -> String {
+    // base64url 无填充（RFC 4648 §5）：输入是 JSON 字符串化的 id——
+    // 即带引号的 `"session-..."` UTF-8 字节。
+    let json = format!("\"{}\"", session_id);
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let bytes = json.as_bytes();
+    let mut out = String::with_capacity(bytes.len() * 4 / 3 + 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[n as usize & 63] as char);
+        }
+    }
+    format!("dsh-session:{out}")
+}
+
+/// mention 标签转义（上游 escapeLabel 同形：`\` 与 `]` 反斜杠转义——
+/// parse 正则 `((?:\.|[^\\]])*)` 实证）。
+fn escape_ref_label(label: &str) -> String {
+    label.replace('\\', "\\\\").replace(']', "\\]")
+}
+
+fn format_session_ref_mention(session_id: &str, label: &str) -> String {
+    format!("@[{}]({})", escape_ref_label(label), encode_session_ref_uri(session_id))
+}
+
 /// 相对时间（官方侧栏行形态：12min/2d——中文化）：epoch millis → 刚刚/N 分钟前…
 fn rel_time(epoch_ms: u64) -> String {
     let now = std::time::SystemTime::now()
@@ -2740,6 +2777,35 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     //（选中目录回填 @dir/ 仍是活动 token，补全自然续进——零额外状态机）。
     let mut at_suggestions = col().w_full().px(12.0).py(2.0).gap(2.0);
     let mut has_at = false;
+    // session 候选（官方「@ files or sessions」合流面）：本地列表过滤——
+    // query=token 去 @ 前缀；标题/	id 片段匹配，最多 3 个（文件候选为主，
+    // 会话引用是低频高价值操作）。自身会话排除（引用自己无意义）。
+    let session_matches: Vec<(String, String)> = if !s.at_token.is_empty() {
+        let q = s.at_token.trim_start_matches('@').to_lowercase();
+        let mut v: Vec<(String, String)> = s
+            .sessions
+            .iter()
+            .filter(|x| Some(&x.id) != s.selected.as_ref())
+            .filter(|x| !s.archived.contains(&x.id))
+            .filter(|x| {
+                q.is_empty()
+                    || x.title.to_lowercase().contains(&q)
+                    || x.id.to_lowercase().contains(&q)
+            })
+            .take(3)
+            .map(|x| {
+                let label = if x.title.is_empty() { format!("会话 {}", &x.id[..x.id.len().min(8)]) } else { x.title.clone() };
+                (x.id.clone(), label)
+            })
+            .collect();
+        v.sort_by(|a, b| a.1.len().cmp(&b.1.len()));
+        v
+    } else {
+        Vec::new()
+    };
+    if !s.at_token.is_empty() && s.at_candidates.is_empty() && session_matches.is_empty() {
+        // 两侧皆空不渲染——保持现状静默。
+    }
     if !s.at_token.is_empty() && !s.at_candidates.is_empty() {
         for (path, is_dir) in s.at_candidates.iter().take(6) {
             has_at = true;
@@ -2782,6 +2848,44 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                             s.at_token.clear();
                             s.at_candidates.clear();
                         }
+                    }),
+            );
+        }
+    }
+    // session 候选行（💬 图标区分文件）——选中插入 mention 编码文本，
+    // host 侧 parseSessionReferenceText 自动提取（wire 实证无需专道）。
+    if !s.at_token.is_empty() {
+        for (sid, label) in session_matches.iter() {
+            has_at = true;
+            let mention = format_session_ref_mention(sid, label);
+            let label_c = label.clone();
+            at_suggestions = at_suggestions.child(
+                row()
+                    .key(format!("at-sess-{sid}"))
+                    .role("button")
+                    .label(format!("引用会话 {label}"))
+                    .focusable(true)
+                    .w_full()
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(4.0)
+                    .center_y()
+                    .fill(tok::accent(4, s.dark).alpha(0.10))
+                    .child(
+                        text(format!("💬 {label_c}"))
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .truncate(),
+                    )
+                    .on_press(move |s: &mut State| {
+                        // 与文件回填同械：token 整体置换为 mention + 尾随空格。
+                        let keep = s.input.text.len() - s.at_token.len();
+                        let new_text = format!("{}{} ", &s.input.text[..keep], mention);
+                        let mut edit = TextEdit::default();
+                        edit.insert(&new_text);
+                        s.input = edit;
+                        s.at_token.clear();
+                        s.at_candidates.clear();
                     }),
             );
         }
@@ -4521,6 +4625,21 @@ mod tests {
 
     fn keyev(key: rune::Key, shift: bool, cmd: bool, alt: bool, ctrl: bool) -> rune::KeyEvent {
         rune::KeyEvent { key, mods: rune::Mods { shift, cmd, alt, ctrl, logo: false } }
+    }
+
+    #[test]
+    fn session_ref_uri_matches_host_encoding() {
+        // 权威对照：node Buffer.from(JSON.stringify('session-abc-123'),'utf8').toString('base64url')
+        // = "InNlc3Npb24tYWJjLTEyMyI"（dsh-session-reference 包实证算法）。
+        assert_eq!(
+            encode_session_ref_uri("session-abc-123"),
+            "dsh-session:InNlc3Npb24tYWJjLTEyMyI"
+        );
+        // mention 全形 + 标签转义（] 与 \ 反斜杠转义）。
+        assert_eq!(
+            format_session_ref_mention("session-abc-123", "标题]x"),
+            "@[标题\\]x](dsh-session:InNlc3Npb24tYWJjLTEyMyI)"
+        );
     }
 
     #[test]
