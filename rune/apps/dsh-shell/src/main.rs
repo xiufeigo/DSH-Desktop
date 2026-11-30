@@ -1340,10 +1340,14 @@ fn nav_row<'a>(key: &'static str, label: &'static str, glyph: &'static str, t: t
         .child(text(glyph).font(type_::LABEL).color(t.text_secondary).w(16.0))
         .child(text(label).font(type_::BODY).color(t.text));
     if key == "nav-plugins" {
+        // 插件行 → 设置模态直落「内置插件」节（React 兼容层所在面）。
         r.role("button")
             .label(label)
             .focusable(true)
-            .on_press(|s: &mut State| s.settings_open = !s.settings_open)
+            .on_press(|s: &mut State| {
+                s.settings_nav = "内置插件".to_string();
+                s.settings_open = true;
+            })
     } else {
         r
     }
