@@ -265,3 +265,22 @@ pywinauto 可后台靶向驱动真实窗口——InvokePattern（按钮）+ Valu
 **真实 host 全链实证 6/6**：新建会话 → 发送清空输入框 → 用户行落时间线 → 生成中
 排队可见 → turn 完结（思考行/注入行/token 显示/completed 标记全对）→ 队列自动消费；
 归档二段确认全链；斜杠补全 `/`→6 项、`/p`→2 项过滤。
+
+### React 兼容层（设置开关 + 按需加载，2026-11-30 用户决策）
+
+**架构决策**：不用 Tauri——rune 客户端 spawn 的 host 本身就是 web profile，官方 React
+web GUI 已带 browser-auth token 在同一进程 serve（dsh-gui startup.rs 实证：无 token 401）。
+兼容层 = 系统浏览器打开 token URL，**零额外进程**；按需加载（OpenCode 浏览器网关同哲学）：
+只有点击才产生浏览器进程，不用零内存占用。
+
+**实施**：net 层 boot/重生双路径贯穿 web_url（`http://127.0.0.1:{port}/?token={token}`，
+重生后 port/token 双变必须替换）；设置面板用 rune-kit Dialog（模态/焦点陷阱/Escape 内建，
+弃用手搓 overlay）；toggle 持久化 `%APPDATA%/dsh-shell/settings.json`；提示文案交代
+「未打开时 React 插件（client plugins）可能报错或不生效」。
+
+**UIA live 实证 8/8**：齿轮开面板 → hint/toggle/按钮全在树 → toggle 写 false/true 持久化
+→ 关闭态显示报错提示 → 真实浏览器打开 → × 关闭。curl 对照：无 token/错误 token 均 401。
+
+**client plugins 真相**（harness 勘察）：`dsh-client-ui-plugin-manager` 是 React 组件生态
+（设置面板/配置页/卡片，client.js 实证 react/react-dom 运行时）——rune 原生不可渲染，
+这正是兼容层存在的原因。

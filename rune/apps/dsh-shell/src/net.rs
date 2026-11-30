@@ -148,7 +148,7 @@ pub enum Cmd {
 /// net → UI 事件。
 pub enum NetEvent {
     /// 认证完成；host 进程在共享槽里（UI close 时经 `kill_shared_host` 同步杀）。
-    Booted { port: u16, host: SharedHost },
+    Booted { port: u16, host: SharedHost, web_url: String },
     BootFailed(String),
     MuxReady,
     /// modelCatalog 查询结果（每次 mux 连通后重查——host 重启后配置可能变）。
@@ -207,7 +207,7 @@ pub enum NetEvent {
     /// host 进程死亡被检出，net 正在重生它（之后自动重认证+重连）。
     HostRestarting,
     /// host 重生且重认证成功（新 port/token）。mux 重连随后发生，MuxReady 才真正恢复。
-    HostRestarted { port: u16 },
+    HostRestarted { port: u16, web_url: String },
 }
 
 /// mux 连接状态机：Live 持全部按连接有效的句柄（流 id 随连接作废），
@@ -675,7 +675,10 @@ pub fn run(
     };
     eprintln!("[dsh-shell] lifecycle: auth-ok");
 
-    send(&ui, &waker, NetEvent::Booted { port, host: Arc::clone(&host) });
+    // web GUI 表面 URL（browser-auth token 实证：无 token 一律 401，见 dsh-gui startup.rs）——
+    // React 兼容层按需打开的唯一入口；host 重生后 port/token 双变，必须随事件更新。
+    let web_url = format!("http://127.0.0.1:{port}/?token={token}");
+    send(&ui, &waker, NetEvent::Booted { port, host: Arc::clone(&host), web_url });
 
     let mux = match Mux::connect(port, &cookie) {
         Ok(m) => m,
@@ -910,7 +913,8 @@ pub fn run(
                                 port = new_port;
                                 cookie = c;
                                 eprintln!("[dsh-shell] lifecycle: re-auth-ok port={port}");
-                                send(&ui, &waker, NetEvent::HostRestarted { port });
+                                let web_url = format!("http://127.0.0.1:{port}/?token={new_token}");
+                                send(&ui, &waker, NetEvent::HostRestarted { port, web_url });
                             }
                             Err(e) => {
                                 // 重认证失败：杀掉刚重生的 host——下圈重检会重新走完整

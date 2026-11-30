@@ -13,6 +13,7 @@
 mod net;
 
 use net::{Cmd, CommandOutcome, NetEvent, SessionInfo};
+use serde_json::json;
 use dsh_session::reduce;
 use dsh_session::reduce::{ApprovalInfo, RowKind, Timeline};
 use rune::tok::{self, type_};
@@ -20,7 +21,7 @@ use rune::{
     App, AppSpec, Color, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col, el, row, spacer, text,
     text_input,
 };
-use rune_kit::{Kit, Markdown, MarkdownStyle, Select};
+use rune_kit::{Dialog, Kit, Markdown, MarkdownStyle, Select};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -141,6 +142,16 @@ struct State {
     history_nav: Option<usize>,
     /// 召回开始时输入框的草稿（Down 越过最新条恢复——shell 语义）。
     history_draft: String,
+    /// React 兼容层（web GUI 表面）的 token URL——boot/重生时由 net 更新；
+    /// None = host 未就绪。按需加载语义：仅用户点击才开浏览器，否则零占用。
+    web_url: Option<String>,
+    /// 设置面板开关（⚙ 触发，overlay 模态）。
+    settings_open: bool,
+    /// 兼容层总开关（持久化 %APPDATA%/dsh-shell/settings.json）——关闭时
+    /// 打开按钮禁用，提示文案解释 React 插件可能报错。
+    compat_enabled: bool,
+    /// 本次运行内是否开过浏览器（状态行显示用，不持久化）。
+    compat_opened_once: bool,
     /// 排队项编辑态：正在行内编辑的 itemId；queue_edit 是其文本模型。
     queue_editing: Option<String>,
     queue_edit: TextEdit,
@@ -214,6 +225,10 @@ impl State {
             history: std::collections::VecDeque::new(),
             history_nav: None,
             history_draft: String::new(),
+            web_url: None,
+            settings_open: false,
+            compat_enabled: load_settings().compat_enabled,
+            compat_opened_once: false,
             queue_editing: None,
             queue_edit: TextEdit::default(),
             command_catalogs: std::collections::HashMap::new(),
@@ -477,10 +492,11 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     while let Ok(ev) = s.ui_rx.try_recv() {
         changed = true;
         match ev {
-            NetEvent::Booted { port, host } => {
+            NetEvent::Booted { port, host, web_url } => {
                 eprintln!("[dsh-shell] ui: booted port={port}");
                 s.conn = Conn::Ready(port);
                 s.host = Some(host);
+                s.web_url = Some(web_url);
             }
             NetEvent::BootFailed(e) => {
                 s.conn = Conn::Failed(e);
@@ -647,11 +663,13 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 eprintln!("[dsh-shell] ui: host restarting");
                 s.timeline.push(RowKind::Log, "host 进程已退出 — 自动重启中…");
             }
-            NetEvent::HostRestarted { port } => {
+            NetEvent::HostRestarted { port, web_url } => {
                 eprintln!("[dsh-shell] ui: host restarted port={port}");
                 if let Conn::Reconnecting(p) = &mut s.conn {
                     *p = port;
                 }
+                // 重生后 port/token 双变——旧 URL 已死，必须替换（浏览器里的旧页面会 401）。
+                s.web_url = Some(web_url);
                 s.timeline.push(RowKind::Log, format!("host 已重启（端口 {port}）— 重连中…"));
             }
             NetEvent::ModelCatalog(c) => {
@@ -863,6 +881,54 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     }
 
     changed
+}
+
+/// 设置持久化：`%APPDATA%/dsh-shell/settings.json`（Windows）或 `~/.config/dsh-shell/`。
+/// 手写 JSON——单字段 schema，引入 serde derive 不值。
+struct AppSettings {
+    compat_enabled: bool,
+}
+
+fn settings_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var("APPDATA").map(std::path::PathBuf::from).ok()
+        .or_else(|| std::env::var("HOME").map(|h| std::path::PathBuf::from(h).join(".config")).ok())?;
+    Some(base.join("dsh-shell").join("settings.json"))
+}
+
+fn load_settings() -> AppSettings {
+    let default = AppSettings { compat_enabled: true };
+    let Some(path) = settings_path() else { return default };
+    let Ok(text) = std::fs::read_to_string(&path) else { return default };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return default };
+    AppSettings {
+        compat_enabled: v.get("compat_enabled").and_then(serde_json::Value::as_bool).unwrap_or(true),
+    }
+}
+
+fn save_settings(s: &State) {
+    let Some(path) = settings_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let v = json!({"compat_enabled": s.compat_enabled});
+    if let Err(e) = std::fs::write(&path, v.to_string()) {
+        eprintln!("[dsh-shell] settings 写入失败: {e}");
+    }
+}
+
+/// 系统浏览器打开 URL——兼容层按需加载的执行点：只有这里才产生浏览器进程，
+/// 不点击则零占用（OpenCode 浏览器网关同哲学）。Windows `start` 的引号解析怪癖：
+/// 空标题占位 + URL 整体引号。
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    let r = std::process::Command::new("cmd").args(["/c", "start", "", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(e) = r {
+        eprintln!("[dsh-shell] 浏览器打开失败: {e}");
+    }
 }
 
 fn conn_label(s: &State) -> String {
@@ -2150,6 +2216,20 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                     .color(t.text_secondary.alpha(0.75)),
                 )
                 .child(model_select(s, layers))
+                .child(
+                    row()
+                        .key("settings-gear")
+                        .role("button")
+                        .label("设置")
+                        .focusable(true)
+                        .h(28.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .center_y()
+                        .fill(if s.settings_open { tok::accent(0, true).alpha(0.25) } else { Color::TRANSPARENT })
+                        .child(text("⚙").font(type_::BODY).color(t.text_secondary))
+                        .on_press(|s: &mut State| s.settings_open = !s.settings_open),
+                )
                 .child(text(status).font(type_::LABEL).color(t.text_secondary)),
         )
         .child(el().h(1.0).w_full().fill(t.separator))
@@ -2165,6 +2245,10 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     if has_suggestions {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(cmd_suggestions);
+    }
+    // 设置面板：overlay 层模态（backdrop 点击关闭）——React 兼容层开关 + 按需打开。
+    if s.settings_open {
+        settings_panel(s, layers);
     }
     root.child(el().h(1.0).w_full().fill(t.separator)).child(composer)
 }
@@ -2188,6 +2272,90 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .child(main_area(s, &mut layers)),
         );
     rune_kit::root(base, layers)
+}
+
+/// 设置面板（rune-kit Dialog 模态）：React 兼容层开关 + 按需打开入口。
+/// 设计要点（用户决策 2026-11-30）：不用 Tauri——host 的 web profile 本身已 serve
+/// 官方 React web GUI，兼容层 = 系统浏览器打开 token URL，零额外进程；
+/// 按需加载——只有点击「在浏览器中打开」才产生浏览器进程，不用则零内存占用。
+fn settings_panel(s: &State, layers: &mut Vec<El>) {
+    let t = tok::theme(true);
+    let kit = Kit::neutral(true);
+    let toggle_label = if s.compat_enabled { "● 已启用" } else { "○ 已关闭" };
+    let toggle_color = if s.compat_enabled { tok::accent(0, true) } else { t.text_secondary };
+    let can_open = s.compat_enabled && s.web_url.is_some();
+    let status_text = if s.web_url.is_none() {
+        "host 未就绪——连接后可打开".to_string()
+    } else if !s.compat_enabled {
+        "已关闭——React 插件（client plugins）依赖 web GUI 表面运行，关闭时这些插件的功能可能报错或不生效".to_string()
+    } else if s.compat_opened_once {
+        "本次已在浏览器打开过——页面独立存活，可重复点击".to_string()
+    } else {
+        "未打开——按需加载：不打开则零内存占用".to_string()
+    };
+    let body = col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            row()
+                .key("compat-toggle")
+                .role("button")
+                .label("切换 React 兼容层")
+                .focusable(true)
+                .w_full()
+                .h(30.0)
+                .center_y()
+                .gap(8.0)
+                .radius(6.0)
+                .child(text(toggle_label).font(type_::BODY).color(toggle_color))
+                .child(text("React 兼容层（web GUI 表面）").font(type_::BODY).color(t.text))
+                .on_press(|s: &mut State| {
+                    s.compat_enabled = !s.compat_enabled;
+                    save_settings(s);
+                }),
+        )
+        .child(
+            text("React 插件（client plugins）是运行在官方 web GUI 内的 React 组件；本客户端为原生渲染，插件界面需在浏览器表面打开。按需加载：只有点击打开才启动浏览器，不打开零占用；若从未打开，依赖该表面的插件功能可能报错或不生效。")
+                .font(type_::LABEL.lh(18.0))
+                .color(t.text_secondary),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    row()
+                        .key("compat-open")
+                        .role("button")
+                        .label("在浏览器中打开 React 兼容层")
+                        .focusable(can_open)
+                        .h(30.0)
+                        .px(12.0)
+                        .radius(6.0)
+                        .center_y()
+                        .fill(if can_open { tok::accent(0, true).alpha(0.75) } else { t.separator.alpha(0.4) })
+                        .child(text("在浏览器中打开").font(type_::LABEL).color(if can_open { Color::WHITE } else { t.text_secondary }))
+                        .on_press(move |s: &mut State| {
+                            if !s.compat_enabled {
+                                return;
+                            }
+                            if let Some(url) = s.web_url.clone() {
+                                s.compat_opened_once = true;
+                                open_in_browser(&url);
+                            }
+                        }),
+                )
+                .child(text(status_text).font(type_::LABEL).color(t.text_secondary).truncate()),
+        );
+    Dialog::new("settings-dialog", "设置")
+        .open(s.settings_open)
+        .fit()
+        .width(460.0)
+        .close_label("关闭设置")
+        .on_close(|s: &mut State| s.settings_open = false)
+        .child(body)
+        .build(&kit, layers);
 }
 
 /// 模型选择下拉（rune-kit Select）：catalog 未到/无会话时降级为空占位。
@@ -2380,6 +2548,11 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
         "target": "next-turn", "start": 1, "inserted": [
             {"id": "q-demo-2", "content": [{"type": "text", "text": "再把结果写到 C:/temp/out.md 里"}]},
     ]})));
+    // 设置面板视觉实证：开启态 + 兼容层已启用 + web_url 就绪——
+    // toggle/提示文案/打开按钮三要素应全部可见。
+    s.settings_open = true;
+    s.compat_enabled = true;
+    s.web_url = Some("http://127.0.0.1:57760/?token=demo-token".into());
     // 排队编辑态视觉实证：q-demo-1 行内编辑中（预填全文改了一半）。
     s.queue_editing = Some("q-demo-1".into());
     let mut qe_edit = TextEdit::default();
