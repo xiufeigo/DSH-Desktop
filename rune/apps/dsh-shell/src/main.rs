@@ -1121,6 +1121,19 @@ fn active_at_token(text: &str) -> Option<String> {
     if token.starts_with('@') && !token[1..].contains('@') { Some(token.to_string()) } else { None }
 }
 
+/// 附件入库共享逻辑（📎 picker 与拖拽同路径）：20MB/文件防卫——
+/// host admission 还有自己的批量上限，超限错误经 PromptResult 落时间线。
+fn attach_pending(s: &mut State, path: &std::path::Path) {
+    if let Ok(bytes) = std::fs::read(path) {
+        if bytes.len() > 20 * 1024 * 1024 {
+            s.timeline.push(RowKind::Error, format!("附件过大（>20MB）：{}", path.display()));
+            return;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file.bin".into());
+        s.pending_files.push((name, bytes.into()));
+    }
+}
+
 /// mention 格式化（formatFileMention 规则实证）：目录补尾斜杠、含空格引号包裹。
 fn format_mention(path: &str, is_dir: bool) -> String {
     let mut p = path.to_string();
@@ -3090,14 +3103,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                     tx.open_files(options, |s: &mut State, result, _| {
                         if let Ok(Some(paths)) = result {
                             for path in paths {
-                                if let Ok(bytes) = std::fs::read(&path) {
-                                    if bytes.len() > 20 * 1024 * 1024 {
-                                        s.timeline.push(RowKind::Error, format!("附件过大（>20MB）：{}", path.display()));
-                                        continue;
-                                    }
-                                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file.bin".into());
-                                    s.pending_files.push((name, bytes.into()));
-                                }
+                                attach_pending(s, &path);
                             }
                         }
                     });
@@ -3864,6 +3870,14 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(t.bg)
+        // 拖拽附件（官方同形 UX）：文件拖入窗口任意处即入 pending_files——
+        // 与 📎 picker 同 attach_pending 路径（20MB 防卫+host admission 兜底）。
+        // 根容器挂载：innermost-first 语义下无更深接受者，全部落点归此。
+        .on_drop_files(|s: &mut State, paths, _tx| {
+            for path in paths {
+                attach_pending(s, path);
+            }
+        })
         .child(split)
         .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
             if tx.key_repeat() {
