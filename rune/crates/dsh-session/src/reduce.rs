@@ -141,6 +141,8 @@ pub struct Timeline {
     /// turn 开始时刻（epoch millis，wire 帧 time 实证）——turn/end 算时长。
     /// 快照折叠时历史 turn 可能只见 end 不见 start（页面窗口）——缺 start 则不显时长。
     turn_starts: std::collections::HashMap<u64, u64>,
+    /// 最近完成 turn 的 tok/s（出 token/时长秒——官方首枚指标 chip 组件）。
+    last_rate: Option<f64>,
     pub has_more: bool,
     /// follow opening 的 cursor（含头日志切点）——session/page 的 throughSeq 实参，
     /// 整个分页过程固定不变（host 语义实证：throughSeq 是 follow 快照的 inclusive
@@ -266,6 +268,11 @@ impl Timeline {
 
     /// turn/step 计数（官方状态 chip「3 turns 29 steps」等价面）：
     /// usage_steps 键控——turn 数=去重 turn 数，step 数=记录条数。
+    /// 最近完成 turn 的 tok/s（None=尚无完成 turn 或数据不足）。
+    pub fn tok_rate(&self) -> Option<f64> {
+        self.last_rate
+    }
+
     pub fn turn_step_counts(&self) -> (usize, usize) {
         let mut turns = std::collections::HashSet::new();
         for &(t, _) in self.usage_steps.keys() {
@@ -324,6 +331,7 @@ impl Timeline {
         self.working = None;
         self.oldest_seq = None;
         self.turn_starts.clear();
+        self.last_rate = None;
         self.has_more = false;
         self.cut = None;
         self.title.clear();
@@ -645,6 +653,18 @@ impl Timeline {
                     } else {
                         None
                     };
+                    if let Some(ms) = dur {
+                        let out_total: u64 = self
+                            .usage_steps
+                            .iter()
+                            .filter(|((t, _), _)| *t == turn)
+                            .map(|(_, v)| v.1)
+                            .sum();
+                        let secs = ms as f64 / 1000.0;
+                        if out_total > 0 && secs > 0.5 {
+                            self.last_rate = Some(out_total as f64 / secs);
+                        }
+                    }
                     let suffix = dur.map(|ms| {
                         let secs = ms / 1000;
                         if secs >= 60 {

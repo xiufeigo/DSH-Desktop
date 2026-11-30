@@ -3219,6 +3219,10 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             let (turns, steps) = tl.turn_step_counts();
             if turns > 0 {
                 metrics += &format!(" · {turns} 转 {steps} 步");
+                // tok/s（官方首枚 chip 组件「54 tok/s」）：最近完成 turn 的速率。
+                if let Some(rate) = tl.tok_rate() {
+                    metrics += &format!(" · {:.0} tok/s", rate);
+                }
             }
             metrics += &format!(" · 入{}/出{}", fmt_tokens(inp), fmt_tokens(out));
             let hit = tl.cache_hit_rate();
