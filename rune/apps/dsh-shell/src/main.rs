@@ -152,6 +152,8 @@ struct State {
     settings_open: bool,
     /// 文件预览 overlay：(路径, 内容或错误文案, 截断标记)——交付物/文件引用点击的内联预览。
     preview: Option<(String, Result<String, String>, bool)>,
+    /// access-mode 菜单开合——composer 权限 chip 的下拉。
+    perm_menu_open: bool,
     /// 兼容层总开关（持久化 %APPDATA%/dsh-shell/settings.json）——关闭时
     /// 打开按钮禁用，提示文案解释 React 插件可能报错。
     compat_enabled: bool,
@@ -253,6 +255,7 @@ impl State {
             web_url: None,
             settings_open: false,
             preview: None,
+            perm_menu_open: false,
             compat_enabled: load_settings().compat_enabled,
             compat_opened_once: false,
             jobs: Vec::new(),
@@ -2534,6 +2537,30 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .gap(8.0)
         .center_y()
         .child(field)
+        .child({
+            // access-mode chip——官方 composer 权限选择器等价面。
+            // 机器值 → Title Case 显示（上游 displayPresetName 规则）；无基线前显示默认档。
+            let machine = s.timeline.permission_preset().unwrap_or("workspace-write");
+            let label = machine.split('-').map(|w| {
+                let mut c = w.chars();
+                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+            }).collect::<Vec<_>>().join(" ");
+            let glyph = if machine == "danger-full-access" { "⚠" } else { "🛡" };
+            row()
+                .key("perm-chip")
+                .role("button")
+                .label(format!("权限模式，当前 {label}"))
+                .focusable(true)
+                .h(24.0)
+                .px(6.0)
+                .gap(3.0)
+                .radius(4.0)
+                .center_y()
+                .fill(if s.perm_menu_open { t.control_off.alpha(0.9) } else { t.control_off.alpha(0.35) })
+                .help("切换权限模式")
+                .child(text(format!("{glyph} {label}")).font(type_::LABEL).color(t.text))
+                .on_press(|s: &mut State| s.perm_menu_open = !s.perm_menu_open)
+        })
         .child(
             // 文件附件：原生多选 picker → 字节入内存（20MB/文件防卫——host admission
             // 还有自己的批量上限，超限错误经 PromptResult 落时间线）。
@@ -3069,6 +3096,46 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     // 文件预览 overlay——open 状态由内部 s.preview 决定（无 preview 时 render 空层）。
     preview_dialog(s, layers);
+    // access-mode 菜单——chip 上方内联三档（上游菜单语义；
+    // danger-full-access 上游有额外风险门，v1 用警告色标注， gap 已录审计）。
+    if s.perm_menu_open && s.selected.is_some() {
+        let cur = s.timeline.permission_preset().unwrap_or("workspace-write").to_string();
+        let mut menu_row = row().w_full().px(12.0).pb(4.0).gap(6.0).center_y();
+        for (value, label, danger) in [
+            ("read-only", "Read Only", false),
+            ("workspace-write", "Workspace Write", false),
+            ("danger-full-access", "Full access", true),
+        ] {
+            let on = cur == value;
+            let line = format!("/permission {value}");
+            let sid = s.selected.clone().unwrap_or_default();
+            menu_row = menu_row.child(
+                row()
+                    .key(format!("perm-opt-{value}"))
+                    .role("button")
+                    .label(format!("{label}（权限模式）"))
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(4.0)
+                    .center_y()
+                    .fill(if on { tok::accent(0, s.dark).alpha(0.5) } else { t.control_off.alpha(0.4) })
+                    .child(
+                        text((if danger { "⚠ " } else { "" }).to_string() + label + if on { " ✓" } else { "" })
+                            .font(type_::LABEL)
+                            .color(if danger { tok::accent(2, s.dark) } else { t.text }),
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.perm_menu_open = false;
+                        if !on && !sid.is_empty() {
+                            // 与 composer 输入 /permission xxx + Enter 完全同径（RunCommand 直执）。
+                            s.send(Cmd::RunCommand { session_id: sid.clone(), line: line.clone() });
+                        }
+                    }),
+            );
+        }
+        root = root.child(el().w_full().child(menu_row));
+    }
     root.child(el().h(1.0).w_full().fill(t.separator)).child(composer)
 }
 

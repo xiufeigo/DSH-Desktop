@@ -247,6 +247,11 @@ fn args_brief(args: &str) -> String {
 impl Timeline {
     /// token 用量汇总：(input 合计, output 合计)——input 侧全量 buckets 求和
     /// （uncached+cache_read+cache_write，host token-meter 同构口径）。
+    /// 当前权限预设（permission/preset 事件流基线）——composer access-mode chip 数据源。
+    pub fn permission_preset(&self) -> Option<&str> {
+        self.last_permission_preset.as_deref()
+    }
+
     pub fn token_usage(&self) -> (u64, u64) {
         let mut inp = 0u64;
         let mut out = 0u64;
