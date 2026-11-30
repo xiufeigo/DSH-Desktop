@@ -199,6 +199,10 @@ struct State {
     at_token: String,
     /// 候选结果（path, is_dir）——仅在 at_token 非空时有意义。
     at_candidates: Vec<(String, bool)>,
+    /// 账号投影（侧栏底部用户卡片）——启动时 account/getProfile+getBalance 双查。
+    account_name: String,
+    account_contact: String,
+    account_balance: String,
     /// 设置模态左 nav 当前节（官方五节：账号/通用/模型/内置插件/Agent预设）。
     settings_nav: String,
     /// 组内展开集（官方每组默认显 5 条+「展开其余 N 个会话」链）。
@@ -312,6 +316,9 @@ impl State {
             job_output_lossy: false,
             at_token: String::new(),
             at_candidates: Vec::new(),
+            account_name: String::new(),
+            account_contact: String::new(),
+            account_balance: String::new(),
             settings_nav: "通用设置".to_string(),
             expanded_groups: std::collections::HashSet::new(),
             cwd_input_open: false,
@@ -862,6 +869,11 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
             NetEvent::Workspaces(ws) => {
                 s.workspaces = ws;
+            }
+            NetEvent::AccountProfile { name, contact, balance } => {
+                s.account_name = name;
+                s.account_contact = contact;
+                s.account_balance = balance;
             }
             NetEvent::PinnedSessions(ids) => {
                 s.pinned = ids;
@@ -3040,6 +3052,42 @@ fn sidebar(s: &State) -> El {
                 .child(list),
         )
         .child(bin)
+        .child(
+            // 官方底部用户卡片：头像位（首字圆）+用户名——余额入 settings 账号节。
+            // 未拉到（查询失败静默）不渲染——卡片是锦上添花不是骨位。
+            if s.account_name.is_empty() {
+                el().w(0.0).h(0.0)
+            } else {
+                let initial = s.account_name.chars().next().unwrap_or('?').to_string();
+                col()
+                    .w_full()
+                    .child(el().w_full().h(1.0).fill(t.separator))
+                    .child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        row()
+                            .w(26.0)
+                            .h(26.0)
+                            .radius(13.0)
+                            .center()
+                            .fill(tok::accent(0, s.dark).alpha(0.7))
+                            .child(text(initial).font(type_::LABEL).color(Color::WHITE)),
+                    )
+                    .child(
+                        col()
+                            .gap(1.0)
+                            .min_w(0.0)
+                            .child(text(s.account_name.clone()).font(type_::LABEL).color(t.text).truncate())
+                            .child(text(format!("¥{}", s.account_balance)).font(type_::LABEL).color(t.text_secondary.alpha(0.7))),
+                    )
+                    )
+            },
+        )
 }
 
 fn main_area(s: &State, layers: &mut Vec<El>) -> El {
@@ -4685,8 +4733,62 @@ fn settings_panel(s: &State, layers: &mut Vec<El>) {
             }
             c.into()
         }
-        "账号与余额" => text("账号信息面——host 账号 wire 待考古").font(type_::BODY).color(t.text_secondary).into(),
-        "内置插件" => text("插件管理面——React 兼容层开关在「通用设置」").font(type_::BODY).color(t.text_secondary).into(),
+        "账号与余额" => {
+            let mut c = col().w_full().gap(8.0);
+            if s.account_name.is_empty() {
+                c = c.child(text("账号信息加载中…").font(type_::BODY).color(t.text_secondary));
+            } else {
+                c = c
+                    .child(
+                        row()
+                            .w_full()
+                            .h(30.0)
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                row()
+                                    .w(30.0)
+                                    .h(30.0)
+                                    .radius(15.0)
+                                    .center()
+                                    .fill(tok::accent(0, s.dark).alpha(0.7))
+                                    .child(text(s.account_name.chars().next().unwrap_or('?').to_string()).font(type_::LABEL).color(Color::WHITE)),
+                            )
+                            .child(
+                                col()
+                                    .gap(1.0)
+                                    .child(text(s.account_name.clone()).font(type_::BODY).color(t.text))
+                                    .child(text(s.account_contact.clone()).font(type_::LABEL).color(t.text_secondary)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .h(24.0)
+                            .center_y()
+                            .child(text("可用余额").font(type_::BODY).color(t.text_secondary).w(110.0))
+                            .child(text(format!("¥{}", s.account_balance)).font(type_::BODY).color(t.text)),
+                    );
+            }
+            c.into()
+        }
+        "内置插件" => {
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text("React 兼容层状态").font(type_::BODY).color(t.text))
+                .child(
+                    text(if s.compat_enabled {
+                        "已启用——React 插件宿主按需拉起（插件渲染时）"
+                    } else {
+                        "已关闭——宿主进程零占用"
+                    })
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+                )
+                .child(text("开关在「通用设置」节").font(type_::LABEL).color(t.text_secondary.alpha(0.6)))
+                .into()
+        }
         _ => body.into(),
     };
     let shell = row()

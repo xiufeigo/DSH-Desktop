@@ -241,6 +241,9 @@ pub enum NetEvent {
     Workspaces(Vec<WorkspaceInfo>),
     /// archiveSession RPC 失败（成功时集合经 ArchivedSessions 到达）。
     ArchiveError { session_id: String, error: String },
+    /// 账号投影（account/getProfile+getBalance 双查合一）——侧栏底部用户卡片数据源。
+    /// 两次 RPC 任一失败则整体静默（账号卡本就是锦上添花，不扰主流程）。
+    AccountProfile { name: String, contact: String, balance: String },
     /// session/fork 终局：成功给新会话 id（UI 随即选中——分支即上下文）。
     ForkResult { result: Result<String, String> },
     /// session/cancel RPC 结果。accepted=true 只代表 host 受理中断意图——
@@ -840,6 +843,38 @@ fn create_workspace(port: u16, cookie: &str, path: &str) -> Result<(), String> {
 
 /// session/modelCatalog：零参数端点（payload `{args:{}}`，wire-facts 实证）。
 /// 防御解析：default/groups 缺席容忍，models 畸形项跳过。
+/// 账号投影双查：profile（名字/联系）+balance（充值余额）——wire 实证
+/// client metadata 形状 {version,locale,timezoneOffsetSeconds}；
+/// 响应 {status:"ready",value:{…}} 二层解包。东八区硬编码的替代：时区偏移
+/// 对 profile/balance 内容无影响（server 用它本地化文案，数值不变）。
+fn query_account(port: u16, cookie: &str) -> Result<(String, String, String), String> {
+    let client = serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "locale": "zh-CN", "timezoneOffsetSeconds": 28800});
+    let pv = rpc(port, cookie, "account/getProfile", serde_json::json!({"args": {"client": client}}))
+        .map_err(|e| format!("account/getProfile: {e}"))?;
+    let inner = pv.get("value").cloned().unwrap_or(Value::Null);
+    let name = inner.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+    let contact = inner.get("contact").and_then(Value::as_str).unwrap_or("").to_string();
+    let bv = rpc(port, cookie, "account/getBalance", serde_json::json!({"args": {"client": client}}))
+        .map_err(|e| format!("account/getBalance: {e}"))?;
+    let bal = bv
+        .get("value")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|w| w.get("balance"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    // 余额串是多位小数十进制——截两位展示（¥57.74 官方形态）。
+    let short = bal.find('.').map(|i| {
+        let end = (i + 3).min(bal.len());
+        bal[..end].to_string()
+    }).unwrap_or(bal);
+    if name.is_empty() {
+        return Err("account: empty profile name".to_string());
+    }
+    Ok((name, contact, short))
+}
+
 fn query_catalog(port: u16, cookie: &str) -> Result<CatalogInfo, String> {
     let v = rpc(port, cookie, "session/modelCatalog", json!({"args":{}}))
         .map_err(|e| format!("session/modelCatalog: {e}"))?;
@@ -1047,6 +1082,13 @@ pub fn run(
             send(&ui, &waker, NetEvent::ModelCatalog(c));
         }
         Err(e) => eprintln!("[dsh-shell] catalog: query FAILED: {e}"),
+    }
+    match query_account(port, &cookie) {
+        Ok((name, contact, balance)) => {
+            eprintln!("[dsh-shell] account: {name} balance ¥{balance}");
+            send(&ui, &waker, NetEvent::AccountProfile { name, contact, balance });
+        }
+        Err(e) => eprintln!("[dsh-shell] account: query FAILED: {e}"),
     }
     let mut mux_conn = MuxConn::Live(Live { mux, events_sid, workspace_sid, follow_sid: None, jobs_sid: None, job_follow_sid: None });
 
