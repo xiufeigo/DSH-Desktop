@@ -87,10 +87,22 @@ def composer_value():
     except Exception: return None
 
 # ============ A. 会话面 ============
-sess = buttons(lambda n: 'Say hello' in n or 'Ocean essay' in n)
-step('A1 sidebar sessions render', len(sess) >= 2, f'{len(sess)} rows')
-if sess:
-    invoke(sess[0]); time.sleep(2.5)
+# 通用行检测（免数据依赖）：每个会话行都有「置顶会话」钮——计数即行数；
+# 选行经 pin 钮的 parent 链导航到行本体点击（行 on_press=select_session）。
+pins = buttons(lambda n: n == '置顶会话')
+step('A1 sidebar sessions render', len(pins) >= 2, f'{len(pins)} rows')
+if pins:
+    try:
+        row_el = pins[0].parent()
+        # parent 可能是中间容器——沿链上溯找 control_type=Button 且名非置顶者
+        for _ in range(4):
+            nm = (row_el.element_info.name or '')
+            if row_el.element_info.control_type == 'Button' and nm not in ('置顶会话', '取消置顶会话', '归档会话', '重命名会话'):
+                break
+            row_el = row_el.parent()
+        invoke(row_el); time.sleep(2.5)
+    except Exception as e:
+        print('row nav err', e, flush=True)
     step('A2 timeline loads on select', len(texts(lambda n: len(n) > 30)) >= 2)
 
 # ============ B. 斜杠命令面（等目录充分到达）============
@@ -120,11 +132,13 @@ step('C1 @mention candidates', len(atc) >= 1, atc[:2])
 # 回填闭环
 # 前缀锁定补全候选（label 是「引用 <path>」）——宽松子串会误中时间线
 # 工具行文件 chip（实证：'Read the file Cargo.toml in' 抢走点击，C2 假败）。
-atbtn = buttons(lambda n: (n or '').startswith('引用') and 'Cargo' in n)
+# session 候选也含「引用」前缀（引用会话 …）——排他锁定文件候选
+# （引用 <path> 空格分隔），且回填必须是文件 mention 非 @[](dsh-session:)。
+atbtn = buttons(lambda n: (n or '').startswith('引用 ') and not (n or '').startswith('引用会话') and 'Cargo' in n)
 if atbtn:
     invoke(atbtn[0]); time.sleep(0.8)
     v = composer_value() or ''
-    step('C2 @mention refill closed-loop', v.startswith('@') and len(v) > 6 and v.endswith(' '), repr(v[:40]))
+    step('C2 @mention refill closed-loop', v.startswith('@') and len(v) > 6 and v.endswith(' ') and 'dsh-session:' not in v, repr(v[:40]))
 else:
     step('C2 @mention refill closed-loop', False, 'candidate button not found')
 

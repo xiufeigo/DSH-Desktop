@@ -2473,10 +2473,13 @@ fn sidebar(s: &State) -> El {
     }
     // 归档箱（官方 archived 管理等价面）：底部折叠节——标题来自本地留档
     // 缓存（wire 实证 echo 只有 id）；未知标题回退 id 片段仍可直接恢复。
+    // 固定底栏渲染（滚动容器外）——stick_bottom 修复后视口聚顶，
+    // 箱留在滚区里会被推出视口；固定底栏保证始终可达。
+    let mut bin = col().w_full().px(8.0).py(4.0).gap(2.0);
     if !s.archived.is_empty() {
         let count = s.archived.len();
         let arrow = if s.archive_bin_open { "▾" } else { "▸" };
-        list = list.child(
+        bin = bin.child(
             row()
                 .key("archive-bin")
                 .role("button")
@@ -2502,7 +2505,7 @@ fn sidebar(s: &State) -> El {
                     title
                 };
                 let id_restore = id.clone();
-                list = list.child(
+                bin = bin.child(
                     row()
                         .key(format!("archived-{id}"))
                         .w_full()
@@ -2649,9 +2652,10 @@ fn sidebar(s: &State) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: true })
+                .scroll(ScrollSpec { stick_bottom: false })
                 .child(list),
         )
+        .child(bin)
 }
 
 fn main_area(s: &State, layers: &mut Vec<El>) -> El {
