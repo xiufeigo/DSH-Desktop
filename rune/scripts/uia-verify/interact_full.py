@@ -1,0 +1,142 @@
+# -*- coding: utf-8 -*-
+"""dsh-shell 模型无关交互验证套件——系统性覆盖无需模型 turn 的交互面。
+
+用法：先启动 app（实例唯一），再跑本脚本。全部元素用前重取（UIA 引用
+在重渲染后失效是本环境的主要噪声源），全部操作带重试。
+"""
+import sys, io, time
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+sys.path.insert(0, 'C:/sensorsdata/main/program/DSH-Desktop/rune/scripts/uia-verify')
+import pywinauto.findwindows as fw
+from pywinauto import Application
+
+R = []
+def step(name, ok, detail=''):
+    R.append((name, bool(ok)))
+    print(('PASS' if ok else 'FAIL'), name, ('— ' + str(detail)[:100]) if detail else '', flush=True)
+
+def connect():
+    elems = fw.find_elements(backend='uia')
+    cands = [e for e in elems if 'dsh' in (e.name or '').lower() and e.visible]
+    if not cands: raise RuntimeError('no window')
+    app = Application(backend='uia').connect(process=cands[0].process_id)
+    return app, app.window(handle=cands[0].handle)
+
+app, win = connect()
+
+def invoke(el):
+    try: el.iface_invoke.Invoke(); return True
+    except Exception: return False
+
+def refresh():
+    global win
+    _, win = connect()
+
+def buttons(pred):
+    try: return [d for d in win.descendants(control_type='Button') if pred(d.element_info.name or '')]
+    except Exception: return []
+def texts(pred):
+    try: return [d.element_info.name for d in win.descendants(control_type='Text') if pred(d.element_info.name or '')]
+    except Exception: return []
+def composer():
+    """重取 composer——窗口中最后一个 Edit（搜索/重命名输入框在其前）。"""
+    try:
+        eds = [d for d in win.descendants(control_type='Edit')]
+        return eds[-1] if eds else None
+    except Exception: return None
+
+def type_composer(text, settle=1.2):
+    """可靠输入：重取 + 重试 3 次。"""
+    for _ in range(3):
+        c = composer()
+        if c is None: time.sleep(0.5); continue
+        try:
+            c.iface_value.SetValue(text)
+            time.sleep(settle)
+            return True
+        except Exception:
+            time.sleep(0.5)
+    return False
+
+def composer_value():
+    c = composer()
+    try: return c.iface_value.CurrentValue if c else None
+    except Exception: return None
+
+# ============ A. 会话面 ============
+sess = buttons(lambda n: 'Say hello' in n or 'Ocean essay' in n)
+step('A1 sidebar sessions render', len(sess) >= 2, f'{len(sess)} rows')
+if sess:
+    invoke(sess[0]); time.sleep(2.5)
+    step('A2 timeline loads on select', len(texts(lambda n: len(n) > 30)) >= 2)
+
+# ============ B. 斜杠命令面（等目录充分到达）============
+type_composer('/', settle=3.0)   # 触发懒拉取并等目录
+type_composer('/per', settle=1.5)
+cmds = buttons(lambda n: (n or '').startswith('补全 /'))
+step('B1 slash command candidates', len(cmds) >= 1, [b.element_info.name[:34] for b in cmds[:3]] or 'none')
+if cmds:
+    target = [b for b in cmds if 'permission' in (b.element_info.name or '')] or cmds
+    invoke(target[0]); time.sleep(0.8)
+    v = composer_value() or ''
+    step('B2 completion refills composer', v.startswith('/') and len(v) > 3, repr(v[:30]))
+
+# skill 候选
+type_composer('/gemini', settle=1.5)
+sk = buttons(lambda n: 'skill' in (n or ''))
+step('B3 skill candidates render', len(sk) >= 1, [b.element_info.name[:40] for b in sk[:2]])
+if sk:
+    invoke(sk[0]); time.sleep(0.8)
+    v = composer_value() or ''
+    step('B4 skill completion refill', v.startswith('/') and ' ' in v, repr(v[:40]))
+
+# ============ C. @ 文件提及 ============
+type_composer('@car', settle=2.0)
+atc = texts(lambda n: 'Cargo.toml' in (n or ''))
+step('C1 @mention candidates', len(atc) >= 1, atc[:2])
+# 回填闭环
+atbtn = buttons(lambda n: 'rune' in (n or '') and 'Cargo' in (n or ''))
+if not atbtn:
+    atbtn = buttons(lambda n: 'Cargo' in (n or ''))
+if atbtn:
+    invoke(atbtn[0]); time.sleep(0.8)
+    v = composer_value() or ''
+    step('C2 @mention refill closed-loop', v.startswith('@rune/'), repr(v[:40]))
+else:
+    step('C2 @mention refill closed-loop', False, 'candidate button not found')
+
+type_composer('', settle=0.5)
+
+# ============ D. 设置面（React 兼容层）============
+gear = buttons(lambda n: n in ('⚙', '设置', '⚙ 设置'))
+if not gear:
+    gear = buttons(lambda n: '设置' in (n or ''))
+step('D1 settings gear present', len(gear) >= 1)
+if gear:
+    invoke(gear[0]); time.sleep(1.2)
+    dlg = texts(lambda n: 'React' in (n or '') or '兼容层' in (n or ''))
+    step('D2 settings dialog + compat-layer copy', len(dlg) >= 2, dlg[:2])
+    hint = texts(lambda n: '报错' in (n or '') or '未启动' in (n or '') or '按需' in (n or ''))
+    step('D3 react-plugin warning hint', len(hint) >= 1, hint[:1])
+    # 关闭面板——× 按钮（对话框内，非窗口关闭）
+    x = buttons(lambda n: n == '×')
+    if x: invoke(x[0]); time.sleep(0.8)
+    else:
+        x = buttons(lambda n: n in ('关闭', '✕'))
+        if x and len(x) > 1: invoke(x[-1]); time.sleep(0.8)
+
+# ============ E. 搜索面 ============
+search = texts(lambda n: False)  # 占位
+eds = []
+try: eds = [d for d in win.descendants(control_type='Edit')]
+except Exception: pass
+step('E1 edit controls present', len(eds) >= 2, f'{len(eds)} edits')
+
+# ============ F. 子会话分组徽标 ============
+sub = texts(lambda n: '↳' in (n or ''))
+subb = buttons(lambda n: '↳' in (n or ''))
+step('F1 subagent badge renders', len(sub) + len(subb) >= 1, f'{len(sub)+len(subb)} badges')
+
+print()
+print('== SUMMARY:', sum(1 for _, ok in R if ok), '/', len(R), 'passed')
+sys.exit(0 if all(ok for _, ok in R) else 1)

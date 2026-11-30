@@ -8,7 +8,7 @@
 //! - stdout 在 boot 完成后继续 drain（丢弃），防止 pipe 写满或 broken pipe 反噬 host；
 //! - `spawn_with_env` 透传额外环境变量；`is_alive`/`exit_status` 检测 boot 后的 host 死亡。
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
@@ -108,6 +108,7 @@ impl HostProcess {
             cmd.env(k, v);
         }
         let mut child = cmd.spawn()?;
+        orphan_guard(&child);
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
 
@@ -265,3 +266,43 @@ mod tests {
         assert_eq!(buf.tail(99), "a\nb\nc");
     }
 }
+
+
+/// 孤儿防护（Windows Job Object）：shell 进程无论以何种方式死亡——崩溃、
+/// taskkill /F、调试器强停——OS 关闭全部句柄时触发 KILL_ON_JOB_CLOSE，
+/// host 子进程随之被内核终结。此前 taskkill shell 会留下 `--profile web`
+/// 孤儿 node 进程成群存活，它们持有会话写租约导致后续实例的写路径 RPC
+/// （commands/list、feedback put）全员 `session/writer-held` 失败。
+/// job 句柄刻意不关闭：进程生命周期内必须保活，退出时由 OS 回收即触发杀。
+#[cfg(windows)]
+#[allow(unsafe_code)] // OS 句柄操作无安全抽象——本 crate 唯一合法 unsafe
+fn orphan_guard(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
+        JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+            CloseHandle(job);
+        }
+        // 成功路径：不 CloseHandle——句柄保活到进程退出（见文档注释）。
+    }
+}
+
+#[cfg(not(windows))]
+fn orphan_guard(_child: &std::process::Child) {}
