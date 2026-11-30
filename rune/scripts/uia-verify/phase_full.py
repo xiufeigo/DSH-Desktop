@@ -8,7 +8,7 @@ result = {'steps': []}
 def step(name, ok, detail=None):
     result['steps'].append({'name': name, 'ok': bool(ok), 'detail': detail})
 
-app, win = connect(11560)
+app, win = connect(int(sys.argv[1]) if len(sys.argv)>1 else 11560)
 MARK = 'zephyrtest9k'
 
 # 1. + 新会话（invoke 靶向）

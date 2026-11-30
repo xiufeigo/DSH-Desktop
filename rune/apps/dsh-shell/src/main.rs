@@ -560,6 +560,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
         match ev {
             NetEvent::Booted { port, host, web_url } => {
+            eprintln!("[dsh-shell] ui: web_url {web_url}");
                 eprintln!("[dsh-shell] ui: booted port={port}");
                 s.conn = Conn::Ready(port);
                 s.host = Some(host);
