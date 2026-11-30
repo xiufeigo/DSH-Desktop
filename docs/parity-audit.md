@@ -470,3 +470,18 @@ v1 已落地（tab 切换+平铺账本 `4224521`）。v2 深化按序：
    帧是否下发——决定 contribution 词汇表能覆盖多少
 4. 时间线投影（TrajectoryTimeline 等价面）最后做——价值最低成本最高
 关键文件：main.rs traj_rows 构建块（搜「轨迹账本 v1」注释锚）。
+
+
+## round-20 追加（头像路线考古终结+轨迹行展开落地）
+
+### 头像最终裁决（考古闭环）
+- rune `web_image` 元素是 **web-target 专用**（native 不拉取——源码注释实证）
+- `ImageCache::url` 在当前 rev 不存在对应 API 面
+- 依赖树无任何 TLS 客户端（dsh-wire http 为手撸 localhost 明文）——
+  HTTPS 拉头像需引入 ureq/reqwest 级依赖（大编译成本+供应链面）
+- **裁决：首字圆形头像即为终态**（专业占位，多 App 同款），除非未来依赖树
+  因他因引入 TLS 客户端再免费启用。此议题关闭。
+
+### 已落地
+- 轨迹账本行点击展开全文（`expanded_traj_rows`，展开态 selectable 可复制）——
+  官方可展开单元格等价面
