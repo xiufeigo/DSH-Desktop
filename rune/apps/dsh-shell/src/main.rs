@@ -3095,7 +3095,37 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             off.set(pos.offset[1]);
             max.set(pos.max[1]);
         })
-        .child(rows_el);
+        .child(if s.selected.is_none() {
+            // 主页 hero（官方空会话欢迎态）：居中大字问候——
+            // 视觉重心正中，下方 composer 即输入入口（hero restraint 原则：工具应用开门见山）。
+            col()
+                .w_full()
+                .h_full()
+                .center()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center()
+                        .child(
+                            text("deepseek")
+                                .font(rune::tok::TextStyle { size: 28.0, weight: 600.0, ..type_::TITLE })
+                                .color(t.text.alpha(0.85)),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .center()
+                        .child(
+                            text("有什么可以帮您？")
+                                .font(rune::tok::TextStyle { size: 16.0, ..type_::BODY })
+                                .color(t.text_secondary),
+                        ),
+                )
+        } else {
+            rows_el
+        });
 
     let field = text_input(&s.input, type_::BODY.lh(22.0))
         .key("composer")
