@@ -1690,6 +1690,41 @@ fn assistant_md(r: &reduce::Row, streaming: bool, dark: bool) -> El {
                 .streaming(streaming)
                 .selectable(true)
                 .wrap_anywhere(true)
+                // 代码块复制：code_frame 包装每个 fence 卡片——头部行右侧小按钮
+                // 经 Tx::copy 落剪贴板（rune 实证写入 API）。index 是文档内稳定
+                // 位置键（流式只 append 后块）；lang 小字是官方同构的信息呈示。
+                .code_frame(move |card, c| {
+                    let th = tok::theme(dark);
+                    let src_owned = c.source.to_string();
+                    let header = row()
+                        .w_full()
+                        .px(8.0)
+                        .py(2.0)
+                        .center_y()
+                        .child(
+                            text(c.language.unwrap_or("").to_string())
+                                .font(type_::LABEL)
+                                .color(th.text_secondary.alpha(0.6)),
+                        )
+                        .child(spacer())
+                        .child(
+                            row()
+                                .key(format!("copy-code-{}", c.index))
+                                .role("button")
+                                .label("复制代码")
+                                .focusable(true)
+                                .h(18.0)
+                                .px(6.0)
+                                .radius(3.0)
+                                .center_y()
+                                .fill(th.control_off.alpha(0.5))
+                                .child(text("复制").font(type_::LABEL).color(th.text_secondary))
+                                .on_press_tx(move |_s: &mut State, tx| {
+                                    tx.copy(src_owned.clone());
+                                }),
+                        );
+                    col().key(format!("code-{}", c.index)).w_full().child(header).child(card)
+                })
                 .on_link(|_s: &mut State, url: &str| {
                     if url.starts_with("http://") || url.starts_with("https://") {
                         open_in_browser(url);
@@ -3386,6 +3421,9 @@ fn main() {
         ..AppSpec::new("dsh — DeepSeek Harness", (1100.0, 760.0), State::new, view)
     };
     App::new(spec)
+        // storybook 接线：scenes 声明一直存在但 playground 从未链接——
+        // `--playground markdown` 直开场景做离线视觉验证（⌘⇧D/View 菜单同开）。
+        .playground(rune::Playground::new())
         .on_close(|s: &mut State, _tx| {
             // 共享槽取走 host 并杀子进程树（幂等——net 的 smoke 退出可能已先杀）。
             if let Some(host) = s.host.take() {
