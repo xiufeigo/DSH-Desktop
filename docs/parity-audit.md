@@ -51,3 +51,16 @@ settings-general/account/models/agent-loop/shell/web-search/session-log/plugin-i
 2. jobs/subagent 可见性（wire 数据白捡）
 3. message-feedback
 4. theme 跟随
+
+## Round-9 补丁（本轮）
+
+### 已落地
+- **accent 色明暗跟随**（`85c3985`）：28 处 `tok::accent(N, true)` 硬编码修正为 `s.dark` 驱动——亮色模式下 accent 明度正确化（OKLCH 0.66→0.6）；feedback 事件 session_id 转为过期守卫
+- **时间线 stick_bottom**（`d49e2ef`）：核心 chat UX 修复——开屏底部（最新消息）+ 流式跟随 + 上翻不拽回（rune smart-stick 语义）；与顶部分页天然兼容
+
+### 环境工单（阻塞全部 live 验证）
+- **host provider catalog 系统性瘫痪**：全部供应商（minimax/sensorsdata/deepseek/stepfun…）selectModel 均报 `session/model-unavailable`；session 回落 stepfun 默认又因订阅失效 400。keys 俱在但 `llm.listModels()` 判全灭——疑与 `~/.dsh/settings.yaml.imported.corrupted-20261129` 腐坏事件同根。**需用户修 host 配置/凭证**；smoke 基建此前全部验证路径瘫痪（playground/UIA 离线路径仍可用）
+
+### 新 wire/rune 事实
+- `tok::accent(i, dark)`：dark/light 仅差 OKLCH 明度（0.66 vs 0.6），非色相差异
+- `ScrollSpec.stick_bottom`：smart stick——在底部跟随、上翻 anchor 保持；聊天正确行为的标准实现，memo.rs 文档明示 chat transcript 应启用
