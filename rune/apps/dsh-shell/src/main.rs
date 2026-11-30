@@ -150,6 +150,8 @@ struct State {
     web_url: Option<String>,
     /// 设置面板开关（⚙ 触发，overlay 模态）。
     settings_open: bool,
+    /// 文件预览 overlay：(路径, 内容或错误文案, 截断标记)——交付物/文件引用点击的内联预览。
+    preview: Option<(String, Result<String, String>, bool)>,
     /// 兼容层总开关（持久化 %APPDATA%/dsh-shell/settings.json）——关闭时
     /// 打开按钮禁用，提示文案解释 React 插件可能报错。
     compat_enabled: bool,
@@ -250,6 +252,7 @@ impl State {
             history_draft: String::new(),
             web_url: None,
             settings_open: false,
+            preview: None,
             compat_enabled: load_settings().compat_enabled,
             compat_opened_once: false,
             jobs: Vec::new(),
@@ -1116,17 +1119,38 @@ fn decode_thumb(png: &[u8]) -> Option<rune::Pixels> {
 /// 交付物文件打开：OS 默认处理器（explorer 直开——无 shell 拼接注入面）。
 /// 相对路径按会话 cwd 解析；失败静默落日志（文件可能已被移动/删除——
 /// 交付物是历史声明不是现存保证）。
-fn open_deliverable(path: &str, cwd: &str) {
-    // Path::join 天然处理分隔符与绝对路径（绝对 path 时 join 直接返回 path）——
-    // 不手写反斜杠拼接。
-    let resolved = if cwd.is_empty() {
+/// 预览加载：本地直读（原生优势——web GUI 需 RPC 往返）。512KB 截断；
+/// UTF-8 失败判二进制——explorer 是唯一合理出路，错误文案引导。
+fn load_preview(path: &str, cwd: &str) -> (String, Result<String, String>, bool) {
+    let full = if std::path::Path::new(path).is_absolute() {
         std::path::PathBuf::from(path)
     } else {
         std::path::Path::new(cwd).join(path)
     };
-    let r = std::process::Command::new("explorer.exe").arg(&resolved).spawn();
-    if let Err(e) = r {
-        eprintln!("[dsh-shell] deliverable open failed for {}: {e}", resolved.display().to_string().chars().take(80).collect::<String>());
+    let display = full.to_string_lossy().to_string();
+    const CAP: usize = 512 * 1024;
+    match std::fs::read(&full) {
+        Ok(bytes) => {
+            let truncated = bytes.len() > CAP;
+            let slice = if truncated { &bytes[..CAP] } else { &bytes[..] };
+            match std::str::from_utf8(slice) {
+                Ok(text) => (display, Ok(text.to_string()), truncated),
+                Err(_) => (display, Err("二进制文件——请用在文件夹中显示打开".to_string()), false),
+            }
+        }
+        Err(e) => (display, Err(format!("读取失败：{e}")), false),
+    }
+}
+
+/// 扩展名 → markdown 代码围栏语言标记（复用 highlight 管线的零成本高亮）。
+fn ext_lang(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    match ext.as_str() {
+        "rs" => "rust", "py" => "python", "js" => "javascript", "ts" | "tsx" => "typescript",
+        "jsx" => "javascript", "json" => "json", "md" => "markdown", "toml" => "toml",
+        "yaml" | "yml" => "yaml", "sh" | "ps1" => "powershell", "html" => "html",
+        "css" => "css", "cpp" | "cc" | "h" | "hpp" => "cpp", "c" => "c", "go" => "go",
+        "java" => "java", "sql" => "sql", "xml" => "xml", _ => "",
     }
 }
 
@@ -2696,7 +2720,10 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                     .fill(t.control_off.alpha(0.4))
                     .help(tip)
                     .child(text(format!("📦 {base}")).font(type_::LABEL).color(t.text))
-                    .on_press(move |_s: &mut State| open_deliverable(&path_c, &cwd_c)),
+                    .on_press(move |s: &mut State| {
+                            // 内联预览优先（官方右侧栏资源预览等价面）；explorer 兜底二进制/大文件。
+                            s.preview = Some(load_preview(&path_c, &cwd_c));
+                        }),
             );
         }
         Some(
@@ -2998,6 +3025,8 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     if s.settings_open {
         settings_panel(s, layers);
     }
+    // 文件预览 overlay——open 状态由内部 s.preview 决定（无 preview 时 render 空层）。
+    preview_dialog(s, layers);
     root.child(el().h(1.0).w_full().fill(t.separator)).child(composer)
 }
 
@@ -3109,6 +3138,78 @@ fn settings_panel(s: &State, layers: &mut Vec<El>) {
 /// 模型选择下拉（rune-kit Select）：catalog 未到/无会话时降级为空占位。
 /// 选项值 = "provider/model" 组合串（唯一且能拆回 selectModel 的两半实参），
 /// 按 provider 组分组显示。当前值 = 会话投影（timeline.model_spec）或 catalog default。
+/// 文件预览 overlay：官方右侧栏资源预览的内联等价（Dialog 模态复用设置面板模式）。
+/// 文本走 markdown 围栏（语法高亮零成本）；错误/二进制给引导文案。
+fn preview_dialog(s: &State, layers: &mut Vec<El>) {
+    let t = tok::theme(s.dark);
+    let kit = Kit::neutral(true);
+    let Some((path, content, truncated)) = &s.preview else {
+        Dialog::new("preview-dialog", "文件预览").open(false).build(&kit, layers);
+        return;
+    };
+    let body_content = match content {
+        Ok(body_text) => {
+            let lang = ext_lang(path);
+            let fence = format!("```{lang}
+{body_text}
+```");
+            let style = md_style(s.dark);
+            let rendered = Markdown::new(fence.as_str())
+                .selectable(true)
+                .wrap_anywhere(true)
+                .render(&style)
+                .min_w(0.0);
+            let mut c = col().w_full().child(rendered);
+            if *truncated {
+                c = c.child(text("—— 512KB 截断，完整内容请在文件夹中打开 ——").font(type_::LABEL).color(tok::accent(3, s.dark)));
+            }
+            c
+        }
+        Err(msg) => col().w_full().child(text(msg.clone()).font(type_::BODY).color(tok::accent(2, s.dark))),
+    };
+    let path_c = path.clone();
+    let body = col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(text(path.clone()).font(type_::LABEL).color(t.text_secondary).truncate())
+                .child(spacer())
+                .child(
+                    row()
+                        .key("preview-explorer")
+                        .role("button")
+                        .label("在文件夹中显示")
+                        .focusable(true)
+                        .h(22.0)
+                        .px(8.0)
+                        .radius(4.0)
+                        .center_y()
+                        .fill(t.control_off.alpha(0.5))
+                        .child(text("在文件夹中显示").font(type_::LABEL).color(t.text))
+                        .on_press(move |_s: &mut State| {
+                            #[cfg(windows)]
+                            {
+                                // /select 需反斜杠——selective 化只在此处，不入路径库。
+                                let native = path_c.replace('/', "\\");
+                                let _ = std::process::Command::new("explorer.exe").arg("/select,").arg(&native).spawn();
+                            }
+                        }),
+                ),
+        )
+        .child(el().w_full().h(420.0).scroll(rune::ScrollSpec::default()).child(body_content));
+    Dialog::new("preview-dialog", "文件预览")
+        .open(true)
+        .fit()
+        .width(680.0)
+        .close_label("关闭预览")
+        .on_close(|s: &mut State| s.preview = None)
+        .child(body)
+        .build(&kit, layers);
+}
+
 fn model_select(s: &State, layers: &mut Vec<El>) -> El {
     let Some(cat) = &s.catalog else {
         return el().w(0.0).h(0.0).into();
