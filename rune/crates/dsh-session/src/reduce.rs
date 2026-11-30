@@ -644,6 +644,9 @@ impl Timeline {
                     self.push(RowKind::Error, format!("turn {turn} 失败: {msg}"));
                 } else if reason == "aborted" {
                     self.push(RowKind::Boundary, format!("turn {turn} 已中止"));
+                if let Some(row) = self.rows.last_mut() {
+                    row.time = if time > 0 { Some(time) } else { None };
+                }
                 } else {
                     // 时长后缀（官方「Completed in 3s」等价面）——start 缺失
                     //（跨页快照）则不显；<1s  granularity 抹平为 1s 防抖。
@@ -678,6 +681,9 @@ impl Timeline {
                     // 官方形态：「已完成，用时 3 秒」——turn/原因细节不出现。
                     let head = if reason == "completed" { "已完成" } else { "已结束" };
                     self.push(RowKind::Boundary, format!("{head}{suffix}"));
+                if let Some(row) = self.rows.last_mut() {
+                    row.time = if time > 0 { Some(time) } else { None };
+                }
                 }
             }
             "approval/asked" => {
