@@ -1154,6 +1154,20 @@ fn ext_lang(path: &str) -> &'static str {
     }
 }
 
+/// 工具参数里的文件路径提取：file_path 优先（read/write/edit 专用键）；
+/// path 兜底（grep/glob 的目录路径点击会优雅落错误文案——自解释降级）。
+fn extract_file_path(args_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(args_json).ok()?;
+    for key in ["file_path", "path"] {
+        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn open_in_browser(url: &str) {
     #[cfg(target_os = "windows")]
     let r = std::process::Command::new("cmd").args(["/c", "start", "", url]).spawn();
@@ -1892,6 +1906,34 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
         if !ti.call_id.is_empty() {
             detail = detail.child(
                 text(format!("callId: {}", ti.call_id)).font(mono).color(t.text_secondary.alpha(0.6)).selectable(true),
+            );
+        }
+        if let Some(fp) = extract_file_path(&ti.args_full) {
+            // 官方工具卡文件引用可点（openReference）——内联预览等价面。
+            let cwd = s
+                .sessions
+                .iter()
+                .find(|x| Some(&x.id) == s.selected.as_ref())
+                .map(|x| x.cwd.clone())
+                .unwrap_or_default();
+            let base = fp.rsplit(['/', '\\']).next().unwrap_or(&fp).to_string();
+            detail = detail.child(
+                row()
+                    .key(format!("toolfp-{}", r.id))
+                    .role("button")
+                    .label(format!("预览文件 {base}"))
+                    .focusable(true)
+                    .h(20.0)
+                    .px(6.0)
+                    .gap(4.0)
+                    .radius(4.0)
+                    .center_y()
+                    .fill(t.control_off.alpha(0.4))
+                    .help(fp.clone())
+                    .child(text(format!("📄 {base}")).font(type_::LABEL).color(t.text))
+                    .on_press(move |s: &mut State| {
+                        s.preview = Some(load_preview(&fp, &cwd));
+                    }),
             );
         }
         if !ti.args_full.trim().is_empty() && ti.args_full != "{}" {
