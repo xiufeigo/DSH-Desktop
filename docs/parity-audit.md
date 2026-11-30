@@ -52,6 +52,15 @@ settings-general/account/models/agent-loop/shell/web-search/session-log/plugin-i
 3. message-feedback
 4. theme 跟随
 
+## Round-10 补丁（文件预览面）
+
+- `b4e37e3` 文件预览 overlay：交付物 chip 点击 → Dialog 内联预览（官方右侧栏资源预览等价）。
+  本地直读零 RPC（原生优势——web GUI 需 RPC 往返）；markdown 围栏渲染复用语法高亮/复制按钮；
+  512KB 截断守卫 + UTF-8 失败判二进制。live 端到端：真实 turn → chip → print 内容 overlay。
+- `2d4d142` 工具行文件引用 chip：`extract_file_path` 从 args JSON 提取（file_path 优先、path 兜底），
+  展开态 📄 按钮 → 同一 overlay。live 端到端验收。
+- 验证基建复用：`DSH_SHELL_FOLLOW=<session-id>` 直达目标会话，绕行侧栏虚拟化扫描噪声。
+
 ## Round-9 补丁（本轮）
 
 ### 已落地
@@ -122,6 +131,6 @@ host 侧解析非客户端责任面。
 与官方一致（Enter 发送 Shift+Enter 换行）。
 
 **下一 frontier（按价值）**：
-1. 文件预览/quicklook——官方右侧栏资源预览；原生优势：本地直读无需 RPC
+1. ~~文件预览/quicklook~~ **已落地 round-10**（b4e37e3/2d4d142）——交付物 chip + 工具行文件引用双触发面
 2. 设置面板族 P2（设计决策：深设置委托浏览器兼容层）
 3. trajectory——价值存疑（capture 已是开发者等价物）
