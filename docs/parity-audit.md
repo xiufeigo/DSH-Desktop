@@ -267,6 +267,16 @@ host 侧解析非客户端责任面。
 2. mention 插入 + pill 区间样式（rune 原生）
 3. recall 行渲染（source.kind=session-reference → label 行）
 
+### v1 落地（eba8e96，16:30 后 live 验证）
+
+- @ 补全合流 session 候选（💬 图标）：本地 sessions 过滤零 RPC，选中插 mention
+- 编码单测对照 node 权威输出逐字节一致；escapeLabel 与上游正则 `[\\]]` 同形
+- **回声侧实证无需工作**：host parseSessionReferenceText 把 mention 替换为可读
+  `@label` 进 transcript——时间线自然渲染干净文本，recall 渲染为 fast-follow 非必需
+- pill chip 视觉裁决不做：rune 实证 `a_field_ignores_static_pills`——可编辑字段
+  静态 pill 被忽略，动态区间追踪成本远高于美观收益；mention 文本本身自解释
+
+
 ### 其他本轮考古发现
 
 - imageLimits 投影（maxImageBytes/maxImagesPerMessage/maxMessageImageBytes/
