@@ -258,6 +258,18 @@ impl Timeline {
         self.last_permission_preset.as_deref()
     }
 
+    /// 缓存命中率：cache_read / 输入侧全量（host cache-hit 口径——
+    /// 命中部分是免重新计费的读取）。无输入返回 0。
+    pub fn cache_hit_rate(&self) -> f64 {
+        let mut hit = 0u64;
+        let mut total = 0u64;
+        for &(i, _, cr, cw) in self.usage_steps.values() {
+            hit += cr;
+            total += i + cr + cw;
+        }
+        if total == 0 { 0.0 } else { hit as f64 / total as f64 }
+    }
+
     pub fn token_usage(&self) -> (u64, u64) {
         let mut inp = 0u64;
         let mut out = 0u64;

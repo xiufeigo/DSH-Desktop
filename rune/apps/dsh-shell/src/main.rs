@@ -1296,6 +1296,38 @@ fn commit_rename(s: &mut State, session_id: &str) {
     s.send(Cmd::RenameSession { session_id: session_id.to_string(), title });
 }
 
+/// 相对时间（官方侧栏行形态：12min/2d——中文化）：epoch millis → 刚刚/N 分钟前…
+fn rel_time(epoch_ms: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if epoch_ms == 0 || epoch_ms > now {
+        return String::new();
+    }
+    let mins = (now - epoch_ms) / 60_000;
+    if mins < 1 {
+        "刚刚".to_string()
+    } else if mins < 60 {
+        format!("{mins} 分钟前")
+    } else if mins < 60 * 24 {
+        format!("{} 小时前", mins / 60)
+    } else {
+        format!("{} 天前", mins / (60 * 24))
+    }
+}
+
+/// token 数紧凑格式化（官方 2M/125K 形态）。
+fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{}K", n / 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
 fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
     let t = tok::theme(s.dark);
     let on = s.selected.as_deref() == Some(info.id.as_str());
@@ -1452,7 +1484,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
                         .truncate(),
                 )
                 .child(
-                    text(format!("#{}", &info.id[..info.id.len().min(12)]))
+                    text(format!("{} · #{}", rel_time(info.updated_at), &info.id[..info.id.len().min(8)]))
                         .font(type_::LABEL)
                         .color(if on { Color::WHITE.alpha(0.7) } else { t.text_secondary.alpha(0.7) }),
                 ),
@@ -2634,6 +2666,39 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .child(text(format!("{glyph} {label}")).font(type_::LABEL).color(t.text))
                 .on_press(|s: &mut State| s.perm_menu_open = !s.perm_menu_open)
         })
+        .child({
+            // Open in File Explorer（官方会话头 Ctrl+Shift+O 等价面）——
+            // 会话 cwd 已在 SessionInfo；空 cwd 禁用态渲染。
+            let cwd = s
+                .sessions
+                .iter()
+                .find(|x| Some(&x.id) == s.selected.as_ref())
+                .map(|x| x.cwd.clone())
+                .unwrap_or_default();
+            let has_cwd = !cwd.is_empty();
+            row()
+                .key("open-explorer")
+                .role("button")
+                .label("在文件管理器中打开工作目录")
+                .focusable(true)
+                .h(24.0)
+                .px(6.0)
+                .radius(4.0)
+                .center_y()
+                .fill(t.control_off.alpha(0.35))
+                .help(if has_cwd { cwd.clone() } else { "会话工作目录未知".to_string() })
+                .child(text("📂").font(type_::LABEL).color(if has_cwd { t.text } else { t.text_secondary.alpha(0.4) }))
+                .on_press(move |_s: &mut State| {
+                    if cwd.is_empty() {
+                        return;
+                    }
+                    #[cfg(windows)]
+                    {
+                        let native = cwd.replace('/', "\\");
+                        let _ = std::process::Command::new("explorer.exe").arg(&native).spawn();
+                    }
+                })
+        })
         .child(
             // 文件附件：原生多选 picker → 字节入内存（20MB/文件防卫——host admission
             // 还有自己的批量上限，超限错误经 PromptResult 落时间线）。
@@ -2673,10 +2738,29 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .iter()
         .filter(|w| w.answered.is_none())
         .count();
+    // 会话指标段（官方底部 chip 族：tokens/cache-hit/context%——数据本就在
+    // reducer 投影里，此前完全未暴露）。仅活跃会话有时间线数据时追加。
+    let mut metrics = String::new();
+    // 单时间线架构：s.timeline 即选中会话投影（切换即 clear 重建）。
+    if s.selected.is_some() {
+        let tl = &s.timeline;
+        let (inp, out) = tl.token_usage();
+        if inp > 0 || out > 0 {
+            metrics += &format!(" · 入{}/出{}", fmt_tokens(inp), fmt_tokens(out));
+            let hit = tl.cache_hit_rate();
+            if hit > 0.0 {
+                metrics += &format!(" · 缓存 {:.0}%", hit * 100.0);
+            }
+            if tl.context_window > 0 {
+                metrics += &format!(" · 上下文 {:.0}%", tl.latest_input() as f64 / tl.context_window as f64 * 100.0);
+            }
+        }
+    }
     let status = format!(
-        "{} · {} 个全局事件{}{}",
+        "{} · {} 个全局事件{}{}{}",
         conn_label(s),
         s.global_events,
+        metrics,
         if pending_approvals > 0 { format!(" · {pending_approvals} 待审批") } else { String::new() },
         if s.smoke { " · smoke" } else { "" },
     );
