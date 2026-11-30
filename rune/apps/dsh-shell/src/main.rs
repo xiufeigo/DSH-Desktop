@@ -154,6 +154,10 @@ struct State {
     preview: Option<(String, Result<String, String>, bool)>,
     /// access-mode 菜单开合——composer 权限 chip 的下拉。
     perm_menu_open: bool,
+    /// Standard mode 菜单开合 + agent 预设目录缓存（懒拉取）：(id, name, description, isDefault)。
+    preset_menu_open: bool,
+    agent_presets: Vec<(String, String, String, bool)>,
+    agent_presets_fetched: bool,
     /// 兼容层总开关（持久化 %APPDATA%/dsh-shell/settings.json）——关闭时
     /// 打开按钮禁用，提示文案解释 React 插件可能报错。
     compat_enabled: bool,
@@ -256,6 +260,9 @@ impl State {
             settings_open: false,
             preview: None,
             perm_menu_open: false,
+            preset_menu_open: false,
+            agent_presets: Vec::new(),
+            agent_presets_fetched: false,
             compat_enabled: load_settings().compat_enabled,
             compat_opened_once: false,
             jobs: Vec::new(),
@@ -891,6 +898,25 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.skill_catalogs.insert(session_id, skills);
             }
         }
+            NetEvent::AgentPresetRoster { result } => {
+                match result {
+                    Ok(rows) => {
+                        s.agent_presets = rows.clone();
+                        s.agent_presets_fetched = true;
+                    }
+                    Err(e) => {
+                        s.agent_presets_fetched = true;
+                        s.timeline.push(RowKind::Error, format!("agent 预设目录拉取失败：{e}"));
+                    }
+                }
+            }
+            NetEvent::AgentPresetSelected { session_id, result } => {
+                // 成功回声走 agent-preset/selected 事件（reducer 落行）；错误在此落行。
+                if let Err(e) = result {
+                    let short = &session_id[..session_id.len().min(16)];
+                    s.timeline.push(RowKind::Error, format!("agent 预设切换失败（{short}）：{e}"));
+                }
+            }
             NetEvent::CommandResult { session_id, line, result } => {
                 match result {
                     // Matched 无操作：command/done 经 follow 流成行即规范反馈通道。
@@ -2538,6 +2564,47 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .center_y()
         .child(field)
         .child({
+            // Standard mode chip——官方 agent preset 选择器等价面。
+            // 当前值：timeline.agent_preset（事件基线）；None = roster 默认项或 standard。
+            let cur_id = s.timeline.agent_preset.clone().unwrap_or_default();
+            let display = if cur_id.is_empty() {
+                s.agent_presets.iter().find(|p| p.3).map(|p| if p.1.is_empty() { p.0.clone() } else { p.1.clone() }).unwrap_or_else(|| "Standard mode".to_string())
+            } else {
+                s.agent_presets.iter().find(|p| p.0 == cur_id).map(|p| if p.1.is_empty() { p.0.clone() } else { p.1.clone() }).unwrap_or(cur_id.clone())
+            };
+            row()
+                .key("preset-chip")
+                .role("button")
+                .label(format!("agent 预设，当前 {display}"))
+                .focusable(true)
+                .h(24.0)
+                .px(6.0)
+                .gap(3.0)
+                .radius(4.0)
+                .center_y()
+                .fill(if s.preset_menu_open { t.control_off.alpha(0.9) } else { t.control_off.alpha(0.35) })
+                .help("agent 预设——仅未启动会话可切换（host 启动后锁死）")
+                .child(text(format!("✦ {display}")).font(type_::LABEL).color(t.text))
+                .on_press(|s: &mut State| {
+                    // host 语义（agent-preset/locked 实证）：会话启动后预设锁死——
+                    // 非 blank 会话菜单不开，chip 退化为纯信息展示。
+                    let started = s
+                        .sessions
+                        .iter()
+                        .find(|x| Some(&x.id) == s.selected.as_ref())
+                        .map(|x| !x.blank)
+                        .unwrap_or(true);
+                    if started {
+                        return;
+                    }
+                    s.preset_menu_open = !s.preset_menu_open;
+                    if s.preset_menu_open && !s.agent_presets_fetched {
+                        s.agent_presets_fetched = true;
+                        s.send(Cmd::FetchAgentPresets);
+                    }
+                })
+        })
+        .child({
             // access-mode chip——官方 composer 权限选择器等价面。
             // 机器值 → Title Case 显示（上游 displayPresetName 规则）；无基线前显示默认档。
             let machine = s.timeline.permission_preset().unwrap_or("workspace-write");
@@ -3096,6 +3163,45 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     // 文件预览 overlay——open 状态由内部 s.preview 决定（无 preview 时 render 空层）。
     preview_dialog(s, layers);
+    // Standard mode 菜单——roster 驱动（懒拉取已在 chip on_press 触发）。
+    if s.preset_menu_open && s.selected.is_some() && {
+        let started = s.sessions.iter().find(|x| Some(&x.id) == s.selected.as_ref()).map(|x| !x.blank).unwrap_or(true);
+        !started
+    } {
+        let cur = s.timeline.agent_preset.clone().unwrap_or_default();
+        if s.agent_presets.is_empty() {
+            root = root.child(el().w_full().child(row().px(12.0).pb(4.0).child(text("预设目录加载中…").font(type_::LABEL).color(t.text_secondary))));
+        } else {
+            let mut menu_col = col().w_full().px(12.0).pb(4.0).gap(4.0);
+            for (pid, pname, pdesc, is_default) in s.agent_presets.clone() {
+                let on = cur == pid || (cur.is_empty() && is_default);
+                let sid = s.selected.clone().unwrap_or_default();
+                let label = if pname.is_empty() { pid.clone() } else { pname.clone() };
+                let mut rowb = row()
+                    .key(format!("preset-opt-{pid}"))
+                    .role("button")
+                    .label(format!("{label}（agent 预设）"))
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .radius(4.0)
+                    .center_y()
+                    .fill(if on { tok::accent(0, s.dark).alpha(0.5) } else { t.control_off.alpha(0.4) })
+                    .child(text(label + if on { " ✓" } else { "" } + if is_default { "（默认）" } else { "" }).font(type_::LABEL).color(t.text));
+                if !pdesc.is_empty() {
+                    rowb = rowb.child(text(pdesc).font(type_::LABEL).color(t.text_secondary.alpha(0.7)).truncate());
+                }
+                menu_col = menu_col.child(rowb.on_press(move |s: &mut State| {
+                    s.preset_menu_open = false;
+                    if !on && !sid.is_empty() {
+                        s.send(Cmd::SelectAgentPreset { session_id: sid.clone(), preset: pid.clone() });
+                    }
+                }));
+            }
+            root = root.child(el().w_full().child(menu_col));
+        }
+    }
     // access-mode 菜单——chip 上方内联三档（上游菜单语义；
     // danger-full-access 上游有额外风险门，v1 用警告色标注， gap 已录审计）。
     if s.perm_menu_open && s.selected.is_some() {
@@ -3364,8 +3470,8 @@ fn model_select(s: &State, layers: &mut Vec<El>) -> El {
 fn replay_scene(s: &mut State) {
     s.conn = Conn::Ready(65278);
     s.sessions = vec![
-        SessionInfo { id: "session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into(), title: "Count from 1 to 30".into(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
-        SessionInfo { id: "session-207516fa-99f6-44da-9b09-50c9d2864eb4".into(), title: "Ocean essay writing request".into(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
+        SessionInfo { id: "session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into(), title: "Count from 1 to 30".into(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
+        SessionInfo { id: "session-207516fa-99f6-44da-9b09-50c9d2864eb4".into(), title: "Ocean essay writing request".into(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
     ];
     s.selected = Some("session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into());
     let path = std::env::temp_dir().join("dsh-shell-capture.jsonl");
@@ -3397,11 +3503,11 @@ fn demo_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
     s.sessions = vec![
-        SessionInfo { id: "01JZX4A1demo0001".into(), title: "重构 wire 客户端".into(), running: true, cwd: "C:/projects/dsh-desktop".into(), updated_at: 300 , parent_id: String::new() },
-        SessionInfo { id: "01JZX4A1demo0sub".into(), title: "探索代码库结构".into(), running: false, cwd: String::new(), updated_at: 350, parent_id: "01JZX4A1demo0001".into() },
-        SessionInfo { id: "01JZX4A1demo0002".into(), title: "Rust 里怎么写状态机".into(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
-        SessionInfo { id: "01JZX4A1demo0003".into(), title: String::new(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
-        SessionInfo { id: "01JZX4A1demo0004".into(), title: "老标题：布线整理".into(), running: false, cwd: String::new(), updated_at: 400 , parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0001".into(), title: "重构 wire 客户端".into(), running: true, blank: false, cwd: "C:/projects/dsh-desktop".into(), updated_at: 300 , parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0sub".into(), title: "探索代码库结构".into(), running: false, blank: false, cwd: String::new(), updated_at: 350, parent_id: "01JZX4A1demo0001".into() },
+        SessionInfo { id: "01JZX4A1demo0002".into(), title: "Rust 里怎么写状态机".into(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0003".into(), title: String::new(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0004".into(), title: "老标题：布线整理".into(), running: false, blank: false, cwd: String::new(), updated_at: 400 , parent_id: String::new() },
     ];
     s.selected = Some("01JZX4A1demo0001".into());
     let ev = |ety: &str, data: serde_json::Value| {
@@ -3609,8 +3715,8 @@ fn markdown_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
     s.sessions = vec![
-        SessionInfo { id: "01JZX4A1md000001".into(), title: "keep-alive 改造方案".into(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
-        SessionInfo { id: "01JZX4A1md000002".into(), title: "海洋长文".into(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1md000001".into(), title: "keep-alive 改造方案".into(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1md000002".into(), title: "海洋长文".into(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
     ];
     s.selected = Some("01JZX4A1md000001".into());
     let ev = |ety: &str, data: serde_json::Value| {
@@ -3725,7 +3831,7 @@ impl Pool {
 fn modelsel_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
-    s.sessions = vec![SessionInfo { id: "01JZX4A1ms000001".into(), title: "模型选择验证".into(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() }];
+    s.sessions = vec![SessionInfo { id: "01JZX4A1ms000001".into(), title: "模型选择验证".into(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() }];
     s.selected = Some("01JZX4A1ms000001".into());
     s.catalog = Some(net::CatalogInfo {
         default_spec: Some("stepfun/step-5-preview".into()),

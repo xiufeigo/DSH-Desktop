@@ -138,6 +138,10 @@ pub enum Cmd {
     FetchCommands { session_id: String },
     /// skills/list：会话可用 skill 目录（斜杠菜单候选源——上游 skill 触发符是 "/"）。
     FetchSkills { session_id: String },
+    /// agentPresets/list：全局 agent 预设目录（Standard mode 菜单数据源）——非 scope 参。
+    FetchAgentPresets,
+    /// agentPresets/select：会话级预设切换（agentId scope）——mid-session 可能被 locked（上游约束）。
+    SelectAgentPreset { session_id: String, preset: String },
     RefreshSessions,
     /// 全文搜索会话内容：session/search {query} → {items:[{sessionId,snippet}],hasMore}。
     SearchSessions { query: String },
@@ -199,6 +203,10 @@ pub enum NetEvent {
     /// commands/list 目录：自动补全数据源（(name, description) 对）。
     CommandCatalog { session_id: String, result: Result<Vec<(String, String)>, String> },
     SkillCatalog { session_id: String, result: Result<Vec<(String, String)>, String> },
+    /// agentPresets/list 终局：(id, name 或空, description 或空, isDefault)。
+    AgentPresetRoster { result: Result<Vec<(String, String, String, bool)>, String> },
+    /// agentPresets/select 终局——错误（locked/invalid）落行。
+    AgentPresetSelected { session_id: String, result: Result<(), String> },
     /// messageFeedback/list 终局：(messageId, rating, version) 三元组——评价归属态恢复。
     FeedbackRatings { session_id: String, ratings: Vec<(String, String, String)> },
     /// put/delete 终局：Some((rating,version))=put 成功版本回写；None=delete 成功。
@@ -330,6 +338,9 @@ pub struct SessionInfo {
     pub title: String,
     /// 生成中标记：session/list 的 running 键与 api-session/status emit 双源。
     pub running: bool,
+    /// 未启动标记（blank=true = 零 turn——agent preset 可切换窗口期；
+    /// 启动后 host 锁死 agent-preset/locked 实证）。
+    pub blank: bool,
     /// 会话工作目录：summary 的 cwd 键（可能缺席——空串语义=未知/host 默认）。
     pub cwd: String,
     /// 最近活跃时间戳（epoch millis）：sidebar 排序键——api-session/added 的
@@ -410,7 +421,8 @@ pub fn parse_session_list(value: &Value) -> Vec<SessionInfo> {
             let cwd = it.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
             let updated_at = it.get("updatedAt").map(parse_updated_at).unwrap_or(0);
             let parent_id = it.get("parentSessionId").and_then(Value::as_str).unwrap_or("").to_string();
-            Some(SessionInfo { id, title, running, cwd, updated_at, parent_id })
+            Some(SessionInfo { id, title, running,
+                    blank: it.get("blank").and_then(Value::as_bool) == Some(true), cwd, updated_at, parent_id })
         })
         .collect()
 }
@@ -647,6 +659,26 @@ fn list_commands(port: u16, cookie: &str, session_id: &str) -> Result<Vec<(Strin
 ///（typert：parameters wire name 是 request——与 feedback 同 envelope 族，区别于 commands 的
 /// agentId 位置参）。modelInvocable=false 的 skill 仅用户可引——上游菜单标注 "user only"，
 /// 此处只取 (name, description) 二元组，标注留给 UI 文案。
+/// agentPresets/list：无参全局 RPC。响应 domain union 钻孔 + presets 数组解析。
+fn list_agent_presets(port: u16, cookie: &str) -> Result<Vec<(String, String, String, bool)>, String> {
+    let v = rpc(port, cookie, "agentPresets/list", json!({"args": {}})).map_err(|e| format!("agentPresets/list: {e}"))?;
+    let inner = v.get("value").filter(|x| x.is_object()).cloned().unwrap_or_else(|| v.clone());
+    let mut out = Vec::new();
+    if let Some(arr) = inner.get("presets").and_then(Value::as_array) {
+        for p in arr {
+            let id = p.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let name = p.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let desc = p.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+            let is_default = p.get("isDefault").and_then(Value::as_bool).unwrap_or(false);
+            out.push((id, name, desc, is_default));
+        }
+    }
+    Ok(out)
+}
+
 fn list_skills(port: u16, cookie: &str, session_id: &str) -> Result<Vec<(String, String)>, String> {
     let payload = json!({"args":{"request":{"sessionId": session_id}}});
     let v = rpc(port, cookie, "skills/list", payload).map_err(|e| format!("skills/list: {e}"))?;
@@ -1333,6 +1365,26 @@ pub fn run(
                     let result = list_skills(port, &cookie, &session_id);
                     send(&ui, &waker, NetEvent::SkillCatalog { session_id, result });
                 }
+                Cmd::FetchAgentPresets => {
+                    let result = list_agent_presets(port, &cookie);
+                    send(&ui, &waker, NetEvent::AgentPresetRoster { result });
+                }
+                Cmd::SelectAgentPreset { session_id, preset } => {
+                    let r = rpc(port, &cookie, "agentPresets/select", json!({"args": {"agentId": session_id, "agentPreset": preset}}));
+                    let result = match r {
+                        Ok(v) => {
+                            // domain union：{ok,value}/{ok,error}——错误面钻孔（feedback 同款教训）。
+                            if let Some(err) = v.get("error").and_then(|e| e.get("code")).and_then(Value::as_str) {
+                                let msg = v.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("");
+                                Err(format!("{err}: {msg}"))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Err(e) => Err(format!("agentPresets/select: {e}")),
+                    };
+                    send(&ui, &waker, NetEvent::AgentPresetSelected { session_id, result });
+                }
                 Cmd::RunCommand { session_id, line } => {
                     eprintln!("[dsh-shell] command: executing {line:?} in {session_id}");
                     let result = execute_command(port, &cookie, &session_id, &line);
@@ -1581,7 +1633,8 @@ pub fn run(
                                                 let parent_id = summary.get("parentSessionId").and_then(Value::as_str).unwrap_or("").to_string();
                                                 if !id.is_empty() {
                                                     eprintln!("[dsh-shell] emit: session added {id} title={title:?} running={running}");
-                                                    send(&ui, &waker, NetEvent::SessionUpsert { info: SessionInfo { id, title, running, cwd, updated_at, parent_id } });
+                                                    send(&ui, &waker, NetEvent::SessionUpsert { info: SessionInfo { id, title, running,
+                                                blank: summary.get("blank").and_then(Value::as_bool) == Some(true), cwd, updated_at, parent_id } });
                                                 }
                                             }
                                         }

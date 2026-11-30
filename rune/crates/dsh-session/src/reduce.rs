@@ -145,6 +145,9 @@ pub struct Timeline {
     ///（next ?? lastUsed，host 投影定义）与增量 model/selection 事件维护；
     /// None = 未选择（新会话继承 host catalog default）。
     pub model_spec: Option<String>,
+    /// 会话 agent preset id（Standard mode 选择器语义）：snapshot projections.values.agentPreset
+    /// 基线 + agent-preset/selected 事件增量。None = host 默认预设。
+    pub agent_preset: Option<String>,
     /// 排队输入（next-turn 箱）：inbox 投影折叠——snapshot 的 projections.values.inbox
     /// 全集替换 + 增量 agent/inbox/spliced 事件的 splice 重放（host 投影同构：
     /// start/removedCount/inserted 三段式，itemId 跨两箱唯一）。项 = (itemId, 文本预览)。
@@ -286,6 +289,7 @@ impl Timeline {
         self.pending_commands.clear();
         self.last_permission_preset = None;
         self.last_approval_policy = None;
+        self.agent_preset = None;
         self.working = None;
         self.oldest_seq = None;
         self.has_more = false;
@@ -382,6 +386,9 @@ impl Timeline {
             });
         }
         // inbox 投影：snapshot 是权威全量——两箱整体替换（重同步语义与行数据同源）。
+        if let Some(ap) = value.get("projections").and_then(|p| p.get("values")).and_then(|v| v.get("agentPreset")).and_then(Value::as_str) {
+            self.agent_preset = if ap.is_empty() { None } else { Some(ap.to_string()) };
+        }
         if let Some(inbox) = value.get("projections").and_then(|p| p.get("values")).and_then(|v| v.get("inbox")) {
             self.inbox_next_turn = parse_inbox_box(inbox.get("next-turn"));
             self.inbox_next_step = parse_inbox_box(inbox.get("next-step"));
@@ -721,6 +728,16 @@ impl Timeline {
                 self.last_approval_policy = if v.is_empty() { None } else { Some(v.to_string()) };
             }
             "sandbox/mode" => {}
+            // agent preset 切换生效反馈（agentPresets/select 的回声）——同 permission 基线语义。
+            "agent-preset/selected" => {
+                let v = data.get("agentPreset").and_then(Value::as_str).unwrap_or("");
+                if !v.is_empty() {
+                    if self.agent_preset.as_deref() != Some(v) && self.agent_preset.is_some() {
+                        self.push(RowKind::Log, format!("agent 预设已切换: {v}"));
+                    }
+                    self.agent_preset = Some(v.to_string());
+                }
+            }
             // compaction 机械边界静默——summary 才是信息量载体（shadowedTokenCount + 摘要文本）。
             "compaction/start" | "compaction/end" => {}
                         "deliverables/presented" => {
