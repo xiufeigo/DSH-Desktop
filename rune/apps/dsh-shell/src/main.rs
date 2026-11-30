@@ -3138,9 +3138,9 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             if s.selected.as_ref().is_some_and(|id| {
                 s.sessions.iter().find(|x| &x.id == id).is_some_and(|x| x.blank)
             }) {
-                "描述你想构建的目标，/ 命令，@ 文件或会话——Enter 发送，Shift+Enter 换行"
+                "描述你想构建的目标，/ 调用指令，@ 文件或对话"
             } else {
-                "输入消息，/ 命令，@ 文件或会话——Enter 发送，Shift+Enter 换行"
+                "发消息或创建任务，/ 调用指令，@ 文件或对话"
             },
             t.text_secondary,
         )
@@ -3574,6 +3574,53 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .child(stop_btn)
         .child(spacer())
         .child(model_select(s, layers))
+        .child({
+                    // reasoning effort chip——当前模型 catalog 带 efforts 才显形；
+                    // 显示当前档（timeline.model_effort 或默认档或「Default」）。
+                    let cur_spec = s.timeline.model_spec.clone().or_else(|| s.catalog.as_ref().and_then(|c| c.default_spec.clone())).unwrap_or_default();
+                    let mut model_display: Option<String> = None;
+                    let efforts: Vec<(String, String)> = s.catalog.as_ref().map(|c| {
+                        for g in &c.groups {
+                            for m in &g.models {
+                                if cur_spec == format!("{}/{}", g.id, m.id) {
+                                    model_display = Some(m.name.clone());
+                                    return m.efforts.clone();
+                                }
+                            }
+                        }
+                        Vec::new()
+                    }).unwrap_or_default();
+                    if efforts.is_empty() || s.selected.is_none() {
+                        el().w(0.0).h(0.0)
+                    } else {
+                        let default_eff = s.catalog.as_ref().and_then(|c| {
+                            for g in &c.groups {
+                                for m in &g.models {
+                                    if cur_spec == format!("{}/{}", g.id, m.id) {
+                                        return m.default_effort.clone();
+                                    }
+                                }
+                            }
+                            None
+                        });
+                        let cur_eff = s.timeline.model_effort.clone().or(default_eff);
+                        let label = cur_eff.as_deref().and_then(|id| efforts.iter().find(|e| e.0 == id).map(|e| e.1.clone())).unwrap_or_else(|| "Default".into());
+                        row()
+                            .key("effort-chip")
+                            .role("button")
+                            .label(format!("推理强度，当前 {label}"))
+                            .focusable(true)
+                            .h(24.0)
+                            .px(6.0)
+                            .radius(4.0)
+                            .center_y()
+                            .fill(if s.effort_menu_open { t.control_off.alpha(0.9) } else { t.control_off.alpha(0.35) })
+                            .help(format!("切换推理强度——{}", model_display.as_deref().unwrap_or("当前模型")))
+                            .child(text(label).font(type_::LABEL).color(t.text))
+                            .on_press(|s: &mut State| s.effort_menu_open = !s.effort_menu_open)
+                            .into()
+                    }
+                })
         .child(
             // 圆形发送钮（官方实心蓝圆+白↑）：正方形+半径减半即圆。
             row()
@@ -4095,53 +4142,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .child(
             header
                 .child(spacer())
-                .child({
-                    // reasoning effort chip——当前模型 catalog 带 efforts 才显形；
-                    // 显示当前档（timeline.model_effort 或默认档或「Default」）。
-                    let cur_spec = s.timeline.model_spec.clone().or_else(|| s.catalog.as_ref().and_then(|c| c.default_spec.clone())).unwrap_or_default();
-                    let mut model_display: Option<String> = None;
-                    let efforts: Vec<(String, String)> = s.catalog.as_ref().map(|c| {
-                        for g in &c.groups {
-                            for m in &g.models {
-                                if cur_spec == format!("{}/{}", g.id, m.id) {
-                                    model_display = Some(m.name.clone());
-                                    return m.efforts.clone();
-                                }
-                            }
-                        }
-                        Vec::new()
-                    }).unwrap_or_default();
-                    if efforts.is_empty() || s.selected.is_none() {
-                        el().w(0.0).h(0.0)
-                    } else {
-                        let default_eff = s.catalog.as_ref().and_then(|c| {
-                            for g in &c.groups {
-                                for m in &g.models {
-                                    if cur_spec == format!("{}/{}", g.id, m.id) {
-                                        return m.default_effort.clone();
-                                    }
-                                }
-                            }
-                            None
-                        });
-                        let cur_eff = s.timeline.model_effort.clone().or(default_eff);
-                        let label = cur_eff.as_deref().and_then(|id| efforts.iter().find(|e| e.0 == id).map(|e| e.1.clone())).unwrap_or_else(|| "Default".into());
-                        row()
-                            .key("effort-chip")
-                            .role("button")
-                            .label(format!("推理强度，当前 {label}"))
-                            .focusable(true)
-                            .h(24.0)
-                            .px(6.0)
-                            .radius(4.0)
-                            .center_y()
-                            .fill(if s.effort_menu_open { t.control_off.alpha(0.9) } else { t.control_off.alpha(0.35) })
-                            .help(format!("切换推理强度——{}", model_display.as_deref().unwrap_or("当前模型")))
-                            .child(text(label).font(type_::LABEL).color(t.text))
-                            .on_press(|s: &mut State| s.effort_menu_open = !s.effort_menu_open)
-                            .into()
-                    }
-                })
+
                 .child(
                     row()
                         .key("settings-gear")
