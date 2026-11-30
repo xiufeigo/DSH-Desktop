@@ -311,17 +311,17 @@
 - assistant/message 的 message.id 是稳定 uuid——回放与流式同形，评价目标键可靠。
 - rating 二值 positive/negative；put 成功回 value.version（改评/撤销的乐观并发键）。
 
-### ⚠ 架构级 blocker：write-handle 所有权 vs per-connection rpc()
+### ✅ 裁决（2026-12-01 反转）：write-handle 拒锁是残留租约假象，非架构 blocker
 
-live 实证 put 被拒：`session … is already owned by an active write handle`。
-成因推断：follow 流在 mux 长连上持有会话写所有权，而我们的 rpc() 助手每次新开
-TCP 连接——host 按连接判所有权，新连接上的写操作被拒。官方客户端全量流量复用
-单一连接故无此问题。**凡是需要写所有权的 RPC 都必须走 mux 连接路由**——
-这是 net 层架构演进的下一个大工单（影响面：feedback、可能还有 updateQueue 等）。
-注意 session/prompt 不受限（ inbox 路径不写所有权？——待查为何 prompt 能过）。
+smoke 反馈探针（DSH_SHELL_SMOKE_FEEDBACK=1）实证：live 会话上
+`messageFeedback/put` **直接成功**（version 回写 + list echo=true）。
+withSession 上游实现语义：live 会话走 `live.append` 直通道（不抢持久化写锁），
+cold 会话才走写所有权获取——此前测试的会话是被杀 host 残留租约占用的 cold 会话，
+报错是 lease 语义正确行为（官方客户端同样会遇到）。**mux 路由 RPC 架构演进取消**——
+per-connection rpc() 对 feedback 路径无影响。
 
-### ⚠ 子会话 follow bug（发现的另一缺陷）
+### ✅ 子会话 follow 修复（2026-12-01 实证闭环）
 
-subagent 子会话点选后 follow 报 `session/a…` 错误——子会话需
-`{kind:"subagent",parentSessionId,childSessionId}` 寻址（schema 实证），
-当前 select_session 一律用 `{kind:"session"}`。修法：parent_id 非空时换寻址。
+subagent 子会话必须用 `{kind:"subagent",parentSessionId,childSessionId,mode}` 寻址
+（mode:"unknown" 客户端缺省——续命性只在 subagents/prompt 追加时关键）。
+修复后 UIA 实证：点选子会话 → follow 无错误 → 完整时间线加载（122 文本节点）。

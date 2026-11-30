@@ -141,7 +141,9 @@ pub enum Cmd {
     SearchSessions { query: String },
     /// 建新会话：cwd 空串 = host 默认（spawn 目录）——wire schema 全 optional。
     CreateSession { cwd: String },
-    Follow(String),
+    /// follow 会话时间线。parent_id 非空 = subagent 子会话——address 换
+    /// kind:"subagent" 寻址（实证：kind:"session" 直 follow 子会话报错）。
+    Follow { id: String, parent_id: Option<String> },
     /// images/files 都是 base64（UI 侧编码好——net 只做拼形）；files=(name, data) 走 receipt 上传。
     Prompt { session_id: String, text: String, images: Vec<String>, files: Vec<(String, String)> },
     /// 人本取消后台任务（job.kill RPC）——终局由 roster 流回推。
@@ -268,11 +270,11 @@ fn backoff(attempt: u32) -> Duration {
 }
 
 /// 在 live 连接上按期望状态开 follow 流（先 cancel 旧流）。期望本身由调用方维护。
-fn open_follow(live: &mut Live, session_id: &str) {
+fn open_follow(live: &mut Live, session_id: &str, parent_id: Option<&str>) {
     if let Some(old) = live.follow_sid.take() {
         live.mux.cancel_stream(&old);
     }
-    live.follow_sid = Some(live.mux.open_stream("session/follow", follow_request_payload(session_id)));
+    live.follow_sid = Some(live.mux.open_stream("session/follow", follow_request_payload(session_id, parent_id)));
     if let Some(old) = live.jobs_sid.take() {
         live.mux.cancel_stream(&old);
     }
@@ -546,8 +548,18 @@ fn load_page(port: u16, cookie: &str, session_id: &str, through_seq: i64, before
 /// session/follow 开流 payload。`DSH_SHELL_PAGE_MM=<n>` 测试钩子：给 request 注入
 /// maxMessages+turnWindow，强制 opening 快照分页（实证 host 接受——mm=2 时长会话
 /// snapshot 只带末尾一页 hasMore=true），用于小规模会话上端到端验证翻页链路。
-fn follow_request_payload(session_id: &str) -> Value {
-    let mut request = json!({"address": {"kind": "session", "sessionId": session_id}});
+fn follow_request_payload(session_id: &str, parent_id: Option<&str>) -> Value {
+    // subagent 子会话寻址（schema 实证）：kind:"subagent" + 父子双 id + mode。
+    // mode 用 "unknown"——客户端不知子会话续命性，host 侧按实际模式解析；
+    // 直 follow 子会话的实现定义就是观察已发生的流，one-shot/continuable 差异
+    // 只在 subagents/prompt 追加时才关键。
+    let address = match parent_id {
+        Some(pid) if !pid.is_empty() => json!({
+            "kind": "subagent", "parentSessionId": pid, "childSessionId": session_id, "mode": "unknown",
+        }),
+        _ => json!({"kind": "session", "sessionId": session_id}),
+    };
+    let mut request = json!({"address": address});
     if let Ok(mm) = std::env::var("DSH_SHELL_PAGE_MM")
         && let Ok(n) = mm.parse::<u64>()
     {
@@ -870,6 +882,7 @@ pub fn run(
 
     // 期望状态：要 follow 的会话。跨连接存活——mux 死亡时流句柄作废，重连后按期望重开。
     let mut follow_session: Option<String> = None;
+    let mut follow_parent: Option<String> = None;
     // $events ready 帧的 clientId——waterfall 应答的必填键。按连接有效：重连后清空等新 ready。
     let mut client_id = String::new();
     // smoke 的 turn/end 扫描只在「我们的 prompt 已被接受」后激活——follow-mode 与
@@ -881,6 +894,9 @@ pub fn run(
     let smoke_cancel_ms: Option<u64> = smoke.then(|| std::env::var("DSH_SHELL_SMOKE_CANCEL").ok().and_then(|v| v.parse().ok())).flatten();
     let mut smoke_cancel_at: Option<Instant> = None;
     let mut smoke_cancelled = false;
+    // smoke 反馈探针的目标键：帧流里捕获的最近 assistant message id
+    //（DSH_SHELL_SMOKE_FEEDBACK=1 时 turn/end 后对此 id 发 messageFeedback/put）。
+    let mut smoke_msg_id: Option<String> = None;
     // DSH_SHELL_SMOKE_QUEUE=<ms>：prompt accepted 后 ms 毫秒再发第二条 prompt——
     // 生成中入队，端到端验证 agent/inbox/spliced 帧形状与队列折叠（capture 实证）。
     let smoke_queue_ms: Option<u64> = smoke.then(|| std::env::var("DSH_SHELL_SMOKE_QUEUE").ok().and_then(|v| v.parse().ok())).flatten();
@@ -912,7 +928,7 @@ pub fn run(
     if let Ok(follow_id) = std::env::var("DSH_SHELL_FOLLOW") {
         if !follow_id.is_empty() {
             if let MuxConn::Live(live) = &mut mux_conn {
-                open_follow(live, &follow_id);
+                open_follow(live, &follow_id, None);
             }
             follow_session = Some(follow_id.clone());
             eprintln!("[dsh-shell] follow-mode: following {follow_id}");
@@ -927,7 +943,7 @@ pub fn run(
             Ok(id) => {
                 eprintln!("[dsh-shell] smoke: session created {id} cwd={smoke_cwd:?}");
                 if let MuxConn::Live(live) = &mut mux_conn {
-                    open_follow(live, &id);
+                    open_follow(live, &id, None);
                 }
                 follow_session = Some(id.clone());
                 eprintln!("[dsh-shell] smoke: following {id}");
@@ -1136,7 +1152,7 @@ pub fn run(
                     let workspace_sid = mux.open_stream("workspace/follow", json!({"args":{}}));
                     let mut live = Live { mux, events_sid, workspace_sid, follow_sid: None, jobs_sid: None, job_follow_sid: None };
                     if let Some(sess) = follow_session.clone() {
-                        open_follow(&mut live, &sess);
+                        open_follow(&mut live, &sess, follow_parent.as_deref());
                         eprintln!("[dsh-shell] reconnect: re-following {sess}（snapshot 权威重同步）");
                     }
                     mux_conn = MuxConn::Live(live);
@@ -1170,7 +1186,7 @@ pub fn run(
                 Cmd::CreateSession { cwd } => match create_session(port, &cookie, if cwd.trim().is_empty() { None } else { Some(cwd.as_str()) }) {
                     Ok(id) => {
                         if let MuxConn::Live(live) = &mut mux_conn {
-                            open_follow(live, &id);
+                            open_follow(live, &id, None);
                         }
                         follow_session = Some(id.clone());
                         // DSH_SHELL_MODEL=provider/model：新会话创建后切模型（实证流程用
@@ -1188,13 +1204,14 @@ pub fn run(
                     }
                     Err(e) => send(&ui, &waker, NetEvent::Error(e)),
                 },
-                Cmd::Follow(id) => {
+                Cmd::Follow { id, parent_id } => {
                     if follow_session.as_deref() != Some(id.as_str()) {
                         if let MuxConn::Live(live) = &mut mux_conn {
-                            open_follow(live, &id);
+                            open_follow(live, &id, parent_id.as_deref());
                         }
                         // Dead 期间只记期望：重连成功后按期望重开（快照重同步）。
                         follow_session = Some(id);
+                        follow_parent = parent_id;
                     }
                 }
                 Cmd::FollowJob { session_id, job_id } => {
@@ -1609,6 +1626,28 @@ pub fn run(
                                     // smoke 结果判定：turn/end 是终局语义——completed 成功，
                                     // 其余 reason kind（error/aborted/未知）都是失败。帧已落 capture，
                                     // 进程随即退出，UI 渲染与否无关紧要（回放场景离线复核）。
+                                    if smoke_scan && smoke_msg_id.is_none() {
+                                        // assistant/message 的 message.id：反馈探针目标。
+                                        fn scan_msg_id(ev: &Value) -> Option<String> {
+                                            if ev.get("type").and_then(Value::as_str) != Some("assistant/message") {
+                                                return None;
+                                            }
+                                            ev.get("data")
+                                                .and_then(|d| d.get("message"))
+                                                .and_then(|m| m.get("id"))
+                                                .and_then(Value::as_str)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                        }
+                                        smoke_msg_id = match inner.get("type").and_then(Value::as_str) {
+                                            Some("event") => scan_msg_id(&inner["event"]),
+                                            Some("snapshot") => inner
+                                                .get("records")
+                                                .and_then(Value::as_array)
+                                                .and_then(|recs| recs.iter().find_map(|r| scan_msg_id(&r["event"]))),
+                                            _ => None,
+                                        };
+                                    }
                                     if smoke_scan
                                         && let Some(kind) = turn_end_kind(&inner)
                                     {
@@ -1621,6 +1660,36 @@ pub fn run(
                                         } else {
                                             1
                                         };
+                                        // DSH_SHELL_SMOKE_FEEDBACK：live 会话实证 messageFeedback/put——
+                                        // 裁决「write-handle 拒锁是架构 blocker 还是残留租约假象」。
+                                        // 探针在 archive 前：归档后会话转 cold，结论会被污染。
+                                        if std::env::var("DSH_SHELL_SMOKE_FEEDBACK").is_ok_and(|v| v != "0") {
+                                            match &smoke_msg_id {
+                                                Some(mid) => {
+                                                    let req = json!({"sessionId": session_id, "messageId": mid, "rating": "positive", "ifVersion": Value::Null});
+                                                    match rpc(port, &cookie, "messageFeedback/put", json!({"args": {"request": req}})) {
+                                                        Ok(v) => {
+                                                            let ver = v.get("value").and_then(|x| x.get("version")).and_then(Value::as_str).unwrap_or("?");
+                                                            eprintln!("[dsh-shell] smoke: feedback put OK version={ver}");
+                                                            match rpc(port, &cookie, "messageFeedback/list", json!({"args": {"request": {"sessionId": session_id}}})) {
+                                                                Ok(lv) => {
+                                                                    let echo = lv.to_string().contains(mid.as_str());
+                                                                    eprintln!("[dsh-shell] smoke: feedback list echo={echo}");
+                                                                    if !echo {
+                                                                        smoke_exit(&host, &mut capture, 1, "feedback list 未回显 put 的消息");
+                                                                    }
+                                                                }
+                                                                Err(e) => smoke_exit(&host, &mut capture, 1, &format!("feedback list 失败: {e}")),
+                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            smoke_exit(&host, &mut capture, 1, &format!("feedback put 拒绝: {e}"));
+                                                        }
+                                                    }
+                                                }
+                                                None => smoke_exit(&host, &mut capture, 1, "帧流中未捕获 assistant message id"),
+                                            }
+                                        }
                                         // DSH_SHELL_SMOKE_ARCHIVE：turn 完结（无活动——host 对活跃
                                         // 会话的归档会拒 session-active）后归档本会话并断言响应全集
                                         // 包含它，端到端验证 archiveSession RPC 形状。

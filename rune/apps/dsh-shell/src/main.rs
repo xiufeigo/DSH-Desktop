@@ -301,7 +301,12 @@ impl State {
         self.page_anchor = None;
         self.page_exhausted = false;
         self.send(Cmd::FeedbackList { session_id: id.clone() });
-        self.send(Cmd::Follow(id));
+        // subagent 子会话寻址：parent_id 来自 sessions 元数据（api-session/added
+        // 实证携带）——kind:"subagent" 直 follow 才不出 session/ 错误。
+        let parent_id = self.sessions.iter().find(|x| x.id == id).and_then(|x| {
+            if x.parent_id.is_empty() { None } else { Some(x.parent_id.clone()) }
+        });
+        self.send(Cmd::Follow { id, parent_id });
     }
 
     fn submit_prompt(&mut self) {
