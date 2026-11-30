@@ -145,6 +145,9 @@ pub struct Timeline {
     ///（next ?? lastUsed，host 投影定义）与增量 model/selection 事件维护；
     /// None = 未选择（新会话继承 host catalog default）。
     pub model_spec: Option<String>,
+    /// 当前 reasoning effort id（modelSelection.reasoningEffort 投影/事件维护）——
+    /// None = 未显式设置（host 用模型默认档）；UI 对照 catalog efforts 判显隐。
+    pub model_effort: Option<String>,
     /// 会话 agent preset id（Standard mode 选择器语义）：snapshot projections.values.agentPreset
     /// 基线 + agent-preset/selected 事件增量。None = host 默认预设。
     pub agent_preset: Option<String>,
@@ -379,6 +382,7 @@ impl Timeline {
         let ms = value.get("projections").and_then(|p| p.get("values")).and_then(|v| v.get("modelSelection"));
         if let Some(ms) = ms {
             let pick = ms.get("next").filter(|n| !n.is_null()).or_else(|| ms.get("lastUsed"));
+            self.model_effort = pick.and_then(|sel| sel.get("reasoningEffort")).and_then(Value::as_str).map(str::to_string);
             self.model_spec = pick.and_then(|sel| {
                 let p = sel.get("provider").and_then(Value::as_str)?;
                 let m = sel.get("model").and_then(Value::as_str)?;
@@ -828,6 +832,7 @@ impl Timeline {
                 });
                 if let Some(spec) = spec {
                     self.model_spec = Some(spec.clone());
+                    self.model_effort = data.get("reasoningEffort").and_then(Value::as_str).map(str::to_string);
                     self.push(RowKind::Log, format!("模型已选择: {spec}"));
                 }
             }

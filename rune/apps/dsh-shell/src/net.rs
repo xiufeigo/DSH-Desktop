@@ -94,12 +94,23 @@ fn spawn_host() -> std::io::Result<HostProcess> {
 }
 
 /// modelCatalog 的一组（provider 维度）模型。serde 全字段解析实证见 wire-facts。
+/// catalog 单模型：reasoning 元数据随 catalog 下发（wire schema 实证
+/// ModelCatalogModel.reasoning = {efforts:[{id,name,description?}], defaultEffort?}）——
+/// 无 reasoning 键 = 模型不支持 effort 维度（UI 隐藏选择器）。
+#[derive(Debug, Clone)]
+pub struct CatalogModel {
+    pub id: String,
+    pub name: String,
+    pub efforts: Vec<(String, String)>,
+    pub default_effort: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CatalogGroup {
     pub id: String,
     pub name: String,
-    /// (model id, 显示名)
-    pub models: Vec<(String, String)>,
+    /// CatalogModel 集——efforts 空 = 不支持 effort 维度。
+    pub models: Vec<CatalogModel>,
 }
 
 /// session/modelCatalog 的 UI 侧投影：default 是 host 级默认（新会话继承），
@@ -115,7 +126,7 @@ pub struct CatalogInfo {
 #[derive(Debug)]
 pub enum Cmd {
     /// 选择会话模型：provider/model 两半（catalog 的 group.id / model.id）。
-    SelectModel { session_id: String, provider: String, model: String },
+    SelectModel { session_id: String, provider: String, model: String, effort: Option<String> },
     /// 归档会话（host 的"删除"语义是归档——durable 日志不销毁）。
     ArchiveSession { session_id: String },
     RenameSession { session_id: String, title: String },
@@ -753,7 +764,22 @@ fn query_catalog(port: u16, cookie: &str) -> Result<CatalogInfo, String> {
                                 .filter_map(|m| {
                                     let mid = m.get("id").and_then(Value::as_str)?.to_string();
                                     let mname = m.get("name").and_then(Value::as_str).unwrap_or(&mid).to_string();
-                                    Some((mid, mname))
+                                    let reasoning = m.get("reasoning");
+                                    let efforts = reasoning
+                                        .and_then(|r| r.get("efforts"))
+                                        .and_then(Value::as_array)
+                                        .map(|es| {
+                                            es.iter()
+                                                .filter_map(|e| {
+                                                    let eid = e.get("id").and_then(Value::as_str)?.to_string();
+                                                    let ename = e.get("name").and_then(Value::as_str).unwrap_or(&eid).to_string();
+                                                    Some((eid, ename))
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    let default_effort = reasoning.and_then(|r| r.get("defaultEffort")).and_then(Value::as_str).map(str::to_string);
+                                    Some(CatalogModel { id: mid, name: mname, efforts, default_effort })
                                 })
                                 .collect()
                         })
@@ -766,12 +792,17 @@ fn query_catalog(port: u16, cookie: &str) -> Result<CatalogInfo, String> {
     Ok(CatalogInfo { default_spec, groups })
 }
 
-fn select_model(port: u16, cookie: &str, session_id: &str, provider: &str, model: &str) -> Result<(), String> {
-    let payload = json!({"args":{"request":{
+fn select_model(port: u16, cookie: &str, session_id: &str, provider: &str, model: &str, effort: Option<&str>) -> Result<(), String> {
+    // reasoningEffort 是 ModelSelection 可选字段（schema 实证）——None 时键缺席（host 用默认档）。
+    let mut request = json!({
         "sessionId": session_id,
         "provider": provider,
         "model": model,
-    }}});
+    });
+    if let Some(e) = effort {
+        request["reasoningEffort"] = json!(e);
+    }
+    let payload = json!({"args":{"request": request}});
     rpc(port, cookie, "session/selectModel", payload)
         .map(|_| ())
         .map_err(|e| format!("session/selectModel: {e}"))
@@ -1002,7 +1033,7 @@ pub fn run(
                 if let Some(spec) = smoke_model.as_deref()
                     && let Some((provider, model)) = spec.split_once('/')
                 {
-                    match select_model(port, &cookie, &id, provider, model) {
+                    match select_model(port, &cookie, &id, provider, model, None) {
                         Ok(()) => eprintln!("[dsh-shell] smoke: model selected {spec}"),
                         Err(e) => eprintln!("[dsh-shell] smoke: selectModel FAILED: {e}"),
                     }
@@ -1245,7 +1276,7 @@ pub fn run(
                             && let Some((provider, model)) = spec.split_once('/')
                             && !provider.is_empty() && !model.is_empty()
                         {
-                            match select_model(port, &cookie, &id, provider, model) {
+                            match select_model(port, &cookie, &id, provider, model, None) {
                                 Ok(()) => eprintln!("[dsh-shell] net: model selected {spec} on {id}"),
                                 Err(e) => eprintln!("[dsh-shell] net: selectModel FAILED: {e}"),
                             }
@@ -1496,9 +1527,9 @@ pub fn run(
                     }
                     send(&ui, &waker, NetEvent::SessionRenamed { session_id, result });
                 }
-                Cmd::SelectModel { session_id, provider, model } => {
+                Cmd::SelectModel { session_id, provider, model, effort } => {
                     eprintln!("[dsh-shell] model: selecting {provider}/{model} for {session_id}");
-                    let result = select_model(port, &cookie, &session_id, &provider, &model);
+                    let result = select_model(port, &cookie, &session_id, &provider, &model, effort.as_deref());
                     if let Err(e) = &result {
                         eprintln!("[dsh-shell] model: selectModel FAILED: {e}");
                     }

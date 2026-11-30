@@ -156,6 +156,8 @@ struct State {
     perm_menu_open: bool,
     /// Standard mode 菜单开合 + agent 预设目录缓存（懒拉取）：(id, name, description, isDefault)。
     preset_menu_open: bool,
+    /// effort 菜单开合——模型选择器旁的 reasoning 档 chip。
+    effort_menu_open: bool,
     agent_presets: Vec<(String, String, String, bool)>,
     agent_presets_fetched: bool,
     /// 兼容层总开关（持久化 %APPDATA%/dsh-shell/settings.json）——关闭时
@@ -261,6 +263,7 @@ impl State {
             preview: None,
             perm_menu_open: false,
             preset_menu_open: false,
+            effort_menu_open: false,
             agent_presets: Vec::new(),
             agent_presets_fetched: false,
             compat_enabled: load_settings().compat_enabled,
@@ -3115,6 +3118,53 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                     .color(t.text_secondary.alpha(0.75)),
                 )
                 .child(model_select(s, layers))
+                .child({
+                    // reasoning effort chip——当前模型 catalog 带 efforts 才显形；
+                    // 显示当前档（timeline.model_effort 或默认档或「Default」）。
+                    let cur_spec = s.timeline.model_spec.clone().or_else(|| s.catalog.as_ref().and_then(|c| c.default_spec.clone())).unwrap_or_default();
+                    let mut model_display: Option<String> = None;
+                    let efforts: Vec<(String, String)> = s.catalog.as_ref().map(|c| {
+                        for g in &c.groups {
+                            for m in &g.models {
+                                if cur_spec == format!("{}/{}", g.id, m.id) {
+                                    model_display = Some(m.name.clone());
+                                    return m.efforts.clone();
+                                }
+                            }
+                        }
+                        Vec::new()
+                    }).unwrap_or_default();
+                    if efforts.is_empty() || s.selected.is_none() {
+                        el().w(0.0).h(0.0)
+                    } else {
+                        let default_eff = s.catalog.as_ref().and_then(|c| {
+                            for g in &c.groups {
+                                for m in &g.models {
+                                    if cur_spec == format!("{}/{}", g.id, m.id) {
+                                        return m.default_effort.clone();
+                                    }
+                                }
+                            }
+                            None
+                        });
+                        let cur_eff = s.timeline.model_effort.clone().or(default_eff);
+                        let label = cur_eff.as_deref().and_then(|id| efforts.iter().find(|e| e.0 == id).map(|e| e.1.clone())).unwrap_or_else(|| "Default".into());
+                        row()
+                            .key("effort-chip")
+                            .role("button")
+                            .label(format!("推理强度，当前 {label}"))
+                            .focusable(true)
+                            .h(24.0)
+                            .px(6.0)
+                            .radius(4.0)
+                            .center_y()
+                            .fill(if s.effort_menu_open { t.control_off.alpha(0.9) } else { t.control_off.alpha(0.35) })
+                            .help(format!("切换推理强度——{}", model_display.as_deref().unwrap_or("当前模型")))
+                            .child(text(label).font(type_::LABEL).color(t.text))
+                            .on_press(|s: &mut State| s.effort_menu_open = !s.effort_menu_open)
+                            .into()
+                    }
+                })
                 .child(
                     row()
                         .key("settings-gear")
@@ -3163,6 +3213,55 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     // 文件预览 overlay——open 状态由内部 s.preview 决定（无 preview 时 render 空层）。
     preview_dialog(s, layers);
+    // effort 菜单——当前模型 efforts 集；选择 = 同 provider/model 重发 selectModel 带 effort。
+    if s.effort_menu_open && s.selected.is_some() {
+        let cur_spec = s.timeline.model_spec.clone().or_else(|| s.catalog.as_ref().and_then(|c| c.default_spec.clone())).unwrap_or_default();
+        let mut found: Option<(String, String, Vec<(String, String)>, Option<String>)> = None;
+        if let Some(c) = &s.catalog {
+            for g in &c.groups {
+                for m in &g.models {
+                    if cur_spec == format!("{}/{}", g.id, m.id) {
+                        found = Some((g.id.clone(), m.id.clone(), m.efforts.clone(), m.default_effort.clone()));
+                    }
+                }
+            }
+        }
+        if let Some((prov, mid, efforts, default_eff)) = found {
+            let cur_eff = s.timeline.model_effort.clone().or(default_eff);
+            let mut menu_row = row().w_full().px(12.0).pb(4.0).gap(6.0).center_y();
+            for (eid, ename) in efforts {
+                let on = cur_eff.as_deref() == Some(eid.as_str());
+                let sid = s.selected.clone().unwrap_or_default();
+                let prov_c = prov.clone();
+                let mid_c = mid.clone();
+                menu_row = menu_row.child(
+                    row()
+                        .key(format!("effort-opt-{eid}"))
+                        .role("button")
+                        .label(format!("{ename}（推理强度）"))
+                        .focusable(true)
+                        .h(24.0)
+                        .px(8.0)
+                        .radius(4.0)
+                        .center_y()
+                        .fill(if on { tok::accent(0, s.dark).alpha(0.5) } else { t.control_off.alpha(0.4) })
+                        .child(text(ename + if on { " ✓" } else { "" }).font(type_::LABEL).color(t.text))
+                        .on_press(move |s: &mut State| {
+                            s.effort_menu_open = false;
+                            if !on && !sid.is_empty() {
+                                s.send(Cmd::SelectModel {
+                                    session_id: sid.clone(),
+                                    provider: prov_c.clone(),
+                                    model: mid_c.clone(),
+                                    effort: Some(eid.clone()),
+                                });
+                            }
+                        }),
+                );
+            }
+            root = root.child(el().w_full().child(menu_row));
+        }
+    }
     // Standard mode 菜单——roster 驱动（懒拉取已在 chip on_press 触发）。
     if s.preset_menu_open && s.selected.is_some() && {
         let started = s.sessions.iter().find(|x| Some(&x.id) == s.selected.as_ref()).map(|x| !x.blank).unwrap_or(true);
@@ -3431,8 +3530,8 @@ fn model_select(s: &State, layers: &mut Vec<El>) -> El {
     };
     let mut pairs: Vec<(String, String)> = Vec::new();
     for g in &cat.groups {
-        for (mid, _mname) in &g.models {
-            pairs.push((g.name.clone(), format!("{}/{mid}", g.id)));
+        for m in &g.models {
+            pairs.push((g.name.clone(), format!("{}/{}", g.id, m.id)));
         }
     }
     if pairs.is_empty() {
@@ -3459,6 +3558,7 @@ fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                 session_id,
                 provider: provider.to_string(),
                 model: model.to_string(),
+                effort: None,
             });
         })
         .build(&kit, layers)
@@ -3840,22 +3940,22 @@ fn modelsel_scene(s: &mut State) {
                 id: "stepfun".into(),
                 name: "StepFun".into(),
                 models: vec![
-                    ("step-5-preview".into(), "Step 5 Preview".into()),
-                    ("step-5".into(), "Step 5".into()),
+                    net::CatalogModel { id: "step-5-preview".into(), name: "Step 5 Preview".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "step-5".into(), name: "Step 5".into(), efforts: vec![], default_effort: None },
                 ],
             },
             net::CatalogGroup {
                 id: "deepseek-official".into(),
                 name: "DeepSeek 官方".into(),
                 models: vec![
-                    ("deepseek-chat".into(), "DeepSeek Chat".into()),
-                    ("deepseek-reasoner".into(), "DeepSeek Reasoner".into()),
+                    net::CatalogModel { id: "deepseek-chat".into(), name: "DeepSeek Chat".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "deepseek-reasoner".into(), name: "DeepSeek Reasoner".into(), efforts: vec![], default_effort: None },
                 ],
             },
             net::CatalogGroup {
                 id: "deepseek-account".into(),
                 name: "DeepSeek 账户".into(),
-                models: vec![("deepseek-v4-pro".into(), "DeepSeek V4 Pro".into())],
+                models: vec![net::CatalogModel { id: "deepseek-v4-pro".into(), name: "DeepSeek V4 Pro".into(), efforts: vec![], default_effort: None }],
             },
         ],
     });
