@@ -1888,6 +1888,29 @@ fn sidebar(s: &State) -> El {
                         .color(t.text)
                         .placeholder("新会话目录（空=默认）", t.text_secondary.alpha(0.6))
                         .on_edit(|s: &mut State| &mut s.new_session_cwd),
+                )
+                .child(
+                    // 原生目录选择器（rune file_dialog——Windows IFileOpenDialog）。
+                    row()
+                        .key("cwd-browse")
+                        .role("button")
+                        .label("浏览工作目录")
+                        .focusable(true)
+                        .h(22.0)
+                        .px(6.0)
+                        .radius(4.0)
+                        .center_y()
+                        .child(text("📁").font(type_::LABEL))
+                        .on_press_tx(|s: &mut State, tx| {
+                            let options = rune::FileDialogOptions { title: "选择工作目录".into(), ..Default::default() };
+                            tx.open_folder(options, |s: &mut State, result, _| {
+                                if let Ok(Some(path)) = result {
+                                    let mut edit = TextEdit::default();
+                                    edit.insert(&path.display().to_string());
+                                    s.new_session_cwd = edit;
+                                }
+                            });
+                        }),
                 ),
         )
         .child(
