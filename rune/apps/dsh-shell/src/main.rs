@@ -3209,6 +3209,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             row()
                 .w_full()
                 .h(22.0)
+                .pl(12.0)
                 .gap(8.0)
                 .center_y()
                 .child(text(seq_label).font(type_::LABEL).color(t.text_secondary.alpha(0.5)).w(52.0))
