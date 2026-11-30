@@ -2697,7 +2697,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .label("输入消息")
         .grow(1.0)
         .color(t.text)
-        .placeholder("输入消息，/ 命令，@ 文件——Enter 发送，Shift+Enter 换行", t.text_secondary)
+        .placeholder("输入消息，/ 命令，@ 文件或会话——Enter 发送，Shift+Enter 换行", t.text_secondary)
         .on_edit(|s: &mut State| &mut s.input)
         .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx| match ev.key {
             rune::Key::Up => history_key(s, true),
