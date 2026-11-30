@@ -3204,13 +3204,37 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     if s.timeline.working.is_some() {
         rows_el = rows_el.child(working_row(s));
     }
-    if s.timeline.rows.is_empty() {
+    if s.timeline.rows.is_empty() && s.selected.is_some() {
+        // 官方空会话是居中问候 hero（非技术噪声）——大字号居中。
         rows_el = rows_el.child(
-            text(if s.selected.is_some() {
-                "等待事件…（snapshot 或 prompt 响应会出现在这里）"
-            } else {
-                "选择左侧会话，或点「+ 新会话」开始"
-            })
+            col()
+                .w_full()
+                .pt(120.0)
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center()
+                        .child(
+                            text("有什么可以帮您？")
+                                .font(rune::tok::TextStyle { size: 24.0, weight: 500.0, ..type_::BODY })
+                                .color(t.text),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .center()
+                        .child(
+                            text("在下方输入框发消息，/ 调用指令，@ 引用文件或会话")
+                                .font(type_::BODY)
+                                .color(t.text_secondary),
+                        ),
+                ),
+        );
+    } else if s.timeline.rows.is_empty() {
+        rows_el = rows_el.child(
+            text("选择左侧会话，或点「+ 新会话」开始")
             .font(type_::BODY)
             .color(t.text_secondary)
             .py(8.0),
