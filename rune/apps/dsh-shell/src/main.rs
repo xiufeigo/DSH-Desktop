@@ -158,6 +158,8 @@ struct State {
     preset_menu_open: bool,
     /// effort 菜单开合——模型选择器旁的 reasoning 档 chip。
     effort_menu_open: bool,
+    /// danger-full-access 风险门挂起态：Some(line) = 待确认的 /permission 命令。
+    perm_risk_pending: Option<String>,
     agent_presets: Vec<(String, String, String, bool)>,
     agent_presets_fetched: bool,
     /// 兼容层总开关（持久化 %APPDATA%/dsh-shell/settings.json）——关闭时
@@ -264,6 +266,7 @@ impl State {
             perm_menu_open: false,
             preset_menu_open: false,
             effort_menu_open: false,
+            perm_risk_pending: None,
             agent_presets: Vec::new(),
             agent_presets_fetched: false,
             compat_enabled: load_settings().compat_enabled,
@@ -3213,6 +3216,8 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     // 文件预览 overlay——open 状态由内部 s.preview 决定（无 preview 时 render 空层）。
     preview_dialog(s, layers);
+    // danger-full-access 风险门 Dialog（上游 confirm.title 语义）。
+    perm_risk_dialog(s, layers);
     // effort 菜单——当前模型 efforts 集；选择 = 同 provider/model 重发 selectModel 带 effort。
     if s.effort_menu_open && s.selected.is_some() {
         let cur_spec = s.timeline.model_spec.clone().or_else(|| s.catalog.as_ref().and_then(|c| c.default_spec.clone())).unwrap_or_default();
@@ -3333,8 +3338,14 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                     .on_press(move |s: &mut State| {
                         s.perm_menu_open = false;
                         if !on && !sid.is_empty() {
-                            // 与 composer 输入 /permission xxx + Enter 完全同径（RunCommand 直执）。
-                            s.send(Cmd::RunCommand { session_id: sid.clone(), line: line.clone() });
+                            if danger {
+                                // 上游风险门语义（confirm.title "Enable Full access?" 实证）：
+                                // danger-full-access 需显式确认——挂起等 Dialog 裁决。
+                                s.perm_risk_pending = Some(line.clone());
+                            } else {
+                                // 与 composer 输入 /permission xxx + Enter 完全同径（RunCommand 直执）。
+                                s.send(Cmd::RunCommand { session_id: sid.clone(), line: line.clone() });
+                            }
                         }
                     }),
             );
@@ -3454,6 +3465,73 @@ fn settings_panel(s: &State, layers: &mut Vec<El>) {
 /// 按 provider 组分组显示。当前值 = 会话投影（timeline.model_spec）或 catalog default。
 /// 文件预览 overlay：官方右侧栏资源预览的内联等价（Dialog 模态复用设置面板模式）。
 /// 文本走 markdown 围栏（语法高亮零成本）；错误/二进制给引导文案。
+/// danger-full-access 风险门：上游 confirm.title "Enable Full access?" 的等价确认。
+/// 确认 = 执行挂起的 /permission 命令；取消 = 丢弃。
+fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
+    let t = tok::theme(s.dark);
+    let kit = Kit::neutral(true);
+    let Some(line) = &s.perm_risk_pending else {
+        Dialog::new("perm-risk-dialog", "启用完全权限？").open(false).build(&kit, layers);
+        return;
+    };
+    let line_c = line.clone();
+    let body = col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            text("完全权限（Full access）会减少确认步骤，允许直接执行更多操作——包括写工作区外的文件与执行外部命令。仅在信任当前任务时启用。")
+                .font(type_::BODY)
+                .color(t.text)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    row()
+                        .key("perm-risk-confirm")
+                        .role("button")
+                        .label("确认启用完全权限")
+                        .focusable(true)
+                        .h(26.0)
+                        .px(10.0)
+                        .radius(5.0)
+                        .center_y()
+                        .fill(tok::accent(2, s.dark).alpha(0.6))
+                        .child(text("确认启用").font(type_::LABEL).color(t.text))
+                        .on_press(move |s: &mut State| {
+                            if let Some(sid) = s.selected.clone() {
+                                s.send(Cmd::RunCommand { session_id: sid, line: line_c.clone() });
+                            }
+                            s.perm_risk_pending = None;
+                        }),
+                )
+                .child(
+                    row()
+                        .key("perm-risk-cancel")
+                        .role("button")
+                        .label("取消权限切换")
+                        .focusable(true)
+                        .h(26.0)
+                        .px(10.0)
+                        .radius(5.0)
+                        .center_y()
+                        .fill(t.control_off.alpha(0.5))
+                        .child(text("取消").font(type_::LABEL).color(t.text))
+                        .on_press(|s: &mut State| s.perm_risk_pending = None),
+                ),
+        );
+    Dialog::new("perm-risk-dialog", "启用完全权限？")
+        .open(true)
+        .fit()
+        .width(420.0)
+        .close_label("关闭风险确认")
+        .on_close(|s: &mut State| s.perm_risk_pending = None)
+        .child(body)
+        .build(&kit, layers);
+}
+
 fn preview_dialog(s: &State, layers: &mut Vec<El>) {
     let t = tok::theme(s.dark);
     let kit = Kit::neutral(true);
