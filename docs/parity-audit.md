@@ -369,3 +369,43 @@ workspace delete/reorder 同理边际（注册本身无副作用，重命名覆�
 GET 取 set-cookie 后即可对运行中 host 发任意 RPC（POST /api/{method}
 `{type:'client-request',rpcId,method,payload:{args:{request:{...}}}}`）。
 ws-rename-probe.mjs 即模板——比独立 boot 探针强在直击运行实例状态。
+
+---
+
+## round-16：视觉 1:1 差距目录（官方截图逐项对照，/goal 进行中）
+
+目标：界面与官方 DeepSeek-Harness 1:1（emoji 字体限制除外）。官方参考截图分析（light 主题）：
+
+### 已完成（`91ba0ec` + `fb42cca`）
+- 用户气泡右对齐圆角浅灰泡、助手直排、时间线降噪、完成徽章左对齐+⌄
+- composer 圆角卡片居中 max_w(760)、圆形发送钮、模型选择器入 composer 底行
+- 指标行 composer 下方居中、侧栏单行化+浅灰选中态、Playground 门禁、头部去端口噪声
+
+### 剩余差距（按视觉权重排序，含实施线索）
+
+1. **composer 底行芯片序与形态**：官方 `[+][工作区内修改⌄]…[模型⌄][mic][send]`。
+    ours: `[✦standard][Workspace Write][📂▾][📎][model][send]`。
+   待做：📎 移至最左并改 `+` 字形；chips 改描边小丸（去灰填块）；✦preset/📂editor 官方 composer 无此物
+   （功能保留还是藏入设置=产品决策，倾向保留但视觉减重）。mic 无能力不做。
+2. **composer 模型选择器过 dim**——Select trigger 文字色应提亮至 t.text。
+3. **header 简化**：官方 `[标题][标准模式 badge] [对话|轨迹|…] tabs …⋯`。
+   ours: 标题+完整路径+Default effort chip+⚙+已连接。
+   待做：路径移出 header（或缩为 📂 图标钮）；加「标准模式」badge（权限态映射）；
+   对话/轨迹 tabs（轨迹=trajectory 浏览器——大项，可先做纯 tab 壳）。
+4. **消息时间戳绝对化**：官方 `14:27` HH:MM，ours 相对 `5 小时前`。
+   实施线索：epoch ms→本地 HH:MM 需时区。依赖树无 time/chrono；可加
+   `time = { version="0.3", features=["local-offset"] }` 或 windows-sys FileTimeToLocalFileTime。
+   助手 meta 行还应加 `用量 12.2K tok`（per-message usage——reducer 需穿透 per-message tokens）。
+5. **侧栏顶部结构**：官方 `[deepseek HARNESS logo][新会话 全宽浅钮][插件|自动化任务|更多 nav]`.
+   ours: 会话标题+刷新+新会话 chips。
+   待做：新会话全宽浅色大钮居中；插件/自动化任务/更多 nav 行（功能页可空壳）；
+   cwd 输入行折叠为可展开（默认隐藏——官方无此常驻物）。
+6. **侧栏会话时间格式**：官方紧凑 `2天/刚刚`（无「前」字），ours `2 天前`。
+   实施：rel_time 加 compact 变体用于侧栏。
+7. **workspace 组文件夹图标**+`展开其余 N 个会话`折叠链（官方默认每组显 5 条）。
+8. **底部用户卡片**（头像+名）——host 账号信息 wire 未考古。
+9. **标准模式 badge / 权限态在 header 的显影**——与 composer permission chip 同源。
+
+### 验证基线
+改动后必跑 `cd rune/scripts/uia-verify && python run_batch.py`（4/4 绿为门槛）。
+截图迭代法：启动 app → UIA 点 pinned 首行进会话 → capture_as_image 对照官方。

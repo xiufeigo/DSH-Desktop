@@ -1476,6 +1476,11 @@ fn format_session_ref_mention(session_id: &str, label: &str) -> String {
 }
 
 /// 相对时间（官方侧栏行形态：12min/2d——中文化）：epoch millis → 刚刚/N 分钟前…
+/// 侧栏紧凑时间（官方 `2天/刚刚` 形态——无「前」字无空格）。
+fn rel_time_compact(epoch_ms: u64) -> String {
+    rel_time(epoch_ms).replace(" 分钟前", "分钟").replace(" 小时前", "小时").replace(" 天前", "天")
+}
+
 fn rel_time(epoch_ms: u64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1659,7 +1664,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
                 .truncate(),
         )
         .child(
-            text(rel_time(info.updated_at))
+            text(rel_time_compact(info.updated_at))
                 .font(type_::LABEL)
                 .color(if on && s.dark { Color::WHITE.alpha(0.65) } else { t.text_secondary.alpha(0.6) }),
         )
@@ -2766,9 +2771,26 @@ fn sidebar(s: &State) -> El {
                 .child(
                     chip("refresh", "刷新", false, s.dark)
                         .on_press(|s: &mut State| s.send(Cmd::RefreshSessions)),
-                )
+                ),
+        )
+        .child(
+            // 官方新会话大钮：全宽浅色圆角，+号居中——侧栏第一行动作。
+            row()
+                .w_full()
+                .px(10.0)
+                .pb(4.0)
                 .child(
-                    chip("new-session", "+ 新会话", true, s.dark)
+                    row()
+                        .key("new-session")
+                        .role("button")
+                        .label("新会话")
+                        .focusable(true)
+                        .w_full()
+                        .h(32.0)
+                        .radius(8.0)
+                        .center()
+                        .fill(t.hover)
+                        .child(text("+ 新会话").font(type_::BODY).color(t.text))
                         .on_press(|s: &mut State| {
                             let cwd = s.new_session_cwd.text.trim().to_string();
                             s.send(Cmd::CreateSession { cwd });
