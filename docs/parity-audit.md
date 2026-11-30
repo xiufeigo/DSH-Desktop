@@ -219,10 +219,14 @@ host 侧解析非客户端责任面。
 
 **Pin session 是 workspace 域特性**（dsh-api-workspace-controller 实证）：
 - wire：`workspace/pinSession`/`workspace/unpinSession` RPC `{sessionId}` → 返回全量 `{pinnedSessionIds}`
-- pin 状态本体在 **workspace baseline 投影**——我们未消费 workspace 流
-- 本地乐观 pin 是 cosmetic-but-wrong（重启即失+与官方 GUI 状态分叉），不做
-- 同耦合族：workspace 分组侧栏树（tree「Sessions」按 workspace 分节）、Add workspace、
-  Choose workspace 选择器——均属 workspace 子系统工程，单独立项才值得动
+- pin 状态本体在 **workspace baseline 投影**——~~我们未消费 workspace 流~~
+  **round-12 后考古修正：workspace/follow 竟早已订阅**（启动即开流），baseline 帧已在
+  折叠 archived——pin 只是被丢弃。基础设施的既有完备性使 pin/archive 成为纯增量工作。
+- **3588602/c4f5cab 已落地**：pin/unpin 行内钮 + pin 排序（父子邻接继承 rank）+
+  归档箱 section + unarchive 流 + 跨重启持久化标题快照。live 验证在 batch 链中。
+- 同耦合族剩余：workspace 分组侧栏树（tree「Sessions」按 workspace 分节）、Add workspace、
+  Choose workspace 选择器、insertSessionBefore 拖拽排序——均属 workspace 子系统
+  本体工程，单独立项才值得动
 
 ### 其余观测（低成本候选项）
 
