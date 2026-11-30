@@ -2161,7 +2161,7 @@ fn sidebar(s: &State) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll(ScrollSpec { stick_bottom: true })
                 .child(list),
         )
 }
