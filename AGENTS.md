@@ -1,0 +1,25 @@
+# DSH-Desktop 工程知识（agent 工作流事实）
+
+## 测试模型偏好
+
+**live 验证/smoke 测试模型回退链**（用户指定）：
+1. 首选 `stepfun/step-5-preview`（`DSH_SHELL_SMOKE_MODEL="stepfun/step-5-preview"`）
+2. stepfun 不可用时（`no active step plan subscription`）→ `minimax-cn/MiniMax-M2.7`
+   （裸 M2.7——desktop profile 原生有；web profile 20261130 已补条目，实证 selectModel 可用）
+注意：host 默认模型曾因 stepfun 订阅失效改为 `sensorsdata/glm-5.3-flash`。
+
+## rune-native shell 验证基建（rune/ 子树）
+
+- cargo 常不在 PATH：`C:/Users/xiufe/.rustup/toolchains/1.97.1-x86_64-pc-windows-msvc/bin/cargo.exe`
+- 重建前必须 `taskkill //F //IM dsh-shell.exe`（Windows 文件锁 os error 5；孤儿 host 有 Job Object 防护会随死）
+- smoke 开关：`DSH_SHELL_SMOKE=1`；跟随既有会话：`DSH_SHELL_FOLLOW=<session-id>`（绕过侧栏虚拟化扫描的首选验证路径）
+- capture 帧证据：`C:\Users\xiufe\AppData\Local\Temp\dsh-shell-capture.jsonl`（smoke/follow 模式都写）
+- UIA 铁律：元素级 `Invoke`/`SetValue`，禁全局键盘注入；元素易陈旧需每步重取；侧栏虚拟化——缺席扫描结果≠缺席事实
+- 测试命令：`cargo test -p dsh-session -p dsh-shell`（46 绿为基线）
+- 回归套件：`python scripts/uia-verify/interact_full.py`（12/13 为基线，F1 是数据面伪影）
+- commit 身份：仓库惯例一次性 `git -c user.name="Devin" -c user.email="158243242+devin-ai-integration[bot]@users.noreply.github.com"`
+
+## wire 事实权威来源
+
+`docs/parity-audit.md`——round 累计实证（envelope 形状、事件类型、domain union 双层等）。
+上游 schema 真相：`node_modules/@deepseek-ai/*/lib/typert.host.js`（禁改源码，只读考古）。
