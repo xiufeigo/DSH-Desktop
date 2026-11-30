@@ -252,3 +252,16 @@ round-3 完成错误恢复面后，对照 Phase 2 范围的剩余缺口：会话
   ✎ 触发行内编辑（预填全文——reducer 存的即未截断全文）、Enter 提交、× 取消；
   确认靠 splice 回声被动到达，与 remove/rename 同哲学不做乐观更新。
 - 视觉实证：demo 场景 q-demo-1 编辑态行 + q-demo-2 正常态双态快照。
+
+### 交互验证基建 + 真实窗口全链实证（round-6 收官）
+
+**方法论突破**：rune 经 AccessKit 暴露完整 UIA 可访问性树（所有 role/label 落地），
+pywinauto 可后台靶向驱动真实窗口——InvokePattern（按钮）+ ValuePattern（文本）
+不经前台焦点、不动物理输入。基建沉淀 `rune/scripts/uia-verify/`。
+
+**事故教训**：全局键盘注入（send_keys）在活跃用户机器上把测试文本注入微信输入框
+并误发工作群——铁律：禁止一切全局输入注入，只用元素靶向模式。已写入 README。
+
+**真实 host 全链实证 6/6**：新建会话 → 发送清空输入框 → 用户行落时间线 → 生成中
+排队可见 → turn 完结（思考行/注入行/token 显示/completed 标记全对）→ 队列自动消费；
+归档二段确认全链；斜杠补全 `/`→6 项、`/p`→2 项过滤。
