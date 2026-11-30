@@ -2337,7 +2337,8 @@ fn sidebar(s: &State) -> El {
         for gk in &group_order {
             let mut members: Vec<usize> = grouped.iter().copied().filter(|&i| group_key(i) == *gk).collect();
             members.sort_by_key(|&i| pin_rank_of(i));
-            let collapsed = s.collapsed_groups.contains(gk);
+            // 单组不渲染组头——折叠态必须一并失效（否则成员全隐且无展开路径）。
+            let collapsed = multi_group && s.collapsed_groups.contains(gk);
             if multi_group {
                 let label = if gk.is_empty() {
                     "其他".to_string()
