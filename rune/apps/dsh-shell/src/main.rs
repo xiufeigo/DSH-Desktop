@@ -207,6 +207,9 @@ struct State {
     expanded_traj_rows: std::collections::HashSet<u64>,
     /// 自动化任务页（官方 nav 目的地）：true 时主区换为 jobs 全页视图。
     view_jobs: bool,
+    /// chat 视图折叠的回合集合（boundary 行 id）——折叠只隐工具/推理工作行，
+    /// 用户/助手消息保持可见（官方 collapse chain 语义）。
+    collapsed_chat_turns: std::collections::HashSet<u64>,
     /// 账号投影（侧栏底部用户卡片）——启动时 account/getProfile+getBalance 双查。
     account_name: String,
     account_contact: String,
@@ -328,6 +331,7 @@ impl State {
             collapsed_turns: std::collections::HashSet::new(),
             expanded_traj_rows: std::collections::HashSet::new(),
             view_jobs: false,
+            collapsed_chat_turns: std::collections::HashSet::new(),
             account_name: String::new(),
             account_contact: String::new(),
             account_balance: String::new(),
@@ -2195,12 +2199,23 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
     if r.kind == RowKind::Boundary {
         // 官方完成徽章：居中灰小字，无分隔线（画布呼吸感）。
         // 官方完成徽章：左对齐灰小字+展开箭头（点击展开 turn 明细为后续余地）。
+        let bid = r.id;
+        let collapsed = s.collapsed_chat_turns.contains(&bid);
+        let arrow = if collapsed { "▸" } else { "⌄" };
         return row()
             .key(format!("tl-{}", r.id))
+            .role("button")
+            .label(format!("{}——点击展开或收起本回合工作明细", r.text))
+            .focusable(true)
             .w_full()
             .py(6.0)
             .px(4.0)
-            .child(text(format!("{} ⌄", r.text)).font(type_::LABEL).color(t.text_secondary.alpha(0.65)));
+            .child(text(format!("{} {}", r.text, arrow)).font(type_::LABEL).color(t.text_secondary.alpha(0.65)))
+            .on_press(move |s: &mut State| {
+                if !s.collapsed_chat_turns.remove(&bid) {
+                    s.collapsed_chat_turns.insert(bid);
+                }
+            });
     }
     let font = match r.kind {
         RowKind::Log | RowKind::Reasoning | RowKind::Tool => type_::LABEL.lh(17.0),
@@ -3158,7 +3173,30 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     // open step 区间内的行仍在流式增长（同 step 重发整段替换）——markdown 开
     // streaming 渲染，未闭合的强调/代码/表格尾巴按「即将成为的样子」画。
     let open = s.timeline.open_rows();
+    // 折叠隐藏集：边界收尾语义——回合成员是其前的连续行；
+    // 折叠时只隐 Tool/Reasoning 工作行（消息保持可见，官方 collapse chain 语义）。
+    let mut chat_hidden: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    {
+        let mut bucket: Vec<(u64, RowKind)> = Vec::new();
+        for r in &s.timeline.rows {
+            if r.kind == RowKind::Boundary {
+                if s.collapsed_chat_turns.contains(&r.id) {
+                    for (id, kind) in &bucket {
+                        if matches!(kind, RowKind::Tool | RowKind::Reasoning) {
+                            chat_hidden.insert(*id);
+                        }
+                    }
+                }
+                bucket.clear();
+            } else {
+                bucket.push((r.id, r.kind));
+            }
+        }
+    }
     for (i, r) in s.timeline.rows.iter().enumerate() {
+        if chat_hidden.contains(&r.id) {
+            continue;
+        }
         let streaming = open.is_some_and(|(start, end)| i >= start && i < end);
         rows_el = rows_el.child(timeline_row(s, r, streaming));
     }
