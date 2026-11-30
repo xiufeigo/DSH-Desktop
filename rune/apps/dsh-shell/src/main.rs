@@ -4763,7 +4763,12 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         root = root.child(el().w_full().child(menu_row));
     }
     // 指标 chip 行：官方在 composer 下方居中（⏱ 轮步/tok · 用量 · 上下文簇）。
-    let mut root_final = root.child(el().h(1.0).w_full().fill(t.separator)).child(composer);
+    // jobs 全页时 composer/指标隐去（官方 nav 目的地是整页语义）。
+    let mut root_final = if s.view_jobs {
+        root
+    } else {
+        root.child(el().h(1.0).w_full().fill(t.separator)).child(composer)
+    };
     if !metrics.is_empty() {
         root_final = root_final.child(
             row()
