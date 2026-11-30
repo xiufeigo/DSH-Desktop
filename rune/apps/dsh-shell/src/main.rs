@@ -154,6 +154,11 @@ struct State {
     compat_opened_once: bool,
     /// 当前会话的后台任务花名册（job/list 整集替换帧驱动；空=隐藏条带）。
     jobs: Vec<net::JobInfo>,
+    /// 展开观察中的任务 id（None=全部收起——v1 单任务展开）。
+    job_expanded: Option<String>,
+    /// 任务输出累积尾部（有界滚动——8KB 截头保尾；lossy=retention 丢头标记）。
+    job_output: String,
+    job_output_lossy: bool,
     /// @ 文件提及：活动 token 文本（含 @，用于过期判定——空串=无活动 token）。
     at_token: String,
     /// 候选结果（path, is_dir）——仅在 at_token 非空时有意义。
@@ -240,6 +245,9 @@ impl State {
             compat_enabled: load_settings().compat_enabled,
             compat_opened_once: false,
             jobs: Vec::new(),
+            job_expanded: None,
+            job_output: String::new(),
+            job_output_lossy: false,
             at_token: String::new(),
             at_candidates: Vec::new(),
             dark: system_dark(),
@@ -518,6 +526,24 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.conn = Conn::Ready(port);
                 s.host = Some(host);
                 s.web_url = Some(web_url);
+            }
+            NetEvent::JobOutput { append, lossy } => {
+                s.job_output.push_str(&append);
+                if lossy {
+                    s.job_output_lossy = true;
+                }
+                // 有界滚动：8KB 截头保尾（输出是 tail 语义——头部丢失本来就该发生）。
+                if s.job_output.len() > 8192 {
+                    let cut = s.job_output.len() - 8192;
+                    let boundary = s.job_output.char_indices().map(|(i, _)| i).find(|i| *i >= cut).unwrap_or(s.job_output.len());
+                    s.job_output.replace_range(..boundary, "");
+                    s.job_output_lossy = true;
+                }
+            }
+            NetEvent::JobOutputReset => {
+                // opened 锚：重连/重开——之前累积的一概不可信（offset 系已重启）。
+                s.job_output.clear();
+                s.job_output_lossy = false;
             }
             NetEvent::FileRefs { query, results } => {
                 // 过期丢弃：响应对不上当前活动 token 的 query 即为乱序帧。
@@ -1901,7 +1927,7 @@ fn sidebar(s: &State) -> El {
                         .radius(4.0)
                         .center_y()
                         .child(text("📁").font(type_::LABEL))
-                        .on_press_tx(|s: &mut State, tx| {
+                        .on_press_tx(|_s: &mut State, tx| {
                             let options = rune::FileDialogOptions { title: "选择工作目录".into(), ..Default::default() };
                             tx.open_folder(options, |s: &mut State, result, _| {
                                 if let Ok(Some(path)) = result {
@@ -2304,6 +2330,36 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                     .color(if live { tok::accent(0, true) } else { t.text_secondary.alpha(alpha) }),
             )
             .child(text(line).font(type_::LABEL).color(t.text_secondary.alpha(alpha)).truncate());
+        // 展开/收起 chevron：点击切换 job/follow 输出观察（kill 并列不嵌套——行本身非按钮）。
+        let chevron = if s.job_expanded.as_deref() == Some(job.id.as_str()) { "▾" } else { "▸" };
+        let exp_job = job.id.clone();
+        let exp_sid = s.selected.clone().unwrap_or_default();
+        let expanding = s.job_expanded.as_deref() != Some(job.id.as_str());
+        r = r.child(
+            row()
+                .key(format!("jobexp-{}", job.id))
+                .role("button")
+                .label(format!("{}输出", if expanding { "展开" } else { "收起" }))
+                .focusable(true)
+                .h(18.0)
+                .px(4.0)
+                .radius(4.0)
+                .center_y()
+                .child(text(chevron).font(type_::LABEL).color(t.text_secondary))
+                .on_press(move |s: &mut State| {
+                    if expanding {
+                        s.job_expanded = Some(exp_job.clone());
+                        s.job_output.clear();
+                        s.job_output_lossy = false;
+                        if !exp_sid.is_empty() {
+                            s.send(net::Cmd::FollowJob { session_id: exp_sid.clone(), job_id: exp_job.clone() });
+                        }
+                    } else {
+                        s.job_expanded = None;
+                        s.send(net::Cmd::UnfollowJob);
+                    }
+                }),
+        );
         if live {
             r = r.child(
                 row()
@@ -2324,6 +2380,21 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             );
         }
         jobs_area = jobs_area.child(r);
+        // 输出扩展区：展开的忙内任务输出尾（8KB 有界滚动）；lossy 标头注 retention 丢头。
+        if s.job_expanded.as_deref() == Some(job.id.as_str()) {
+            let tail: String = s.job_output.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("
+");
+            let body = if tail.is_empty() { "（尚无输出）".to_string() } else { tail };
+            let body = if s.job_output_lossy { format!("…
+{body}") } else { body };
+            jobs_area = jobs_area.child(
+                el().key(format!("jobout-{}", job.id))
+                    .w_full()
+                    .px(14.0)
+                    .py(3.0)
+                    .child(text(body).font(type_::LABEL).color(t.text_secondary.alpha(0.85))),
+            );
+        }
     }
     let jobs_strip = if s.jobs.is_empty() {
         None
@@ -2877,6 +2948,13 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     s.compat_enabled = true;
     s.web_url = Some("http://127.0.0.1:57760/?token=demo-token".into());
     // 排队编辑态视觉实证：q-demo-1 行内编辑中（预填全文改了一半）。
+    // 任务输出展开视觉实证：bash-1 展开 + 多行输出尾（lossy 省略头注）。
+    s.job_expanded = Some("bash-1".into());
+    s.job_output = "test auth login ... ok
+test auth refresh ... ok
+test wire mux ... ok
+".repeat(2);
+    s.job_output_lossy = true;
     // @ 文件提及候选视觉实证：活动 token + 混合候选（文件/目录）。
     s.at_token = "@car".into();
     for (path, is_dir) in [("rune/Cargo.toml", false), ("rune/Cargo.lock", false), ("rune/crates", true)] {

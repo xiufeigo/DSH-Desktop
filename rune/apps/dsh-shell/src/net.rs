@@ -141,6 +141,11 @@ pub enum Cmd {
     KillJob { session_id: String, job_id: String },
     /// @ 文件提及候选查询——响应回显 query 供 UI 丢弃过期帧。
     FileRefs { session_id: String, query: String },
+    /// 展开观察一个任务的输出（job/follow 流）——v1 单任务展开语义：跟随新的即弃旧的。
+    FollowJob { session_id: String, job_id: String },
+    /// 收起任务输出观察。
+    UnfollowJob,
+
     /// 回答 waterfall：value 是 outcome 的返回值——审批用词汇表字符串
     ///（"allowed-once"/"rejected"），user-questions 用 `{"answers":[…]}` 对象。
     AnswerWaterfall { event_id: String, value: Value },
@@ -156,6 +161,10 @@ pub enum NetEvent {
     JobsRoster { jobs: Vec<JobInfo> },
     /// fileReferences/list 响应：query 回显防过期（快速键入时乱序帧丢弃）。
     FileRefs { query: String, results: Vec<(String, bool)> },
+    /// job/follow output 帧：文本追加（chunks 已拼合）+ lossy 标记（retention 丢头）。
+    JobOutput { append: String, lossy: bool },
+    /// job/follow opened 锚：重置累积输出（重连/重开语义——from 之前的一概不知）。
+    JobOutputReset,
     /// 认证完成；host 进程在共享槽里（UI close 时经 `kill_shared_host` 同步杀）。
     Booted { port: u16, host: SharedHost, web_url: String },
     BootFailed(String),
@@ -232,6 +241,8 @@ struct Live {
     /// job/list 流：与 follow 同生命周期（会话切换即换开）——roster 是整集替换帧，
     /// 重连后首帧即真相（上游 service.d.ts 注释实证），无需增量合并。
     jobs_sid: Option<String>,
+    /// job/follow 输出观察流：v1 单任务——随展开开关，与 roster 流独立生命周期。
+    job_follow_sid: Option<String>,
 }
 
 enum MuxConn {
@@ -792,7 +803,7 @@ pub fn run(
         }
         Err(e) => eprintln!("[dsh-shell] catalog: query FAILED: {e}"),
     }
-    let mut mux_conn = MuxConn::Live(Live { mux, events_sid, workspace_sid, follow_sid: None, jobs_sid: None });
+    let mut mux_conn = MuxConn::Live(Live { mux, events_sid, workspace_sid, follow_sid: None, jobs_sid: None, job_follow_sid: None });
 
     match list_sessions(port, &cookie) {
         Ok(list) => {
@@ -1050,7 +1061,7 @@ pub fn run(
                     eprintln!("[dsh-shell] reconnect: mux reconnected (after {attempt} failed attempts)");
                     let events_sid = mux.open_stream("$events", dsh_wire::mux::events_payload());
                     let workspace_sid = mux.open_stream("workspace/follow", json!({"args":{}}));
-                    let mut live = Live { mux, events_sid, workspace_sid, follow_sid: None, jobs_sid: None };
+                    let mut live = Live { mux, events_sid, workspace_sid, follow_sid: None, jobs_sid: None, job_follow_sid: None };
                     if let Some(sess) = follow_session.clone() {
                         open_follow(&mut live, &sess);
                         eprintln!("[dsh-shell] reconnect: re-following {sess}（snapshot 权威重同步）");
@@ -1112,6 +1123,26 @@ pub fn run(
                         // Dead 期间只记期望：重连成功后按期望重开（快照重同步）。
                         follow_session = Some(id);
                     }
+                }
+                Cmd::FollowJob { session_id, job_id } => {
+                    if let MuxConn::Live(live) = &mut mux_conn {
+                        if let Some(old) = live.job_follow_sid.take() {
+                            live.mux.cancel_stream(&old);
+                        }
+                        live.job_follow_sid = Some(live.mux.open_stream(
+                            "job/follow",
+                            json!({"args": {"request": {"sessionId": session_id, "jobId": job_id}}}),
+                        ));
+                    }
+                    continue;
+                }
+                Cmd::UnfollowJob => {
+                    if let MuxConn::Live(live) = &mut mux_conn
+                        && let Some(old) = live.job_follow_sid.take()
+                    {
+                        live.mux.cancel_stream(&old);
+                    }
+                    continue;
                 }
                 Cmd::FileRefs { session_id, query } => {
                     let result = list_file_references(port, &cookie, &session_id, &query);
@@ -1412,6 +1443,33 @@ pub fn run(
                                 let inner = payload(&ev.value);
                                 if inner.get("type").and_then(Value::as_str) == Some("rows") {
                                     send(&ui, &waker, NetEvent::JobsRoster { jobs: JobInfo::parse_roster(&inner) });
+                                }
+                            }
+                        } else if Some(&ev.stream_id) == live.job_follow_sid.as_ref() {
+                            if ev.kind == StreamKind::Item {
+                                let inner = payload(&ev.value);
+                                match inner.get("type").and_then(Value::as_str) {
+                                    Some("opened") => send(&ui, &waker, NetEvent::JobOutputReset),
+                                    Some("output") => {
+                                        // chunks 拼合：at 序乱序到达由 host coalesce 保证（帧注释实证），
+                                        // gapBefore 标 retention 丢头——append 前插省略标记。
+                                        let mut text = String::new();
+                                        let mut lossy = inner.get("lossy").and_then(Value::as_bool).unwrap_or(false);
+                                        if let Some(chunks) = inner.get("chunks").and_then(Value::as_array) {
+                                            for c in chunks {
+                                                if c.get("gapBefore").and_then(Value::as_bool).unwrap_or(false) {
+                                                    lossy = true;
+                                                }
+                                                if let Some(t) = c.get("text").and_then(Value::as_str) {
+                                                    text.push_str(t);
+                                                }
+                                            }
+                                        }
+                                        if !text.is_empty() || lossy {
+                                            send(&ui, &waker, NetEvent::JobOutput { append: text, lossy });
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         } else if Some(&ev.stream_id) == live.follow_sid.as_ref() {

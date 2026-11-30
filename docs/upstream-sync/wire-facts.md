@@ -275,3 +275,13 @@
 - formatFileMention 规则：目录尾斜杠、含空格引号包裹。目录回填 `@dir/` 保持活动 token 可续钻。
 - UIA 端到端实证链：`@car` → SetValue 触发 on_input_change（**SetValue 走完整输入管线**——
   先前"绕过 handler"假设被证伪）→ RPC 发射 → 候选行渲染 → Invoke 回填 `@rune/Cargo.toml `。
+
+## job/follow 输出流（2026-11-30 live 实证）
+
+- `job/follow` 流：`{"args":{"request":{"sessionId","jobId"}}}`，帧三型——
+  `opened`（锚，携带 JobView + from offset，到达即重置累积）/ `output`（chunks[]+next 游标+lossy）/
+  `status`（终局与输出同流防竞态）。
+- JobChunk：`{at,text,channel?,gapBefore?}`——host coalesce 保序；gapBefore/lossy=retention 丢头。
+- UIA 端到端实证链：LLM 起 `ping 127.0.0.1 -n 8` 后台任务 → roster 行 → chevron 展开 →
+  follow 流 → 输出扩展区逐行渲染（含 Ping statistics 全文尾）。
+- 注意：pwsh 输出非 UTF-8 编码（GBK）——host 透传字节，中文行乱码是上游事实非客户端缺陷。
