@@ -152,6 +152,8 @@ struct State {
     compat_enabled: bool,
     /// 本次运行内是否开过浏览器（状态行显示用，不持久化）。
     compat_opened_once: bool,
+    /// 当前会话的后台任务花名册（job/list 整集替换帧驱动；空=隐藏条带）。
+    jobs: Vec<net::JobInfo>,
     /// 系统主题：启动时注册表检测（true=dark）。helper 渲染统一 tok::theme(s.dark)。
     dark: bool,
     /// 待发送图片附件（composer 粘贴捕获）——发送后清空。
@@ -233,6 +235,7 @@ impl State {
             settings_open: false,
             compat_enabled: load_settings().compat_enabled,
             compat_opened_once: false,
+            jobs: Vec::new(),
             dark: system_dark(),
             pending_images: Vec::new(),
             queue_editing: None,
@@ -251,6 +254,7 @@ impl State {
             return;
         }
         self.selected = Some(id.clone());
+        self.jobs.clear();
         self.timeline.clear();
         self.page_loading = false;
         self.page_anchor = None;
@@ -509,6 +513,10 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.host = Some(host);
                 s.web_url = Some(web_url);
             }
+            NetEvent::JobsRoster { jobs } => {
+                // 整集替换语义：roster 帧直接覆盖（空 vec = 条带隐藏）。
+                s.jobs = jobs;
+            }
             NetEvent::BootFailed(e) => {
                 s.conn = Conn::Failed(e);
             }
@@ -536,6 +544,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             NetEvent::SessionCreated(id) => {
                 eprintln!("[dsh-shell] ui: session created {id}");
                 s.selected = Some(id.clone());
+                s.jobs.clear();
                 s.timeline.clear();
                 s.page_loading = false;
                 s.page_exhausted = false;
@@ -2140,6 +2149,73 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         ).child(todo_area);
     }
 
+    // 后台任务条带：job/list roster 驱动——bash job/subagent 的 ambient 状态。
+    // running/stopping 可 ✕ kill（job.kill RPC）；终态行展示 detail 原因。
+    let mut jobs_area = col().w_full().px(12.0).py(4.0).gap(2.0);
+    for job in &s.jobs {
+        let (icon, live) = match job.status.as_str() {
+            "running" => ("▶", true),
+            "stopping" => ("⏸", true),
+            "completed" => ("✓", false),
+            "failed" => ("✗", false),
+            _ => ("⊘", false),
+        };
+        let alpha = if live { 1.0 } else { 0.55 };
+        let mut line = format!("{} · {}", job.kind, job.label);
+        if let Some(p) = &job.progress {
+            line.push_str(&format!(" · {p}"));
+        }
+        if !live && let Some(d) = &job.detail {
+            line.push_str(&format!(" · {d}"));
+        }
+        let job_id = job.id.clone();
+        let sid = s.selected.clone().unwrap_or_default();
+        let mut r = row()
+            .key(format!("job-{}", job.id))
+            .w_full()
+            .h(20.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(icon)
+                    .font(type_::LABEL)
+                    .color(if live { tok::accent(0, true) } else { t.text_secondary.alpha(alpha) }),
+            )
+            .child(text(line).font(type_::LABEL).color(t.text_secondary.alpha(alpha)).truncate());
+        if live {
+            r = r.child(
+                row()
+                    .key(format!("jobkill-{}", job.id))
+                    .role("button")
+                    .label(format!("取消任务 {}", job.label))
+                    .focusable(true)
+                    .h(18.0)
+                    .px(5.0)
+                    .radius(4.0)
+                    .center_y()
+                    .child(text("✕").font(type_::LABEL).color(t.text_secondary))
+                    .on_press(move |s: &mut State| {
+                        if !sid.is_empty() {
+                            s.send(net::Cmd::KillJob { session_id: sid.clone(), job_id: job_id.clone() });
+                        }
+                    }),
+            );
+        }
+        jobs_area = jobs_area.child(r);
+    }
+    let jobs_strip = if s.jobs.is_empty() {
+        None
+    } else {
+        let running = s.jobs.iter().filter(|j| j.status == "running" || j.status == "stopping").count();
+        let header = if running > 0 { format!("后台任务 {running} 运行中 / 共 {}", s.jobs.len()) } else { format!("后台任务 {}", s.jobs.len()) };
+        Some(
+            col().w_full().px(12.0).pt(4.0)
+                .child(text(header).font(type_::LABEL).color(t.text_secondary.alpha(0.6)))
+                .child(jobs_area),
+        )
+    };
+
     let mut pending_strip: Option<El> = None;
     // 待发送图片条：粘贴捕获的缩略图 + ✕ 移除——发送后随 composer 清空。
     if !s.pending_images.is_empty() {
@@ -2356,6 +2432,9 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     if !s.timeline.todos.is_empty() {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(todo_area);
+    }
+    if let Some(strip) = jobs_strip {
+        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(strip);
     }
     if !queued.is_empty() {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(queue_area);
@@ -2674,6 +2753,21 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     s.compat_enabled = true;
     s.web_url = Some("http://127.0.0.1:57760/?token=demo-token".into());
     // 排队编辑态视觉实证：q-demo-1 行内编辑中（预填全文改了一半）。
+    // 后台任务条带视觉实证：三态混合（running 带进度+✕ / completed / failed 带原因）。
+    for (id, kind, label, status, progress, detail) in [
+        ("bash-1", "bash", "npm test", "running", Some("3/10"), None),
+        ("subagent-2", "subagent", "explore repo", "completed", None, Some("exit code: 0")),
+        ("bash-3", "bash", "cargo build", "failed", None, Some("exit code: 101")),
+    ] {
+        s.jobs.push(net::JobInfo {
+            id: id.into(),
+            kind: kind.into(),
+            label: label.into(),
+            status: status.into(),
+            progress: progress.map(str::to_string),
+            detail: detail.map(str::to_string),
+        });
+    }
     // 图片附件视觉实证：两张待发送缩略图 + 移除按钮（1×1 红点/蓝点程序生成像素）。
     for rgb in [[255u8, 0, 0, 255], [0, 0, 255, 255]] {
         let px = rune::Pixels::new();

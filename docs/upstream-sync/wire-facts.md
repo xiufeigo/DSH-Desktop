@@ -254,3 +254,14 @@
 - live 实证：1×1 PNG base64 块随 prompt 发送 → `accepted:true` → turn `completed`（host admission 校验 mediaType/base64/尺寸， malformed 会被拒）。
 - 回显：user/message 事件的 content 数组含 image 块——客户端渲染需自行计数标注（blocks_text 只挑文本类）。
 - file 块走 `receiptId` 上传流（v2 未实装）。
+
+## jobs：后台任务 roster 流（2026-11-30 live 实证）
+
+- `job/list` 流（payload `{args:{request:{sessionId}}}`）：整集替换帧 `{type:"rows",jobs:[JobView]}`——
+  空集基线先行，lifecycle 变化即推新全集，无需增量合并（上游 service.d.ts 注释实证）。
+- JobView 实证帧（Windows host）：`{"id":"pwsh-1","kind":"pwsh","label":"Start-Sleep -Seconds 20","owner":<sid>,"status":"running","startedAt":…,"output":{"total":0,"earliest":0}}`
+- **kind 是开放命名空间**：Windows 上是 `pwsh` 非文档里的 `bash`（JobKindMap declaration merging）——客户端渲染不得假设枚举封闭。
+- status 五态：running/stopping/completed/killed/failed；progress 进度行 live 时有、detail 终局原因。
+- `job/kill` RPC：`{sessionId,jobId}` → `{outcome:"requested"|"already-finished"}`——fire-and-log，终局由 roster 回推。
+- 触发方式：LLM bash/pwsh 工具后台模式（`Start-Sleep` 实证）或 subagent spawn。
+- 未实装（v2）：`job/follow` 输出帧流（JobChunk at/text/channel/gapBefore + spillPaths）。

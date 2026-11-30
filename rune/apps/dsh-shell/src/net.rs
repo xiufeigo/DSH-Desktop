@@ -137,6 +137,8 @@ pub enum Cmd {
     Follow(String),
     /// images 是 base64 编码的 PNG（UI 侧编码好——net 层只做拼形）。
     Prompt { session_id: String, text: String, images: Vec<String> },
+    /// 人本取消后台任务（job.kill RPC）——终局由 roster 流回推。
+    KillJob { session_id: String, job_id: String },
     /// 回答 waterfall：value 是 outcome 的返回值——审批用词汇表字符串
     ///（"allowed-once"/"rejected"），user-questions 用 `{"answers":[…]}` 对象。
     AnswerWaterfall { event_id: String, value: Value },
@@ -148,6 +150,8 @@ pub enum Cmd {
 
 /// net → UI 事件。
 pub enum NetEvent {
+    /// job/list roster 整集替换（空 vec = 无任务——条带隐藏信号）。
+    JobsRoster { jobs: Vec<JobInfo> },
     /// 认证完成；host 进程在共享槽里（UI close 时经 `kill_shared_host` 同步杀）。
     Booted { port: u16, host: SharedHost, web_url: String },
     BootFailed(String),
@@ -221,6 +225,9 @@ struct Live {
     ///（wire-facts 实证形状），归档状态的唯一权威来源。
     workspace_sid: String,
     follow_sid: Option<String>,
+    /// job/list 流：与 follow 同生命周期（会话切换即换开）——roster 是整集替换帧，
+    /// 重连后首帧即真相（上游 service.d.ts 注释实证），无需增量合并。
+    jobs_sid: Option<String>,
 }
 
 enum MuxConn {
@@ -240,6 +247,50 @@ fn open_follow(live: &mut Live, session_id: &str) {
         live.mux.cancel_stream(&old);
     }
     live.follow_sid = Some(live.mux.open_stream("session/follow", follow_request_payload(session_id)));
+    if let Some(old) = live.jobs_sid.take() {
+        live.mux.cancel_stream(&old);
+    }
+    // job/list roster 流：后台任务（bash job/subagent）的会话级花名册。
+    // payload 形状与 session/follow 同构（typert args.request 包装，实证 schema 只有 sessionId）。
+    live.jobs_sid = Some(
+        live.mux.open_stream("job/list", json!({"args": {"request": {"sessionId": session_id}}})),
+    );
+}
+
+/// 后台任务花名册行（job/list 帧的 JobView 子集——output 坐标系 v2 follow 才用）。
+/// schema 实证：dsh-jobs/view.d.ts——status 五态、progress 进度行、detail 终局原因。
+#[derive(Debug, Clone)]
+pub struct JobInfo {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub status: String,
+    pub progress: Option<String>,
+    pub detail: Option<String>,
+}
+
+impl JobInfo {
+    /// job.list rows 帧整集解析——schema 外字段缺席容忍（上游随时加键）。
+    pub fn parse_roster(frame: &Value) -> Vec<JobInfo> {
+        frame
+            .get("jobs")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|j| {
+                        Some(JobInfo {
+                            id: j.get("id").and_then(Value::as_str)?.to_string(),
+                            kind: j.get("kind").and_then(Value::as_str).unwrap_or("").to_string(),
+                            label: j.get("label").and_then(Value::as_str).unwrap_or("").to_string(),
+                            status: j.get("status").and_then(Value::as_str).unwrap_or("running").to_string(),
+                            progress: j.get("progress").and_then(Value::as_str).map(str::to_string),
+                            detail: j.get("detail").and_then(Value::as_str).map(str::to_string),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -369,6 +420,19 @@ fn send_prompt(port: u16, cookie: &str, session_id: &str, text: &str, images: &[
 /// 审批的 value 是词汇表字符串（之外归一化 "unavailable"=fail closed，见模块文档）；
 /// user-questions 的 value 是 `{"answers":[{id,selected,custom?}]}`（host
 /// dsh-user-questions answerSchema 形状）。
+/// job.kill RPC——人本取消后台任务。schema 实证（types.d.ts）：
+/// `{sessionId, jobId}` → `{outcome: "requested"|"already-finished"}`。fire-and-log：
+/// 终局由 roster 流回推（整集替换帧），无需等响应同步 UI。
+fn kill_job(port: u16, cookie: &str, session_id: &str, job_id: &str) -> Result<Value, String> {
+    rpc(
+        port,
+        cookie,
+        "job/kill",
+        json!({"args": {"request": {"sessionId": session_id, "jobId": job_id}}}),
+    )
+    .map_err(|e| format!("job/kill: {e}"))
+}
+
 fn answer_waterfall(port: u16, cookie: &str, client_id: &str, event_id: &str, value: &Value) -> Result<(), String> {
     let payload = json!({"args":{
         "clientId": client_id,
@@ -711,7 +775,7 @@ pub fn run(
         }
         Err(e) => eprintln!("[dsh-shell] catalog: query FAILED: {e}"),
     }
-    let mut mux_conn = MuxConn::Live(Live { mux, events_sid, workspace_sid, follow_sid: None });
+    let mut mux_conn = MuxConn::Live(Live { mux, events_sid, workspace_sid, follow_sid: None, jobs_sid: None });
 
     match list_sessions(port, &cookie) {
         Ok(list) => {
@@ -961,7 +1025,7 @@ pub fn run(
                     eprintln!("[dsh-shell] reconnect: mux reconnected (after {attempt} failed attempts)");
                     let events_sid = mux.open_stream("$events", dsh_wire::mux::events_payload());
                     let workspace_sid = mux.open_stream("workspace/follow", json!({"args":{}}));
-                    let mut live = Live { mux, events_sid, workspace_sid, follow_sid: None };
+                    let mut live = Live { mux, events_sid, workspace_sid, follow_sid: None, jobs_sid: None };
                     if let Some(sess) = follow_session.clone() {
                         open_follow(&mut live, &sess);
                         eprintln!("[dsh-shell] reconnect: re-following {sess}（snapshot 权威重同步）");
@@ -1023,6 +1087,13 @@ pub fn run(
                         // Dead 期间只记期望：重连成功后按期望重开（快照重同步）。
                         follow_session = Some(id);
                     }
+                }
+                Cmd::KillJob { session_id, job_id } => {
+                    match kill_job(port, &cookie, &session_id, &job_id) {
+                        Ok(v) => eprintln!("[dsh-shell] job/kill {job_id}: {}", preview(&v, 120)),
+                        Err(e) => eprintln!("[dsh-shell] job/kill {job_id} FAILED: {e}"),
+                    }
+                    continue;
                 }
                 Cmd::Prompt { session_id, text, images } => {
                     let result = send_prompt(port, &cookie, &session_id, &text, &images);
@@ -1286,6 +1357,14 @@ pub fn run(
                                 }
                                 _ => send(&ui, &waker, NetEvent::Global(inner)),
                             }
+                        } else if Some(&ev.stream_id) == live.jobs_sid.as_ref() {
+                            // job/list rows 帧：整集替换语义——直接覆盖，无需合并。
+                            if ev.kind == StreamKind::Item {
+                                let inner = payload(&ev.value);
+                                if inner.get("type").and_then(Value::as_str) == Some("rows") {
+                                    send(&ui, &waker, NetEvent::JobsRoster { jobs: JobInfo::parse_roster(&inner) });
+                                }
+                            }
                         } else if Some(&ev.stream_id) == live.follow_sid.as_ref() {
                             let session_id = follow_session.clone().unwrap_or_default();
                             match ev.kind {
@@ -1401,5 +1480,37 @@ pub fn run(
             eprintln!("[dsh-shell] net: mux died — {reason}；自动重连已排起");
             send(&ui, &waker, NetEvent::MuxDied { reason });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_roster_full_shape() {
+        // schema 实证：dsh-jobs/view.d.ts JobView——五态 status + progress/detail 可缺。
+        let frame = json!({"type":"rows","jobs":[
+            {"id":"bash-1","kind":"bash","label":"npm test","status":"running","progress":"3/10"},
+            {"id":"subagent-2","kind":"subagent","label":"explore repo","status":"completed","detail":"exit code: 0"},
+            {"id":"bash-3","kind":"bash","label":"build","status":"failed","detail":"exit code: 3"}
+        ]});
+        let jobs = JobInfo::parse_roster(&frame);
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[0].id, "bash-1");
+        assert_eq!(jobs[0].progress.as_deref(), Some("3/10"));
+        assert_eq!(jobs[1].detail.as_deref(), Some("exit code: 0"));
+        assert_eq!(jobs[2].status, "failed");
+    }
+
+    #[test]
+    fn parse_roster_tolerates_missing_and_empty() {
+        // 整集替换空帧 = 无任务信号；schema 外字段/缺失键不 panic。
+        assert!(JobInfo::parse_roster(&json!({"type":"rows","jobs":[]})).is_empty());
+        assert!(JobInfo::parse_roster(&json!({"type":"rows"})).is_empty());
+        let j = JobInfo::parse_roster(&json!({"jobs":[{"id":"x-1"}]}));
+        assert_eq!(j.len(), 1);
+        assert_eq!(j[0].status, "running");
+        assert!(j[0].label.is_empty());
     }
 }
