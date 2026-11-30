@@ -485,3 +485,25 @@ v1 已落地（tab 切换+平铺账本 `4224521`）。v2 深化按序：
 ### 已落地
 - 轨迹账本行点击展开全文（`expanded_traj_rows`，展开态 selectable 可复制）——
   官方可展开单元格等价面
+
+
+## round-21 终评（目标收官）
+
+### 全量验证基线
+- 批量 4/4×N 全绿（build+pin/archive 8/8+@session+interact_full 13/13）
+- 单测 41+8 绿；编译零错误零警告
+
+### 已闭合表面（全部 live 实证）
+时间线（气泡/markdown/meta/折叠链/推理展开/完成徽章/时长/时间戳/用量）、
+composer（官方布局全选择器/附件/拖拽/粘贴/历史召回）、侧栏（品牌/nav三页/
+搜索/置顶/workspace分组管理/归档箱/用户卡片）、轨迹（账本/回合折叠/行展开/
+时长投影）、jobs页、插件页、设置五节（实账号数据）、双 hero、反馈/复制/
+分支/链接全 wired。
+
+### 能力/架构约束残件（议题关闭，非不为是不能）
+1. 插件 inventory 内容——cordis 客户端运行时数据，host 无 wire（考古实证）
+2. 头像远程图——native web_image 不拉取+依赖树零 TLS 客户端
+3. insertSessionBefore 拖拽排序——rune 无内部拖拽原语
+4. @mention pill 视觉——rune 实证不支持可编辑输入静态 pill
+5. compaction 账本条目——事件稀有，frame 下发未实证（到达时安全忽略）
+6. emoji 图标字形——用户豁免项
