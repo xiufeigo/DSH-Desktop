@@ -3185,6 +3185,26 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         if summary.len() > 160 {
             summary = summary.chars().take(160).collect::<String>() + "…";
         }
+        if r.kind == RowKind::Boundary {
+            // 回合组头（v2 层级第一步）：边界行不再平铺——粗体摘要+顶距+底线，
+            // 成员行视觉拱卫其下（官方 TrajectoryTurnHeader 的紧凑等价面）。
+            traj_rows = traj_rows.child(
+                col()
+                    .w_full()
+                    .pt(8.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .h(24.0)
+                            .gap(8.0)
+                            .center_y()
+                            .child(text(when).font(type_::LABEL).color(t.text_secondary.alpha(0.6)).w(64.0))
+                            .child(text(summary.clone()).font(type_::LABEL).color(t.text).truncate().grow(1.0).min_w(0.0)),
+                    )
+                    .child(el().w_full().h(1.0).fill(t.separator)),
+            );
+            continue;
+        }
         traj_rows = traj_rows.child(
             row()
                 .w_full()
