@@ -458,3 +458,15 @@ ws-rename-probe.mjs 即模板——比独立 boot 探针强在直击运行实例
 
 ### composer chips 已精修（round-17 补记）
 22px 胶囊+细描边+浅填充+次要色文字——interact_full 13/13 复验零回归
+
+
+## round-19 轨迹 v2 实施跳板（下轮直接执行）
+
+v1 已落地（tab 切换+平铺账本 `4224521`）。v2 深化按序：
+1. **turn 分组**：rows 按 Boundary 行（turn/end 徽章）切段，每段给
+   `回合 N · 用时 Xs` 组头（col 缩进成员行）——纯渲染重组零 wire 成本
+2. 组头可折叠（expanded_turns: HashSet<u64>，复用工具行折叠模式）
+3. 数据补全探针：DSH_SHELL_FOLLOW capture 抓 compaction/partial-assistant
+   帧是否下发——决定 contribution 词汇表能覆盖多少
+4. 时间线投影（TrajectoryTimeline 等价面）最后做——价值最低成本最高
+关键文件：main.rs traj_rows 构建块（搜「轨迹账本 v1」注释锚）。
