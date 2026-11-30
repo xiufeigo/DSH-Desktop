@@ -73,11 +73,14 @@ pub struct Row {
     /// assistant/message 的 message.id（wire 实证稳定 uuid）——messageFeedback
     /// 的评价目标键；仅 Assistant 行携带，其余行 None。
     pub message_id: Option<String>,
+    /// 事件 seq（wire 实证帧级单调）——session/fork atSeq 的分支点坐标；
+    /// 仅 assistant 文本行携带（branch 按钮的 fork 精度来源）。
+    pub seq: Option<u64>,
 }
 
 impl Row {
     pub fn new(kind: RowKind, text: impl Into<String>) -> Row {
-        Row { id: 0, kind, text: text.into(), approval: None, tool: None, message_id: None }
+        Row { id: 0, kind, text: text.into(), approval: None, tool: None, message_id: None, seq: None }
     }
 }
 
@@ -496,7 +499,7 @@ impl Timeline {
         self.has_more = has_more;
     }
 
-    fn fold_event(&mut self, ety: &str, data: &Value, _seq: u64) {
+    fn fold_event(&mut self, ety: &str, data: &Value, seq: u64) {
         match ety {
             "user/message" => {
                 self.close_step();
@@ -542,7 +545,7 @@ impl Timeline {
                     );
                 }
             }
-            "assistant/message" => self.fold_assistant(data),
+            "assistant/message" => self.fold_assistant(data, seq),
             "tool/call" => {
                 self.close_step();
                 let call_id = data.get("callId").and_then(Value::as_str).unwrap_or("");
@@ -644,6 +647,7 @@ impl Timeline {
                     approval: Some(Box::new(info)),
                     tool: None,
                     message_id: None,
+                    seq: None,
                 });
             }
             "approval/decided" => {
@@ -912,6 +916,7 @@ impl Timeline {
             approval: None,
             tool: Some(tool),
             message_id: None,
+            seq: None,
         });
         if !call_id.is_empty() {
             self.tool_rows.insert(call_id.to_string(), id);
@@ -921,7 +926,7 @@ impl Timeline {
 
     /// assistant/message：同一 (turn,step) 重发整段替换；新 step 追加。
     /// content 分块：reasoning → Reasoning 行，text → Assistant 行，tool-call → Tool 行。
-    fn fold_assistant(&mut self, data: &Value) {
+    fn fold_assistant(&mut self, data: &Value, seq: u64) {
         let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
         let step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
         // token 用量：data.usage 直取（host usageOf 实证首选路径）——按 (turn,step)
@@ -962,6 +967,7 @@ impl Timeline {
                             if !msg_id.is_empty() {
                                 r.message_id = Some(msg_id.clone());
                             }
+                            r.seq = Some(seq);
                             out.push(r);
                         }
                     }

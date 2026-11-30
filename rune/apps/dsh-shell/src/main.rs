@@ -843,6 +843,16 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             NetEvent::PinnedSessions(ids) => {
                 s.pinned = ids;
             }
+            NetEvent::ForkResult { result } => {
+                match result {
+                    Ok(new_id) => {
+                        // 分支即上下文：刷新列表（forked 会话经 upsert 到达）并选中。
+                        s.send(Cmd::RefreshSessions);
+                        s.select_session(new_id);
+                    }
+                    Err(e) => s.timeline.push(RowKind::Error, format!("分支失败：{e}")),
+                }
+            }
             NetEvent::SearchResults { query, result } => {
                 // 过期守卫：结果只对当前输入框文本负责——用户已改 query 则丢弃。
                 if query == s.search_edit.text.trim() {
@@ -2102,13 +2112,52 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
         .py(6.0)
         .fill(fill)
         .child(content);
+    // 消息级 Copy（官方 UX：user/assistant 行都有）——复制原文进剪贴板，
+    // 与代码块复制同 Tx::copy 道。助手行与 feedback 同排；user 行独立小行。
+    let copy_btn = |id: u64, body: String| {
+        row()
+            .key(format!("copy-msg-{id}"))
+            .role("button")
+            .label("复制消息")
+            .focusable(true)
+            .h(18.0)
+            .px(5.0)
+            .radius(3.0)
+            .center_y()
+            .child(text("📋").font(type_::LABEL).color(t.text_secondary.alpha(0.8)))
+            .on_press_tx(move |_s: &mut State, tx| {
+                tx.copy(body.clone());
+            })
+    };
+    if r.kind == RowKind::User {
+        body_col = body_col.child(row().pt(2.0).child(copy_btn(r.id, r.text.clone())));
+    }
     // messageFeedback thumbs：assistant 行且带 message.id 时渲染——
     // 小按钮常驻（hover 显隐在 rune 无成熟机制，常驻低成本可发现）。
     if r.kind == RowKind::Assistant
         && let Some(mid) = &r.message_id
     {
         let cur = s.feedback.get(mid).map(|(rating, _)| rating.as_str());
-        let mut fb = row().gap(4.0).pt(4.0);
+        let mut fb = row().gap(4.0).pt(4.0).child(copy_btn(r.id, r.text.clone()));
+        // 分支钮（官方「Branch into a new conversation」等价面）：session/fork
+        // atSeq=本行事件 seq——在该消息处切开派生新会话；wire schema 实证可选参。
+        if let (Some(seq), Some(sel)) = (r.seq, s.selected.clone()) {
+            fb = fb.child(
+                row()
+                    .key(format!("branch-{}", r.id))
+                    .role("button")
+                    .label("分支为新会话")
+                    .focusable(true)
+                    .h(18.0)
+                    .px(5.0)
+                    .radius(3.0)
+                    .center_y()
+                    .child(text("🌿").font(type_::LABEL).color(t.text_secondary.alpha(0.8)))
+                    .on_press(move |s: &mut State| {
+                        s.send(Cmd::ForkSession { session_id: sel.clone(), at_seq: Some(seq) });
+                    }),
+            );
+        }
         for (glyph, rating, tip) in [("👍", "positive", "好评"), ("👎", "negative", "差评")] {
             let on = cur == Some(rating);
             let mid_c = mid.clone();
@@ -2741,7 +2790,18 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .label("输入消息")
         .grow(1.0)
         .color(t.text)
-        .placeholder("输入消息，/ 命令，@ 文件或会话——Enter 发送，Shift+Enter 换行", t.text_secondary)
+        // 官方双态占位符（勘察实证）：home/blank=「描述构建目标」，
+        // 已启动会话=「Message or run a task」——按 blank 态切换。
+        .placeholder(
+            if s.selected.as_ref().is_some_and(|id| {
+                s.sessions.iter().find(|x| &x.id == id).is_some_and(|x| x.blank)
+            }) {
+                "描述你想构建的目标，/ 命令，@ 文件或会话——Enter 发送，Shift+Enter 换行"
+            } else {
+                "输入消息，/ 命令，@ 文件或会话——Enter 发送，Shift+Enter 换行"
+            },
+            t.text_secondary,
+        )
         .on_edit(|s: &mut State| &mut s.input)
         .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx| match ev.key {
             rune::Key::Up => history_key(s, true),

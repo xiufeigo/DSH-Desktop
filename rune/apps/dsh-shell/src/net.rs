@@ -142,6 +142,9 @@ pub enum Cmd {
     FeedbackList { session_id: String },
     /// 中断会话当前生成（session/cancel——idle 也返回 accepted，host 幂等）。
     CancelSession { session_id: String },
+    /// 分支会话（session/fork）——官方「Branch into a new conversation」等价面：
+    /// atSeq 分支点（assistant 行 seq——在该消息处切开）；None=fork 最新末端。
+    ForkSession { session_id: String, at_seq: Option<u64> },
     /// 移除排队输入（session/updateQueue remove）——确认经 splice 回声被动到达。
     RemoveQueued { session_id: String, item_id: String },
     /// 编辑排队输入（session/updateQueue edit）——text 替换项全文；确认同经 splice 回声。
@@ -210,6 +213,8 @@ pub enum NetEvent {
     PinnedSessions(Vec<String>),
     /// archiveSession RPC 失败（成功时集合经 ArchivedSessions 到达）。
     ArchiveError { session_id: String, error: String },
+    /// session/fork 终局：成功给新会话 id（UI 随即选中——分支即上下文）。
+    ForkResult { result: Result<String, String> },
     /// session/cancel RPC 结果。accepted=true 只代表 host 受理中断意图——
     /// 真正的终局确认是 follow 流的 turn/end reason（aborted 家族，wire-facts 实证）。
     CancelResult { session_id: String, result: Result<(), String> },
@@ -644,6 +649,20 @@ fn archive_session(port: u16, cookie: &str, session_id: &str) -> Result<Vec<Stri
 }
 
 /// pin/unpin 同形：echo 全量 pinnedSessionIds（最新 pin 在前——数组序即排序键）。
+/// session/fork：分支新会话（wire schema 实证 {sessionId, atSeq?} → {sessionId}）。
+fn fork_session(port: u16, cookie: &str, session_id: &str, at_seq: Option<u64>) -> Result<String, String> {
+    let mut req = json!({"sessionId": session_id});
+    if let Some(s) = at_seq {
+        req["atSeq"] = json!(s);
+    }
+    let payload = json!({"args":{"request": req}});
+    let v = rpc(port, cookie, "session/fork", payload).map_err(|e| format!("session/fork: {e}"))?;
+    v.get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "session/fork: missing sessionId in result".to_string())
+}
+
 fn pin_session(port: u16, cookie: &str, session_id: &str) -> Result<Vec<String>, String> {
     let payload = json!({"args":{"request":{"sessionId": session_id}}});
     let v = rpc(port, cookie, "workspace/pinSession", payload).map_err(|e| format!("workspace/pinSession: {e}"))?;
@@ -1534,6 +1553,10 @@ pub fn run(
                     }
                 };
                 send(&ui, &waker, NetEvent::FeedbackDone { session_id, message_id, result: done });
+            }
+            Cmd::ForkSession { session_id, at_seq } => {
+                    let result = fork_session(port, &cookie, &session_id, at_seq);
+                    send(&ui, &waker, NetEvent::ForkResult { result });
             }
             Cmd::PinSession { session_id } => {
                     match pin_session(port, &cookie, &session_id) {
