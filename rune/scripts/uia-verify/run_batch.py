@@ -4,8 +4,7 @@
 import subprocess, sys, io, os, time
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 ROOT = r'C:\sensorsdata\main\program\DSH-Desktop'
-RUNE = ROOT + r'
-une'
+RUNE = ROOT + r'\rune'
 os.chdir(RUNE)
 
 def run(cmd, timeout=600):
@@ -28,7 +27,7 @@ rec('build', rc == 0, out[-160:] if rc else '')
 
 if rc == 0:
     # 1. 启动 app（无 follow——主界面验证 pin/archive）
-    exe = RUNE + r'	arget\debug\dsh-shell.exe'
+    exe = RUNE + r'\target\debug\dsh-shell.exe'
     subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(4)
 
@@ -36,16 +35,14 @@ if rc == 0:
     rc, out = run('python scripts/uia-verify/verify_pin_archive.py', 240)
     passed = 'SUMMARY' in out and out.split('SUMMARY')[1].strip().startswith(tuple(str(i) for i in range(3, 20)))
     lines = [l for l in out.splitlines() if l.startswith(('PASS', 'FAIL', '=='))]
-    print('
-'.join(lines[:14]), flush=True)
+    print('\n'.join(lines[:14]), flush=True)
     fails = [l for l in lines if l.startswith('FAIL')]
     rec('pin/archive roundtrip', rc == 0 and not fails, '; '.join(fails[:2]))
 
     # 3. @session 引用验证
     rc, out = run('python scripts/uia-verify/verify_session_ref.py', 120)
     lines = [l for l in out.splitlines() if l.startswith(('PASS', 'FAIL'))]
-    print('
-'.join(lines), flush=True)
+    print('\n'.join(lines), flush=True)
     fails = [l for l in lines if l.startswith('FAIL')]
     rec('@session reference', rc == 0 and not fails, '; '.join(fails[:2]))
 
