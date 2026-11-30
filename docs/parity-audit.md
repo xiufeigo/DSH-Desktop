@@ -89,3 +89,16 @@ settings-general/account/models/agent-loop/shell/web-search/session-log/plugin-i
 
 wire 事实新增：messageFeedback 三方法全是 domain union 双层包装；
 version-conflict 时 error.current 携带权威态（并发恢复钩子，未实施）。
+
+### 模型层修复（round-10 重大突破）
+
+**根因**：`~/.dsh/profiles/web/cordis.patch.yml` 在 11-29 腐坏事件后只镜像了
+stepfun 一家供应商（desktop profile 有全量 7 家）——web profile 下
+minimax/sensorsdata 等全部 model-unavailable，唯一注册的 stepfun 订阅已死。
+与僵死群无关（独立验证）。
+
+**修复**：desktop 的完整 llm-pi-ai 条目（7 供应商 214 行）移植入 web profile
+（备份 .bak-devin-repair-*）；默认模型 step-5-preview → sensorsdata/glm-5.3-flash。
+
+**实证**：`smoke exit 0 turn/end completed`——带 override 与默认模型双路径全通。
+smoke 验证基建全面解禁，所有模型依赖的积压验证解锁。
