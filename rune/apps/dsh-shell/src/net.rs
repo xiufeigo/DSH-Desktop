@@ -1349,14 +1349,19 @@ pub fn run(
                 let r = rpc(port, &cookie, "messageFeedback/list", json!({"args": {"request": {"sessionId": session_id}}}));
                 match r {
                     Ok(v) => {
-                        // list 结果形状容错遍历：找 entries/feedbacks/items 数组，
-                        // 每项 {messageId,rating,version}——三键缺一即跳过该行。
+                        // domain union 实证（typert schema）：rpc() 解传输层后，业务层
+                        // 仍裹一层 {ok:true,value:{items:[…]}}——数组在 value.items。
+                        // 容错遍历两层容器 × 若干键名。
                         let mut ratings = Vec::new();
-                        for key in ["entries", "feedbacks", "items", "value", "result"] {
-                            if let Some(arr) = v.get(key).and_then(Value::as_array) {
-                                scan_feedback_entries(arr, &mut ratings);
-                                break;
+                        let inner = v.get("value").filter(|x| x.is_object());
+                        for container in [inner, Some(&v)].into_iter().flatten() {
+                            for key in ["items", "entries", "feedbacks"] {
+                                if let Some(arr) = container.get(key).and_then(Value::as_array) {
+                                    scan_feedback_entries(arr, &mut ratings);
+                                    break;
+                                }
                             }
+                            if !ratings.is_empty() { break; }
                         }
                         if ratings.is_empty() {
                             if let Some(arr) = v.as_array() { scan_feedback_entries(arr, &mut ratings); }
@@ -1376,11 +1381,21 @@ pub fn run(
                 let r = rpc(port, &cookie, "messageFeedback/put", json!({"args": {"request": req}})).map_err(|e| e.to_string());
                 let done = match r {
                     Ok(v) => {
-                        // 成功形状 {ok:true,value:{messageId,rating,version,…}}——版本回写供改评。
-                        let value = v.get("value").cloned().unwrap_or(v.clone());
-                        let new_ver = value.get("version").and_then(Value::as_str).unwrap_or("").to_string();
-                        let new_rating = value.get("rating").and_then(Value::as_str).unwrap_or(&rating).to_string();
-                        if new_ver.is_empty() { Err(format!("put: no version in {}", preview(&v, 200))) } else { Ok(Some((new_rating, new_ver))) }
+                        // domain union：{ok:false,error:{code,message,current?}} 走业务错误面
+                        // （version-conflict 时 current 携带权威态——list 修复后正常流程
+                        // 不应踩冲突，此路径是并发/陈旧防御）。
+                        if v.get("ok").and_then(Value::as_bool) == Some(false) {
+                            let err = v.get("error").cloned().unwrap_or(Value::Null);
+                            let code = err.get("code").and_then(Value::as_str).unwrap_or("unknown");
+                            let msg = err.get("message").and_then(Value::as_str).unwrap_or("");
+                            Err(format!("put: {code}: {msg}"))
+                        } else {
+                            // 成功形状 {ok:true,value:{messageId,rating,version,…}}——版本回写供改评。
+                            let value = v.get("value").cloned().unwrap_or(v.clone());
+                            let new_ver = value.get("version").and_then(Value::as_str).unwrap_or("").to_string();
+                            let new_rating = value.get("rating").and_then(Value::as_str).unwrap_or(&rating).to_string();
+                            if new_ver.is_empty() { Err(format!("put: no version in {}", preview(&v, 200))) } else { Ok(Some((new_rating, new_ver))) }
+                        }
                     }
                     Err(e) => Err(e),
                 };

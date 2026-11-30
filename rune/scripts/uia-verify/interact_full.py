@@ -24,6 +24,15 @@ def connect():
 
 app, win = connect()
 
+# 开局态复位：模态遮挡会级联毒化全部断言——上轮残留的设置面板先关掉。
+time.sleep(0.5)
+for d in win.descendants(control_type='Button'):
+    if (d.element_info.name or '') == '关闭设置':
+        try: d.iface_invoke.Invoke()
+        except Exception: pass
+        time.sleep(0.8)
+        break
+
 def invoke(el):
     try: el.iface_invoke.Invoke(); return True
     except Exception: return False
@@ -101,7 +110,7 @@ if not atbtn:
 if atbtn:
     invoke(atbtn[0]); time.sleep(0.8)
     v = composer_value() or ''
-    step('C2 @mention refill closed-loop', v.startswith('@rune/'), repr(v[:40]))
+    step('C2 @mention refill closed-loop', v.startswith('@') and len(v) > 6 and v.endswith(' '), repr(v[:40]))
 else:
     step('C2 @mention refill closed-loop', False, 'candidate button not found')
 
@@ -118,12 +127,12 @@ if gear:
     step('D2 settings dialog + compat-layer copy', len(dlg) >= 2, dlg[:2])
     hint = texts(lambda n: '报错' in (n or '') or '未启动' in (n or '') or '按需' in (n or ''))
     step('D3 react-plugin warning hint', len(hint) >= 1, hint[:1])
-    # 关闭面板——× 按钮（对话框内，非窗口关闭）
-    x = buttons(lambda n: n == '×')
-    if x: invoke(x[0]); time.sleep(0.8)
+    # 关闭面板——实名「关闭设置」（绝不碰「关闭」=窗口关闭，round-8 事故）
+    x = buttons(lambda n: n == '关闭设置')
+    if x:
+        invoke(x[0]); time.sleep(0.8)
     else:
-        x = buttons(lambda n: n in ('关闭', '✕'))
-        if x and len(x) > 1: invoke(x[-1]); time.sleep(0.8)
+        step('D4 settings close button found', False, 'named button missing')
 
 # ============ E. 搜索面 ============
 search = texts(lambda n: False)  # 占位

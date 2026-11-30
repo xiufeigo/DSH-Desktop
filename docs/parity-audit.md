@@ -70,3 +70,22 @@ settings-general/account/models/agent-loop/shell/web-search/session-log/plugin-i
 - envelope：`{"args":{"request":{"sessionId"}}}`——request 命名参族（区别于 commands 的 agentId 位置参）
 - 实施：FetchSkills 与命令目录同生命周期懒拉取，候选合流斜杠建议条（标注 `skill ·` 前缀区分）
 - **live UIA 实证**：composer `/` → `/diagnose-windows-sandbox-acl`、`/gemini-frontend-design` 真实候选渲染；modelInvocable=false 的 "user only" 标注未做（v2 候选）
+
+### round-10 交互验证季（本轮）
+
+**系统性交互验证落地**：`interact_full.py` 模型无关验证套件 12/13 绿
+（斜杠命令/skill/@提及/设置面板/兼容层文案全链）。关键基建教训：开局态复位
+（模态残留级联毒化）、元素用前重取、「关闭设置」实名选择器（不碰窗口「关闭」）。
+
+**两个架构级缺陷捕获**：
+1. **孤儿 host 僵死群**（`318f849`）：taskkill shell 漏收 host——机器积存十余
+   `--profile web` 孤儿 node，持会话写租约导致写路径 RPC（commands/list 等）
+   全员 writer-held。Windows Job Object（KILL_ON_JOB_CLOSE）结构性根治，
+   杀 shell 实证 host 随死
+2. **feedback domain union 解析**（本轮）：rpc() 解传输层后业务层仍裹
+   `{ok:true,value:{items}}`——list 永远 0 entries，客户端以为无评价重复 put
+   踩 version-conflict。修复后全环实证：list 1 entry → 点击 toggle-off →
+   delete Ok(None) → 再 list 0 entries。**feedback 特性正式验收**
+
+wire 事实新增：messageFeedback 三方法全是 domain union 双层包装；
+version-conflict 时 error.current 携带权威态（并发恢复钩子，未实施）。
