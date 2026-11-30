@@ -258,6 +258,16 @@ impl Timeline {
         self.last_permission_preset.as_deref()
     }
 
+    /// turn/step 计数（官方状态 chip「3 turns 29 steps」等价面）：
+    /// usage_steps 键控——turn 数=去重 turn 数，step 数=记录条数。
+    pub fn turn_step_counts(&self) -> (usize, usize) {
+        let mut turns = std::collections::HashSet::new();
+        for &(t, _) in self.usage_steps.keys() {
+            turns.insert(t);
+        }
+        (turns.len(), self.usage_steps.len())
+    }
+
     /// 缓存命中率：cache_read / 输入侧全量（host cache-hit 口径——
     /// 命中部分是免重新计费的读取）。无输入返回 0。
     pub fn cache_hit_rate(&self) -> f64 {

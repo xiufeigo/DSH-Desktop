@@ -2746,6 +2746,10 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         let tl = &s.timeline;
         let (inp, out) = tl.token_usage();
         if inp > 0 || out > 0 {
+            let (turns, steps) = tl.turn_step_counts();
+            if turns > 0 {
+                metrics += &format!(" · {turns} 转 {steps} 步");
+            }
             metrics += &format!(" · 入{}/出{}", fmt_tokens(inp), fmt_tokens(out));
             let hit = tl.cache_hit_rate();
             if hit > 0.0 {
