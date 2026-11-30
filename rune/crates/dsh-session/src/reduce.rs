@@ -156,6 +156,10 @@ pub struct Timeline {
     /// 项 = (content, status)；status ∈ completed/pending/in_progress（schema 实证）。
     /// 是"当前状态"而非历史事件——UI 渲染为常驻条而非时间线行。
     pub todos: Vec<(String, String)>,
+    /// 交付物清单：deliverables/presented 事件累积（present 工具语义=agent 明示
+    /// 「这是我产出的文件」）。(path, description)——path 去重后写覆盖（同文件
+    /// 多次交付取最新描述）；turn/callId 是溯源信息，UI v1 不呈示。
+    pub deliverables: Vec<(String, String)>,
     next_id: u64,
 }
 
@@ -285,6 +289,7 @@ impl Timeline {
         self.inbox_next_turn.clear();
         self.inbox_next_step.clear();
         self.todos.clear();
+        self.deliverables.clear();
         // next_id 不清零：id 只需稳定唯一，跨会话单调无妨。
     }
 
@@ -713,7 +718,24 @@ impl Timeline {
             "sandbox/mode" => {}
             // compaction 机械边界静默——summary 才是信息量载体（shadowedTokenCount + 摘要文本）。
             "compaction/start" | "compaction/end" => {}
-            "compaction/summary" => {
+                        "deliverables/presented" => {
+                // files:[{path,description?}]——path 去重后写覆盖（同文件多次交付
+                // 取最新）；schema 实证于 dsh-tool-present（tools/result 非错误才落）。
+                if let Some(files) = data.get("files").and_then(Value::as_array) {
+                    for f in files {
+                        let path = f.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        if path.is_empty() {
+                            continue;
+                        }
+                        let desc = f.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+                        match self.deliverables.iter_mut().find(|(p, _)| *p == path) {
+                            Some(entry) => entry.1 = desc,
+                            None => self.deliverables.push((path, desc)),
+                        }
+                    }
+                }
+            }
+"compaction/summary" => {
                 // 上下文压缩是重要会话时刻：N tokens 被折叠为摘要——用户需要知道
                 // 上文不再是原文。schema 实证：shadowedTokenCount/summary(ContentBlock[])。
                 let tokens = data.get("shadowedTokenCount").and_then(Value::as_u64).unwrap_or(0);
@@ -1762,4 +1784,21 @@ mod tests {
         tl.fold_snapshot(&snap(serde_json::json!({"next-turn": [], "next-step": []})));
         assert!(tl.inbox_next_turn.is_empty());
     }
+
+    #[test]
+    fn deliverables_presented_dedupes_by_path() {
+        let mut tl = Timeline::default();
+        let ev = |turn: u64, files: serde_json::Value| serde_json::json!({
+            "type":"event","event":{"type":"deliverables/presented","seq":turn,"time":0,
+                "data":{"turn":turn,"callId":"c1","files":files}}
+        });
+        tl.fold(&ev(1, serde_json::json!([{"path":"out/a.md","description":"初稿"}])));
+        tl.fold(&ev(2, serde_json::json!([{"path":"out/b.txt"},{"path":"out/a.md","description":"终稿"}])));
+        assert_eq!(tl.deliverables.len(), 2);
+        // path 去重后写覆盖：a.md 取最新描述；b.txt 无描述为空串。
+        let a = tl.deliverables.iter().find(|(p, _)| p == "out/a.md").unwrap();
+        assert_eq!(a.1, "终稿");
+        assert!(tl.deliverables.iter().any(|(p, _)| p == "out/b.txt"));
+    }
+
 }

@@ -1098,6 +1098,23 @@ fn decode_thumb(png: &[u8]) -> Option<rune::Pixels> {
 /// 系统浏览器打开 URL——兼容层按需加载的执行点：只有这里才产生浏览器进程，
 /// 不点击则零占用（OpenCode 浏览器网关同哲学）。Windows `start` 的引号解析怪癖：
 /// 空标题占位 + URL 整体引号。
+/// 交付物文件打开：OS 默认处理器（explorer 直开——无 shell 拼接注入面）。
+/// 相对路径按会话 cwd 解析；失败静默落日志（文件可能已被移动/删除——
+/// 交付物是历史声明不是现存保证）。
+fn open_deliverable(path: &str, cwd: &str) {
+    // Path::join 天然处理分隔符与绝对路径（绝对 path 时 join 直接返回 path）——
+    // 不手写反斜杠拼接。
+    let resolved = if cwd.is_empty() {
+        std::path::PathBuf::from(path)
+    } else {
+        std::path::Path::new(cwd).join(path)
+    };
+    let r = std::process::Command::new("explorer.exe").arg(&resolved).spawn();
+    if let Err(e) = r {
+        eprintln!("[dsh-shell] deliverable open failed for {}: {e}", resolved.display().to_string().chars().take(80).collect::<String>());
+    }
+}
+
 fn open_in_browser(url: &str) {
     #[cfg(target_os = "windows")]
     let r = std::process::Command::new("cmd").args(["/c", "start", "", url]).spawn();
@@ -2597,6 +2614,44 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         )
     };
 
+    // 交付物条带：present 工具声明的产出文件——点击行 OS 默认打开。
+    // 与 jobs 同哲学：当前状态而非时间线行（不落行重复信息）。
+    let deliver_strip = if s.timeline.deliverables.is_empty() {
+        None
+    } else {
+        let cwd = s.sessions.iter().find(|x| Some(x.id.as_str()) == s.selected.as_deref()).map(|x| x.cwd.clone()).unwrap_or_default();
+        let mut rows = row().w_full().px(12.0).py(4.0).gap(8.0).center_y().wrap();
+        for (i, (path, desc)) in s.timeline.deliverables.iter().enumerate() {
+            let base = path.replace('\\', "/");
+            let base = base.rsplit('/').next().unwrap_or(&base).to_string();
+            let path_c = path.clone();
+            let cwd_c = cwd.clone();
+            let tip = if desc.is_empty() { path.clone() } else { format!("{path}
+{desc}") };
+            rows = rows.child(
+                row()
+                    .key(format!("dlvr-{i}"))
+                    .role("button")
+                    .label(format!("打开交付物 {base}"))
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .gap(4.0)
+                    .radius(5.0)
+                    .center_y()
+                    .fill(t.control_off.alpha(0.4))
+                    .help(tip)
+                    .child(text(format!("📦 {base}")).font(type_::LABEL).color(t.text))
+                    .on_press(move |_s: &mut State| open_deliverable(&path_c, &cwd_c)),
+            );
+        }
+        Some(
+            col().w_full().px(0.0).pt(2.0)
+                .child(text(format!("交付物 {}", s.timeline.deliverables.len())).font(type_::LABEL).color(t.text_secondary.alpha(0.6)).px(12.0))
+                .child(rows),
+        )
+    };
+
     let mut pending_strip: Option<El> = None;
     // 待发送图片条：粘贴捕获的缩略图 + ✕ 移除——发送后随 composer 清空。
     if !s.pending_images.is_empty() || !s.pending_files.is_empty() {
@@ -2840,6 +2895,9 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     if !s.timeline.todos.is_empty() {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(todo_area);
+    }
+    if let Some(strip) = deliver_strip {
+        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(strip);
     }
     if let Some(strip) = jobs_strip {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(strip);
@@ -3161,13 +3219,22 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     ]})));
     // 设置面板视觉实证：开启态 + 兼容层已启用 + web_url 就绪——
     // toggle/提示文案/打开按钮三要素应全部可见。
-    s.settings_open = true;
+    s.settings_open = false; // 已验证入库——常开阻碍同场景其他条带的 UIA 验证（模态霸占 a11y 树）
     s.compat_enabled = true;
     s.web_url = Some("http://127.0.0.1:57760/?token=demo-token".into());
     // 排队编辑态视觉实证：q-demo-1 行内编辑中（预填全文改了一半）。
     // 文件附件视觉实证：两条待发送文件行（名称 + ✕ 移除）。
     // messageFeedback 视觉实证：demo-msg-1 已评 positive——thumbs 行渲染 + on 态填充。
     s.feedback.insert("demo-msg-1".into(), ("positive".into(), "v7".into()));
+    // deliverables 视觉实证：三条交付物（含重复 path 去重语义 + 长描述 tooltip）。
+    s.timeline.fold(&ev("deliverables/presented", serde_json::json!({
+        "turn": 1, "callId": "c-demo",
+        "files": [
+            {"path": "src/http.rs", "description": "keep-alive 连接池实现"},
+            {"path": "docs/migration.md"},
+            {"path": "src/pool.rs", "description": "池化核心：余热复用 + 并发上限"},
+        ],
+    })));
     s.pending_files.push(("main.rs".into(), vec![0u8; 42_000].into()));
     s.pending_files.push(("design.pdf".into(), vec![0u8; 1_280_000].into()));
     // 任务输出展开视觉实证：bash-1 展开 + 多行输出尾（lossy 省略头注）。
