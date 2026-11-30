@@ -212,6 +212,8 @@ struct State {
     /// chat 视图折叠的回合集合（boundary 行 id）——折叠只隐工具/推理工作行，
     /// 用户/助手消息保持可见（官方 collapse chain 语义）。
     collapsed_chat_turns: std::collections::HashSet<u64>,
+    /// 展开全文的推理行集合——官方 thinking 展开等价面。
+    expanded_reasoning: std::collections::HashSet<u64>,
     /// 账号投影（侧栏底部用户卡片）——启动时 account/getProfile+getBalance 双查。
     account_name: String,
     account_contact: String,
@@ -335,6 +337,7 @@ impl State {
             view_jobs: false,
             view_plugins: false,
             collapsed_chat_turns: std::collections::HashSet::new(),
+            expanded_reasoning: std::collections::HashSet::new(),
             account_name: String::new(),
             account_contact: String::new(),
             account_balance: String::new(),
@@ -2238,9 +2241,10 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
     let content = if r.kind == RowKind::Assistant {
         assistant_md(r, streaming, s.dark)
     } else {
-        // 思维链很长，切片里截断显示（原文在 capture/日志里）。
-        let body = if r.kind == RowKind::Reasoning && r.text.len() > 500 {
-            format!("{}…（思考链共 {} 字符，截断显示）", reduce::floor_char_boundary(&r.text, 500), r.text.len())
+        // 思维链默认截断（点击行展开全文——官方 thinking 展开等价面）。
+        let expanded = r.kind == RowKind::Reasoning && s.expanded_reasoning.contains(&r.id);
+        let body = if r.kind == RowKind::Reasoning && r.text.len() > 500 && !expanded {
+            format!("{}…（思考链共 {} 字符——点击展开）", reduce::floor_char_boundary(&r.text, 500), r.text.len())
         } else {
             r.text.clone()
         };
@@ -2257,6 +2261,19 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
         .py(if is_user { 7.0 } else { 6.0 })
         .fill(fill)
         .child(content);
+    if r.kind == RowKind::Reasoning && r.text.len() > 500 {
+        let rid = r.id;
+        body_col = body_col
+            .key(format!("reasoning-{rid}"))
+            .role("button")
+            .label("思考链——点击展开或收起全文")
+            .focusable(true)
+            .on_press(move |s: &mut State| {
+                if !s.expanded_reasoning.remove(&rid) {
+                    s.expanded_reasoning.insert(rid);
+                }
+            });
+    }
     if !is_user {
         body_col = body_col.grow(1.0).min_w(0.0);
     }
