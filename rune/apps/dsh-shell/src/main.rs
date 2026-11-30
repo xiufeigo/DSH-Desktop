@@ -2384,8 +2384,35 @@ fn sidebar(s: &State) -> El {
             usize::MAX
         };
         let mut row_i = 0usize;
+        // 📌 置顶专节（pin 的核心价值是快速可达——埋进低位 cwd 组等于没 pin，
+        // row-93 实证教训）。pinned 数组序即权威次序（most-recent-first）。
+        let pinned_rows: Vec<usize> = s
+            .pinned
+            .iter()
+            .filter_map(|pid| s.sessions.iter().position(|x| &x.id == pid))
+            .collect();
+        if !pinned_rows.is_empty() {
+            list = list.child(
+                row()
+                    .key("pinned-hdr")
+                    .w_full()
+                    .h(24.0)
+                    .px(8.0)
+                    .center_y()
+                    .child(text(format!("📌 已置顶（{}）", pinned_rows.len())).font(type_::LABEL).color(t.text_secondary)),
+            );
+            for i in pinned_rows {
+                visible += 1;
+                list = list.child(session_row(s, &s.sessions[i], row_i));
+                row_i += 1;
+            }
+        }
         for gk in &group_order {
-            let mut members: Vec<usize> = grouped.iter().copied().filter(|&i| group_key(i) == *gk).collect();
+            let mut members: Vec<usize> = grouped
+                .iter()
+                .copied()
+                .filter(|&i| group_key(i) == *gk && !s.pinned.iter().any(|x| x == &s.sessions[i].id))
+                .collect();
             members.sort_by_key(|&i| pin_rank_of(i));
             // 单组不渲染组头——折叠态必须一并失效（否则成员全隐且无展开路径）。
             let collapsed = multi_group && s.collapsed_groups.contains(gk);
