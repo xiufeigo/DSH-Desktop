@@ -2807,6 +2807,32 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                     .child(edit_field)
                     .child(
                         row()
+                            .key(format!("queue-edit-confirm-{item_id}"))
+                            .role("button")
+                            .label("确认编辑")
+                            .focusable(true)
+                            .h(20.0)
+                            .px(6.0)
+                            .center_y()
+                            .radius(4.0)
+                            .child(text("✓").font(type_::LABEL).color(tok::accent(4, s.dark)))
+                            .on_press({
+                                let id_ok = item_id.clone();
+                                move |s: &mut State| {
+                                    // 与 on_submit 同语义——鼠标可达确认路径
+                                    // （Enter 是唯一键盘通道，UIA/鼠标用户依赖此钮）。
+                                    let text = s.queue_edit.text.trim().to_string();
+                                    if !text.is_empty()
+                                        && let Some(session_id) = s.selected.clone()
+                                    {
+                                        s.send(Cmd::EditQueued { session_id, item_id: id_ok.clone(), text });
+                                    }
+                                    s.queue_editing = None;
+                                }
+                            }),
+                    )
+                    .child(
+                        row()
                             .key(format!("queue-edit-cancel-{item_id}"))
                             .role("button")
                             .label("取消编辑")
