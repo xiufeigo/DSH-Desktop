@@ -33,8 +33,8 @@ time.sleep(1)
 w = win()
 eds = [d for d in w.descendants(control_type='Edit')]
 comp = eds[-1]
-# 输入 @hello（已知存在 'Say hello' 会话族）
-comp.iface_value.SetValue('@hello')
+# 裸 @ 触发（空 query 匹配全部会话——零数据依赖；至多 3 个候选）
+comp.iface_value.SetValue('@')
 time.sleep(2.0)
 w = win()
 sess_cands = [d for d in w.descendants(control_type='Button') if (d.element_info.name or '').startswith('引用会话')]
