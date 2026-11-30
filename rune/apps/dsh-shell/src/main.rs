@@ -1367,6 +1367,15 @@ fn nav_row<'a>(key: &'static str, label: &'static str, glyph: &'static str, t: t
             .label(label)
             .focusable(true)
             .on_press(|s: &mut State| s.view_jobs = !s.view_jobs)
+    } else if key == "nav-more" {
+        // 更多行 → 设置模态（官方「更多」含设置入口——直落通用节）。
+        r.role("button")
+            .label(label)
+            .focusable(true)
+            .on_press(|s: &mut State| {
+                s.settings_nav = "通用设置".to_string();
+                s.settings_open = true;
+            })
     } else {
         r
     }
