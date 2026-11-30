@@ -52,19 +52,35 @@ settings-general/account/models/agent-loop/shell/web-search/session-log/plugin-i
 3. message-feedback
 4. theme 跟随
 
+## Round-11 补丁（composer 选择器双连）
+
+- `89fed82` access-mode 权限选择器：chip+三档菜单；应用通道 = commands/execute 执行
+  `/permission <preset>`（**斜杠命令作 prompt 发会落 LLM——smoke 实证必须走专道**）；
+  读取 = permission/preset 事件基线。live 端到端翻转实证。
+- `85b75f3` Standard mode agent 预设选择器：agentPresets/list|select RPC；
+  **关键语义实证：mid-session 切换 host 锁死 `agent-preset/locked`**——预设是创建期
+  选择，实现按 blank 门控（未启动会话可切，启动后 chip 退化纯信息）。
+  roster live 实证四项（standard/ptc/minimal/cordis）。
+- 斜杠命令执行链wire：`commands/execute` args {agentId, line, submittedAttachments:[]}；
+  `command/run`+`command/done` 事件生命周期；CommandSource 仅 user 一种。
+- **reasoning effort wire 事实**（下轮实施零考古）：`ModelSelection = {provider, model,
+  reasoningEffort?}`——effort 就是 selectModel 的可选字段（`SessionSelectModelRequest extends
+  ModelSelection`）；projections.values.modelSelection.next/lastUsed 均可能携带 effort。
+  effort 合法值疑为模型能力驱动（catalog 待挖）；UI 需在模型选择器内做二级维度——中工程。
+  另发现 projections.values.permissions.currentValue——权限当前值的投影版读取通道。
+
 ## Round-10 勘察（官方 0.2 GUI 实测——新缺口清单）
 
 实测运行中 host 的官方 web GUI（浏览器直连），主界面情报：
 
 ### composer 三个缺失的选择器（按价值排序）
 
-1. **Access mode 权限选择器**（`Read Only / Workspace Write / Full access`）——
-   wire 事实：机器值 `'read-only' | 'workspace-write' | 'danger-full-access'`；
+1. ~~**Access mode 权限选择器**~~ **已落地 round-11**（89fed82）——原始勘察：机器值 `'read-only' | 'workspace-write' | 'danger-full-access'`；
    有专用包 `dsh-client-ui-permission-presets`；catalog 经 host 供给（事件
    `permission-presets/catalog-changed` 通知失效刷新）；`danger-full-access`
    需 GUI 风险门确认（FULL_ACCESS_PRESET 常量）。**这是审批策略的用户可控面——
    我们当前完全缺失**，值得专项一轮。
-2. **Standard mode 选择器**——疑为 agentPreset 轴（行为预设）；`SessionCreateRequest`
+2. ~~**Standard mode 选择器**~~ **已落地 round-11**（85b75f3，blank 门控语义）——原始勘察：`SessionCreateRequest`
    有 `agentPreset` 字段（creation-time 参），两选择器关系待 wire 实证。
 3. **模型选择器含 reasoning effort**（`GLM-5.3-Flash Default` 两段）——effort 维度我们未实现。
 
