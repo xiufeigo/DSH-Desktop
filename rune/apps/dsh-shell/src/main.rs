@@ -2670,7 +2670,15 @@ fn sidebar(s: &State) -> El {
                         .gap(6.0)
                         .radius(4.0)
                         .center_y()
-                        .child(text(format!("{arrow} {label}")).font(type_::LABEL).color(t.text_secondary));
+                        .child(
+                        text(if ws_hit.is_some() {
+                            format!("{arrow} 📁 {label}")
+                        } else {
+                            format!("{arrow} {label}")
+                        })
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                    );
                     // workspace 注册组才给 ✎——cwd 回落组无注册实体可改名。
                     if let Some((ws_id, ws_title)) = &ws_hit {
                         let ws_id2 = ws_id.clone();
