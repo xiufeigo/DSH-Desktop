@@ -435,3 +435,26 @@ ws-rename-probe.mjs 即模板——比独立 boot 探针强在直击运行实例
 4. 打开配置文件入口（设置通用节）
 5. 插件/自动化任务页本体（独立大面）
 6. 麦克风语音输入（rune 无音频采集能力——上游阻塞）
+
+
+## round-18 追加（轨迹考古+头像决策）
+
+### 轨迹 tab 考古（`@deepseek-ai/dsh-client-ui-trajectory` 类型实证）
+官方轨迹是**开发者向会话账本检查器**，非简单时间线换肤：
+- `TrajectoryContribution` 词汇表：system-prompt / node / assistant(含 partial) /
+  tool(root ToolCallBlock) / request-header / compaction / session-end / turn-end
+- 组件族：TrajectoryTable（分组表格）+ TrajectoryTimeline（sequence/duration/time/actual
+  四模式水平投影，三 lane spans）+ TrajectoryToolbar + Turn/GroupHeader/Cell
+- 数据基础：waterfall 帧已覆盖大部分（turn/step/tool/usage）——但 compaction、
+  partial-assistant 流式增量、system-prompt 节点需确认 follow 流是否下发
+- **裁决：专项工程**（表格分组+时间线投影双视图），预估为最大单项残件；
+  实施时先 capture 验证数据完备性再定 UI 层级
+
+### 头像图片决策
+- avatarUrl 实证为 **JPEG**（magic ffd8ffe0，content-type 伪装 octet-stream），4865 字节
+- rune 图像管线仅暴露 `png_rgba8`——JPEG 需引入解码依赖（image/jpeg-decoder crate）
+- **裁决：暂缓**——首字圆形头像占位专业可用；若要实施：net 层拉取+缓存
+  `%APPDATA%/dsh-shell/avatar.jpg`+解码+Pixels 渲染，依赖编译成本中
+
+### composer chips 已精修（round-17 补记）
+22px 胶囊+细描边+浅填充+次要色文字——interact_full 13/13 复验零回归
