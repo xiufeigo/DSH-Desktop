@@ -15,8 +15,8 @@
 - smoke 开关：`DSH_SHELL_SMOKE=1`；跟随既有会话：`DSH_SHELL_FOLLOW=<session-id>`（绕过侧栏虚拟化扫描的首选验证路径）
 - capture 帧证据：`C:\Users\xiufe\AppData\Local\Temp\dsh-shell-capture.jsonl`（smoke/follow 模式都写）
 - UIA 铁律：元素级 `Invoke`/`SetValue`，禁全局键盘注入；元素易陈旧需每步重取；侧栏虚拟化——缺席扫描结果≠缺席事实
-- 测试命令：`cargo test -p dsh-session -p dsh-shell`（46 绿为基线）
-- 回归套件：`python scripts/uia-verify/interact_full.py`（12/13 为基线，F1 是数据面伪影）
+- 测试命令：`cargo test -p dsh-session -p dsh-shell`（48+8 绿为基线）
+- 回归套件：`python scripts/uia-verify/interact_full.py`（13/13 全绿基线——stick_bottom 修复后数据依赖已清）
 - commit 身份：仓库惯例一次性 `git -c user.name="Devin" -c user.email="158243242+devin-ai-integration[bot]@users.noreply.github.com"`
 
 ## wire 事实权威来源

@@ -281,7 +281,12 @@ host 侧解析非客户端责任面。
   `@deepseek-ai/dsh-session-reference`——我编码的 URI decode 回原 id；
   含转义标签 mention `@[标题\]x](…)` 经 host parseSessionReferenceText 正确提取
   references[0].label=`标题]x`（反转义正确），transcript 文本化为 `@标题]x`。
-  **wire 兼容性在包级证明，live 验证只剩 UI 交互面**
+  **wire 兼容性在包级证明，live 验证只剩 UI 交互面**；**e2e 全链已 live 实证（2026-11-30）**：新会话插入 mention 发送 →
+  host capture 引用会话 → 模型响应中逐字引用快照元数据
+  （sessionId/capturedThroughSeq:3/conversation:[]）——编码→解析→capture→
+  结构化注入→模型推理全链无缺陷。唯一数据面发现：writer-held 会话
+  （他客户端占用）prompt 被拒是 host 正确行为
+
 - pill chip 视觉裁决不做：rune 实证 `a_field_ignores_static_pills`——可编辑字段
   静态 pill 被忽略，动态区间追踪成本远高于美观收益；mention 文本本身自解释
 
