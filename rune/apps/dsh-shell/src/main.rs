@@ -167,6 +167,8 @@ struct State {
     dark: bool,
     /// 待发送图片附件（composer 粘贴捕获）——发送后清空。
     pending_images: Vec<PendingImage>,
+    /// 待发送文件附件（📎 选取，字节已入内存——receipt 上传在发送时进行）。
+    pending_files: Vec<(String, std::sync::Arc<[u8]>)>,
     /// 排队项编辑态：正在行内编辑的 itemId；queue_edit 是其文本模型。
     queue_editing: Option<String>,
     queue_edit: TextEdit,
@@ -252,6 +254,7 @@ impl State {
             at_candidates: Vec::new(),
             dark: system_dark(),
             pending_images: Vec::new(),
+            pending_files: Vec::new(),
             queue_editing: None,
             queue_edit: TextEdit::default(),
             command_catalogs: std::collections::HashMap::new(),
@@ -278,8 +281,8 @@ impl State {
 
     fn submit_prompt(&mut self) {
         let text = self.input.text.trim().to_string();
-        // 空文本+有图可发（官方客户端同行为——图片本身就是 prompt）。
-        if text.is_empty() && self.pending_images.is_empty() {
+        // 空文本+有附件可发（官方客户端同行为——附件本身就是 prompt）。
+        if text.is_empty() && self.pending_images.is_empty() && self.pending_files.is_empty() {
             return;
         }
         let Some(session_id) = self.selected.clone() else {
@@ -302,20 +305,22 @@ impl State {
         // 斜杠命令路由：host 有独立命令执行系统（commands/execute），prompt 路径
         // 不拦截 `/`（实证：`/permission` 作 prompt 落普通 user/message 进 LLM）。
         // NoMatch 时回退 prompt——用户真心想发的斜杠文本不会被吞。
-        // 图片编码打包（base64 在这侧做——net 只拼形）；附件随发送清空。
+        // 附件编码打包（base64 在这侧做——net 只拼形）；附件随发送清空。
         let images: Vec<String> = self.pending_images.iter().map(|pi| base64_encode(&pi.png)).collect();
+        let files: Vec<(String, String)> = self.pending_files.iter().map(|(n, b)| (n.clone(), base64_encode(b))).collect();
         // 斜杠路由只对纯文本生效（带图必是 prompt——命令系统不理解附件）。
-        if images.is_empty() && text.starts_with('/') && text.len() > 1 && text.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()) {
+        if images.is_empty() && files.is_empty() && text.starts_with('/') && text.len() > 1 && text.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()) {
             self.send(Cmd::RunCommand { session_id, line: text });
         } else {
             self.pending_images.clear();
-            self.send(Cmd::Prompt { session_id, text, images });
+            self.pending_files.clear();
+            self.send(Cmd::Prompt { session_id, text, images, files });
         }
     }
 
     /// NoMatch 回退：命令未注册时把原文当普通 prompt 重发（绕过命令路由防循环）。
     fn send_as_prompt(&mut self, session_id: String, text: String) {
-        self.send(Cmd::Prompt { session_id, text, images: Vec::new() });
+        self.send(Cmd::Prompt { session_id, text, images: Vec::new(), files: Vec::new() });
     }
 
     /// 回答审批——按钮处理器与 smoke 自动应答共用同一入口（wire 路径完全一致）。
@@ -2239,6 +2244,37 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .gap(8.0)
         .center_y()
         .child(field)
+        .child(
+            // 文件附件：原生多选 picker → 字节入内存（20MB/文件防卫——host admission
+            // 还有自己的批量上限，超限错误经 PromptResult 落时间线）。
+            row()
+                .key("attach-file")
+                .role("button")
+                .label("添加文件附件")
+                .focusable(true)
+                .h(24.0)
+                .px(6.0)
+                .radius(4.0)
+                .center_y()
+                .child(text("📎").font(type_::LABEL))
+                .on_press_tx(|_s: &mut State, tx| {
+                    let options = rune::FileDialogOptions { title: "添加文件附件".into(), ..Default::default() };
+                    tx.open_files(options, |s: &mut State, result, _| {
+                        if let Ok(Some(paths)) = result {
+                            for path in paths {
+                                if let Ok(bytes) = std::fs::read(&path) {
+                                    if bytes.len() > 20 * 1024 * 1024 {
+                                        s.timeline.push(RowKind::Error, format!("附件过大（>20MB）：{}", path.display()));
+                                        continue;
+                                    }
+                                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file.bin".into());
+                                    s.pending_files.push((name, bytes.into()));
+                                }
+                            }
+                        }
+                    });
+                }),
+        )
         .child(stop_btn)
         .child(chip("send", "发送", true, s.dark).on_press(|s: &mut State| s.submit_prompt()));
 
@@ -2410,8 +2446,35 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
 
     let mut pending_strip: Option<El> = None;
     // 待发送图片条：粘贴捕获的缩略图 + ✕ 移除——发送后随 composer 清空。
-    if !s.pending_images.is_empty() {
+    if !s.pending_images.is_empty() || !s.pending_files.is_empty() {
         let mut strip = row().w_full().px(12.0).py(4.0).gap(8.0).center_y();
+        for (i, (name, bytes)) in s.pending_files.iter().enumerate() {
+            let kb = bytes.len() as f64 / 1024.0;
+            strip = strip.child(
+                row()
+                    .key(format!("pfile-{i}"))
+                    .center_y()
+                    .gap(4.0)
+                    .child(text(format!("📄 {name}")).font(type_::LABEL).color(t.text_secondary).help(format!("{name} · {kb:.0} KB")))
+                    .child(
+                        row()
+                            .key(format!("pfile-x-{i}"))
+                            .role("button")
+                            .label(format!("移除文件 {name}"))
+                            .focusable(true)
+                            .h(20.0)
+                            .px(5.0)
+                            .radius(4.0)
+                            .center_y()
+                            .child(text("✕").font(type_::LABEL).color(t.text_secondary))
+                            .on_press(move |s: &mut State| {
+                                if i < s.pending_files.len() {
+                                    s.pending_files.remove(i);
+                                }
+                            }),
+                    ),
+            );
+        }
         for (i, pi) in s.pending_images.iter().enumerate() {
             let mut thumb = el().size(40.0, 40.0).radius(5.0).clip_rounded(5.0).fill(t.separator.alpha(0.3));
             if pi.pixels.size() != (0, 0) {
@@ -2948,6 +3011,9 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     s.compat_enabled = true;
     s.web_url = Some("http://127.0.0.1:57760/?token=demo-token".into());
     // 排队编辑态视觉实证：q-demo-1 行内编辑中（预填全文改了一半）。
+    // 文件附件视觉实证：两条待发送文件行（名称 + ✕ 移除）。
+    s.pending_files.push(("main.rs".into(), vec![0u8; 42_000].into()));
+    s.pending_files.push(("design.pdf".into(), vec![0u8; 1_280_000].into()));
     // 任务输出展开视觉实证：bash-1 展开 + 多行输出尾（lossy 省略头注）。
     s.job_expanded = Some("bash-1".into());
     s.job_output = "test auth login ... ok

@@ -285,3 +285,12 @@
 - UIA 端到端实证链：LLM 起 `ping 127.0.0.1 -n 8` 后台任务 → roster 行 → chevron 展开 →
   follow 流 → 输出扩展区逐行渲染（含 Ping statistics 全文尾）。
 - 注意：pwsh 输出非 UTF-8 编码（GBK）——host 透传字节，中文行乱码是上游事实非客户端缺陷。
+
+## file 附件 receipt 上传流（2026-11-30 live 实证）
+
+- `fileUploads/upload` RPC：`{"args":{"agentId":<sid>,"request":{"data":<base64>,"name"}}}` → `{receiptId, file}`。
+- prompt file 块只接受 `{"type":"file","receiptId"}`——**无 inline 文件块**（schema 实证），必须先传后引。
+- receipt 一次性授权语义实证：user/message 回显的 file 块物化为 `{type:"file",attachment:{…}}`——
+  receiptId 已被消费不再出现，attachment 注入元数据。
+- receipt 绑定 agent scope——上传与 prompt 必须同会话（send-time 上传设计天然满足）。
+- 客户端防卫：20MB/文件内存上限（host admission 另有批量上限——超限经 PromptResult 落时间线）。

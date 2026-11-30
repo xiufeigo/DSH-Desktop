@@ -135,8 +135,8 @@ pub enum Cmd {
     /// 建新会话：cwd 空串 = host 默认（spawn 目录）——wire schema 全 optional。
     CreateSession { cwd: String },
     Follow(String),
-    /// images 是 base64 编码的 PNG（UI 侧编码好——net 层只做拼形）。
-    Prompt { session_id: String, text: String, images: Vec<String> },
+    /// images/files 都是 base64（UI 侧编码好——net 只做拼形）；files=(name, data) 走 receipt 上传。
+    Prompt { session_id: String, text: String, images: Vec<String>, files: Vec<(String, String)> },
     /// 人本取消后台任务（job.kill RPC）——终局由 roster 流回推。
     KillJob { session_id: String, job_id: String },
     /// @ 文件提及候选查询——响应回显 query 供 UI 丢弃过期帧。
@@ -413,12 +413,18 @@ fn create_session(port: u16, cookie: &str, cwd: Option<&str>) -> Result<String, 
         .ok_or_else(|| format!("session/create: no sessionId in {}", preview(&v, 300)))
 }
 
-fn send_prompt(port: u16, cookie: &str, session_id: &str, text: &str, images: &[String]) -> Result<Value, String> {
+fn send_prompt(port: u16, cookie: &str, session_id: &str, text: &str, images: &[String], files: &[(String, String)]) -> Result<Value, String> {
     // content 块数组（typert schema 实证）：image 块 `{type,mediaType,data,name?}` 在前，
     // text 块殿后——空文本带图合法（官方客户端同行为）。
-    let mut content: Vec<Value> = images.iter().enumerate().map(|(i, b64)| {
+    // file 块走 receipt 制：先 fileUploads/upload 换 receiptId 再引用（无 inline 文件块——schema 实证）。
+    let mut content: Vec<Value> = Vec::new();
+    for (name, b64) in files {
+        let receipt = upload_file(port, cookie, session_id, name, b64)?;
+        content.push(json!({"type":"file","receiptId": receipt}));
+    }
+    content.extend(images.iter().enumerate().map(|(i, b64)| {
         json!({"type":"image","mediaType":"image/png","data": b64,"name": format!("paste-{}.png", i + 1)})
-    }).collect();
+    }));
     if !text.is_empty() {
         content.push(json!({"type":"text","text": text}));
     }
@@ -446,6 +452,23 @@ fn kill_job(port: u16, cookie: &str, session_id: &str, job_id: &str) -> Result<V
         json!({"args": {"request": {"sessionId": session_id, "jobId": job_id}}}),
     )
     .map_err(|e| format!("job/kill: {e}"))
+}
+
+/// fileUploads/upload RPC——文件附件的 staged 上传（receipt 制）。
+/// wire 实证（typert.remote-client.d.ts）：(agentId, request{data,name?}) → {receiptId, file}；
+/// receiptId 是 agent scope 内的一次性授权——上传与 prompt 必须同会话。
+fn upload_file(port: u16, cookie: &str, session_id: &str, name: &str, data_b64: &str) -> Result<String, String> {
+    let v = rpc(
+        port,
+        cookie,
+        "fileUploads/upload",
+        json!({"args": {"agentId": session_id, "request": {"data": data_b64, "name": name}}}),
+    )
+    .map_err(|e| format!("fileUploads/upload: {e}"))?;
+    v.get("receiptId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("fileUploads/upload: no receiptId in {}", preview(&v, 200)))
 }
 
 /// fileReferences/list RPC——@ 文件提及的候选发现（host 侧索引/排序/排除全包）。
@@ -911,13 +934,34 @@ pub fn run(
                 // 建会话立即 execute 返回 undefined——view(agent) 在初始化前为空）。
                 // DSH_SHELL_SMOKE_IMAGE=1：附带 1×1 PNG 验证 wire 图片块准入
                 //（host attachment admission 真实校验 mediaType/尺寸——失败 prompt 直接被拒）。
+                // DSH_SHELL_SMOKE_FILE=<path>：读文件走 receipt 上传链验证（wire 端到端）。
+                let smoke_files: Vec<(String, String)> = std::env::var("DSH_SHELL_SMOKE_FILE")
+                    .ok()
+                    .and_then(|p| {
+                        std::fs::read(&p).ok().map(|bytes| {
+                            let name = std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file.bin".into());
+                            // base64 编码——net 层与 UI 同用一个 encoder（main 侧函数不可达——就地实现）。
+                            const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                            let mut out = String::with_capacity(bytes.len() / 3 * 4 + 4);
+                            for chunk in bytes.chunks(3) {
+                                let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+                                let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+                                out.push(T[(n >> 18) as usize & 63] as char);
+                                out.push(T[(n >> 12) as usize & 63] as char);
+                                out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+                                out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+                            }
+                            vec![(name, out)]
+                        })
+                    })
+                    .unwrap_or_default();
                 let smoke_images: Vec<String> = if std::env::var("DSH_SHELL_SMOKE_IMAGE").is_ok_and(|v| v != "0") {
                     // 公认有效的 1×1 透明 PNG。
                     vec!["iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".to_string()]
                 } else {
                     Vec::new()
                 };
-                match send_prompt(port, &cookie, &id, &smoke_prompt, &smoke_images) {
+                match send_prompt(port, &cookie, &id, &smoke_prompt, &smoke_images, &smoke_files) {
                     Ok(v) => {
                         eprintln!("[dsh-shell] smoke: prompt accepted: {}", preview(&v, 200));
                         smoke_scan = true;
@@ -978,7 +1022,7 @@ pub fn run(
             smoke_queue_at = None;
             let sess = follow_session.clone().unwrap_or_default();
             eprintln!("[dsh-shell] smoke: queue-inject firing for {sess}");
-            match send_prompt(port, &cookie, &sess, "quokkaqueued 排队验证：回复收到即可", &[]) {
+            match send_prompt(port, &cookie, &sess, "quokkaqueued 排队验证：回复收到即可", &[], &[]) {
                 Ok(_) => eprintln!("[dsh-shell] smoke: queue-inject accepted"),
                 Err(e) => eprintln!("[dsh-shell] smoke: queue-inject FAILED: {e}"),
             }
@@ -1175,8 +1219,8 @@ pub fn run(
                     }
                     continue;
                 }
-                Cmd::Prompt { session_id, text, images } => {
-                    let result = send_prompt(port, &cookie, &session_id, &text, &images);
+                Cmd::Prompt { session_id, text, images, files } => {
+                    let result = send_prompt(port, &cookie, &session_id, &text, &images, &files);
                     if let Err(e) = &result {
                         eprintln!("[dsh-shell] net: prompt error: {e}");
                     }
