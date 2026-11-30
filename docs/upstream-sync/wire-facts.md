@@ -294,3 +294,12 @@
   receiptId 已被消费不再出现，attachment 注入元数据。
 - receipt 绑定 agent scope——上传与 prompt 必须同会话（send-time 上传设计天然满足）。
 - 客户端防卫：20MB/文件内存上限（host admission 另有批量上限——超限经 PromptResult 落时间线）。
+
+## subagent 子会话链接（2026-11-30 live 实证）
+
+- `api-session/added` 子会话帧携带 `parentSessionId` + `origin:"subagent"`——capture 帧级证据。
+- 子会话是普通会话：进 session/list、可 follow、可打开——差的只是视觉归属。
+- **父会话的 subagent tool/result 不携带 childSessionId**（实证：result content 仅文本块）——
+  父子关联的唯一权威通道是子会话 added 帧的 parentSessionId，反向（父→子枚举）需客户端自建索引。
+- `session/follow` 支持 subagent 寻址 `{kind:"subagent",parentSessionId,childSessionId,mode}`——
+  one-shot/continuable 模式区分存在（subagents/prompt RPC 可对 continuable 子会话追加 prompt）。

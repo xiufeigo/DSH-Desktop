@@ -319,6 +319,10 @@ pub struct SessionInfo {
     /// 最近活跃时间戳（epoch millis）：sidebar 排序键——api-session/added 的
     /// updatedAt 实证是数字（1795958638010）；session/list 防御容忍 ISO 字符串。
     pub updated_at: u64,
+    /// 父会话 id：subagent 子会话实证携带（api-session/added 的
+    /// parentSessionId + origin:"subagent"——capture 帧级证据）；
+    /// 空串 = 顶层会话。sideber 分组键：子会话缩进紧随父会话渲染。
+    pub parent_id: String,
 }
 
 /// mux item 帧 payload 解包，容忍两种 wire 形状：
@@ -376,7 +380,8 @@ pub fn parse_session_list(value: &Value) -> Vec<SessionInfo> {
             let running = it.get("running").and_then(Value::as_bool) == Some(true);
             let cwd = it.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
             let updated_at = it.get("updatedAt").map(parse_updated_at).unwrap_or(0);
-            Some(SessionInfo { id, title, running, cwd, updated_at })
+            let parent_id = it.get("parentSessionId").and_then(Value::as_str).unwrap_or("").to_string();
+            Some(SessionInfo { id, title, running, cwd, updated_at, parent_id })
         })
         .collect()
 }
@@ -1439,9 +1444,10 @@ pub fn run(
                                                 let running = summary.get("running").and_then(Value::as_bool) == Some(true);
                                                 let cwd = summary.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
                                                 let updated_at = summary.get("updatedAt").map(parse_updated_at).unwrap_or(0);
+                                                let parent_id = summary.get("parentSessionId").and_then(Value::as_str).unwrap_or("").to_string();
                                                 if !id.is_empty() {
                                                     eprintln!("[dsh-shell] emit: session added {id} title={title:?} running={running}");
-                                                    send(&ui, &waker, NetEvent::SessionUpsert { info: SessionInfo { id, title, running, cwd, updated_at } });
+                                                    send(&ui, &waker, NetEvent::SessionUpsert { info: SessionInfo { id, title, running, cwd, updated_at, parent_id } });
                                                 }
                                             }
                                         }

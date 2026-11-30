@@ -1258,18 +1258,27 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
     let id_arm = info.id.clone();
     let id_ren = info.id.clone();
     let title_seed = if info.title.is_empty() { String::new() } else { info.title.clone() };
-    row()
+    let is_child = !info.parent_id.is_empty();
+    let mut r = row()
         .key(format!("session-{index}"))
         .role("button")
         .label(title.clone())
         .w_full()
         .h(34.0)
-        .px(10.0)
+        .px(if is_child { 22.0 } else { 10.0 })
         .gap(8.0)
         .radius(6.0)
         .center_y()
-        .fill(if on { tok::accent(0, true).alpha(0.85) } else { Color::TRANSPARENT })
-        .child(
+        .fill(if on { tok::accent(0, true).alpha(0.85) } else { Color::TRANSPARENT });
+    if is_child {
+        // subagent 徽标：↳ 派生符号——一眼区分「我开的会话」与「任务派生的子会话」。
+        r = r.child(
+            text("↳")
+                .font(type_::LABEL)
+                .color(if on { Color::WHITE.alpha(0.8) } else { t.text_secondary }),
+        );
+    }
+    r.child(
             // running 指示：api-session/status emit 驱动的生成中圆点——
             // 会话级忙碌态一览（哪个会话还在跑）不靠点进去看。
             text(if info.running { "●" } else { "" })
@@ -1851,13 +1860,42 @@ fn sidebar(s: &State) -> El {
         // 键保持位置序（session-{位置}）：重排=原位内容更新而非元素搬迁，无跳变。
         let mut order: Vec<usize> = (0..s.sessions.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(s.sessions[i].updated_at));
-        for (row_i, &i) in order.iter().enumerate() {
-            let info = &s.sessions[i];
-            if s.archived.contains(&info.id) {
+        // subagent 分组（wire 实证：api-session/added 携 parentSessionId/origin:"subagent"）——
+        // 子会话紧随父会话渲染而非按活跃序散落：父子是语义单元，用户找子会话的
+        // 心智模型是「那次任务派生的」而非「某个时间点活跃的」。孤儿（父缺席/
+        // 已归档）降级为普通行按活跃序原位渲染——不设人工孤儿区。
+        let live: std::collections::HashSet<&str> = s
+            .sessions
+            .iter()
+            .filter(|x| !s.archived.contains(&x.id))
+            .map(|x| x.id.as_str())
+            .collect();
+        let has_live_parent = |i: usize| {
+            !s.sessions[i].parent_id.is_empty() && live.contains(s.sessions[i].parent_id.as_str())
+        };
+        let mut grouped: Vec<usize> = Vec::new();
+        let mut placed = vec![false; s.sessions.len()];
+        for &i in &order {
+            if placed[i] || s.archived.contains(&s.sessions[i].id) || has_live_parent(i) {
                 continue;
             }
+            grouped.push(i);
+            placed[i] = true;
+            for &j in &order {
+                if !placed[j] && !s.archived.contains(&s.sessions[j].id) && s.sessions[j].parent_id == s.sessions[i].id {
+                    grouped.push(j);
+                    placed[j] = true;
+                }
+            }
+        }
+        for &i in &order {
+            if !placed[i] && !s.archived.contains(&s.sessions[i].id) {
+                grouped.push(i);
+            }
+        }
+        for (row_i, &i) in grouped.iter().enumerate() {
             visible += 1;
-            list = list.child(session_row(s, info, row_i));
+            list = list.child(session_row(s, &s.sessions[i], row_i));
         }
     }
     if visible == 0 {
@@ -2863,8 +2901,8 @@ fn model_select(s: &State, layers: &mut Vec<El>) -> El {
 fn replay_scene(s: &mut State) {
     s.conn = Conn::Ready(65278);
     s.sessions = vec![
-        SessionInfo { id: "session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into(), title: "Count from 1 to 30".into(), running: false, cwd: String::new(), updated_at: 100 },
-        SessionInfo { id: "session-207516fa-99f6-44da-9b09-50c9d2864eb4".into(), title: "Ocean essay writing request".into(), running: false, cwd: String::new(), updated_at: 100 },
+        SessionInfo { id: "session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into(), title: "Count from 1 to 30".into(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
+        SessionInfo { id: "session-207516fa-99f6-44da-9b09-50c9d2864eb4".into(), title: "Ocean essay writing request".into(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
     ];
     s.selected = Some("session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into());
     let path = std::env::temp_dir().join("dsh-shell-capture.jsonl");
@@ -2896,10 +2934,11 @@ fn demo_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
     s.sessions = vec![
-        SessionInfo { id: "01JZX4A1demo0001".into(), title: "重构 wire 客户端".into(), running: true, cwd: "C:/projects/dsh-desktop".into(), updated_at: 300 },
-        SessionInfo { id: "01JZX4A1demo0002".into(), title: "Rust 里怎么写状态机".into(), running: false, cwd: String::new(), updated_at: 100 },
-        SessionInfo { id: "01JZX4A1demo0003".into(), title: String::new(), running: false, cwd: String::new(), updated_at: 100 },
-        SessionInfo { id: "01JZX4A1demo0004".into(), title: "老标题：布线整理".into(), running: false, cwd: String::new(), updated_at: 400 },
+        SessionInfo { id: "01JZX4A1demo0001".into(), title: "重构 wire 客户端".into(), running: true, cwd: "C:/projects/dsh-desktop".into(), updated_at: 300 , parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0sub".into(), title: "探索代码库结构".into(), running: false, cwd: String::new(), updated_at: 350, parent_id: "01JZX4A1demo0001".into() },
+        SessionInfo { id: "01JZX4A1demo0002".into(), title: "Rust 里怎么写状态机".into(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0003".into(), title: String::new(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0004".into(), title: "老标题：布线整理".into(), running: false, cwd: String::new(), updated_at: 400 , parent_id: String::new() },
     ];
     s.selected = Some("01JZX4A1demo0001".into());
     let ev = |ety: &str, data: serde_json::Value| {
@@ -3096,8 +3135,8 @@ fn markdown_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
     s.sessions = vec![
-        SessionInfo { id: "01JZX4A1md000001".into(), title: "keep-alive 改造方案".into(), running: false, cwd: String::new(), updated_at: 100 },
-        SessionInfo { id: "01JZX4A1md000002".into(), title: "海洋长文".into(), running: false, cwd: String::new(), updated_at: 100 },
+        SessionInfo { id: "01JZX4A1md000001".into(), title: "keep-alive 改造方案".into(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1md000002".into(), title: "海洋长文".into(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
     ];
     s.selected = Some("01JZX4A1md000001".into());
     let ev = |ety: &str, data: serde_json::Value| {
@@ -3212,7 +3251,7 @@ impl Pool {
 fn modelsel_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
-    s.sessions = vec![SessionInfo { id: "01JZX4A1ms000001".into(), title: "模型选择验证".into(), running: false, cwd: String::new(), updated_at: 100 }];
+    s.sessions = vec![SessionInfo { id: "01JZX4A1ms000001".into(), title: "模型选择验证".into(), running: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() }];
     s.selected = Some("01JZX4A1ms000001".into());
     s.catalog = Some(net::CatalogInfo {
         default_spec: Some("stepfun/step-5-preview".into()),
