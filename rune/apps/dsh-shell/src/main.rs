@@ -207,6 +207,8 @@ struct State {
     expanded_traj_rows: std::collections::HashSet<u64>,
     /// 自动化任务页（官方 nav 目的地）：true 时主区换为 jobs 全页视图。
     view_jobs: bool,
+    /// 插件页（官方 nav 目的地）：true 时主区换为插件全页视图。
+    view_plugins: bool,
     /// chat 视图折叠的回合集合（boundary 行 id）——折叠只隐工具/推理工作行，
     /// 用户/助手消息保持可见（官方 collapse chain 语义）。
     collapsed_chat_turns: std::collections::HashSet<u64>,
@@ -331,6 +333,7 @@ impl State {
             collapsed_turns: std::collections::HashSet::new(),
             expanded_traj_rows: std::collections::HashSet::new(),
             view_jobs: false,
+            view_plugins: false,
             collapsed_chat_turns: std::collections::HashSet::new(),
             account_name: String::new(),
             account_contact: String::new(),
@@ -1353,20 +1356,17 @@ fn nav_row<'a>(key: &'static str, label: &'static str, glyph: &'static str, t: t
         .child(text(glyph).font(type_::LABEL).color(t.text_secondary).w(16.0))
         .child(text(label).font(type_::BODY).color(t.text));
     if key == "nav-plugins" {
-        // 插件行 → 设置模态直落「内置插件」节（React 兼容层所在面）。
+        // 插件行 → 主区插件全页视图（官方 nav 目的地语义，与自动化任务对称）。
         r.role("button")
             .label(label)
             .focusable(true)
-            .on_press(|s: &mut State| {
-                s.settings_nav = "内置插件".to_string();
-                s.settings_open = true;
-            })
+            .on_press(|s: &mut State| { s.view_plugins = !s.view_plugins; s.view_jobs = false; })
     } else if key == "nav-tasks" {
         // 自动化任务行 → 主区 jobs 全页视图（官方 nav 目的地语义）。
         r.role("button")
             .label(label)
             .focusable(true)
-            .on_press(|s: &mut State| s.view_jobs = !s.view_jobs)
+            .on_press(|s: &mut State| { s.view_jobs = !s.view_jobs; s.view_plugins = false; })
     } else if key == "nav-more" {
         // 更多行 → 设置模态（官方「更多」含设置入口——直落通用节）。
         r.role("button")
@@ -3451,6 +3451,76 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .scroll(ScrollSpec { stick_bottom: false })
         .child(jobs_body);
 
+    // 插件页 v1（官方 nav 目的地整页）：兼容层状态卡+设置入口——
+    // inventory 是纯客户端面（cordis web runtime，架构性无 wire），
+    // 本页诚实呈现可管理面而非伪造列表。
+    let mut plugins_body = col().w_full().px(18.0).py(10.0).gap(8.0);
+    plugins_body = plugins_body.child(
+        row()
+            .w_full()
+            .h(30.0)
+            .center_y()
+            .child(text("插件").font(type_::BODY).color(t.text))
+            .child(spacer())
+            .child(
+                row()
+                    .key("plugins-close")
+                    .role("button")
+                    .label("返回会话")
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(4.0)
+                    .center_y()
+                    .fill(t.control_off.alpha(0.5))
+                    .child(text("← 返回").font(type_::LABEL).color(t.text_secondary))
+                    .on_press(|s: &mut State| s.view_plugins = false),
+            ),
+    );
+    plugins_body = plugins_body.child(
+        col()
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
+            .radius(8.0)
+            .fill(t.control_off.alpha(0.25))
+            .child(text("React 兼容层").font(type_::BODY).color(t.text))
+            .child(
+                text(if s.compat_enabled {
+                    "已启用——React 插件宿主按需拉起（仅在插件渲染时驻留进程）"
+                } else {
+                    "已关闭——宿主进程零占用；React 插件将不可渲染"
+                })
+                .font(type_::BODY)
+                .color(t.text_secondary),
+            )
+            .child(
+                row()
+                    .key("plugins-open-settings")
+                    .role("button")
+                    .label("打开插件设置")
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(4.0)
+                    .center_y()
+                    .fill(tok::accent(0, s.dark).alpha(0.15))
+                    .child(text("管理设置").font(type_::LABEL).color(tok::accent(0, s.dark)))
+                    .on_press(|s: &mut State| {
+                        s.settings_nav = "内置插件".to_string();
+                        s.settings_open = true;
+                    }),
+            ),
+    );
+    let plugins_page = col()
+        .key("plugins-page")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(plugins_body);
+
     let off = Rc::clone(&s.scroll_off);
     let max = Rc::clone(&s.scroll_max);
     let timeline = col()
@@ -4571,6 +4641,8 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .child(el().h(1.0).w_full().fill(t.separator))
         .child(if s.view_jobs {
             jobs_page
+        } else if s.view_plugins {
+            plugins_page
         } else if s.view_trajectory {
             trajectory
         } else {
@@ -4835,7 +4907,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     // 指标 chip 行：官方在 composer 下方居中（⏱ 轮步/tok · 用量 · 上下文簇）。
     // jobs 全页时 composer/指标隐去（官方 nav 目的地是整页语义）。
-    let mut root_final = if s.view_jobs {
+    let mut root_final = if s.view_jobs || s.view_plugins {
         root
     } else {
         root.child(el().h(1.0).w_full().fill(t.separator)).child(composer)
