@@ -199,6 +199,8 @@ struct State {
     at_token: String,
     /// 候选结果（path, is_dir）——仅在 at_token 非空时有意义。
     at_candidates: Vec<(String, bool)>,
+    /// 设置模态左 nav 当前节（官方五节：账号/通用/模型/内置插件/Agent预设）。
+    settings_nav: String,
     /// 组内展开集（官方每组默认显 5 条+「展开其余 N 个会话」链）。
     expanded_groups: std::collections::HashSet<String>,
     /// cwd 输入行开合（默认收——官方侧栏无此常驻物，功能经 ▸ 展开）。
@@ -310,6 +312,7 @@ impl State {
             job_output_lossy: false,
             at_token: String::new(),
             at_candidates: Vec::new(),
+            settings_nav: "通用设置".to_string(),
             expanded_groups: std::collections::HashSet::new(),
             cwd_input_open: false,
             dark: system_dark(),
@@ -4595,13 +4598,98 @@ fn settings_panel(s: &State, layers: &mut Vec<El>) {
                 )
                 .child(text(status_text).font(type_::LABEL).color(t.text_secondary).truncate()),
         );
+    // 官方设置模态形态：左 nav 五节+右内容区（~760px 宽卡）。
+    let nav_items = [
+        ("account", "账号与余额", "◉"),
+        ("general", "通用设置", "⚙"),
+        ("models", "模型", "◈"),
+        ("plugins", "内置插件", "✦"),
+        ("presets", "Agent 预设", "▣"),
+    ];
+    let mut nav = col().w(150.0).h_full().gap(2.0).py(4.0);
+    for (id, label, glyph) in nav_items {
+        let active = s.settings_nav == label;
+        let label_owned = label.to_string();
+        nav = nav.child(
+            row()
+                .key(format!("snav-{id}"))
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
+                .radius(6.0)
+                .center_y()
+                .fill(if active { t.hover } else { Color::TRANSPARENT })
+                .child(text(glyph).font(type_::LABEL).color(if active { t.text } else { t.text_secondary }).w(16.0))
+                .child(text(label).font(type_::BODY).color(if active { t.text } else { t.text_secondary }))
+                .on_press(move |s: &mut State| s.settings_nav = label_owned.clone()),
+        );
+    }
+    // 内容区按节分发：通用=React 兼容层本体；模型/预设=catalog 只读陈列；账号/插件=壳位。
+    let content: El = match s.settings_nav.as_str() {
+        "模型" => {
+            let mut c = col().w_full().gap(6.0);
+            if let Some(cat) = &s.catalog {
+                for g in &cat.groups {
+                    c = c.child(text(g.name.clone()).font(type_::LABEL).color(t.text_secondary));
+                    for mdl in &g.models {
+                        c = c.child(
+                            row()
+                                .w_full()
+                                .h(24.0)
+                                .px(8.0)
+                                .center_y()
+                                .child(text(if mdl.name.is_empty() { mdl.id.clone() } else { mdl.name.clone() }).font(type_::BODY).color(t.text)),
+                        );
+                    }
+                }
+            } else {
+                c = c.child(text("模型目录加载中…").font(type_::BODY).color(t.text_secondary));
+            }
+            c.into()
+        }
+        "Agent 预设" => {
+            let mut c = col().w_full().gap(4.0);
+            if s.agent_presets.is_empty() {
+                c = c.child(text("预设目录未拉取——在 blank 会话 composer 打开预设菜单即拉取").font(type_::BODY).color(t.text_secondary));
+            }
+            for (id, name, desc, is_default) in &s.agent_presets {
+                c = c.child(
+                    col()
+                        .w_full()
+                        .px(8.0)
+                        .py(4.0)
+                        .child(
+                            text(format!("{}{}", if name.is_empty() { id.clone() } else { name.clone() }, if *is_default { "（默认）" } else { "" }))
+                                .font(type_::BODY)
+                                .color(t.text),
+                        )
+                        .child(text(desc.lines().next().unwrap_or("")).font(type_::LABEL).color(t.text_secondary).truncate()),
+                );
+            }
+            c.into()
+        }
+        "账号与余额" => text("账号信息面——host 账号 wire 待考古").font(type_::BODY).color(t.text_secondary).into(),
+        "内置插件" => text("插件管理面——React 兼容层开关在「通用设置」").font(type_::BODY).color(t.text_secondary).into(),
+        _ => body.into(),
+    };
+    let shell = row()
+        .w_full()
+        .h(420.0)
+        .gap(10.0)
+        .child(nav)
+        .child(el().w(1.0).h_full().fill(t.separator))
+        .child(col().grow(1.0).min_w(0.0).h_full().py(4.0).px(6.0).child(content));
     Dialog::new("settings-dialog", "设置")
         .open(s.settings_open)
         .fit()
-        .width(460.0)
+        .width(720.0)
         .close_label("关闭设置")
         .on_close(|s: &mut State| s.settings_open = false)
-        .child(body)
+        .child(shell)
         .build(&kit, layers);
 }
 
