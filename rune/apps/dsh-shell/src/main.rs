@@ -2206,17 +2206,18 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
                 tx.copy(body.clone());
             })
     };
+    // 官方用户行 meta 在泡外右下（复制+时刻横排）——气泡本体只装内容。
+    let mut user_meta: Option<rune::El> = None;
     if r.kind == RowKind::User {
-        let mut urow = row().pt(2.0).gap(6.0).center_y().child(copy_btn(r.id, r.text.clone()));
-        // 消息时刻（官方每条消息带时间）——rel_time 与侧栏同构（"5 分钟前"），
-        // 扫描历史比绝对时刻更实用；epoch millis wire 帧实证。
+        let mut urow = row().w_full().pt(2.0).gap(6.0).center_y().child(spacer());
         if let Some(ms) = r.time {
             let abs = abs_time(ms);
             if !abs.is_empty() {
                 urow = urow.child(text(abs).font(type_::LABEL).color(t.text_secondary.alpha(0.55)));
             }
         }
-        body_col = body_col.child(urow);
+        urow = urow.child(copy_btn(r.id, r.text.clone()));
+        user_meta = Some(urow.into());
     }
     // messageFeedback thumbs：assistant 行且带 message.id 时渲染——
     // 小按钮常驻（hover 显隐在 rune 无成熟机制，常驻低成本可发现）。
@@ -2357,13 +2358,17 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
 
     // 角色签列废弃（官方无此物——气泡方位即语义）。a11y 名随行走。
     let mut rowel = if is_user {
-        // 用户气泡：右对齐，max_w 帽宽——spacer 推右，气泡 hug 内容。
+        // 用户气泡：右对齐，max_w 帽宽——spacer 推右；meta 行泡外下方同帽宽。
+        let mut bubble_wrap = col().child(el().max_w(620.0).child(body_col));
+        if let Some(meta) = user_meta {
+            bubble_wrap = bubble_wrap.child(el().max_w(620.0).child(meta));
+        }
         row()
             .key(format!("tl-{}", r.id))
             .w_full()
             .py(3.0)
             .child(spacer())
-            .child(el().max_w(620.0).child(body_col))
+            .child(bubble_wrap)
     } else {
         row()
             .key(format!("tl-{}", r.id))
