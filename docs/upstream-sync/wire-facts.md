@@ -265,3 +265,13 @@
 - `job/kill` RPC：`{sessionId,jobId}` → `{outcome:"requested"|"already-finished"}`——fire-and-log，终局由 roster 回推。
 - 触发方式：LLM bash/pwsh 工具后台模式（`Start-Sleep` 实证）或 subagent spawn。
 - 未实装（v2）：`job/follow` 输出帧流（JobChunk at/text/channel/gapBefore + spillPaths）。
+
+## @ 文件提及（2026-11-30 live 实证）
+
+- `fileReferences/list` RPC：`{"args":{"agentId":<sid>,"query":<q>}}` —— envelope 一次实证通过；
+  **agentId 即 sessionId**（单 agent 会话模型）。响应 `[{"path","kind":"file"|"directory"}]` host 侧索引+排序+排除。
+- 引用语法纯文本（dsh-file-reference/grammar）：`@path` / `@"quoted path"`——无 content block 复杂度，
+  host 注入 FILE_REFERENCE_PROMPT 指导模型用 read/list 工具解读。
+- formatFileMention 规则：目录尾斜杠、含空格引号包裹。目录回填 `@dir/` 保持活动 token 可续钻。
+- UIA 端到端实证链：`@car` → SetValue 触发 on_input_change（**SetValue 走完整输入管线**——
+  先前"绕过 handler"假设被证伪）→ RPC 发射 → 候选行渲染 → Invoke 回填 `@rune/Cargo.toml `。

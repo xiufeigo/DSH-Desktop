@@ -139,6 +139,8 @@ pub enum Cmd {
     Prompt { session_id: String, text: String, images: Vec<String> },
     /// 人本取消后台任务（job.kill RPC）——终局由 roster 流回推。
     KillJob { session_id: String, job_id: String },
+    /// @ 文件提及候选查询——响应回显 query 供 UI 丢弃过期帧。
+    FileRefs { session_id: String, query: String },
     /// 回答 waterfall：value 是 outcome 的返回值——审批用词汇表字符串
     ///（"allowed-once"/"rejected"），user-questions 用 `{"answers":[…]}` 对象。
     AnswerWaterfall { event_id: String, value: Value },
@@ -152,6 +154,8 @@ pub enum Cmd {
 pub enum NetEvent {
     /// job/list roster 整集替换（空 vec = 无任务——条带隐藏信号）。
     JobsRoster { jobs: Vec<JobInfo> },
+    /// fileReferences/list 响应：query 回显防过期（快速键入时乱序帧丢弃）。
+    FileRefs { query: String, results: Vec<(String, bool)> },
     /// 认证完成；host 进程在共享槽里（UI close 时经 `kill_shared_host` 同步杀）。
     Booted { port: u16, host: SharedHost, web_url: String },
     BootFailed(String),
@@ -431,6 +435,19 @@ fn kill_job(port: u16, cookie: &str, session_id: &str, job_id: &str) -> Result<V
         json!({"args": {"request": {"sessionId": session_id, "jobId": job_id}}}),
     )
     .map_err(|e| format!("job/kill: {e}"))
+}
+
+/// fileReferences/list RPC——@ 文件提及的候选发现（host 侧索引/排序/排除全包）。
+/// envelope 实证待定：参数 wire 名 agentId+query（typert.host.js 元数据）——
+/// agentId 在单 agent 会话模型下即 sessionId（实证校准点）。
+fn list_file_references(port: u16, cookie: &str, session_id: &str, query: &str) -> Result<Value, String> {
+    rpc(
+        port,
+        cookie,
+        "fileReferences/list",
+        json!({"args": {"agentId": session_id, "query": query}}),
+    )
+    .map_err(|e| format!("fileReferences/list: {e}"))
 }
 
 fn answer_waterfall(port: u16, cookie: &str, client_id: &str, event_id: &str, value: &Value) -> Result<(), String> {
@@ -871,6 +888,14 @@ pub fn run(
                         Err(e) => eprintln!("[dsh-shell] smoke: commands/list FAILED: {e}"),
                     }
                 }
+                // DSH_SHELL_SMOKE_FILES=<query>：fileReferences/list envelope 探针——
+                // 实证 agentId=sessionId 假设与候选形状，UI 动工前的 wire 校准。
+                if let Ok(q) = std::env::var("DSH_SHELL_SMOKE_FILES") {
+                    match list_file_references(port, &cookie, &id, &q) {
+                        Ok(v) => eprintln!("[dsh-shell] smoke: fileReferences/list({q:?}) => {}", preview(&v, 400)),
+                        Err(e) => eprintln!("[dsh-shell] smoke: fileReferences/list FAILED: {e}"),
+                    }
+                }
                 // DSH_SHELL_SMOKE_COMMAND 已移至 turn 完结后执行（agent 就绪语义：
                 // 建会话立即 execute 返回 undefined——view(agent) 在初始化前为空）。
                 // DSH_SHELL_SMOKE_IMAGE=1：附带 1×1 PNG 验证 wire 图片块准入
@@ -1087,6 +1112,30 @@ pub fn run(
                         // Dead 期间只记期望：重连成功后按期望重开（快照重同步）。
                         follow_session = Some(id);
                     }
+                }
+                Cmd::FileRefs { session_id, query } => {
+                    let result = list_file_references(port, &cookie, &session_id, &query);
+                    let results = match &result {
+                        Ok(v) => v
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|c| {
+                                        Some((
+                                            c.get("path").and_then(Value::as_str)?.to_string(),
+                                            c.get("kind").and_then(Value::as_str) == Some("directory"),
+                                        ))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        Err(e) => {
+                            eprintln!("[dsh-shell] fileReferences/list FAILED: {e}");
+                            Vec::new()
+                        }
+                    };
+                    send(&ui, &waker, NetEvent::FileRefs { query, results });
+                    continue;
                 }
                 Cmd::KillJob { session_id, job_id } => {
                     match kill_job(port, &cookie, &session_id, &job_id) {

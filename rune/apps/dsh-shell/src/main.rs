@@ -154,6 +154,10 @@ struct State {
     compat_opened_once: bool,
     /// 当前会话的后台任务花名册（job/list 整集替换帧驱动；空=隐藏条带）。
     jobs: Vec<net::JobInfo>,
+    /// @ 文件提及：活动 token 文本（含 @，用于过期判定——空串=无活动 token）。
+    at_token: String,
+    /// 候选结果（path, is_dir）——仅在 at_token 非空时有意义。
+    at_candidates: Vec<(String, bool)>,
     /// 系统主题：启动时注册表检测（true=dark）。helper 渲染统一 tok::theme(s.dark)。
     dark: bool,
     /// 待发送图片附件（composer 粘贴捕获）——发送后清空。
@@ -236,6 +240,8 @@ impl State {
             compat_enabled: load_settings().compat_enabled,
             compat_opened_once: false,
             jobs: Vec::new(),
+            at_token: String::new(),
+            at_candidates: Vec::new(),
             dark: system_dark(),
             pending_images: Vec::new(),
             queue_editing: None,
@@ -512,6 +518,12 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.conn = Conn::Ready(port);
                 s.host = Some(host);
                 s.web_url = Some(web_url);
+            }
+            NetEvent::FileRefs { query, results } => {
+                // 过期丢弃：响应对不上当前活动 token 的 query 即为乱序帧。
+                if s.at_token.strip_prefix('@').unwrap_or(&s.at_token) == query {
+                    s.at_candidates = results;
+                }
             }
             NetEvent::JobsRoster { jobs } => {
                 // 整集替换语义：roster 帧直接覆盖（空 vec = 条带隐藏）。
@@ -934,6 +946,24 @@ fn save_settings(s: &State) {
     if let Err(e) = std::fs::write(&path, v.to_string()) {
         eprintln!("[dsh-shell] settings 写入失败: {e}");
     }
+}
+
+/// 活动 @ token 检测：输入末尾的尾随非空白 run，以 @ 开头即活跃。
+/// 语法实证（dsh-file-reference/grammar）：@path / @"quoted"——v1 不展开引号态
+///（输入 @" 时 query 含引号字符，host 自然无匹配，无害降级）。
+fn active_at_token(text: &str) -> Option<String> {
+    let start = text.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+    let token = &text[start..];
+    if token.starts_with('@') && !token[1..].contains('@') { Some(token.to_string()) } else { None }
+}
+
+/// mention 格式化（formatFileMention 规则实证）：目录补尾斜杠、含空格引号包裹。
+fn format_mention(path: &str, is_dir: bool) -> String {
+    let mut p = path.to_string();
+    if is_dir && !p.ends_with('/') {
+        p.push('/');
+    }
+    if p.contains(' ') { format!("@\"{p}\"") } else { format!("@{p}") }
 }
 
 /// Windows 系统主题检测：HKCU\…\Personalize\AppsUseLightTheme（rune 内部 titlebar
@@ -2010,6 +2040,23 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .on_input_change(|s: &mut State, _tx| {
             // 键入即退出召回（编辑中的历史条目不再受 ↑↓ 走位绑架）。
             s.history_nav = None;
+            // @ 文件提及：尾随 token 变化即查（host 本地 RPC 代价低；
+            // 键入乱序由响应 query 回显丢弃——见 NetEvent::FileRefs）。
+            let token = active_at_token(&s.input.text);
+            match &token {
+                Some(t) if *t != s.at_token => {
+                    s.at_token = t.clone();
+                    s.at_candidates.clear();
+                    if let Some(id) = s.selected.clone() {
+                        s.send(Cmd::FileRefs { session_id: id, query: t[1..].to_string() });
+                    }
+                }
+                None if !s.at_token.is_empty() => {
+                    s.at_token.clear();
+                    s.at_candidates.clear();
+                }
+                _ => {}
+            }
             // 斜杠前缀懒触发命令目录拉取（去重：每会话一次，失败不重扰）。
             if s.input.text.starts_with('/')
                 && let Some(id) = s.selected.clone()
@@ -2047,6 +2094,57 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
 
     // 斜杠命令建议：输入 `/前缀`（未含空格）且有目录缓存时——过滤行渲染于
     // composer 上方，点击补全命令名进输入框。发现性设计：空前缀列出全部。
+    // @ 文件提及候选行：host 排序结果直渲——目录带 / 尾标可钻取
+    //（选中目录回填 @dir/ 仍是活动 token，补全自然续进——零额外状态机）。
+    let mut at_suggestions = col().w_full().px(12.0).py(2.0).gap(2.0);
+    let mut has_at = false;
+    if !s.at_token.is_empty() && !s.at_candidates.is_empty() {
+        for (path, is_dir) in s.at_candidates.iter().take(6) {
+            has_at = true;
+            let mention = format_mention(path, *is_dir);
+            let icon = if *is_dir { "📁" } else { "📄" };
+            let label_text = format!("{icon} {path}");
+            at_suggestions = at_suggestions.child(
+                row()
+                    .key(format!("at-sug-{path}"))
+                    .role("button")
+                    .label(format!("引用 {path}"))
+                    .focusable(true)
+                    .w_full()
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(4.0)
+                    .center_y()
+                    .fill(tok::accent(0, true).alpha(0.08))
+                    .child(text(label_text).font(type_::LABEL).color(t.text_secondary).truncate())
+                    .on_press(move |s: &mut State| {
+                        // 回填：token 整体置换为格式化 mention + 尾随空格（token 是末尾
+                        // 子串——字节切片安全：边界即字符边界）。目录 mention 以 / 结尾
+                        // 不加空格——保持活动 token 续钻（query 变 dir/ 触发下一级查询）。
+                        let is_dir_pick = mention.ends_with('/');
+                        let keep = s.input.text.len() - s.at_token.len();
+                        let suffix = if is_dir_pick { "" } else { " " };
+                        let new_text = format!("{}{}{}", &s.input.text[..keep], mention, suffix);
+                        let mut edit = TextEdit::default();
+                        edit.insert(&new_text);
+                        s.input = edit;
+                        if is_dir_pick {
+                            // 目录钻取：mention 即新活动 token——立即查下一级，
+                            // 不等用户再敲一个字符（官方客户端同行为）。
+                            s.at_token = mention.clone();
+                            s.at_candidates.clear();
+                            if let Some(id) = s.selected.clone() {
+                                s.send(Cmd::FileRefs { session_id: id, query: mention[1..].to_string() });
+                            }
+                        } else {
+                            s.at_token.clear();
+                            s.at_candidates.clear();
+                        }
+                    }),
+            );
+        }
+    }
+
     let mut cmd_suggestions = col().w_full().px(12.0).py(2.0).gap(2.0);
     let mut has_suggestions = false;
     {
@@ -2445,6 +2543,9 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     if has_suggestions {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(cmd_suggestions);
     }
+    if has_at {
+        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(at_suggestions);
+    }
     // 设置面板：overlay 层模态（backdrop 点击关闭）——React 兼容层开关 + 按需打开。
     if s.settings_open {
         settings_panel(s, layers);
@@ -2753,6 +2854,11 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     s.compat_enabled = true;
     s.web_url = Some("http://127.0.0.1:57760/?token=demo-token".into());
     // 排队编辑态视觉实证：q-demo-1 行内编辑中（预填全文改了一半）。
+    // @ 文件提及候选视觉实证：活动 token + 混合候选（文件/目录）。
+    s.at_token = "@car".into();
+    for (path, is_dir) in [("rune/Cargo.toml", false), ("rune/Cargo.lock", false), ("rune/crates", true)] {
+        s.at_candidates.push((path.into(), is_dir));
+    }
     // 后台任务条带视觉实证：三态混合（running 带进度+✕ / completed / failed 带原因）。
     for (id, kind, label, status, progress, detail) in [
         ("bash-1", "bash", "npm test", "running", Some("3/10"), None),
