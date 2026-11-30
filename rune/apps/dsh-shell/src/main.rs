@@ -3204,6 +3204,14 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .child(text(summary).font(type_::LABEL).color(t.text).truncate().grow(1.0).min_w(0.0)),
         );
     }
+    if s.timeline.rows.is_empty() {
+        traj_rows = traj_rows.child(
+            text(if s.selected.is_none() { "选择会话查看执行轨迹" } else { "本会话尚无执行记录" })
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .py(8.0),
+        );
+    }
     let traj_off = Rc::clone(&s.scroll_off);
     let traj_max = Rc::clone(&s.scroll_max);
     let trajectory = col()
