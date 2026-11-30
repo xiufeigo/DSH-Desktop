@@ -23,3 +23,11 @@
 
 `docs/parity-audit.md`——round 累计实证（envelope 形状、事件类型、domain union 双层等）。
 上游 schema 真相：`node_modules/@deepseek-ai/*/lib/typert.host.js`（禁改源码，只读考古）。
+
+## UIA 验证安全（血泪教训，2026-11-30 用户实测事故）
+
+- 窗口匹配**只能用 dsh-shell.exe 进程 PID**——严禁标题模糊匹配：Devin 桌面端、
+  浏览器预览窗、官方 GUI 标签的标题都含 dsh/DeepSeek，误连会把测试输入
+  打进用户正在用的应用（`/permission` 曾落入用户聊天框）
+- 元素操作坚持 Invoke/SetValue，每步重取（COM 引用随重渲染失效）
+- 禁全局键盘注入（type_keys/ SendKeys）——按键会落进任意聚焦窗口
