@@ -199,6 +199,8 @@ struct State {
     at_token: String,
     /// 候选结果（path, is_dir）——仅在 at_token 非空时有意义。
     at_candidates: Vec<(String, bool)>,
+    /// cwd 输入行开合（默认收——官方侧栏无此常驻物，功能经 ▸ 展开）。
+    cwd_input_open: bool,
     /// 系统主题：启动时注册表检测（true=dark）。helper 渲染统一 tok::theme(s.dark)。
     dark: bool,
     /// 待发送图片附件（composer 粘贴捕获）——发送后清空。
@@ -306,6 +308,7 @@ impl State {
             job_output_lossy: false,
             at_token: String::new(),
             at_candidates: Vec::new(),
+            cwd_input_open: false,
             dark: system_dark(),
             pending_images: Vec::new(),
             pending_files: Vec::new(),
@@ -1292,6 +1295,30 @@ fn conn_label(s: &State) -> String {
     }
 }
 
+/// 侧栏 nav 行（官方 插件/自动化任务/更多 形态）——图标+标签全宽行。
+/// 壳位语义：插件行接线设置面板（React 兼容层所在），其余暂为视觉壳。
+fn nav_row<'a>(key: &'static str, label: &'static str, glyph: &'static str, t: tok::Theme, dark: bool) -> El {
+    let _ = dark;
+    let r = row()
+        .key(key)
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .gap(8.0)
+        .radius(6.0)
+        .center_y()
+        .child(text(glyph).font(type_::LABEL).color(t.text_secondary).w(16.0))
+        .child(text(label).font(type_::BODY).color(t.text));
+    if key == "nav-plugins" {
+        r.role("button")
+            .label(label)
+            .focusable(true)
+            .on_press(|s: &mut State| s.settings_open = !s.settings_open)
+    } else {
+        r
+    }
+}
+
 fn chip<'a>(key: &'static str, label: &'static str, accent: bool, dark: bool) -> El {
     let t = tok::theme(dark);
     row()
@@ -1476,6 +1503,20 @@ fn format_session_ref_mention(session_id: &str, label: &str) -> String {
 }
 
 /// 相对时间（官方侧栏行形态：12min/2d——中文化）：epoch millis → 刚刚/N 分钟前…
+/// 消息行绝对时刻（官方 `14:27` 形态）——epoch ms 经本地时区偏移转 HH:MM。
+fn abs_time(epoch_ms: u64) -> String {
+    if epoch_ms == 0 {
+        return String::new();
+    }
+    let secs = (epoch_ms / 1000) as i64;
+    let Ok(utc) = time::OffsetDateTime::from_unix_timestamp(secs) else {
+        return String::new();
+    };
+    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    let local = utc.to_offset(offset);
+    format!("{:02}:{:02}", local.hour(), local.minute())
+}
+
 /// 侧栏紧凑时间（官方 `2天/刚刚` 形态——无「前」字无空格）。
 fn rel_time_compact(epoch_ms: u64) -> String {
     rel_time(epoch_ms).replace(" 分钟前", "分钟").replace(" 小时前", "小时").replace(" 天前", "天")
@@ -2164,9 +2205,9 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
         // 消息时刻（官方每条消息带时间）——rel_time 与侧栏同构（"5 分钟前"），
         // 扫描历史比绝对时刻更实用；epoch millis wire 帧实证。
         if let Some(ms) = r.time {
-            let rel = rel_time(ms);
-            if !rel.is_empty() {
-                urow = urow.child(text(rel).font(type_::LABEL).color(t.text_secondary.alpha(0.55)));
+            let abs = abs_time(ms);
+            if !abs.is_empty() {
+                urow = urow.child(text(abs).font(type_::LABEL).color(t.text_secondary.alpha(0.55)));
             }
         }
         body_col = body_col.child(urow);
@@ -2220,9 +2261,9 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
             );
         }
         if let Some(ms) = r.time {
-            let rel = rel_time(ms);
-            if !rel.is_empty() {
-                fb = fb.child(text(rel).font(type_::LABEL).color(t.text_secondary.alpha(0.55)));
+            let abs = abs_time(ms);
+            if !abs.is_empty() {
+                fb = fb.child(text(abs).font(type_::LABEL).color(t.text_secondary.alpha(0.55)));
             }
         }
         body_col = body_col.child(fb);
@@ -2760,18 +2801,49 @@ fn sidebar(s: &State) -> El {
         .h_full()
         .fill(t.card)
         .child(
+            // 官方品牌头：deepseek HARNESS 字标（HARNESS 小胶囊后缀）。
             row()
                 .w_full()
-                .h(44.0)
-                .px(10.0)
-                .gap(6.0)
+                .h(40.0)
+                .px(12.0)
+                .gap(5.0)
                 .center_y()
-                .child(text("会话").font(type_::TITLE).color(t.text))
+                .child(text("deepseek").font(type_::TITLE).color(t.text))
+                .child(
+                    row()
+                        .px(4.0)
+                        .h(14.0)
+                        .radius(3.0)
+                        .center_y()
+                        .fill(t.text)
+                        .child(text("HARNESS").font(type_::SECTION).color(t.card)),
+                )
                 .child(spacer())
                 .child(
-                    chip("refresh", "刷新", false, s.dark)
+                    // 刷新降格为图标钮（官方无此物但功能保留——重拉会话列表）。
+                    row()
+                        .key("refresh")
+                        .role("button")
+                        .label("刷新")
+                        .focusable(true)
+                        .h(22.0)
+                        .px(5.0)
+                        .radius(4.0)
+                        .center_y()
+                        .child(text("⟳").font(type_::BODY).color(t.text_secondary))
                         .on_press(|s: &mut State| s.send(Cmd::RefreshSessions)),
                 ),
+        )
+        .child(
+            // 官方 nav 行组：插件/自动化任务/更多——壳位（功能页后续立）。
+            col()
+                .w_full()
+                .px(10.0)
+                .pb(4.0)
+                .gap(1.0)
+                .child(nav_row("nav-plugins", "插件", "✦", t, s.dark))
+                .child(nav_row("nav-tasks", "自动化任务", "◷", t, s.dark))
+                .child(nav_row("nav-more", "更多", "⋯", t, s.dark)),
         )
         .child(
             // 官方新会话大钮：全宽浅色圆角，+号居中——侧栏第一行动作。
@@ -2798,6 +2870,8 @@ fn sidebar(s: &State) -> El {
                 ),
         )
         .child(
+            if s.cwd_input_open {
+
             // 新会话工作目录：单行输入，空 = host 默认。编码助手的基本面——
             // 会话指向哪个项目目录决定 agent 能看见什么。
             row()
@@ -2806,7 +2880,16 @@ fn sidebar(s: &State) -> El {
                 .px(10.0)
                 .gap(6.0)
                 .center_y()
-                .child(text("cwd").font(type_::LABEL).color(t.text_secondary))
+                .child(
+                    text("cwd")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .key("cwd-collapse")
+                        .role("button")
+                        .label("收起目录输入")
+                        .focusable(true)
+                        .on_press(|s: &mut State| s.cwd_input_open = false),
+                )
                 .child(
                     text_input(&s.new_session_cwd, type_::LABEL)
                         .key("new-session-cwd")
@@ -2839,7 +2922,27 @@ fn sidebar(s: &State) -> El {
                                 }
                             });
                         }),
-                ),
+                )
+            } else {
+                // 收起态：纤细开关行（官方侧栏无 cwd 常驻输入——功能经此展开）。
+                row()
+                    .w_full()
+                    .h(18.0)
+                    .px(10.0)
+                    .child(
+                        row()
+                            .key("cwd-toggle")
+                            .role("button")
+                            .label("指定新会话工作目录")
+                            .focusable(true)
+                            .px(4.0)
+                            .h(16.0)
+                            .radius(3.0)
+                            .center_y()
+                            .child(text("▸ 指定目录").font(type_::LABEL).color(t.text_secondary.alpha(0.6)))
+                            .on_press(|s: &mut State| s.cwd_input_open = true),
+                    )
+            }
         )
         .child(
             // 全文搜索：Enter 提交 RPC（session/search 搜内容非只标题——
@@ -2899,13 +3002,6 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     };
     // 选中会话的 cwd（emit/list 双源汇总于 sessions 表）——标题栏右侧小字，
     // 一眼确认 agent 在哪个项目目录里干活。
-    let selected_cwd = s
-        .selected
-        .as_deref()
-        .and_then(|id| s.sessions.iter().find(|i| i.id == id))
-        .map(|i| i.cwd.clone())
-        .unwrap_or_default();
-
     let mut rows_el = col().w_full().px(12.0).py(10.0).gap(4.0);
 
     // 顶部「加载更早」行：hasMore 时常驻（手动兜底），加载中禁用态。
@@ -3279,8 +3375,41 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                         .pt(6.0)
                         .gap(6.0)
                         .center_y()
+        .child(
+            // 文件附件：原生多选 picker → 字节入内存（20MB/文件防卫——host admission
+            // 还有自己的批量上限，超限错误经 PromptResult 落时间线）。
+            row()
+                .key("attach-file")
+                .role("button")
+                .label("添加文件附件")
+                .focusable(true)
+                .h(24.0)
+                .px(6.0)
+                .radius(4.0)
+                .center_y()
+                .w(24.0)
+                .center()
+                .child(text("+").font(type_::TITLE).color(t.text_secondary))
+                .on_press_tx(|_s: &mut State, tx| {
+                    let options = rune::FileDialogOptions { title: "添加文件附件".into(), ..Default::default() };
+                    tx.open_files(options, |s: &mut State, result, _| {
+                        if let Ok(Some(paths)) = result {
+                            for path in paths {
+                                attach_pending(s, &path);
+                            }
+                        }
+                    });
+                }),
+        )
         .child({
-            // Standard mode chip——官方 agent preset 选择器等价面。
+            // Standard mode chip——官方 composer 无此物（预设管理在设置域）。
+            // 仅 blank 会话渲染（启动后锁死本就 inert——隐藏更贴官方形态）。
+            let preset_visible = s
+                .sessions
+                .iter()
+                .find(|x| Some(&x.id) == s.selected.as_ref())
+                .map(|x| x.blank)
+                .unwrap_or(true);
             // 当前值：timeline.agent_preset（事件基线）；None = roster 默认项或 standard。
             let cur_id = s.timeline.agent_preset.clone().unwrap_or_default();
             let display = if cur_id.is_empty() {
@@ -3288,6 +3417,9 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             } else {
                 s.agent_presets.iter().find(|p| p.0 == cur_id).map(|p| if p.1.is_empty() { p.0.clone() } else { p.1.clone() }).unwrap_or(cur_id.clone())
             };
+            if !preset_visible {
+                el().w(0.0).h(0.0)
+            } else {
             row()
                 .key("preset-chip")
                 .role("button")
@@ -3298,7 +3430,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .gap(3.0)
                 .radius(4.0)
                 .center_y()
-                .fill(if s.preset_menu_open { t.control_off.alpha(0.9) } else { t.control_off.alpha(0.35) })
+                .fill(if s.preset_menu_open { t.hover } else { Color::TRANSPARENT })
                 .help("agent 预设——仅未启动会话可切换（host 启动后锁死）")
                 .child(text(format!("✦ {display}")).font(type_::LABEL).color(t.text))
                 .on_press(|s: &mut State| {
@@ -3319,6 +3451,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                         s.send(Cmd::FetchAgentPresets);
                     }
                 })
+            }
         })
         .child({
             // access-mode chip——官方 composer 权限选择器等价面。
@@ -3339,9 +3472,9 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .gap(3.0)
                 .radius(4.0)
                 .center_y()
-                .fill(if s.perm_menu_open { t.control_off.alpha(0.9) } else { t.control_off.alpha(0.35) })
+                .fill(if s.perm_menu_open { t.hover } else { Color::TRANSPARENT })
                 .help("切换权限模式")
-                .child(text(format!("{glyph} {label}")).font(type_::LABEL).color(t.text))
+                .child(text(format!("{glyph} {label} ⌄")).font(type_::LABEL).color(t.text))
                 .on_press(|s: &mut State| s.perm_menu_open = !s.perm_menu_open)
         })
         .child({
@@ -3364,7 +3497,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .px(6.0)
                 .radius(4.0)
                 .center_y()
-                .fill(t.control_off.alpha(0.35))
+                .fill(Color::TRANSPARENT)
                 .help(if has_cwd { cwd.clone() } else { "会话工作目录未知".to_string() })
                 .child(text(if s.editor_menu_open { "📂⚑" } else { "📂▾" }).font(type_::LABEL).color(if has_cwd { t.text } else { t.text_secondary.alpha(0.4) }))
                 .on_press(move |s: &mut State| {
@@ -3373,30 +3506,6 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                     }
                 })
         })
-        .child(
-            // 文件附件：原生多选 picker → 字节入内存（20MB/文件防卫——host admission
-            // 还有自己的批量上限，超限错误经 PromptResult 落时间线）。
-            row()
-                .key("attach-file")
-                .role("button")
-                .label("添加文件附件")
-                .focusable(true)
-                .h(24.0)
-                .px(6.0)
-                .radius(4.0)
-                .center_y()
-                .child(text("📎").font(type_::LABEL))
-                .on_press_tx(|_s: &mut State, tx| {
-                    let options = rune::FileDialogOptions { title: "添加文件附件".into(), ..Default::default() };
-                    tx.open_files(options, |s: &mut State, result, _| {
-                        if let Ok(Some(paths)) = result {
-                            for path in paths {
-                                attach_pending(s, &path);
-                            }
-                        }
-                    });
-                }),
-        )
         .child(stop_btn)
         .child(spacer())
         .child(model_select(s, layers))
@@ -3897,6 +4006,22 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         );
     }
     header = header.child(text(title).font(type_::TITLE).color(t.text).truncate());
+    // 标准模式 badge（官方 header 第二元素）——agent preset 的显影。
+    let preset_name = s
+        .timeline
+        .agent_preset
+        .clone()
+        .and_then(|id| s.agent_presets.iter().find(|p| p.0 == id).map(|p| if p.1.is_empty() { p.0.clone() } else { p.1.clone() }))
+        .unwrap_or_else(|| "标准模式".to_string());
+    header = header.child(
+        row()
+            .px(6.0)
+            .h(18.0)
+            .radius(4.0)
+            .center_y()
+            .fill(t.hover)
+            .child(text(format!("◈ {preset_name}")).font(type_::LABEL).color(t.text_secondary)),
+    );
 
     let mut root = col()
         .grow(1.0)
@@ -3904,32 +4029,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .min_w(0.0)
         .child(
             header
-                .child(
-                    text(if selected_cwd.is_empty() { String::new() } else { selected_cwd })
-                        .font(type_::LABEL)
-                        .color(t.text_secondary.alpha(0.7))
-                        .truncate(),
-                )
                 .child(spacer())
-                .child(
-                    // token 用量：input/output 双值紧凑显示（k 换算）——
-                    // 上下文消耗感知是长会话的基本面。全零不渲染占位。
-                    text({
-                        let (inp, out) = s.timeline.token_usage();
-                        let k = |v: u64| if v >= 1000 { format!("{:.1}k", v as f64 / 1000.0) } else { format!("{v}") };
-                        // 占用百分比：最新 step 输入 / contextWindow——长会话撞墙预警。
-                        let pct = if s.timeline.context_window > 0 {
-                            // 浮点一位小数：1M 窗口下整除恒 0 等于没显示。
-                            let v = s.timeline.latest_input() as f64 * 100.0 / s.timeline.context_window as f64;
-                            format!(" · {v:.1}%")
-                        } else {
-                            String::new()
-                        };
-                        if inp == 0 && out == 0 { String::new() } else { format!("↑{} ↓{}{}", k(inp), k(out), pct) }
-                    })
-                    .font(type_::LABEL)
-                    .color(t.text_secondary.alpha(0.75)),
-                )
                 .child({
                     // reasoning effort chip——当前模型 catalog 带 efforts 才显形；
                     // 显示当前档（timeline.model_effort 或默认档或「Default」）。
@@ -3992,6 +4092,22 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                         .on_press(|s: &mut State| s.settings_open = !s.settings_open),
                 )
                 .child(text(status).font(type_::LABEL).color(t.text_secondary)),
+        )
+        .child(
+            // 官方 tab 条：对话（活跃）| 轨迹（壳位——trajectory 浏览器待立）。
+            row()
+                .w_full()
+                .h(30.0)
+                .px(14.0)
+                .gap(14.0)
+                .center_y()
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(text("对话").font(type_::BODY).color(t.text))
+                        .child(el().w_full().h(2.0).fill(tok::accent(0, s.dark))),
+                )
+                .child(text("轨迹").font(type_::BODY).color(t.text_secondary.alpha(0.5))),
         )
         .child(el().h(1.0).w_full().fill(t.separator))
         .child(timeline);
@@ -4345,7 +4461,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 /// 按需加载——只有点击「在浏览器中打开」才产生浏览器进程，不用则零内存占用。
 fn settings_panel(s: &State, layers: &mut Vec<El>) {
     let t = tok::theme(s.dark);
-    let kit = Kit::neutral(true);
+    let kit = Kit::neutral(s.dark);
     let toggle_label = if s.compat_enabled { "● 已启用" } else { "○ 已关闭" };
     let toggle_color = if s.compat_enabled { tok::accent(0, s.dark) } else { t.text_secondary };
     let can_open = s.compat_enabled && s.web_url.is_some();
@@ -4432,7 +4548,7 @@ fn settings_panel(s: &State, layers: &mut Vec<El>) {
 /// 确认 = 执行挂起的 /permission 命令；取消 = 丢弃。
 fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
     let t = tok::theme(s.dark);
-    let kit = Kit::neutral(true);
+    let kit = Kit::neutral(s.dark);
     let Some(line) = &s.perm_risk_pending else {
         Dialog::new("perm-risk-dialog", "启用完全权限？").open(false).build(&kit, layers);
         return;
@@ -4497,7 +4613,7 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
 
 fn preview_dialog(s: &State, layers: &mut Vec<El>) {
     let t = tok::theme(s.dark);
-    let kit = Kit::neutral(true);
+    let kit = Kit::neutral(s.dark);
     let Some((path, content, truncated)) = &s.preview else {
         Dialog::new("preview-dialog", "文件预览").open(false).build(&kit, layers);
         return;
@@ -4580,7 +4696,7 @@ fn model_select(s: &State, layers: &mut Vec<El>) -> El {
     }
     let refs: Vec<(&str, &str)> = pairs.iter().map(|(g, o)| (g.as_str(), o.as_str())).collect();
     let current = s.timeline.model_spec.as_deref().or(cat.default_spec.as_deref());
-    let kit = Kit::neutral(true);
+    let kit = Kit::neutral(s.dark);
     let has_session = s.selected.is_some();
     Select::grouped("model-select", &refs)
         .placeholder("选择模型")

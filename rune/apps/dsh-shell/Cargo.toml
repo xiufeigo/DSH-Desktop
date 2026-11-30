@@ -14,3 +14,4 @@ dsh-session = { path = "../../crates/dsh-session" }
 dsh-wire = { path = "../../crates/dsh-wire" }
 serde_json = { version = "1", features = ["preserve_order"] }
 uuid = { version = "1", features = ["v4"] }
+time = { version = "0.3.55", features = ["local-offset"] }
