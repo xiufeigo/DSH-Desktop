@@ -1286,7 +1286,7 @@ fn open_in_browser(url: &str) {
 fn conn_label(s: &State) -> String {
     match &s.conn {
         Conn::Booting => "连接 host 中…".to_string(),
-        Conn::Ready(port) => format!("已连接 · 127.0.0.1:{port}"),
+        Conn::Ready(_) => "已连接".to_string(),
         Conn::Reconnecting(_) => "连接中断 · 自动重连中…".to_string(),
         Conn::Failed(e) => format!("连接失败: {e}"),
     }
@@ -1629,7 +1629,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
         .role("button")
         .label(title.clone())
         .w_full()
-        .h(34.0)
+        .h(30.0)
         .px(if is_child { 22.0 } else { 10.0 })
         .gap(8.0)
         .radius(6.0)
@@ -1643,30 +1643,25 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
                 .color(if on { Color::WHITE.alpha(0.8) } else { t.text_secondary }),
         );
     }
+    // 官方单行形态：标题左、相对时间右置——无 id 片段噪声，无副行。
     r.child(
-            // running 指示：api-session/status emit 驱动的生成中圆点——
-            // 会话级忙碌态一览（哪个会话还在跑）不靠点进去看。
             text(if info.running { "●" } else { "" })
                 .font(type_::LABEL)
                 .color(if on { Color::WHITE } else { tok::accent(4, s.dark) })
                 .w(10.0),
         )
         .child(
-            col()
+            text(title)
+                .font(type_::BODY)
+                .color(if on { Color::WHITE } else { t.text })
                 .grow(1.0)
-                .gap(1.0)
                 .min_w(0.0)
-                .child(
-                    text(title)
-                        .font(type_::BODY)
-                        .color(if on { Color::WHITE } else { t.text })
-                        .truncate(),
-                )
-                .child(
-                    text(format!("{} · #{}", rel_time(info.updated_at), &info.id[..info.id.len().min(8)]))
-                        .font(type_::LABEL)
-                        .color(if on { Color::WHITE.alpha(0.7) } else { t.text_secondary.alpha(0.7) }),
-                ),
+                .truncate(),
+        )
+        .child(
+            text(rel_time(info.updated_at))
+                .font(type_::LABEL)
+                .color(if on { Color::WHITE.alpha(0.65) } else { t.text_secondary.alpha(0.6) }),
         )
         .child({
             // pin 态合并指显（📌 dim=未 pin/bright=已 pin，点击翻转）——
@@ -1680,7 +1675,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
                 } else if on {
                     Color::WHITE.alpha(0.35)
                 } else {
-                    t.text_secondary.alpha(0.25)
+                    t.text_secondary.alpha(0.15)
                 })
                 .key(format!("pin-arm-{index}"))
                 .role("button")
@@ -1698,7 +1693,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
             // 重命名触发器：✎ 进入行内编辑态，预填当前标题并全选（键入即替换）。
             text("✎")
                 .font(type_::LABEL)
-                .color(if on { Color::WHITE.alpha(0.75) } else { t.text_secondary.alpha(0.6) })
+                .color(if on { Color::WHITE.alpha(0.75) } else { t.text_secondary.alpha(0.15) })
                 .key(format!("rename-arm-{index}"))
                 .role("button")
                 .label("重命名会话")
@@ -1717,7 +1712,7 @@ fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
             // 归档触发器：嵌套 pressable——rune hit-test 最深层优先，不冒泡到行选择。
             text("✕")
                 .font(type_::LABEL)
-                .color(if on { Color::WHITE.alpha(0.75) } else { t.text_secondary.alpha(0.6) })
+                .color(if on { Color::WHITE.alpha(0.75) } else { t.text_secondary.alpha(0.15) })
                 .key(format!("arch-arm-{index}"))
                 .role("button")
                 .label("归档会话")
@@ -2089,9 +2084,11 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
     {
         return approval_card(s, r, info);
     }
-    let (label, color, fill) = match r.kind {
-        RowKind::User => ("你", t.text, accent.alpha(0.18)),
-        RowKind::Assistant => ("dsh", t.text, t.control_off.alpha(0.35)),
+    // 官方形态裁决：user=右对齐蓝灰气泡（无角色签）；assistant=白底直排零填充；
+    // 工具/错误/日志无签小字。label 仅作 a11y 名（视觉不渲染）。
+    let (_label, color, fill) = match r.kind {
+        RowKind::User => ("你", t.text, accent.alpha(0.13)),
+        RowKind::Assistant => ("dsh", t.text, Color::TRANSPARENT),
         RowKind::Reasoning => ("思考", t.text_secondary, Color::TRANSPARENT),
         RowKind::Tool => ("工具", tok::accent(4, s.dark), Color::TRANSPARENT),
         RowKind::Error => ("错误", tok::accent(2, s.dark), Color::TRANSPARENT),
@@ -2100,14 +2097,13 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
         RowKind::Approval => unreachable!(),
     };
     if r.kind == RowKind::Boundary {
+        // 官方完成徽章：居中灰小字，无分隔线（画布呼吸感）。
         return row()
             .key(format!("tl-{}", r.id))
             .w_full()
-            .py(4.0)
-            .center_y()
-            .child(el().h(1.0).grow(1.0).fill(t.separator))
-            .child(text(r.text.clone()).font(type_::LABEL).color(color).px(8.0))
-            .child(el().h(1.0).grow(1.0).fill(t.separator));
+            .py(6.0)
+            .center()
+            .child(text(r.text.clone()).font(type_::LABEL).color(t.text_secondary.alpha(0.65)));
     }
     let font = match r.kind {
         RowKind::Log | RowKind::Reasoning | RowKind::Tool => type_::LABEL.lh(17.0),
@@ -2130,14 +2126,16 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
     // reducer 截断注记）。等宽字体感由 LABEL 小字号+第二色 approximating
     //（rune 字体栈前尚无 mono token——round-4 范围不引新 token）。
     let expanded = s.expanded_tools.contains(&r.id);
+    let is_user = r.kind == RowKind::User;
     let mut body_col = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .radius(8.0)
-        .px(10.0)
-        .py(6.0)
+        .radius(if is_user { 14.0 } else { 8.0 })
+        .px(if is_user { 12.0 } else { 10.0 })
+        .py(if is_user { 7.0 } else { 6.0 })
         .fill(fill)
         .child(content);
+    if !is_user {
+        body_col = body_col.grow(1.0).min_w(0.0);
+    }
     // 消息级 Copy（官方 UX：user/assistant 行都有）——复制原文进剪贴板，
     // 与代码块复制同 Tx::copy 道。助手行与 feedback 同排；user 行独立小行。
     let copy_btn = |id: u64, body: String| {
@@ -2296,18 +2294,22 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
         );
     }
 
-    let mut rowel = row()
-        .key(format!("tl-{}", r.id))
-        .w_full()
-        .py(3.0)
-        .gap(8.0)
-        .child(
-            text(label)
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .w(28.0),
-        )
-        .child(body_col);
+    // 角色签列废弃（官方无此物——气泡方位即语义）。a11y 名随行走。
+    let mut rowel = if is_user {
+        // 用户气泡：右对齐，max_w 帽宽——spacer 推右，气泡 hug 内容。
+        row()
+            .key(format!("tl-{}", r.id))
+            .w_full()
+            .py(3.0)
+            .child(spacer())
+            .child(el().max_w(620.0).child(body_col))
+    } else {
+        row()
+            .key(format!("tl-{}", r.id))
+            .w_full()
+            .py(3.0)
+            .child(body_col)
+    };
     // 仅工具行（有展开负载的）可点 toggle；其余行无交互不装按钮语义。
     if r.tool.is_some() {
         let rid = r.id;
@@ -2944,7 +2946,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     let field = text_input(&s.input, type_::BODY.lh(22.0))
         .key("composer")
         .label("输入消息")
-        .grow(1.0)
+        .w_full()
         .color(t.text)
         // 官方双态占位符（勘察实证）：home/blank=「描述构建目标」，
         // 已启动会话=「Message or run a task」——按 blank 态切换。
@@ -3227,13 +3229,28 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
 
     }
 
-    let composer = row()
+    // 官方 composer 形态：圆角卡片（border+fill），输入区置顶，
+    // 底部内嵌工具行（+附件/权限/预设/编辑器 … spacer … 中断/圆形发送）。
+    let composer = col()
         .w_full()
         .px(12.0)
-        .py(10.0)
-        .gap(8.0)
-        .center_y()
-        .child(field)
+        .pb(10.0)
+        .pt(2.0)
+        .child(
+            col()
+                .w_full()
+                .radius(14.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .px(12.0)
+                .py(8.0)
+                .child(field)
+                .child(
+                    row()
+                        .w_full()
+                        .pt(6.0)
+                        .gap(6.0)
+                        .center_y()
         .child({
             // Standard mode chip——官方 agent preset 选择器等价面。
             // 当前值：timeline.agent_preset（事件基线）；None = roster 默认项或 standard。
@@ -3353,7 +3370,24 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 }),
         )
         .child(stop_btn)
-        .child(chip("send", "发送", true, s.dark).on_press(|s: &mut State| s.submit_prompt()));
+        .child(spacer())
+        .child(
+            // 圆形发送钮（官方实心蓝圆+白↑）：正方形+半径减半即圆。
+            row()
+                .key("send")
+                .role("button")
+                .label("发送")
+                .focusable(true)
+                .w(30.0)
+                .h(30.0)
+                .radius(15.0)
+                .center()
+                .fill(tok::accent(0, s.dark))
+                .child(text("↑").font(type_::TITLE).color(Color::WHITE))
+                .on_press(|s: &mut State| s.submit_prompt()),
+        )
+                ),
+        );
 
     let pending_approvals = s
         .waterfalls
@@ -3370,7 +3404,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         if inp > 0 || out > 0 {
             let (turns, steps) = tl.turn_step_counts();
             if turns > 0 {
-                metrics += &format!(" · {turns} 转 {steps} 步");
+                metrics += &format!("{turns} 转 {steps} 步");
                 // tok/s（官方首枚 chip 组件「54 tok/s」）：最近完成 turn 的速率。
                 if let Some(rate) = tl.tok_rate() {
                     metrics += &format!(" · {:.0} tok/s", rate);
@@ -3386,11 +3420,11 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             }
         }
     }
+    // 头部只留连接态与行动信号——端口/事件计数等开发噪声不入壳面；
+    // 指标族独立为时间线下方居中 chip 行（官方 54 tok/s · 入/出 · 缓存形态）。
     let status = format!(
-        "{} · {} 个全局事件{}{}{}",
+        "{}{}{}",
         conn_label(s),
-        s.global_events,
-        metrics,
         if pending_approvals > 0 { format!(" · {pending_approvals} 待审批") } else { String::new() },
         if s.smoke { " · smoke" } else { "" },
     );
@@ -4189,6 +4223,16 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         }
         root = root.child(el().w_full().child(menu_row));
     }
+    // 指标 chip 行（官方时间线尾部居中形态）：有数据才现身。
+    if !metrics.is_empty() {
+        root = root.child(
+            row()
+                .w_full()
+                .h(22.0)
+                .center()
+                .child(text(metrics.clone()).font(type_::LABEL).color(t.text_secondary.alpha(0.75))),
+        );
+    }
     root.child(el().h(1.0).w_full().fill(t.separator)).child(composer)
 }
 
@@ -4944,16 +4988,21 @@ fn modelsel_scene(s: &mut State) {
 
 fn main() {
     env_logger_init();
-    let spec = AppSpec::<State> {
+let spec = AppSpec::<State> {
         setup: Some(setup),
         poll: Some(poll),
         scenes: &[("demo", demo_scene), ("replay", replay_scene), ("markdown", markdown_scene), ("modelsel", modelsel_scene)],
         ..AppSpec::new("dsh — DeepSeek Harness", (1100.0, 760.0), State::new, view)
     };
-    App::new(spec)
-        // storybook 接线：scenes 声明一直存在但 playground 从未链接——
-        // `--playground markdown` 直开场景做离线视觉验证（⌘⇧D/View 菜单同开）。
-        .playground(rune::Playground::new())
+    let app = App::new(spec);
+    // storybook 属内部开发仪器：仅 --playground 显式求取时接线——
+    // 日常壳面不应挂着 stories 计数与 Playground 节（官方 GUI 无此物）。
+    let app = if std::env::args().any(|a| a == "--playground" || a.starts_with("--playground=")) {
+        app.playground(rune::Playground::new())
+    } else {
+        app
+    };
+    app
         .on_close(|s: &mut State, _tx| {
             // 共享槽取走 host 并杀子进程树（幂等——net 的 smoke 退出可能已先杀）。
             if let Some(host) = s.host.take() {

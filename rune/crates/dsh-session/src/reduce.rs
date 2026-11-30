@@ -547,24 +547,15 @@ impl Timeline {
                             last.time = Some(time);
                         }
                     }
-                } else {
-                    self.log_once(
-                        format!("user/message:{kind}"),
-                        format!("（host 注入 {kind} 上下文，{} 字符，不渲染全文）", text.len()),
-                    );
                 }
+                // host 注入上下文（runtime-context/skill-catalog/time-context）：
+                // 官方 GUI 从不渲染——视觉噪声；capture 帧留档即开发排查面。
             }
             "system/message" => {
                 self.close_step();
                 let msg = data.get("message").cloned().unwrap_or(Value::Null);
-                let text = blocks_text(msg.get("content"), "text");
-                // 系统提示词每条都几千字符且各会话雷同：折叠成日志行。
-                if !text.is_empty() {
-                    self.log_once(
-                        "system/message".to_string(),
-                        format!("（系统提示词，{} 字符，不渲染全文）", text.len()),
-                    );
-                }
+                let _text = blocks_text(msg.get("content"), "text");
+                // 系统提示词：官方 GUI 从不渲染——capture 帧留档即排查面。
             }
             "assistant/message" => self.fold_assistant(data, seq, time),
             "tool/call" => {
@@ -627,7 +618,7 @@ impl Timeline {
                 if time > 0 {
                     self.turn_starts.insert(turn, time);
                 }
-                self.push(RowKind::Boundary, format!("turn {turn} 开始"));
+                // 开始标记不落行——官方无此物；完成徽章（turn/end）独载时长。
             }
             "turn/end" => {
                 self.close_step();
@@ -676,12 +667,14 @@ impl Timeline {
                     let suffix = dur.map(|ms| {
                         let secs = ms / 1000;
                         if secs >= 60 {
-                            format!(" · {}m{}s", secs / 60, secs % 60)
+                            format!("，用时 {} 分 {} 秒", secs / 60, secs % 60)
                         } else {
-                            format!(" · {}s", secs.max(1))
+                            format!("，用时 {} 秒", secs.max(1))
                         }
                     }).unwrap_or_default();
-                    self.push(RowKind::Boundary, format!("turn {turn} 结束 · {reason}{suffix}"));
+                    // 官方形态：「已完成，用时 3 秒」——turn/原因细节不出现。
+                    let head = if reason == "completed" { "已完成" } else { "已结束" };
+                    self.push(RowKind::Boundary, format!("{head}{suffix}"));
                 }
             }
             "approval/asked" => {
@@ -914,7 +907,7 @@ impl Timeline {
                 if let Some(spec) = spec {
                     self.model_spec = Some(spec.clone());
                     self.model_effort = data.get("reasoningEffort").and_then(Value::as_str).map(str::to_string);
-                    self.push(RowKind::Log, format!("模型已选择: {spec}"));
+                    let _ = spec;
                 }
             }
             other => {
@@ -1272,7 +1265,8 @@ mod tests {
         }));
         assert_eq!(tl.title, "Ocean essay");
         assert!(kinds(&tl).contains(&RowKind::User));
-        assert_eq!(kinds(&tl).iter().filter(|k| **k == RowKind::Boundary).count(), 2);
+        // turn/start 不落行（官方无开始标记）——仅 turn/end 完成徽章一行。
+        assert_eq!(kinds(&tl).iter().filter(|k| **k == RowKind::Boundary).count(), 1);
     }
 
     #[test]
@@ -1641,7 +1635,7 @@ mod tests {
         let mut tl = Timeline::default();
         tl.fold(&serde_json::json!({"type":"event","event":{"type":"model/selection","seq":7,"time":0,"data":{"provider":"stepfun","model":"step-5-preview"}}}));
         assert_eq!(tl.model_spec.as_deref(), Some("stepfun/step-5-preview"));
-        assert!(tl.rows.iter().any(|r| r.text.contains("stepfun/step-5-preview")));
+        assert!(!tl.rows.iter().any(|r| r.text.contains("stepfun/step-5-preview")));
     }
 
     #[test]
