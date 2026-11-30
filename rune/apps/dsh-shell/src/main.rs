@@ -199,6 +199,8 @@ struct State {
     at_token: String,
     /// 候选结果（path, is_dir）——仅在 at_token 非空时有意义。
     at_candidates: Vec<(String, bool)>,
+    /// 主区视图 tab：false=对话 true=轨迹（官方双 tab——轨迹为执行账本视图）。
+    view_trajectory: bool,
     /// 账号投影（侧栏底部用户卡片）——启动时 account/getProfile+getBalance 双查。
     account_name: String,
     account_contact: String,
@@ -316,6 +318,7 @@ impl State {
             job_output_lossy: false,
             at_token: String::new(),
             at_candidates: Vec::new(),
+            view_trajectory: false,
             account_name: String::new(),
             account_contact: String::new(),
             account_balance: String::new(),
@@ -3157,6 +3160,60 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         );
     }
 
+    // 轨迹账本 v1（官方 TrajectoryTable 的紧凑等价面）：行集派生自
+    // timeline rows——seq+绝对时间+种类签+单行摘要；工具行带工具名。
+    // 与对话视图同源同序，零额外 wire 成本。
+    let mut traj_rows = col().w_full().px(14.0).py(6.0).gap(2.0);
+    for r in &s.timeline.rows {
+        let (kind_label, kind_color) = match r.kind {
+            RowKind::User => ("用户", tok::accent(0, s.dark)),
+            RowKind::Assistant => ("助手", t.text_secondary),
+            RowKind::Tool => ("工具", tok::accent(1, s.dark)),
+            RowKind::Error => ("错误", tok::accent(2, s.dark)),
+            RowKind::Reasoning => ("推理", t.text_secondary.alpha(0.6)),
+            RowKind::Boundary => ("边界", t.text_secondary.alpha(0.5)),
+            RowKind::Approval => ("审批", tok::accent(1, s.dark)),
+            RowKind::Log => ("日志", t.text_secondary.alpha(0.5)),
+        };
+        let when = r.time.map(abs_time).unwrap_or_default();
+        let seq_label = r.seq.map(|q| format!("#{q}")).unwrap_or_default();
+        let mut summary = r.text.lines().next().unwrap_or("").trim().to_string();
+        if summary.len() > 160 {
+            summary = summary.chars().take(160).collect::<String>() + "…";
+        }
+        traj_rows = traj_rows.child(
+            row()
+                .w_full()
+                .h(22.0)
+                .gap(8.0)
+                .center_y()
+                .child(text(seq_label).font(type_::LABEL).color(t.text_secondary.alpha(0.5)).w(52.0))
+                .child(text(when).font(type_::LABEL).color(t.text_secondary.alpha(0.6)).w(64.0))
+                .child(
+                    row()
+                        .px(5.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(kind_color.alpha(0.14))
+                        .child(text(kind_label).font(type_::LABEL).color(kind_color)),
+                )
+                .child(text(summary).font(type_::LABEL).color(t.text).truncate().grow(1.0).min_w(0.0)),
+        );
+    }
+    let traj_off = Rc::clone(&s.scroll_off);
+    let traj_max = Rc::clone(&s.scroll_max);
+    let trajectory = col()
+        .key("trajectory-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .on_scroll_offset(move |pos: rune::ScrollPos| {
+            traj_off.set(pos.offset[1]);
+            traj_max.set(pos.max[1]);
+        })
+        .child(traj_rows);
+
     let off = Rc::clone(&s.scroll_off);
     let max = Rc::clone(&s.scroll_max);
     let timeline = col()
@@ -4242,15 +4299,40 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .gap(14.0)
                 .center_y()
                 .child(
-                    col()
-                        .gap(2.0)
-                        .child(text("对话").font(type_::BODY).color(t.text))
-                        .child(el().w_full().h(2.0).fill(tok::accent(0, s.dark))),
+                    row()
+                        .key("tab-chat")
+                        .role("button")
+                        .label("对话")
+                        .focusable(true)
+                        .px(4.0)
+                        .center_y()
+                        .child(
+                            col()
+                                .gap(2.0)
+                                .child(text("对话").font(type_::BODY).color(if s.view_trajectory { t.text_secondary } else { t.text }))
+                                .child(el().w_full().h(2.0).fill(if s.view_trajectory { Color::TRANSPARENT } else { tok::accent(0, s.dark) })),
+                        )
+                        .on_press(|s: &mut State| s.view_trajectory = false),
                 )
-                .child(text("轨迹").font(type_::BODY).color(t.text_secondary.alpha(0.5))),
+                .child(
+                    row()
+                        .key("tab-trajectory")
+                        .role("button")
+                        .label("轨迹")
+                        .focusable(true)
+                        .px(4.0)
+                        .center_y()
+                        .child(
+                            col()
+                                .gap(2.0)
+                                .child(text("轨迹").font(type_::BODY).color(if s.view_trajectory { t.text } else { t.text_secondary }))
+                                .child(el().w_full().h(2.0).fill(if s.view_trajectory { tok::accent(0, s.dark) } else { Color::TRANSPARENT })),
+                        )
+                        .on_press(|s: &mut State| s.view_trajectory = true),
+                ),
         )
         .child(el().h(1.0).w_full().fill(t.separator))
-        .child(timeline);
+        .child(if s.view_trajectory { trajectory } else { timeline });
     if has_qa {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(qa_area);
     }
