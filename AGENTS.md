@@ -31,3 +31,10 @@
   打进用户正在用的应用（`/permission` 曾落入用户聊天框）
 - 元素操作坚持 Invoke/SetValue，每步重取（COM 引用随重渲染失效）
 - 禁全局键盘注入（type_keys/ SendKeys）——按键会落进任意聚焦窗口
+
+## 验证技术
+
+- **运行中 host 直连探针**：app 日志首行的 `http://127.0.0.1:PORT/?token=X` GET 取
+  set-cookie，即可 POST `/api/{method}` 直发任意 RPC（payload `{args:{request:{...}}}`）——
+  比独立 boot 探针强在直击运行实例。模板：`%TEMP%/ws-rename-probe.mjs`（形状实证）。
+- 测试模型：stepfun/step-5-preview 首选；失效回退 minimax-cn/MiniMax-M2.7（非 highspeed）。
