@@ -199,6 +199,8 @@ struct State {
     at_token: String,
     /// 候选结果（path, is_dir）——仅在 at_token 非空时有意义。
     at_candidates: Vec<(String, bool)>,
+    /// 组内展开集（官方每组默认显 5 条+「展开其余 N 个会话」链）。
+    expanded_groups: std::collections::HashSet<String>,
     /// cwd 输入行开合（默认收——官方侧栏无此常驻物，功能经 ▸ 展开）。
     cwd_input_open: bool,
     /// 系统主题：启动时注册表检测（true=dark）。helper 渲染统一 tok::theme(s.dark)。
@@ -308,6 +310,7 @@ impl State {
             job_output_lossy: false,
             at_token: String::new(),
             at_candidates: Vec::new(),
+            expanded_groups: std::collections::HashSet::new(),
             cwd_input_open: false,
             dark: system_dark(),
             pending_images: Vec::new(),
@@ -2260,6 +2263,14 @@ fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
                     .on_press(move |s: &mut State| s.toggle_feedback(mid_c.clone(), rating)),
             );
         }
+        // per-message 用量（官方 meta 行「用量 12.2K tok」）——inputTokens 紧凑式。
+        if let Some(inp) = r.usage_input {
+            fb = fb.child(
+                text(format!("用量 {} tok", fmt_tokens(inp)))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary.alpha(0.55)),
+            );
+        }
         if let Some(ms) = r.time {
             let abs = abs_time(ms);
             if !abs.is_empty() {
@@ -2702,10 +2713,34 @@ fn sidebar(s: &State) -> El {
                 }
             }
             if !collapsed {
-                for i in members {
+                // 官方组内封顶：默认显 5 条，余者收进「展开其余 N 个会话」链——
+                // 大组（92 会话的 rune 组）不再压占整个侧栏视口。
+                let cap = 5;
+                let expanded = s.expanded_groups.contains(gk);
+                let show = if expanded { members.len() } else { members.len().min(cap) };
+                for i in members.iter().take(show) {
                     visible += 1;
-                    list = list.child(session_row(s, &s.sessions[i], row_i));
+                    list = list.child(session_row(s, &s.sessions[*i], row_i));
                     row_i += 1;
+                }
+                if members.len() > show {
+                    let rest = members.len() - show;
+                    let gk_e: String = gk.clone();
+                    list = list.child(
+                        row()
+                            .key(format!("expand-{gk}"))
+                            .role("button")
+                            .label(format!("展开其余 {rest} 个会话"))
+                            .focusable(true)
+                            .w_full()
+                            .h(24.0)
+                            .px(22.0)
+                            .center_y()
+                            .child(text(format!("展开其余 {rest} 个会话")).font(type_::LABEL).color(t.text_secondary.alpha(0.7)))
+                            .on_press(move |s: &mut State| {
+                                s.expanded_groups.insert(gk_e.clone());
+                            }),
+                    );
                 }
             }
         }
@@ -4685,17 +4720,27 @@ fn model_select(s: &State, layers: &mut Vec<El>) -> El {
     let Some(cat) = &s.catalog else {
         return el().w(0.0).h(0.0).into();
     };
+    // 官方 trigger 形态：显示模型名（MiniMax-M2.7）而非 provider/model 机内 spec。
+    // 选项串 = 显示名（重名缀组名消歧）；choose 时反查 spec——spec 仍是内部唯一真值。
     let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut display_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for g in &cat.groups {
         for m in &g.models {
-            pairs.push((g.name.clone(), format!("{}/{}", g.id, m.id)));
+            let spec = format!("{}/{}", g.id, m.id);
+            let base = if m.name.is_empty() { m.id.clone() } else { m.name.clone() };
+            // 同名冲突：缀 provider 组名消歧（minimax-cn 与 stepfun 可能同名模型）。
+            let clash = cat.groups.iter().any(|g2| g2.id != g.id && g2.models.iter().any(|m2| (if m2.name.is_empty() { &m2.id } else { &m2.name }) == &base));
+            let display = if clash { format!("{base}（{}）", g.name) } else { base };
+            display_of.insert(spec, display.clone());
+            pairs.push((g.name.clone(), display));
         }
     }
     if pairs.is_empty() {
         return el().w(0.0).h(0.0).into();
     }
     let refs: Vec<(&str, &str)> = pairs.iter().map(|(g, o)| (g.as_str(), o.as_str())).collect();
-    let current = s.timeline.model_spec.as_deref().or(cat.default_spec.as_deref());
+    let current_spec = s.timeline.model_spec.as_deref().or(cat.default_spec.as_deref());
+    let current = current_spec.and_then(|sp| display_of.get(sp).map(|x| x.as_str()));
     let kit = Kit::neutral(s.dark);
     let has_session = s.selected.is_some();
     Select::grouped("model-select", &refs)
@@ -4710,11 +4755,26 @@ fn model_select(s: &State, layers: &mut Vec<El>) -> El {
         .on_choose(|s: &mut State, v: &str, _tx| {
             s.model_open = false;
             let Some(session_id) = s.selected.clone() else { return };
-            let Some((provider, model)) = v.split_once('/') else { return };
+            // 显示名反查 spec（与上方 display_of 同规则重建——catalog 是唯一真源）。
+            let mut found: Option<(String, String)> = None;
+            if let Some(cat) = &s.catalog {
+                'outer: for g in &cat.groups {
+                    for m in &g.models {
+                        let base = if m.name.is_empty() { m.id.clone() } else { m.name.clone() };
+                        let clash = cat.groups.iter().any(|g2| g2.id != g.id && g2.models.iter().any(|m2| (if m2.name.is_empty() { &m2.id } else { &m2.name }) == &base));
+                        let display = if clash { format!("{base}（{}）", g.name) } else { base };
+                        if display == v {
+                            found = Some((g.id.clone(), m.id.clone()));
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            let Some((provider, model)) = found else { return };
             s.send(Cmd::SelectModel {
                 session_id,
-                provider: provider.to_string(),
-                model: model.to_string(),
+                provider,
+                model,
                 effort: None,
             });
         })

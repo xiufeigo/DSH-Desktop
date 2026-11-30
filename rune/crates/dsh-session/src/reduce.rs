@@ -79,11 +79,14 @@ pub struct Row {
     /// 事件 time（epoch millis）——消息时间戳渲染（官方每条消息带时刻）。
     /// user/assistant 行携带；epoch millis 本地时区格式化 HH:MM。
     pub time: Option<u64>,
+    /// 本行所属 step 的输入 token 数（官方 meta 行「用量 12.2K tok」数据源）——
+    /// assistant/message 的 data.usage.inputTokens 直取，同 step 重发随替换更新。
+    pub usage_input: Option<u64>,
 }
 
 impl Row {
     pub fn new(kind: RowKind, text: impl Into<String>) -> Row {
-        Row { id: 0, kind, text: text.into(), approval: None, tool: None, message_id: None, seq: None, time: None }
+        Row { id: 0, kind, text: text.into(), approval: None, tool: None, message_id: None, seq: None, time: None, usage_input: None }
     }
 }
 
@@ -696,6 +699,7 @@ impl Timeline {
                     message_id: None,
                     seq: None,
                     time: None,
+                    usage_input: None,
                 });
             }
             "approval/decided" => {
@@ -966,6 +970,7 @@ impl Timeline {
             message_id: None,
             seq: None,
             time: None,
+            usage_input: None,
         });
         if !call_id.is_empty() {
             self.tool_rows.insert(call_id.to_string(), id);
@@ -980,12 +985,16 @@ impl Timeline {
         let step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
         // token 用量：data.usage 直取（host usageOf 实证首选路径）——按 (turn,step)
         // 替换式登记，同 step 流式重发覆盖而非累加（usage 本就是请求级累计值）。
+        let mut usage_input: Option<u64> = None;
         if let Some(u) = data.get("usage") {
             let inp = u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
             let out = u.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
             let cr = u.get("cacheReadTokens").and_then(Value::as_u64).unwrap_or(0);
             let cw = u.get("cacheWriteTokens").and_then(Value::as_u64).unwrap_or(0);
             self.usage_steps.insert((turn, step), (inp, out, cr, cw));
+            if inp > 0 {
+                usage_input = Some(inp);
+            }
         }
         let content = data.get("message").and_then(|m| m.get("content"));
         // messageFeedback 评价键：message.id 是 wire 实证稳定 uuid——同 step 流式
@@ -1016,6 +1025,7 @@ impl Timeline {
                             if !msg_id.is_empty() {
                                 r.message_id = Some(msg_id.clone());
                             }
+                            r.usage_input = usage_input;
                             r.seq = Some(seq);
                             if time > 0 {
                                 r.time = Some(time);
