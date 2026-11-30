@@ -135,7 +135,8 @@ pub enum Cmd {
     /// 建新会话：cwd 空串 = host 默认（spawn 目录）——wire schema 全 optional。
     CreateSession { cwd: String },
     Follow(String),
-    Prompt { session_id: String, text: String },
+    /// images 是 base64 编码的 PNG（UI 侧编码好——net 层只做拼形）。
+    Prompt { session_id: String, text: String, images: Vec<String> },
     /// 回答 waterfall：value 是 outcome 的返回值——审批用词汇表字符串
     ///（"allowed-once"/"rejected"），user-questions 用 `{"answers":[…]}` 对象。
     AnswerWaterfall { event_id: String, value: Value },
@@ -346,12 +347,20 @@ fn create_session(port: u16, cookie: &str, cwd: Option<&str>) -> Result<String, 
         .ok_or_else(|| format!("session/create: no sessionId in {}", preview(&v, 300)))
 }
 
-fn send_prompt(port: u16, cookie: &str, session_id: &str, text: &str) -> Result<Value, String> {
+fn send_prompt(port: u16, cookie: &str, session_id: &str, text: &str, images: &[String]) -> Result<Value, String> {
+    // content 块数组（typert schema 实证）：image 块 `{type,mediaType,data,name?}` 在前，
+    // text 块殿后——空文本带图合法（官方客户端同行为）。
+    let mut content: Vec<Value> = images.iter().enumerate().map(|(i, b64)| {
+        json!({"type":"image","mediaType":"image/png","data": b64,"name": format!("paste-{}.png", i + 1)})
+    }).collect();
+    if !text.is_empty() {
+        content.push(json!({"type":"text","text": text}));
+    }
     let payload = json!({"args":{"request":{
         "requestId": uuid::Uuid::new_v4().to_string(),
         "sessionId": session_id,
         "mode": "queue",
-        "content": [{"type":"text","text": text}],
+        "content": content,
     }}});
     rpc(port, cookie, "session/prompt", payload).map_err(|e| format!("session/prompt: {e}"))
 }
@@ -800,7 +809,15 @@ pub fn run(
                 }
                 // DSH_SHELL_SMOKE_COMMAND 已移至 turn 完结后执行（agent 就绪语义：
                 // 建会话立即 execute 返回 undefined——view(agent) 在初始化前为空）。
-                match send_prompt(port, &cookie, &id, &smoke_prompt) {
+                // DSH_SHELL_SMOKE_IMAGE=1：附带 1×1 PNG 验证 wire 图片块准入
+                //（host attachment admission 真实校验 mediaType/尺寸——失败 prompt 直接被拒）。
+                let smoke_images: Vec<String> = if std::env::var("DSH_SHELL_SMOKE_IMAGE").is_ok_and(|v| v != "0") {
+                    // 公认有效的 1×1 透明 PNG。
+                    vec!["iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".to_string()]
+                } else {
+                    Vec::new()
+                };
+                match send_prompt(port, &cookie, &id, &smoke_prompt, &smoke_images) {
                     Ok(v) => {
                         eprintln!("[dsh-shell] smoke: prompt accepted: {}", preview(&v, 200));
                         smoke_scan = true;
@@ -861,7 +878,7 @@ pub fn run(
             smoke_queue_at = None;
             let sess = follow_session.clone().unwrap_or_default();
             eprintln!("[dsh-shell] smoke: queue-inject firing for {sess}");
-            match send_prompt(port, &cookie, &sess, "quokkaqueued 排队验证：回复收到即可") {
+            match send_prompt(port, &cookie, &sess, "quokkaqueued 排队验证：回复收到即可", &[]) {
                 Ok(_) => eprintln!("[dsh-shell] smoke: queue-inject accepted"),
                 Err(e) => eprintln!("[dsh-shell] smoke: queue-inject FAILED: {e}"),
             }
@@ -1007,8 +1024,8 @@ pub fn run(
                         follow_session = Some(id);
                     }
                 }
-                Cmd::Prompt { session_id, text } => {
-                    let result = send_prompt(port, &cookie, &session_id, &text);
+                Cmd::Prompt { session_id, text, images } => {
+                    let result = send_prompt(port, &cookie, &session_id, &text, &images);
                     if let Err(e) = &result {
                         eprintln!("[dsh-shell] net: prompt error: {e}");
                     }

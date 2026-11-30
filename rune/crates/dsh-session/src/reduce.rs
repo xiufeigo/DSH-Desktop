@@ -463,7 +463,18 @@ impl Timeline {
                     .and_then(Value::as_str)
                     .unwrap_or("user");
                 let text = blocks_text(data.get("content"), "text");
-                let text = if text.is_empty() { compact(data, 200) } else { text };
+                let mut text = if text.is_empty() { compact(data, 200) } else { text };
+                // 图片附件计数标注：image 块不进 text（blocks_text 只挑文本类），
+                // 用户必须看见自己发出去的图——时间线是唯一回显面。
+                let n_images = data
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("image")).count())
+                    .unwrap_or(0);
+                if n_images > 0 {
+                    text = format!("{text}
+[{} 张图片]", n_images);
+                }
                 if kind == "user" {
                     self.push(RowKind::User, text);
                 } else {
@@ -969,6 +980,32 @@ impl Timeline {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn user_message_image_blocks_annotated() {
+        let mut tl = Timeline::default();
+        tl.fold(&event("user/message", json!({
+            "source": {"kind": "user"},
+            "content": [
+                {"type": "image", "mediaType": "image/png", "data": "aXY="},
+                {"type": "text", "text": "看图说话"}
+            ]
+        })));
+        let row = tl.rows.iter().find(|r| matches!(r.kind, RowKind::User)).expect("user row");
+        assert!(row.text.contains("看图说话"), "text kept: {}", row.text);
+        assert!(row.text.contains("[1 张图片]"), "image annotated: {}", row.text);
+    }
+
+    #[test]
+    fn user_message_image_only_not_empty() {
+        let mut tl = Timeline::default();
+        tl.fold(&event("user/message", json!({
+            "source": {"kind": "user"},
+            "content": [{"type": "image", "mediaType": "image/png", "data": "aXY="}]
+        })));
+        let row = tl.rows.iter().find(|r| matches!(r.kind, RowKind::User)).expect("user row");
+        assert!(row.text.contains("[1 张图片]"), "image-only visible: {}", row.text);
+    }
 
     fn event(ety: &str, data: Value) -> Value {
         json!({"type":"event","event":{"type":ety,"seq":1,"time":0,"data":data}})

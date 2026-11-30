@@ -152,6 +152,8 @@ struct State {
     compat_enabled: bool,
     /// 本次运行内是否开过浏览器（状态行显示用，不持久化）。
     compat_opened_once: bool,
+    /// 待发送图片附件（composer 粘贴捕获）——发送后清空。
+    pending_images: Vec<PendingImage>,
     /// 排队项编辑态：正在行内编辑的 itemId；queue_edit 是其文本模型。
     queue_editing: Option<String>,
     queue_edit: TextEdit,
@@ -229,6 +231,7 @@ impl State {
             settings_open: false,
             compat_enabled: load_settings().compat_enabled,
             compat_opened_once: false,
+            pending_images: Vec::new(),
             queue_editing: None,
             queue_edit: TextEdit::default(),
             command_catalogs: std::collections::HashMap::new(),
@@ -254,7 +257,8 @@ impl State {
 
     fn submit_prompt(&mut self) {
         let text = self.input.text.trim().to_string();
-        if text.is_empty() {
+        // 空文本+有图可发（官方客户端同行为——图片本身就是 prompt）。
+        if text.is_empty() && self.pending_images.is_empty() {
             return;
         }
         let Some(session_id) = self.selected.clone() else {
@@ -277,16 +281,20 @@ impl State {
         // 斜杠命令路由：host 有独立命令执行系统（commands/execute），prompt 路径
         // 不拦截 `/`（实证：`/permission` 作 prompt 落普通 user/message 进 LLM）。
         // NoMatch 时回退 prompt——用户真心想发的斜杠文本不会被吞。
-        if text.starts_with('/') && text.len() > 1 && text.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()) {
+        // 图片编码打包（base64 在这侧做——net 只拼形）；附件随发送清空。
+        let images: Vec<String> = self.pending_images.iter().map(|pi| base64_encode(&pi.png)).collect();
+        // 斜杠路由只对纯文本生效（带图必是 prompt——命令系统不理解附件）。
+        if images.is_empty() && text.starts_with('/') && text.len() > 1 && text.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()) {
             self.send(Cmd::RunCommand { session_id, line: text });
         } else {
-            self.send(Cmd::Prompt { session_id, text });
+            self.pending_images.clear();
+            self.send(Cmd::Prompt { session_id, text, images });
         }
     }
 
     /// NoMatch 回退：命令未注册时把原文当普通 prompt 重发（绕过命令路由防循环）。
     fn send_as_prompt(&mut self, session_id: String, text: String) {
-        self.send(Cmd::Prompt { session_id, text });
+        self.send(Cmd::Prompt { session_id, text, images: Vec::new() });
     }
 
     /// 回答审批——按钮处理器与 smoke 自动应答共用同一入口（wire 路径完全一致）。
@@ -914,6 +922,37 @@ fn save_settings(s: &State) {
     if let Err(e) = std::fs::write(&path, v.to_string()) {
         eprintln!("[dsh-shell] settings 写入失败: {e}");
     }
+}
+
+/// RFC 4648 标准 base64——依赖树里没有现成 encoder，30 行手写比引 crate 便宜。
+fn base64_encode(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len() / 3 * 4 + 4);
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// 待发送图片附件：clipboard 抓到的 PNG 字节 + 解码后的 Pixels 缩略图句柄。
+/// wire 形状实证（typert.host.js）：`{type:"image",mediaType:"image/png",data:base64,name?}`。
+struct PendingImage {
+    png: std::sync::Arc<[u8]>,
+    size: (u32, u32),
+    pixels: rune::Pixels,
+}
+
+/// PNG 字节 → Pixels 缩略图句柄；解码失败退回 None（仍可按字节发送，只是没预览）。
+fn decode_thumb(png: &[u8]) -> Option<rune::Pixels> {
+    let img = rune::image::png_rgba8(png).ok()?;
+    let p = rune::Pixels::new();
+    p.set(img.width(), img.height(), img.into_raw());
+    Some(p)
 }
 
 /// 系统浏览器打开 URL——兼容层按需加载的执行点：只有这里才产生浏览器进程，
@@ -1929,6 +1968,17 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             rune::Key::Down => history_key(s, false),
             _ => false,
         })
+        .on_input_paste(|s: &mut State, content: &rune::ClipboardContent, _tx| {
+            // 图片粘贴捕获：截图进 prompt 是编码助手高频（wire 实证 image 块 base64 内联）。
+            // 返回 true = 消费（图片不作为文本插入）；纯文本粘贴走默认路径。
+            if let Some(img) = content.image() {
+                let png: std::sync::Arc<[u8]> = img.png().into();
+                let pixels = decode_thumb(&png).unwrap_or_else(rune::Pixels::new);
+                s.pending_images.push(PendingImage { png, size: img.size(), pixels });
+                return true;
+            }
+            false
+        })
         .on_input_change(|s: &mut State, _tx| {
             // 键入即退出召回（编辑中的历史条目不再受 ↑↓ 走位绑架）。
             s.history_nav = None;
@@ -2069,6 +2119,46 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         todo_area = col().w_full().px(12.0).pt(4.0).child(
             text(header).font(type_::LABEL).color(t.text_secondary.alpha(0.6)),
         ).child(todo_area);
+    }
+
+    let mut pending_strip: Option<El> = None;
+    // 待发送图片条：粘贴捕获的缩略图 + ✕ 移除——发送后随 composer 清空。
+    if !s.pending_images.is_empty() {
+        let mut strip = row().w_full().px(12.0).py(4.0).gap(8.0).center_y();
+        for (i, pi) in s.pending_images.iter().enumerate() {
+            let mut thumb = el().size(40.0, 40.0).radius(5.0).clip_rounded(5.0).fill(t.separator.alpha(0.3));
+            if pi.pixels.size() != (0, 0) {
+                thumb = thumb.pixels(&pi.pixels);
+            }
+            strip = strip.child(
+                row()
+                    .key(format!("pimg-{i}"))
+                    .center_y()
+                    .gap(4.0)
+                    .child(thumb.help(format!("{}×{} · {:.0} KB", pi.size.0, pi.size.1, pi.png.len() as f64 / 1024.0)))
+                    .child(
+                        row()
+                            .key(format!("pimg-x-{i}"))
+                            .role("button")
+                            .label(format!("移除图片 {}", i + 1))
+                            .focusable(true)
+                            .h(20.0)
+                            .px(5.0)
+                            .radius(4.0)
+                            .center_y()
+                            .child(text("✕").font(type_::LABEL).color(t.text_secondary))
+                            .on_press(move |s: &mut State| {
+                                if i < s.pending_images.len() {
+                                    s.pending_images.remove(i);
+                                }
+                            }),
+                    ),
+            );
+        }
+        strip = strip.child(
+            text(format!("{} 张图片待发送", s.pending_images.len())).font(type_::LABEL).color(t.text_secondary),
+        );
+        pending_strip = Some(strip);
     }
 
     // 排队输入区：inbox 投影非空时一行一项（⏳ 预览 + ✕ 移除）。
@@ -2250,6 +2340,9 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     if !queued.is_empty() {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(queue_area);
+    }
+    if let Some(strip) = pending_strip {
+        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(strip);
     }
     if has_suggestions {
         root = root.child(el().h(1.0).w_full().fill(t.separator)).child(cmd_suggestions);
@@ -2562,6 +2655,16 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
     s.compat_enabled = true;
     s.web_url = Some("http://127.0.0.1:57760/?token=demo-token".into());
     // 排队编辑态视觉实证：q-demo-1 行内编辑中（预填全文改了一半）。
+    // 图片附件视觉实证：两张待发送缩略图 + 移除按钮（1×1 红点/蓝点程序生成像素）。
+    for rgb in [[255u8, 0, 0, 255], [0, 0, 255, 255]] {
+        let px = rune::Pixels::new();
+        px.set(1, 1, rgb.to_vec());
+        s.pending_images.push(PendingImage {
+            png: vec![137u8, 80, 78, 71].into(),
+            size: (1, 1),
+            pixels: px,
+        });
+    }
     s.queue_editing = Some("q-demo-1".into());
     let mut qe_edit = TextEdit::default();
     qe_edit.insert("顺便把 ultrafly 的用法也总结一下，并对比替代方案");

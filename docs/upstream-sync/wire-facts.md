@@ -247,3 +247,10 @@
 - status ∈ `completed | pending | in_progress`（schema 字面量实证）。
 - snapshot 投影 `projections.values.todos`：nullable 数组同构——重同步权威源。
 - 是"当前状态"而非历史事件——UI 应常驻渲染而非时间线行（与 inbox 投影同哲学）。
+
+## 附件：session/prompt 图片块（2026-11-30 live 实证）
+
+- content 数组混合块：`{"type":"image","mediaType":"image/png","data":<base64>,"name":?}` + `{"type":"text","text"}`——顺序 image 在前 text 殿后，空文本+有图合法。
+- live 实证：1×1 PNG base64 块随 prompt 发送 → `accepted:true` → turn `completed`（host admission 校验 mediaType/base64/尺寸， malformed 会被拒）。
+- 回显：user/message 事件的 content 数组含 image 块——客户端渲染需自行计数标注（blocks_text 只挑文本类）。
+- file 块走 `receiptId` 上传流（v2 未实装）。
