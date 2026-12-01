@@ -32,9 +32,11 @@ def connect():
         raise RuntimeError('dsh-shell.exe 未运行——先启动再跑套件')
     elems = fw.find_elements(process=pid, backend='uia')
     vis = [e for e in elems if e.visible]
-    if not vis: raise RuntimeError('shell 进程无可见窗口')
+    main = [e for e in vis if e.name == 'dsh — DeepSeek Harness' or e.class_name == 'Window Class']
+    cand = main[0] if main else (vis[0] if vis else None)
+    if cand is None: raise RuntimeError('shell 进程无可见窗口')
     app = Application(backend='uia').connect(process=pid)
-    return app, app.window(handle=vis[0].handle)
+    return app, app.window(handle=cand.handle)
 
 app, win = connect()
 
@@ -87,20 +89,17 @@ def composer_value():
     except Exception: return None
 
 # ============ A. 会话面 ============
-# 通用行检测（免数据依赖）：每个会话行都有「置顶会话」钮——计数即行数；
-# 选行经 pin 钮的 parent 链导航到行本体点击（行 on_press=select_session）。
-pins = buttons(lambda n: n == '置顶会话')
-step('A1 sidebar sessions render', len(pins) >= 2, f'{len(pins)} rows')
-if pins:
+# Wave 1 侧栏可能以工作区或未分组渲染，直接用 automation_id session-<n> 识别会话行。
+all_buttons = win.descendants(control_type='Button')
+rows = [
+    d for d in all_buttons
+    if (d.element_info.automation_id or '').startswith('session-')
+    and (d.element_info.automation_id or '').removeprefix('session-').isdigit()
+]
+step('A1 sidebar sessions render', len(rows) >= 1, f'{len(rows)} rows')
+if rows:
     try:
-        row_el = pins[0].parent()
-        # parent 可能是中间容器——沿链上溯找 control_type=Button 且名非置顶者
-        for _ in range(4):
-            nm = (row_el.element_info.name or '')
-            if row_el.element_info.control_type == 'Button' and nm not in ('置顶会话', '取消置顶会话', '归档会话', '重命名会话'):
-                break
-            row_el = row_el.parent()
-        invoke(row_el); time.sleep(2.5)
+        invoke(rows[0]); time.sleep(2.5)
     except Exception as e:
         print('row nav err', e, flush=True)
     step('A2 timeline loads on select', len(texts(lambda n: len(n) > 30)) >= 2)
@@ -145,12 +144,17 @@ else:
 type_composer('', settle=0.5)
 
 # ============ D. 设置面（React 兼容层）============
-gear = buttons(lambda n: n in ('⚙', '设置', '⚙ 设置'))
-if not gear:
-    gear = buttons(lambda n: '设置' in (n or ''))
-step('D1 settings gear present', len(gear) >= 1)
+# 官方左下角双态：未登录是设置行直接开面板；已登录点开上弹 AccountMenu，点「设置」进设置面板。
+gear = buttons(lambda n: n.startswith('账号 ') or n in ('⚙', '设置', '⚙ 设置', 'Settings'))
+step('D1 account/settings entry present', len(gear) >= 1)
 if gear:
-    invoke(gear[0]); time.sleep(1.2)
+    label0 = gear[0].element_info.name or ''
+    invoke(gear[0]); time.sleep(0.9)
+    if label0.startswith('账号 '):
+        refresh()
+        mis = [d for d in win.descendants(control_type='MenuItem') if (d.element_info.name or '') == '设置']
+        if mis:
+            invoke(mis[0]); time.sleep(1.0)
     dlg = texts(lambda n: 'React' in (n or '') or '兼容层' in (n or ''))
     step('D2 settings dialog + compat-layer copy', len(dlg) >= 2, dlg[:2])
     hint = texts(lambda n: '报错' in (n or '') or '未启动' in (n or '') or '按需' in (n or ''))
@@ -163,16 +167,94 @@ if gear:
         step('D4 settings close button found', False, 'named button missing')
 
 # ============ E. 搜索面 ============
-search = texts(lambda n: False)  # 占位
+# 官方默认只露 magnifier；点击后才展开搜索输入框。
+search_btn = buttons(lambda n: n == '搜索会话')
+if search_btn:
+    invoke(search_btn[0]); time.sleep(0.8)
 eds = []
 try: eds = [d for d in win.descendants(control_type='Edit')]
 except Exception: pass
-step('E1 edit controls present', len(eds) >= 2, f'{len(eds)} edits')
+step('E1 search expands edit controls', len(eds) >= 2, f'{len(eds)} edits')
+clr = buttons(lambda n: n == '清除搜索')
+if clr:
+    invoke(clr[0]); time.sleep(0.6)
+
+
+# ============ G. 视图选项（官方 grouping/order/archive 菜单）============
+# checked 菜单项在 UIA 暴露为 CheckBox/Toggle（非 Invoke）；每次操作后菜单关闭，
+# 下一轮重新 Invoke trigger。最后恢复 workspace 分组，避免污染后续交互/用户现场。
+def view_item(name):
+    try:
+        return [d for d in win.descendants(control_type='CheckBox') if (d.element_info.name or '') == name]
+    except Exception:
+        return []
+
+def group_headers():
+    try:
+        return [d for d in win.descendants(control_type='Button') if (d.element_info.automation_id or '').startswith('group-')]
+    except Exception:
+        return []
+
+def open_view_menu():
+    global win
+    refresh()
+    tr = buttons(lambda n: n == '视图选项')
+    if not tr:
+        return False
+    ok = invoke(tr[0])
+    time.sleep(0.7)
+    refresh()
+    return ok
+
+g0 = buttons(lambda n: n == '视图选项')
+step('G1 view-options trigger renders', len(g0) >= 1)
+if open_view_menu():
+    labels = texts(lambda n: n in ('分组方式', '排序方式', '筛选会话'))
+    items = []
+    try:
+        items = [d.element_info.name or '' for d in win.descendants(control_type='CheckBox')]
+    except Exception:
+        pass
+    want = {'按工作区', '按工作区树', '单列表', '手动排序', '最近更新', '隐藏已归档', '全部对话（显示已归档）', '仅显示已归档'}
+    step('G2 view-options official entries', len(labels) == 3 and want.issubset(set(items)), f'{len(labels)} labels {len(items)} items')
+    flat = view_item('单列表')
+    if flat:
+        try:
+            flat[0].iface_toggle.Toggle()
+            time.sleep(1.0)
+            refresh()
+            step('G3 flat grouping hides group headers', len(group_headers()) == 0, f'{len(group_headers())} headers')
+        except Exception as e:
+            step('G3 flat grouping hides group headers', False, e)
+    else:
+        step('G3 flat grouping hides group headers', False, '单列表 item missing')
+    if open_view_menu():
+        grouped = view_item('按工作区')
+        if grouped:
+            try:
+                grouped[0].iface_toggle.Toggle()
+                time.sleep(1.0)
+                refresh()
+                step('G4 workspace grouping restores group headers', len(group_headers()) >= 1, f'{len(group_headers())} headers')
+            except Exception as e:
+                step('G4 workspace grouping restores group headers', False, e)
+        else:
+            step('G4 workspace grouping restores group headers', False, '按工作区 item missing')
+    else:
+        step('G4 workspace grouping restores group headers', False, 'menu reopen failed')
+else:
+    step('G2 view-options official entries', False, 'menu open failed')
+    step('G3 flat grouping hides group headers', False, 'menu open failed')
+    step('G4 workspace grouping restores group headers', False, 'menu open failed')
 
 # ============ F. 子会话分组徽标 ============
+# 数据依赖探针：host 当前没有 subagent 时不构成回归，跳过而不记失败。
 sub = texts(lambda n: '↳' in (n or ''))
 subb = buttons(lambda n: '↳' in (n or ''))
-step('F1 subagent badge renders', len(sub) + len(subb) >= 1, f'{len(sub)+len(subb)} badges')
+if len(sub) + len(subb) >= 1:
+    step('F1 subagent badge renders', True, f'{len(sub)+len(subb)} badges')
+else:
+    print('SKIP F1 subagent badge renders — no subagent session in current host data', flush=True)
 
 print()
 print('== SUMMARY:', sum(1 for _, ok in R if ok), '/', len(R), 'passed')

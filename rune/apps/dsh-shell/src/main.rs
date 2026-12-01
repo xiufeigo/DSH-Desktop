@@ -10,18 +10,22 @@
 
 #![forbid(unsafe_code)]
 
+mod icons;
 mod net;
+mod sidebar;
+mod theme;
 
+use crate::theme::{dsw, dsw_kit, hexrgb, type_s14, type_xs13, type_xxs12};
 use net::{Cmd, CommandOutcome, NetEvent, SessionInfo};
 use serde_json::json;
 use dsh_session::reduce;
 use dsh_session::reduce::{ApprovalInfo, RowKind, Timeline};
 use rune::tok::{self, type_};
 use rune::{
-    App, AppSpec, Color, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col, el, row, spacer, text,
-    text_input,
+    App, AppSpec, Color, Cursor, Cx, Drag, El, Phase, ScrollSpec, TextEdit, Tx, Waker, col, el,
+    icon, row, spacer, text, text_input,
 };
-use rune_kit::{Dialog, Kit, Markdown, MarkdownStyle, Select};
+use rune_kit::{Dialog, Markdown, MarkdownStyle, Placement, Popover};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -29,7 +33,7 @@ use std::thread;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Conn {
+pub(crate) enum Conn {
     Booting,
     Ready(u16),
     /// host 在但 mux 死亡，net 层自动重连中（重连后 follow 快照权威重同步）。
@@ -40,22 +44,22 @@ enum Conn {
 /// 一个进行中的 waterfall 审批请求（$events 流下行帧的 UI 侧投影）。
 /// 交互回答需要 eventId + clientId（后者留在 net 层）；卡片展示数据全在这里。
 #[derive(Debug, Clone)]
-struct Waterfall {
+pub(crate) struct Waterfall {
     event_id: String,
     /// waterfall 帧的 agentId——实证等于 session id。
-    session_id: String,
+    pub(crate) session_id: String,
     call_id: Option<String>,
     /// 卡片正文：displayReason.zh → displayReason.en → reason（实证三键链）。
     display: String,
     /// 我们已发送的回答：Some(true)=批准 / Some(false)=拒绝；None=未答。
-    answered: Option<bool>,
+    pub(crate) answered: Option<bool>,
     /// 应答 RPC 失败时的原因（按钮恢复可用，卡片提示）。
     answer_error: Option<String>,
 }
 
 /// user-questions waterfall 的单个问题（host dsh-user-questions questionSchema 形状）。
 #[derive(Debug, Clone)]
-struct Question {
+pub(crate) struct Question {
     id: String,
     question: String,
     header: Option<String>,
@@ -69,24 +73,100 @@ struct Question {
 /// 没有 callId（host ask() 只传 {questions,agent?,signal}），无法可靠关联
 /// 时间线行——渲染为 composer 上方的独立卡片区，按 eventId 管理生命周期。
 #[derive(Debug)]
-struct QuestionCard {
+pub(crate) struct QuestionCard {
     event_id: String,
     /// waterfall 帧的 agentId（同审批，实证等于 session id）。
-    session_id: String,
+    pub(crate) session_id: String,
     questions: Vec<Question>,
     /// 与 questions 同索引的作答状态：已选 label 集。
     selections: Vec<Vec<String>>,
     /// 与 questions 同索引的自定义文本输入（"Other" 自由文本路径）。
     customs: Vec<TextEdit>,
-    submitted: bool,
+    pub(crate) submitted: bool,
     answer_error: Option<String>,
 }
 
-struct State {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelMenuPane {
+    Root,
+    Model,
+    Effort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceGroupBy {
+    Workspace,
+    WorkspaceTree,
+    Flat,
+}
+
+impl WorkspaceGroupBy {
+    fn parse(v: &str) -> Self {
+        match v {
+            "workspace-tree" => Self::WorkspaceTree,
+            "flat" => Self::Flat,
+            _ => Self::Workspace,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::WorkspaceTree => "workspace-tree",
+            Self::Flat => "flat",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionOrderBy {
+    Manual,
+    Updated,
+}
+
+impl SessionOrderBy {
+    fn parse(v: &str) -> Self {
+        match v {
+            "manual" => Self::Manual,
+            _ => Self::Updated,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Updated => "updated",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArchivedFilter {
+    Default,
+    Show,
+    Only,
+}
+
+impl ArchivedFilter {
+    fn parse(v: &str) -> Self {
+        match v {
+            "show" => Self::Show,
+            "only" => Self::Only,
+            _ => Self::Default,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Show => "show",
+            Self::Only => "only",
+        }
+    }
+}
+
+pub(crate) struct State {
     input: TextEdit,
-    conn: Conn,
-    sessions: Vec<SessionInfo>,
-    selected: Option<String>,
+    pub(crate) conn: Conn,
+    pub(crate) sessions: Vec<SessionInfo>,
+    pub(crate) selected: Option<String>,
     timeline: Timeline,
     global_events: u64,
     host: Option<net::SharedHost>,
@@ -96,9 +176,9 @@ struct State {
     cmd_tx: mpsc::Sender<Cmd>,
     cmd_rx: Option<mpsc::Receiver<Cmd>>,
     /// 进行中的 waterfall（eventId 索引扫描即可，同时挂起的审批个位数）。
-    waterfalls: Vec<Waterfall>,
+    pub(crate) waterfalls: Vec<Waterfall>,
     /// 进行中的 user-questions 卡片（同 waterfall 生命周期：连接死即作废）。
-    question_cards: Vec<QuestionCard>,
+    pub(crate) question_cards: Vec<QuestionCard>,
     /// 已移除卡片的编辑孤儿接收槽（on_edit 必须返回 &mut TextEdit，无处可写时落这里）。
     orphan_edit: TextEdit,
     /// smoke 自动应答：approve=true / deny=false（DSH_SHELL_SMOKE_ANSWER）。
@@ -118,12 +198,15 @@ struct State {
     smoke_pages_left: u8,
     /// modelCatalog 的 UI 投影：mux 连通后到达（重连重查覆盖）。
     catalog: Option<net::CatalogInfo>,
-    /// 模型选择下拉的开合（Select widget 的 open 归 app 所有）。
+    /// 模型选择下拉的开合与两级 pane（官方 root/model/effort drill 菜单）。
     model_open: bool,
+    model_menu_pane: ModelMenuPane,
+    /// 模型 pane 的搜索框（choices > 4 时官方显示）。
+    model_search_edit: TextEdit,
     /// 归档会话全集（workspace/follow baseline / archive 响应同语义替换）。
-    archived: std::collections::BTreeSet<String>,
+    pub(crate) archived: std::collections::BTreeSet<String>,
     /// 行内二段确认的待归档会话 id（一点 ✕ armed，二点确认执行）。
-    archive_armed: Option<String>,
+    pub(crate) archive_armed: Option<String>,
     /// 展开的工具行 id 集（row.id 键控——重同步换行 id 自然失效收起，语义正确）。
     expanded_tools: std::collections::BTreeSet<u64>,
     /// messageFeedback 归属态：messageId → (rating, version)——uuid 全局唯一，
@@ -131,33 +214,64 @@ struct State {
     feedback: std::collections::HashMap<String, (String, String)>,
     /// 重命名中的 workspace id（组头行内编辑态）——与会话重命名复用
     /// rename_edit 文本模型（二者互斥：同一时刻只开一个编辑态）。
-    renaming_ws: Option<String>,
+    pub(crate) renaming_ws: Option<String>,
     /// 重命名中的会话 id（行内编辑态）；rename_edit 是其文本模型。
-    renaming: Option<String>,
-    rename_edit: TextEdit,
+    pub(crate) renaming: Option<String>,
+    pub(crate) rename_edit: TextEdit,
     /// 「+ 新会话」的工作目录输入（空 = host 默认 cwd）。
-    new_session_cwd: TextEdit,
-    /// 侧栏显隐（Ctrl+Alt+B——官方 Collapse sidebar 等价面）。
-    sidebar_hidden: bool,
+    pub(crate) new_session_cwd: TextEdit,
+    /// 侧栏折叠态（Ctrl+B / Ctrl+Alt+B——官方 56px icon rail / 264..=420px 宽栏双态）。
+    pub(crate) sidebar_collapsed: bool,
+    /// 宽侧栏宽度（官方 264..=420px 可拖拽，默认 280px，持久化）。
+    pub(crate) sidebar_width: f32,
+    sidebar_drag_start_w: f32,
+    pub(crate) last_clock: f64,
+    pub(crate) search_debounce_due: Option<f64>,
+    pub(crate) rail_brand_hovered: bool,
+    pub(crate) new_session_hovered: bool,
+    pub(crate) account_menu_open: bool,
+    /// Workspaces header 的展开式搜索（官方默认只露 magnifier，点击才展开输入条）。
+    pub(crate) workspace_search_open: bool,
+    /// 当前 hover 的会话行：官方行动作（pin/rename/archive）只在 hover 时显形。
+    pub(crate) hovered_session: Option<String>,
+    /// 当前 hover 的 workspace 组行：重命名/注册动作同样 hover-only。
+    pub(crate) hovered_group: Option<String>,
+    /// 当前打开「…」菜单的会话行（官方 row action menu）。
+    pub(crate) session_menu_open: Option<String>,
+    /// 当前打开「…」菜单的 workspace 行（官方 row action menu）。
+    pub(crate) workspace_menu_open: Option<String>,
+    /// Workspaces header 的视图选项菜单。
+    pub(crate) view_options_open: bool,
+    /// 会话列表分组/排序/归档筛选（上游 dsh.workspace.view 持久化等价面）。
+    pub(crate) group_by: WorkspaceGroupBy,
+    pub(crate) order_by: SessionOrderBy,
+    pub(crate) archived_filter: ArchivedFilter,
+    /// 待确认删除的 workspace（id,title）——官方 destructive Modal 确认语义。
+    pub(crate) delete_workspace: Option<(String, String)>,
+    /// 删除 RPC 进行中（上游 Dialog 的 pending 文案/禁用态）。
+    pub(crate) delete_workspace_pending: bool,
+    /// 最近一次删除失败（保留 Dialog 并展示错误）。
+    pub(crate) delete_workspace_error: Option<String>,
+    /// hero 首条 prompt：session/create 受理后随 SessionCreated 补发（官方 home composer 语义）。
+    pending_launch_prompt: Option<(String, Vec<String>, Vec<(String, String)>)>,
     /// workspace 注册表镜像（workspace/follow 全集上行——net 层维护增量）。
     /// 侧栏分组标题/成员序的权威来源；空=host 无注册 workspace（纯 cwd 回落）。
-    workspaces: Vec<net::WorkspaceInfo>,
-    /// 收起的 cwd 分组（官方 workspace 树折叠等价面——分组键是 cwd 本体，
-    /// 持久化刻意不做：折叠是临时导航态不是偏好）。
-    collapsed_groups: std::collections::HashSet<String>,
-    /// 归档箱展开态（底部「已归档 (N)」节）。
-    archive_bin_open: bool,
-    /// 归档元数据缓存：id → (title, updated_at)——archive/unarchive echo 只有
-    /// id 集合（wire 实证），标题在归档动作发生时从列表快照留档；持久化到
-    /// ~/.dsh/dsh-shell/archive-cache.json 跨重启存活。
+    pub(crate) workspaces: Vec<net::WorkspaceInfo>,
+    /// workspace/follow baseline 是否已到达；未到达时不能把当前会话误判成 Ungrouped。
+    workspaces_ready: bool,
+    /// 收起的 cwd 分组（官方 workspace 树折叠等价面——分组键是 cwd 本体）。
+    pub(crate) collapsed_groups: std::collections::HashSet<String>,
+    /// 用户显式展开的非当前 workspace；当前 workspace 默认展开，其余默认收起（官方树形态）。
+    pub(crate) open_groups: std::collections::HashSet<String>,
+    /// 归档元数据缓存：id → (title, updated_at)。
     archive_meta: std::collections::HashMap<String, (String, u64)>,
     /// pin 集合（最新 pin 在前——workspace echo/baseline 数组序即排序键）。
-    pinned: Vec<String>,
+    pub(crate) pinned: Vec<String>,
     /// 会话搜索输入框模型；非空且已提交时 search_results 承载结果集。
-    search_edit: TextEdit,
+    pub(crate) search_edit: TextEdit,
     /// 搜索结果 (sessionId, snippet)——Some 时 sidebar 切结果模式；
     /// query 回显做过期守卫（旧查询后到丢弃）。
-    search_results: Option<(String, Vec<(String, String)>)>,
+    pub(crate) search_results: Option<(String, Vec<(String, String)>)>,
     /// composer 历史：已发 prompt（新→旧 push 尾，上限 100 滚动）。
     history: std::collections::VecDeque<String>,
     /// 召回导航位：None = 未在召回；Some(i) = history[i] 正在输入框。
@@ -166,26 +280,23 @@ struct State {
     history_draft: String,
     /// React 兼容层（web GUI 表面）的 token URL——boot/重生时由 net 更新；
     /// None = host 未就绪。按需加载语义：仅用户点击才开浏览器，否则零占用。
-    web_url: Option<String>,
+    pub(crate) web_url: Option<String>,
     /// 设置面板开关（⚙ 触发，overlay 模态）。
-    settings_open: bool,
+    pub(crate) settings_open: bool,
     /// 文件预览 overlay：(路径, 内容或错误文案, 截断标记)——交付物/文件引用点击的内联预览。
     preview: Option<(String, Result<String, String>, bool)>,
     /// access-mode 菜单开合——composer 权限 chip 的下拉。
     perm_menu_open: bool,
     /// Standard mode 菜单开合 + agent 预设目录缓存（懒拉取）：(id, name, description, isDefault)。
     preset_menu_open: bool,
-    /// effort 菜单开合——模型选择器旁的 reasoning 档 chip。
-    effort_menu_open: bool,
     /// 编辑器打开菜单（📂▾——官方 More ways to open 等价面）。
     editor_menu_open: bool,
     /// danger-full-access 风险门挂起态：Some(line) = 待确认的 /permission 命令。
     perm_risk_pending: Option<String>,
     agent_presets: Vec<(String, String, String, bool)>,
     agent_presets_fetched: bool,
-    /// 兼容层总开关（持久化 %APPDATA%/dsh-shell/settings.json）——关闭时
-    /// 打开按钮禁用，提示文案解释 React 插件可能报错。
-    compat_enabled: bool,
+    /// 兼容层总开关（持久化 %APPDATA%/dsh-shell/settings.json）。
+    pub(crate) compat_enabled: bool,
     /// 本次运行内是否开过浏览器（状态行显示用，不持久化）。
     compat_opened_once: bool,
     /// 当前会话的后台任务花名册（job/list 整集替换帧驱动；空=隐藏条带）。
@@ -206,26 +317,28 @@ struct State {
     /// 轨迹账本展开全文的行集合——官方单元格展开等价面。
     expanded_traj_rows: std::collections::HashSet<u64>,
     /// 自动化任务页（官方 nav 目的地）：true 时主区换为 jobs 全页视图。
-    view_jobs: bool,
+    pub(crate) view_jobs: bool,
     /// 插件页（官方 nav 目的地）：true 时主区换为插件全页视图。
-    view_plugins: bool,
-    /// chat 视图折叠的回合集合（boundary 行 id）——折叠只隐工具/推理工作行，
-    /// 用户/助手消息保持可见（官方 collapse chain 语义）。
+    pub(crate) view_plugins: bool,
+    /// chat 视图折叠的回合集合（boundary 行 id）。
     collapsed_chat_turns: std::collections::HashSet<u64>,
     /// 展开全文的推理行集合——官方 thinking 展开等价面。
     expanded_reasoning: std::collections::HashSet<u64>,
     /// 账号投影（侧栏底部用户卡片）——启动时 account/getProfile+getBalance 双查。
-    account_name: String,
-    account_contact: String,
+    pub(crate) account_name: String,
+    pub(crate) account_contact: String,
     account_balance: String,
-    /// 设置模态左 nav 当前节（官方五节：账号/通用/模型/内置插件/Agent预设）。
-    settings_nav: String,
-    /// 组内展开集（官方每组默认显 5 条+「展开其余 N 个会话」链）。
-    expanded_groups: std::collections::HashSet<String>,
-    /// cwd 输入行开合（默认收——官方侧栏无此常驻物，功能经 ▸ 展开）。
-    cwd_input_open: bool,
-    /// 系统主题：启动时注册表检测（true=dark）。helper 渲染统一 tok::theme(s.dark)。
-    dark: bool,
+    /// 设置模态左 nav 当前节（官方五节：账号与余额/通用设置/模型/内置插件/Agent 预设）。
+    pub(crate) settings_nav: String,
+    /// 每组当前可见会话条数上限（默认 5，每次 +5 递增或收起重置为 5）。
+    pub(crate) group_limits: std::collections::HashMap<String, usize>,
+    /// 非当前会话在后台完成后的绿点未读提醒（切换选中时清除）。
+    pub(crate) unread_done: std::collections::HashSet<String>,
+    /// 本端发起归档后等待 ArchivedSessions 回执触发 6 秒撤销 toast。
+    pub(crate) pending_archive_toast: Option<String>,
+    archive_toast: Option<(String, f64)>,
+    /// 系统主题：启动时注册表检测（true=dark）。
+    pub(crate) dark: bool,
     /// 待发送图片附件（composer 粘贴捕获）——发送后清空。
     pending_images: Vec<PendingImage>,
     /// 待发送文件附件（📎 选取，字节已入内存——receipt 上传在发送时进行）。
@@ -261,8 +374,31 @@ fn smoke_answer() -> Option<bool> {
     }
 }
 
+/// 官方 WorkspaceBrowser effect：当前会话所在组在没有任何显式展开记录时
+/// 自动写入 expanded=true；因此稍后切走该组仍保持展开。用户显式收起/展开
+/// 永远优先，空字符串是上游 Ungrouped 账号键。
+fn expand_current_group_once(s: &mut State) {
+    if !s.workspaces_ready {
+        return;
+    }
+    let Some(session_id) = s.selected.clone() else { return };
+    let parent_id = s.sessions.iter().find(|x| x.id == session_id).map(|x| x.parent_id.clone()).unwrap_or_default();
+    let key = s.workspaces.iter().find_map(|w| {
+        if w.session_ids.iter().any(|id| id == &session_id) || (!parent_id.is_empty() && w.session_ids.iter().any(|id| id == &parent_id)) {
+            Some(w.id.clone())
+        } else {
+            None
+        }
+    }).unwrap_or_default();
+    if !s.open_groups.contains(&key) && !s.collapsed_groups.contains(&key) {
+        s.open_groups.insert(key);
+        save_settings(s);
+    }
+}
+
 impl State {
     fn new() -> State {
+        let settings = load_settings();
         let (ui_tx, ui_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         State {
@@ -294,6 +430,8 @@ impl State {
                 .unwrap_or(0),
             catalog: None,
             model_open: false,
+            model_menu_pane: ModelMenuPane::Root,
+            model_search_edit: TextEdit::default(),
             archived: std::collections::BTreeSet::new(),
             archive_armed: None,
             expanded_tools: std::collections::BTreeSet::new(),
@@ -302,10 +440,31 @@ impl State {
             renaming_ws: None,
             rename_edit: TextEdit::default(),
             new_session_cwd: TextEdit::default(),
-            sidebar_hidden: false,
-            collapsed_groups: std::collections::HashSet::new(),
+            sidebar_collapsed: false,
+            sidebar_width: settings.sidebar_width,
+            sidebar_drag_start_w: settings.sidebar_width,
+            last_clock: 0.0,
+            search_debounce_due: None,
+            rail_brand_hovered: false,
+            new_session_hovered: false,
+            account_menu_open: false,
+            workspace_search_open: false,
+            hovered_session: None,
+            hovered_group: None,
+            session_menu_open: None,
+            workspace_menu_open: None,
+            view_options_open: false,
+            group_by: settings.group_by,
+            order_by: settings.order_by,
+            archived_filter: settings.archived_filter,
+            delete_workspace: None,
+            delete_workspace_pending: false,
+            delete_workspace_error: None,
+            pending_launch_prompt: None,
+            collapsed_groups: settings.collapsed_groups.clone(),
+            open_groups: settings.open_groups.clone(),
             workspaces: Vec::new(),
-            archive_bin_open: false,
+            workspaces_ready: false,
             archive_meta: load_archive_meta(),
             pinned: Vec::new(),
             search_edit: TextEdit::default(),
@@ -318,12 +477,11 @@ impl State {
             preview: None,
             perm_menu_open: false,
             preset_menu_open: false,
-            effort_menu_open: false,
             editor_menu_open: false,
             perm_risk_pending: None,
             agent_presets: Vec::new(),
             agent_presets_fetched: false,
-            compat_enabled: load_settings().compat_enabled,
+            compat_enabled: settings.compat_enabled,
             compat_opened_once: false,
             jobs: Vec::new(),
             job_expanded: None,
@@ -342,8 +500,10 @@ impl State {
             account_contact: String::new(),
             account_balance: String::new(),
             settings_nav: "通用设置".to_string(),
-            expanded_groups: std::collections::HashSet::new(),
-            cwd_input_open: false,
+            group_limits: std::collections::HashMap::new(),
+            unread_done: std::collections::HashSet::new(),
+            pending_archive_toast: None,
+            archive_toast: None,
             dark: system_dark(),
             pending_images: Vec::new(),
             pending_files: Vec::new(),
@@ -355,7 +515,7 @@ impl State {
         }
     }
 
-    fn send(&self, cmd: Cmd) {
+    pub(crate) fn send(&self, cmd: Cmd) {
         let _ = self.cmd_tx.send(cmd);
     }
 
@@ -379,14 +539,16 @@ impl State {
         }
     }
 
-    fn select_session(&mut self, id: String) {
+    pub(crate) fn select_session(&mut self, id: String) {
         // 选中即退出 jobs/插件全页（页面是 nav 上下文，选会话=回会话语义）。
         self.view_jobs = false;
         self.view_plugins = false;
+        self.unread_done.remove(&id);
         if self.selected.as_deref() == Some(id.as_str()) {
             return;
         }
         self.selected = Some(id.clone());
+        expand_current_group_once(self);
         self.jobs.clear();
         self.timeline.clear();
         self.page_loading = false;
@@ -407,11 +569,16 @@ impl State {
         if text.is_empty() && self.pending_images.is_empty() && self.pending_files.is_empty() {
             return;
         }
+        let images: Vec<String> = self.pending_images.iter().map(|pi| base64_encode(&pi.png)).collect();
+        let files: Vec<(String, String)> = self.pending_files.iter().map(|(n, b)| (n.clone(), base64_encode(b))).collect();
         let Some(session_id) = self.selected.clone() else {
-            self.timeline.push(
-                RowKind::Error,
-                "未选择会话：先点左侧会话或「+ 新会话」",
-            );
+            // 官方 home/hero composer：第一条输入隐式创建会话，而不是报错赶用户去左侧。
+            self.input.clear();
+            self.pending_images.clear();
+            self.pending_files.clear();
+            self.pending_launch_prompt = Some((text, images, files));
+            let cwd = self.new_session_cwd.text.trim().to_string();
+            self.send(Cmd::CreateSession { cwd });
             return;
         };
         self.input.clear();
@@ -427,9 +594,6 @@ impl State {
         // 斜杠命令路由：host 有独立命令执行系统（commands/execute），prompt 路径
         // 不拦截 `/`（实证：`/permission` 作 prompt 落普通 user/message 进 LLM）。
         // NoMatch 时回退 prompt——用户真心想发的斜杠文本不会被吞。
-        // 附件编码打包（base64 在这侧做——net 只拼形）；附件随发送清空。
-        let images: Vec<String> = self.pending_images.iter().map(|pi| base64_encode(&pi.png)).collect();
-        let files: Vec<(String, String)> = self.pending_files.iter().map(|(n, b)| (n.clone(), base64_encode(b))).collect();
         // 斜杠路由只对纯文本生效（带图必是 prompt——命令系统不理解附件）。
         if images.is_empty() && files.is_empty() && text.starts_with('/') && text.len() > 1 && text.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()) {
             self.send(Cmd::RunCommand { session_id, line: text });
@@ -644,6 +808,7 @@ fn parse_waterfall(v: &serde_json::Value) -> Option<Waterfall> {
 }
 
 fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
+    s.last_clock = clock;
     let mut changed = false;
     while let Ok(ev) = s.ui_rx.try_recv() {
         changed = true;
@@ -715,6 +880,13 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.page_loading = false;
                 s.page_exhausted = false;
                 s.send(Cmd::RefreshSessions);
+                if let Some((text, images, files)) = s.pending_launch_prompt.take() {
+                    if images.is_empty() && files.is_empty() && text.starts_with('/') && text.len() > 1 && text.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()) {
+                        s.send(Cmd::RunCommand { session_id: id.clone(), line: text });
+                    } else {
+                        s.send(Cmd::Prompt { session_id: id.clone(), text, images, files });
+                    }
+                }
             }
             NetEvent::FollowItem { session_id, value } => {
                 if s.selected.as_deref() == Some(session_id.as_str()) {
@@ -900,9 +1072,29 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
                 s.archived = newly;
                 s.archive_armed = None;
+                if s.pending_archive_toast
+                    .as_ref()
+                    .is_some_and(|id| s.archived.contains(id))
+                {
+                    s.archive_toast = s.pending_archive_toast.take().map(|id| (id, clock + 6.0));
+                }
             }
             NetEvent::Workspaces(ws) => {
                 s.workspaces = ws;
+                s.workspaces_ready = true;
+                expand_current_group_once(s);
+            }
+            NetEvent::WorkspaceDeleteResult { workspace_id, result } => {
+                if s.delete_workspace.as_ref().is_some_and(|(id, _)| id == &workspace_id) {
+                    s.delete_workspace_pending = false;
+                    match result {
+                        Ok(()) => {
+                            s.delete_workspace = None;
+                            s.delete_workspace_error = None;
+                        }
+                        Err(e) => s.delete_workspace_error = Some(e),
+                    }
+                }
             }
             NetEvent::AccountProfile { name, contact, balance } => {
                 s.account_name = name;
@@ -1068,7 +1260,13 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
             NetEvent::SessionRunning { session_id, running } => {
                 if let Some(x) = s.sessions.iter_mut().find(|x| x.id == session_id) {
+                    let was_running = x.running;
                     x.running = running;
+                    if running {
+                        s.unread_done.remove(&session_id);
+                    } else if was_running && s.selected.as_deref() != Some(session_id.as_str()) {
+                        s.unread_done.insert(session_id);
+                    }
                 }
             }
             NetEvent::SessionRemoved { session_id } => {
@@ -1155,6 +1353,31 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
+    if let Some(due) = s.search_debounce_due {
+        if clock >= due {
+            s.search_debounce_due = None;
+            let q = s.search_edit.text.trim().to_string();
+            if q.is_empty() {
+                s.search_results = None;
+            } else {
+                s.send(Cmd::SearchSessions { query: q });
+            }
+            changed = true;
+        } else {
+            tx.wake_after(Duration::from_millis(((due - clock) * 1000.0).ceil().clamp(20.0, 200.0) as u64));
+        }
+    }
+
+    if let Some((_, expires_at)) = &s.archive_toast {
+        let exp = *expires_at;
+        if clock >= exp {
+            s.archive_toast = None;
+            changed = true;
+        } else {
+            tx.wake_after(Duration::from_millis(((exp - clock) * 1000.0).ceil().clamp(100.0, 1000.0) as u64));
+        }
+    }
+
     changed
 }
 
@@ -1162,6 +1385,12 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
 /// 手写 JSON——单字段 schema，引入 serde derive 不值。
 struct AppSettings {
     compat_enabled: bool,
+    open_groups: std::collections::HashSet<String>,
+    collapsed_groups: std::collections::HashSet<String>,
+    group_by: WorkspaceGroupBy,
+    order_by: SessionOrderBy,
+    archived_filter: ArchivedFilter,
+    sidebar_width: f32,
 }
 
 fn settings_path() -> Option<std::path::PathBuf> {
@@ -1171,21 +1400,53 @@ fn settings_path() -> Option<std::path::PathBuf> {
 }
 
 fn load_settings() -> AppSettings {
-    let default = AppSettings { compat_enabled: true };
+    let default = AppSettings {
+        compat_enabled: true,
+        open_groups: Default::default(),
+        collapsed_groups: Default::default(),
+        group_by: WorkspaceGroupBy::Workspace,
+        order_by: SessionOrderBy::Updated,
+        archived_filter: ArchivedFilter::Default,
+        sidebar_width: 280.0,
+    };
     let Some(path) = settings_path() else { return default };
     let Ok(text) = std::fs::read_to_string(&path) else { return default };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return default };
+    let strings = |key: &str| -> std::collections::HashSet<String> {
+        v.get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
     AppSettings {
         compat_enabled: v.get("compat_enabled").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        open_groups: strings("open_groups"),
+        collapsed_groups: strings("collapsed_groups"),
+        group_by: v.get("group_by").and_then(serde_json::Value::as_str).map(WorkspaceGroupBy::parse).unwrap_or(WorkspaceGroupBy::Workspace),
+        order_by: v.get("order_by").and_then(serde_json::Value::as_str).map(SessionOrderBy::parse).unwrap_or(SessionOrderBy::Updated),
+        archived_filter: v.get("archived_filter").and_then(serde_json::Value::as_str).map(ArchivedFilter::parse).unwrap_or(ArchivedFilter::Default),
+        sidebar_width: v.get("sidebar_width").and_then(serde_json::Value::as_f64).map(|x| (x as f32).clamp(264.0, 420.0)).unwrap_or(280.0),
     }
 }
 
-fn save_settings(s: &State) {
+pub(crate) fn save_settings(s: &State) {
     let Some(path) = settings_path() else { return };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let v = json!({"compat_enabled": s.compat_enabled});
+    let mut open: Vec<&String> = s.open_groups.iter().collect();
+    let mut collapsed: Vec<&String> = s.collapsed_groups.iter().collect();
+    open.sort();
+    collapsed.sort();
+    let v = json!({
+        "compat_enabled": s.compat_enabled,
+        "open_groups": open,
+        "collapsed_groups": collapsed,
+        "group_by": s.group_by.as_str(),
+        "order_by": s.order_by.as_str(),
+        "archived_filter": s.archived_filter.as_str(),
+        "sidebar_width": s.sidebar_width.clamp(264.0, 420.0),
+    });
     if let Err(e) = std::fs::write(&path, v.to_string()) {
         eprintln!("[dsh-shell] settings 写入失败: {e}");
     }
@@ -1227,6 +1488,14 @@ fn format_mention(path: &str, is_dir: bool) -> String {
 /// 读失败/非 Windows 默认 dark（原硬编码行为，保守回归）。启动时读一次：
 /// 会话中翻转主题是稀有事件，重启即跟随——live 监听不值那点复杂度。
 fn system_dark() -> bool {
+    if let Ok(v) = std::env::var("DSH_SHELL_THEME") {
+        if v.eq_ignore_ascii_case("dark") {
+            return true;
+        }
+        if v.eq_ignore_ascii_case("light") {
+            return false;
+        }
+    }
     let out = std::process::Command::new("reg")
         .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "/v", "AppsUseLightTheme"])
         .output();
@@ -1270,6 +1539,8 @@ fn decode_thumb(png: &[u8]) -> Option<rune::Pixels> {
     p.set(img.width(), img.height(), img.into_raw());
     Some(p)
 }
+
+/// 预览加载与浏览器打开 helper；icons/theme 定义已迁出至 icons.rs / theme.rs。
 
 /// 系统浏览器打开 URL——兼容层按需加载的执行点：只有这里才产生浏览器进程，
 /// 不点击则零占用（OpenCode 浏览器网关同哲学）。Windows `start` 的引号解析怪癖：
@@ -1326,7 +1597,7 @@ fn extract_file_path(args_json: &str) -> Option<String> {
     None
 }
 
-fn open_in_browser(url: &str) {
+pub(crate) fn open_in_browser(url: &str) {
     #[cfg(target_os = "windows")]
     let r = std::process::Command::new("cmd").args(["/c", "start", "", url]).spawn();
     #[cfg(target_os = "macos")]
@@ -1346,47 +1617,6 @@ fn conn_label(s: &State) -> String {
         Conn::Failed(e) => format!("连接失败: {e}"),
     }
 }
-
-/// 侧栏 nav 行（官方 插件/自动化任务/更多 形态）——图标+标签全宽行。
-/// 壳位语义：插件行接线设置面板（React 兼容层所在），其余暂为视觉壳。
-fn nav_row<'a>(key: &'static str, label: &'static str, glyph: &'static str, t: tok::Theme, dark: bool) -> El {
-    let _ = dark;
-    let r = row()
-        .key(key)
-        .w_full()
-        .h(28.0)
-        .px(8.0)
-        .gap(8.0)
-        .radius(6.0)
-        .center_y()
-        .child(text(glyph).font(type_::LABEL).color(t.text_secondary).w(16.0))
-        .child(text(label).font(type_::BODY).color(t.text));
-    if key == "nav-plugins" {
-        // 插件行 → 主区插件全页视图（官方 nav 目的地语义，与自动化任务对称）。
-        r.role("button")
-            .label(label)
-            .focusable(true)
-            .on_press(|s: &mut State| { s.view_plugins = !s.view_plugins; s.view_jobs = false; })
-    } else if key == "nav-tasks" {
-        // 自动化任务行 → 主区 jobs 全页视图（官方 nav 目的地语义）。
-        r.role("button")
-            .label(label)
-            .focusable(true)
-            .on_press(|s: &mut State| { s.view_jobs = !s.view_jobs; s.view_plugins = false; })
-    } else if key == "nav-more" {
-        // 更多行 → 设置模态（官方「更多」含设置入口——直落通用节）。
-        r.role("button")
-            .label(label)
-            .focusable(true)
-            .on_press(|s: &mut State| {
-                s.settings_nav = "通用设置".to_string();
-                s.settings_open = true;
-            })
-    } else {
-        r
-    }
-}
-
 
 /// composer 历史召回（shell 语义改造的输入框安全版）：
 /// - 触发门槛：输入框为空时 ↑ 才进召回——多行光标导航权不被劫持（核心冲突回避）；
@@ -1435,7 +1665,7 @@ fn history_key(s: &mut State, up: bool) -> bool {
 /// 重命名提交：空标题拒发（host 侧 title 为空无意义）；撤回编辑态并走 RPC。
 /// 权威回写靠 SessionRenamed 事件（host 可能 trim）——这里不做乐观更新，
 /// 编辑态先行退出避免输入滞留感。
-fn commit_rename(s: &mut State, session_id: &str) {
+pub(crate) fn commit_rename(s: &mut State, session_id: &str) {
     let title = s.rename_edit.text.trim().to_string();
     s.renaming = None;
     s.rename_edit = TextEdit::default();
@@ -1447,7 +1677,7 @@ fn commit_rename(s: &mut State, session_id: &str) {
 
 /// workspace 重命名提交：空标题拒发；权威回声走 workspace/follow upsert
 /// （全集上行——ws-rename-probe 实证链路），不做乐观更新。
-fn commit_ws_rename(s: &mut State, workspace_id: &str) {
+pub(crate) fn commit_ws_rename(s: &mut State, workspace_id: &str) {
     let title = s.rename_edit.text.trim().to_string();
     s.renaming_ws = None;
     s.rename_edit = TextEdit::default();
@@ -1457,30 +1687,34 @@ fn commit_ws_rename(s: &mut State, workspace_id: &str) {
     s.send(Cmd::RenameWorkspace { workspace_id: workspace_id.to_string(), title });
 }
 
-/// 全局快捷键族（官方 keyshortcuts 实测：Ctrl+Alt+N/B/K/, 与 Ctrl+Shift+O）。
-/// 纯函数匹配——单测可构造 KeyEvent 直验（UIA 禁全局键盘注入：
-/// 会落进用户活跃窗口）。
-enum Shortcut {
+/// 全局快捷键族：同时兼容桌面默认（Ctrl+N/B/K/O/,//）与 Web 安全组（Ctrl+Alt+N/B/K/, 与 Ctrl+Shift+O / Ctrl+Alt+O）。
+pub(crate) enum Shortcut {
     NewSession,
     ToggleSidebar,
     FocusSearch,
+    AddWorkspace,
     ToggleSettings,
     OpenExplorer,
+    OpenShortcuts,
 }
 
-fn shortcut_of(ev: &rune::KeyEvent) -> Option<Shortcut> {
+pub(crate) fn shortcut_of(ev: &rune::KeyEvent) -> Option<Shortcut> {
     let alt = ev.mods.alt;
     let shift = ev.mods.shift;
-    if ev.is_command('n') && alt && !shift {
+    if ev.is_command('n') && !shift {
         Some(Shortcut::NewSession)
-    } else if ev.is_command('b') && alt && !shift {
+    } else if ev.is_command('b') && !shift {
         Some(Shortcut::ToggleSidebar)
-    } else if ev.is_command('k') && alt && !shift {
+    } else if ev.is_command('k') && !shift {
         Some(Shortcut::FocusSearch)
-    } else if ev.is_command(',') && alt {
+    } else if ev.is_command(',') && !shift {
         Some(Shortcut::ToggleSettings)
-    } else if ev.is_command('o') && shift && !alt {
+    } else if ev.is_command('o') && !alt && !shift {
+        Some(Shortcut::AddWorkspace)
+    } else if ev.is_command('o') && ((shift && !alt) || (alt && !shift)) {
         Some(Shortcut::OpenExplorer)
+    } else if ev.is_command('/') && !alt && !shift {
+        Some(Shortcut::OpenShortcuts)
     } else {
         None
     }
@@ -1571,9 +1805,14 @@ fn abs_time(epoch_ms: u64) -> String {
     format!("{:02}:{:02}", local.hour(), local.minute())
 }
 
-/// 侧栏紧凑时间（官方 `2天/刚刚` 形态——无「前」字无空格）。
-fn rel_time_compact(epoch_ms: u64) -> String {
-    rel_time(epoch_ms).replace(" 分钟前", "分钟").replace(" 小时前", "小时").replace(" 天前", "天")
+/// 侧栏紧凑时间（官方 `2天/刚刚/2个月/1年` 形态——无「前」字无空格）。
+pub(crate) fn rel_time_compact(epoch_ms: u64) -> String {
+    rel_time(epoch_ms)
+        .replace(" 分钟前", "分钟")
+        .replace(" 小时前", "小时")
+        .replace(" 天前", "天")
+        .replace(" 个月前", "个月")
+        .replace(" 年前", "年")
 }
 
 fn rel_time(epoch_ms: u64) -> String {
@@ -1585,14 +1824,19 @@ fn rel_time(epoch_ms: u64) -> String {
         return String::new();
     }
     let mins = (now - epoch_ms) / 60_000;
+    let days = mins / (60 * 24);
     if mins < 1 {
         "刚刚".to_string()
     } else if mins < 60 {
         format!("{mins} 分钟前")
     } else if mins < 60 * 24 {
         format!("{} 小时前", mins / 60)
+    } else if days < 30 {
+        format!("{days} 天前")
+    } else if days < 365 {
+        format!("{} 个月前", days / 30)
     } else {
-        format!("{} 天前", mins / (60 * 24))
+        format!("{} 年前", days / 365)
     }
 }
 
@@ -1605,228 +1849,6 @@ fn fmt_tokens(n: u64) -> String {
     } else {
         n.to_string()
     }
-}
-
-fn session_row(s: &State, info: &SessionInfo, index: usize) -> El {
-    let t = tok::theme(s.dark);
-    let on = s.selected.as_deref() == Some(info.id.as_str());
-    let title = if info.title.is_empty() {
-        format!("会话 {}", &info.id[..info.id.len().min(8)])
-    } else {
-        info.title.clone()
-    };
-
-    // 行内二段确认（避免 overlay dialog 成本）：✕ 一点 armed——行变确认态，
-    // 「归档」执行 / 「×」撤回；二段同时是防误触（归档虽可逆，列表即时空缺仍惊扰）。
-    if s.archive_armed.as_deref() == Some(info.id.as_str()) {
-        let id_yes = info.id.clone();
-        let warn = tok::accent(2, s.dark);
-        return row()
-            .key(format!("session-{index}"))
-            .w_full()
-            .h(34.0)
-            .px(8.0)
-            .gap(6.0)
-            .radius(6.0)
-            .center_y()
-            .fill(warn.alpha(0.18))
-            .child(text("归档？").font(type_::LABEL).color(warn))
-            .child(spacer())
-            .child(
-                row()
-                    .key(format!("arch-yes-{index}"))
-                    .role("button")
-                    .label("确认归档")
-                    .focusable(true)
-                    .h(22.0)
-                    .px(8.0)
-                    .radius(4.0)
-                    .center_y()
-                    .fill(warn.alpha(0.75))
-                    .child(text("归档").font(type_::LABEL).color(Color::WHITE))
-                    .on_press(move |s: &mut State| {
-                        s.archive_armed = None;
-                        s.send(Cmd::ArchiveSession { session_id: id_yes.clone() });
-                    }),
-            )
-            .child(
-                row()
-                    .key(format!("arch-no-{index}"))
-                    .role("button")
-                    .label("取消归档")
-                    .focusable(true)
-                    .h(22.0)
-                    .px(8.0)
-                    .radius(4.0)
-                    .center_y()
-                    .fill(t.control_off.alpha(0.6))
-                    .child(text("×").font(type_::LABEL).color(t.text_secondary))
-                    .on_press(|s: &mut State| s.archive_armed = None),
-            )
-            .into();
-    }
-
-    // 行内重命名编辑态：text_input 原位替换标题 + [✓]提交/[×]撤回——
-    // 与归档确认同一 idioms（行内二段、无 overlay 成本）。Enter 经 on_submit 提交。
-    if s.renaming.as_deref() == Some(info.id.as_str()) {
-        let accent = tok::accent(0, s.dark);
-        let id_commit = info.id.clone();
-        let id_commit2 = info.id.clone();
-        let field = text_input(&s.rename_edit, type_::BODY)
-            .key(format!("rename-input-{index}"))
-            .label("重命名会话")
-            .grow(1.0)
-            .color(t.text)
-            .on_edit(|s: &mut State| &mut s.rename_edit)
-            .on_submit(move |s: &mut State, _tx| {
-                commit_rename(s, &id_commit);
-            });
-        return row()
-            .key(format!("session-{index}"))
-            .w_full()
-            .h(34.0)
-            .px(8.0)
-            .gap(6.0)
-            .radius(6.0)
-            .center_y()
-            .fill(accent.alpha(0.12))
-            .child(field)
-            .child(
-                row()
-                    .key(format!("rename-yes-{index}"))
-                    .role("button")
-                    .label("确认重命名")
-                    .focusable(true)
-                    .h(22.0).px(8.0).radius(4.0).center_y()
-                    .fill(accent.alpha(0.75))
-                    .child(text("✓").font(type_::LABEL).color(Color::WHITE))
-                    .on_press(move |s: &mut State| commit_rename(s, &id_commit2)),
-            )
-            .child(
-                row()
-                    .key(format!("rename-no-{index}"))
-                    .role("button")
-                    .label("取消重命名")
-                    .focusable(true)
-                    .h(22.0).px(8.0).radius(4.0).center_y()
-                    .fill(t.control_off.alpha(0.6))
-                    .child(text("×").font(type_::LABEL).color(t.text_secondary))
-                    .on_press(|s: &mut State| {
-                        s.renaming = None;
-                        s.rename_edit = TextEdit::default();
-                    }),
-            )
-            .into();
-    }
-
-    let id_sel = info.id.clone();
-    let id_arm = info.id.clone();
-    let id_ren = info.id.clone();
-    let title_seed = if info.title.is_empty() { String::new() } else { info.title.clone() };
-    let is_child = !info.parent_id.is_empty();
-    let mut r = row()
-        .key(format!("session-{index}"))
-        .role("button")
-        .label(title.clone())
-        .w_full()
-        .h(30.0)
-        .px(if is_child { 22.0 } else { 10.0 })
-        .gap(8.0)
-        .radius(6.0)
-        .center_y()
-        .fill(if on { if s.dark { tok::accent(0, s.dark).alpha(0.85) } else { t.hover } } else { Color::TRANSPARENT });
-    if is_child {
-        // subagent 徽标：↳ 派生符号——一眼区分「我开的会话」与「任务派生的子会话」。
-        r = r.child(
-            text("↳")
-                .font(type_::LABEL)
-                .color(if on { Color::WHITE.alpha(0.8) } else { t.text_secondary }),
-        );
-    }
-    // 官方单行形态：标题左、相对时间右置——无 id 片段噪声，无副行。
-    r.child(
-            text(if info.running { "●" } else { "" })
-                .font(type_::LABEL)
-                .color(if on && s.dark { Color::WHITE } else { tok::accent(4, s.dark) })
-                .w(10.0),
-        )
-        .child(
-            text(title)
-                .font(type_::BODY)
-                .color(if on && s.dark { Color::WHITE } else { t.text })
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(
-            text(rel_time_compact(info.updated_at))
-                .font(type_::LABEL)
-                .color(if on && s.dark { Color::WHITE.alpha(0.65) } else { t.text_secondary.alpha(0.6) }),
-        )
-        .child({
-            // pin 态合并指显（📌 dim=未 pin/bright=已 pin，点击翻转）——
-            // pin 的会话浮于组内最前（官方 pin 语义）。
-            let is_pinned = s.pinned.iter().any(|x| x == &info.id);
-            let id_pin = info.id.clone();
-            text("📌")
-                .font(type_::LABEL)
-                .color(if is_pinned {
-                    tok::accent(0, s.dark)
-                } else if on {
-                    Color::WHITE.alpha(0.35)
-                } else {
-                    t.text_secondary.alpha(0.15)
-                })
-                .key(format!("pin-arm-{index}"))
-                .role("button")
-                .label(if is_pinned { "取消置顶会话" } else { "置顶会话" })
-                .focusable(true)
-                .on_press(move |s: &mut State| {
-                    if is_pinned {
-                        s.send(Cmd::UnpinSession { session_id: id_pin.clone() });
-                    } else {
-                        s.send(Cmd::PinSession { session_id: id_pin.clone() });
-                    }
-                })
-        })
-        .child(
-            // 重命名触发器：✎ 进入行内编辑态，预填当前标题并全选（键入即替换）。
-            text("✎")
-                .font(type_::LABEL)
-                .color(if on && s.dark { Color::WHITE.alpha(0.75) } else { t.text_secondary.alpha(if on { 0.7 } else { 0.15 }) })
-                .key(format!("rename-arm-{index}"))
-                .role("button")
-                .label("重命名会话")
-                .focusable(true)
-                .on_press(move |s: &mut State| {
-                    s.renaming = Some(id_ren.clone());
-                    s.archive_armed = None;
-                    let mut edit = TextEdit::default();
-                    edit.insert(&title_seed);
-                    let len = edit.text.len();
-                    edit.set_selection(0, len);
-                    s.rename_edit = edit;
-                }),
-        )
-        .child(
-            // 归档触发器：嵌套 pressable——rune hit-test 最深层优先，不冒泡到行选择。
-            text("✕")
-                .font(type_::LABEL)
-                .color(if on && s.dark { Color::WHITE.alpha(0.75) } else { t.text_secondary.alpha(if on { 0.7 } else { 0.15 }) })
-                .key(format!("arch-arm-{index}"))
-                .role("button")
-                .label("归档会话")
-                .focusable(true)
-                .on_press(move |s: &mut State| {
-                    // 多点同钮撤回（toggle），点别行移动 armed。
-                    if s.archive_armed.as_deref() == Some(id_arm.as_str()) {
-                        s.archive_armed = None;
-                    } else {
-                        s.archive_armed = Some(id_arm.clone());
-                    }
-                }),
-        )
-        .on_press(move |s: &mut State| s.select_session(id_sel.clone()))
 }
 
 /// 审批卡片：strip（状态色）+ 原因正文 + 交互按钮。
@@ -2497,662 +2519,9 @@ fn working_row(s: &State) -> El {
         )
 }
 
-fn sidebar(s: &State) -> El {
-    let t = tok::theme(s.dark);
-    let mut list = col().w_full().px(8.0).py(6.0).gap(2.0);
-    let mut visible = 0usize;
-    // 搜索模式：结果集驱动行（snippet 取代 id 行——内容匹配的上下文证据）。
-    // 结果集属于已提交 query；输入框被清空即退回普通列表（见 on_input_change）。
-    let search_active = s.search_results.is_some() && !s.search_edit.text.trim().is_empty();
-    if search_active {
-        let (_, items) = s.search_results.as_ref().unwrap();
-        for (row_i, (sid, snippet)) in items.iter().enumerate() {
-            visible += 1;
-            let title = s.sessions.iter().find(|x| &x.id == sid)
-                .map(|x| if x.title.is_empty() { format!("会话 {}", &x.id[..x.id.len().min(8)]) } else { x.title.clone() })
-                .unwrap_or_else(|| sid.clone());
-            let on = s.selected.as_deref() == Some(sid.as_str());
-            let id_sel = sid.clone();
-            let snip = snippet.chars().take(120).collect::<String>();
-            list = list.child(
-                row()
-                    .key(format!("search-{row_i}"))
-                    .role("button")
-                    .label(title.clone())
-                    .w_full()
-                    .px(10.0).py(5.0)
-                    .gap(4.0)
-                    .radius(6.0)
-                    .center_y()
-                    .fill(if on { if s.dark { tok::accent(0, s.dark).alpha(0.85) } else { t.hover } } else { Color::TRANSPARENT })
-                    .child(
-                        col()
-                            .grow(1.0).gap(1.0).min_w(0.0)
-                            .child(text(title).font(type_::BODY).color(if on && s.dark { Color::WHITE } else { t.text }).truncate())
-                            .child(text(snip).font(type_::LABEL).color(if on { Color::WHITE.alpha(0.7) } else { t.text_secondary.alpha(0.8) }).truncate()),
-                    )
-                    .on_press(move |s: &mut State| s.select_session(id_sel.clone())),
-            );
-        }
-    } else {
-        // 最近活跃降序：api-session/activity 脉冲 + added 的 updatedAt 驱动——
-        // 官方客户端同构行为，正在生成/刚用过的会话自然上浮。
-        // 键保持位置序（session-{位置}）：重排=原位内容更新而非元素搬迁，无跳变。
-        let mut order: Vec<usize> = (0..s.sessions.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(s.sessions[i].updated_at));
-        // subagent 分组（wire 实证：api-session/added 携 parentSessionId/origin:"subagent"）——
-        // 子会话紧随父会话渲染而非按活跃序散落：父子是语义单元，用户找子会话的
-        // 心智模型是「那次任务派生的」而非「某个时间点活跃的」。孤儿（父缺席/
-        // 已归档）降级为普通行按活跃序原位渲染——不设人工孤儿区。
-        let live: std::collections::HashSet<&str> = s
-            .sessions
-            .iter()
-            .filter(|x| !s.archived.contains(&x.id))
-            .map(|x| x.id.as_str())
-            .collect();
-        let has_live_parent = |i: usize| {
-            !s.sessions[i].parent_id.is_empty() && live.contains(s.sessions[i].parent_id.as_str())
-        };
-        let mut grouped: Vec<usize> = Vec::new();
-        let mut placed = vec![false; s.sessions.len()];
-        for &i in &order {
-            if placed[i] || s.archived.contains(&s.sessions[i].id) || has_live_parent(i) {
-                continue;
-            }
-            grouped.push(i);
-            placed[i] = true;
-            for &j in &order {
-                if !placed[j] && !s.archived.contains(&s.sessions[j].id) && s.sessions[j].parent_id == s.sessions[i].id {
-                    grouped.push(j);
-                    placed[j] = true;
-                }
-            }
-        }
-        for &i in &order {
-            if !placed[i] && !s.archived.contains(&s.sessions[i].id) {
-                grouped.push(i);
-            }
-        }
-        // cwd 分组（官方 workspace 树的务实等价面）：分组键=顶层会话 cwd
-        // （子会话随父），组序=组内最新活跃，组内仍 updated_at 倒序。
-        // 仅一组时不渲染组头（零信息噪声）；空 cwd 落「其他」组尾。
-        // workspace 查找（路径归一化比较——canonical path vs session cwd 的
-        // 斜杠/大小写/尾分隔差异防御；wire 实证 path 是 fs.realpath 结果）。
-        let norm_path = |p: &str| -> String {
-            p.replace('\\', "/").trim_end_matches('/').to_lowercase()
-        };
-        let ws_for = |cwd: &str| -> Option<&net::WorkspaceInfo> {
-            if cwd.is_empty() {
-                return None;
-            }
-            let n = norm_path(cwd);
-            s.workspaces.iter().find(|w| !w.path.is_empty() && norm_path(&w.path) == n)
-        };
-        let group_key = |i: usize| -> String {
-            let info = &s.sessions[i];
-            if !info.parent_id.is_empty() {
-                if let Some(p) = s.sessions.iter().find(|x| x.id == info.parent_id) {
-                    return p.cwd.clone();
-                }
-            }
-            info.cwd.clone()
-        };
-        let multi_group = {
-            let mut keys = std::collections::HashSet::new();
-            for &i in &grouped {
-                keys.insert(group_key(i));
-            }
-            keys.len() > 1
-        };
-        let mut group_order: Vec<String> = Vec::new();
-        for &i in &grouped {
-            let k = group_key(i);
-            if !group_order.contains(&k) {
-                group_order.push(k);
-            }
-        }
-        let mut row_i = 0usize;
-        // 📌 置顶专节（pin 的核心价值是快速可达——埋进低位 cwd 组等于没 pin，
-        // row-93 实证教训）。pinned 数组序即权威次序（most-recent-first）。
-        let pinned_rows: Vec<usize> = s
-            .pinned
-            .iter()
-            .filter_map(|pid| s.sessions.iter().position(|x| &x.id == pid))
-            .collect();
-        if !pinned_rows.is_empty() {
-            list = list.child(
-                row()
-                    .key("pinned-hdr")
-                    .w_full()
-                    .h(24.0)
-                    .px(8.0)
-                    .center_y()
-                    .child(text(format!("📌 已置顶（{}）", pinned_rows.len())).font(type_::LABEL).color(t.text_secondary)),
-            );
-            for i in pinned_rows {
-                visible += 1;
-                list = list.child(session_row(s, &s.sessions[i], row_i));
-                row_i += 1;
-            }
-        }
-        for gk in &group_order {
-            let mut members: Vec<usize> = grouped
-                .iter()
-                .copied()
-                .filter(|&i| group_key(i) == *gk && !s.pinned.iter().any(|x| x == &s.sessions[i].id))
-                .collect();
-            // workspace 成员序（手工序权威——insertSessionBefore/新会话 prepend
-            // 的宿主语义）；子会话继承父 rank 保邻接，未入列者 MAX 沉底。
-            if let Some(ws) = ws_for(gk) {
-                members.sort_by_key(|&i| {
-                    let info = &s.sessions[i];
-                    ws.session_ids
-                        .iter()
-                        .position(|x| x == &info.id)
-                        .or_else(|| {
-                            if info.parent_id.is_empty() {
-                                None
-                            } else {
-                                ws.session_ids.iter().position(|x| x == &info.parent_id)
-                            }
-                        })
-                        .unwrap_or(usize::MAX)
-                });
-            }
-            // 单组不渲染组头——折叠态必须一并失效（否则成员全隐且无展开路径）。
-            let collapsed = multi_group && s.collapsed_groups.contains(gk);
-            if multi_group {
-                let label = if gk.is_empty() {
-                    "其他".to_string()
-                } else if let Some(ws) = ws_for(gk) {
-                    // workspace 注册标题（用户可 rename——官方 workspace 树形态）。
-                    // default-workspace 自动标题按官方 workspaceDisplayTitle 规则
-                    // 本地化显示（types 实证：自动标题在 UI 层读作本地化默认名）。
-                    if ws.title == "default-workspace" {
-                        "默认工作区".to_string()
-                    } else {
-                        ws.title.clone()
-                    }
-                } else {
-                    let norm = gk.replace('\\', "/");
-                    norm.rsplit('/').find(|x| !x.is_empty()).unwrap_or(&norm).to_string()
-                };
-                let arrow = if collapsed { "▸" } else { "▾" };
-                let gk_c = gk.clone();
-                // workspace 组头的行内重命名（✎ 钮触发——官方 workspace 管理
-                // 等价面）。编辑态整行替换为输入框+✓/×（会话重命名同构）。
-                let ws_hit = ws_for(gk).map(|w| (w.id.clone(), w.title.clone()));
-                if let Some((ws_id, _)) = &ws_hit
-                    && s.renaming_ws.as_deref() == Some(ws_id.as_str())
-                {
-                    let id_commit = ws_id.clone();
-                    let id_commit2 = ws_id.clone();
-                    let field = text_input(&s.rename_edit, type_::BODY)
-                        .key(format!("wsrename-input-{gk}"))
-                        .label("重命名工作区")
-                        .grow(1.0)
-                        .color(t.text)
-                        .on_edit(|s: &mut State| &mut s.rename_edit)
-                        .on_submit(move |s: &mut State, _tx| {
-                            commit_ws_rename(s, &id_commit);
-                        });
-                    list = list.child(
-                        row()
-                            .key(format!("group-{gk}"))
-                            .w_full()
-                            .h(24.0)
-                            .px(8.0)
-                            .gap(4.0)
-                            .center_y()
-                            .child(field)
-                            .child(
-                                row()
-                                    .key(format!("wsrename-yes-{gk}"))
-                                    .role("button")
-                                    .label("确认重命名工作区")
-                                    .focusable(true)
-                                    .h(20.0).px(6.0).radius(3.0).center_y()
-                                    .fill(tok::accent(0, s.dark).alpha(0.75))
-                                    .child(text("✓").font(type_::LABEL).color(Color::WHITE))
-                                    .on_press(move |s: &mut State| commit_ws_rename(s, &id_commit2)),
-                            )
-                            .child(
-                                row()
-                                    .key(format!("wsrename-no-{gk}"))
-                                    .role("button")
-                                    .label("取消重命名工作区")
-                                    .focusable(true)
-                                    .h(20.0).px(6.0).radius(3.0).center_y()
-                                    .fill(t.control_off.alpha(0.6))
-                                    .child(text("×").font(type_::LABEL).color(t.text_secondary))
-                                    .on_press(|s: &mut State| {
-                                        s.renaming_ws = None;
-                                        s.rename_edit = TextEdit::default();
-                                    }),
-                            ),
-                    );
-                } else {
-                    let mut hdr = row()
-                        .key(format!("group-{gk}"))
-                        .role("button")
-                        .label(format!("{label}（{arrow} {count} 个会话）", count = members.len()))
-                        .focusable(true)
-                        .w_full()
-                        .h(24.0)
-                        .px(8.0)
-                        .gap(6.0)
-                        .radius(4.0)
-                        .center_y()
-                        .child(
-                        text(if ws_hit.is_some() {
-                            format!("{arrow} 📁 {label}")
-                        } else {
-                            format!("{arrow} {label}")
-                        })
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                    );
-                    // workspace 注册组才给 ✎——cwd 回落组无注册实体可改名。
-                    if let Some((ws_id, ws_title)) = &ws_hit {
-                        let ws_id2 = ws_id.clone();
-                        let seed = ws_title.clone();
-                        hdr = hdr.child(
-                            row()
-                                .key(format!("wsrename-arm-{gk}"))
-                                .role("button")
-                                .label("重命名工作区")
-                                .focusable(true)
-                                .h(16.0).px(3.0).radius(3.0).center_y()
-                                .child(text("✎").font(type_::LABEL).color(t.text_secondary.alpha(0.6)))
-                                .on_press(move |s: &mut State| {
-                                    s.renaming_ws = Some(ws_id2.clone());
-                                    let mut edit = TextEdit::default();
-                                    edit.insert(&seed);
-                                    let len = edit.text.len();
-                                    edit.set_selection(0, len);
-                                    s.rename_edit = edit;
-                                }),
-                        );
-                    } else if !gk.is_empty() {
-                        // 未注册 cwd 组：＋ 注册为工作区（官方 Add workspace 的
-                        // 上下文等价面——create-or-resolve 幂等，upsert 回声即转正）。
-                        let path = gk.clone();
-                        hdr = hdr.child(
-                            row()
-                                .key(format!("wscreate-{gk}"))
-                                .role("button")
-                                .label("注册为工作区")
-                                .focusable(true)
-                                .h(16.0).px(3.0).radius(3.0).center_y()
-                                .child(text("＋").font(type_::LABEL).color(t.text_secondary.alpha(0.6)))
-                                .on_press(move |s: &mut State| {
-                                    s.send(Cmd::CreateWorkspace { path: path.clone() });
-                                }),
-                        );
-                    }
-                    list = list.child(
-                        hdr.child(spacer())
-                            .child(text(format!("{}", members.len())).font(type_::LABEL).color(t.text_secondary.alpha(0.5)))
-                            .on_press(move |s: &mut State| {
-                                if !s.collapsed_groups.remove(&gk_c) {
-                                    s.collapsed_groups.insert(gk_c.clone());
-                                }
-                            }),
-                    );
-                }
-            }
-            if !collapsed {
-                // 官方组内封顶：默认显 5 条，余者收进「展开其余 N 个会话」链——
-                // 大组（92 会话的 rune 组）不再压占整个侧栏视口。
-                let cap = 5;
-                let expanded = s.expanded_groups.contains(gk);
-                let show = if expanded { members.len() } else { members.len().min(cap) };
-                for i in members.iter().take(show) {
-                    visible += 1;
-                    list = list.child(session_row(s, &s.sessions[*i], row_i));
-                    row_i += 1;
-                }
-                if members.len() > show {
-                    let rest = members.len() - show;
-                    let gk_e: String = gk.clone();
-                    list = list.child(
-                        row()
-                            .key(format!("expand-{gk}"))
-                            .role("button")
-                            .label(format!("展开其余 {rest} 个会话"))
-                            .focusable(true)
-                            .w_full()
-                            .h(24.0)
-                            .px(22.0)
-                            .center_y()
-                            .child(text(format!("展开其余 {rest} 个会话")).font(type_::LABEL).color(t.text_secondary.alpha(0.7)))
-                            .on_press(move |s: &mut State| {
-                                s.expanded_groups.insert(gk_e.clone());
-                            }),
-                    );
-                }
-            }
-        }
-    }
-    if visible == 0 {
-        list = list.child(
-            text(if !s.sessions.is_empty() {
-                "全部已归档"
-            } else if matches!(s.conn, Conn::Ready(_)) {
-                "没有会话"
-            } else {
-                "加载中…"
-            })
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .px(4.0)
-                .py(6.0),
-        );
-    }
-    // 归档箱（官方 archived 管理等价面）：底部折叠节——标题来自本地留档
-    // 缓存（wire 实证 echo 只有 id）；未知标题回退 id 片段仍可直接恢复。
-    // 固定底栏渲染（滚动容器外）——stick_bottom 修复后视口聚顶，
-    // 箱留在滚区里会被推出视口；固定底栏保证始终可达。
-    let mut bin = col().w_full().px(8.0).py(4.0).gap(2.0);
-    if !s.archived.is_empty() {
-        let count = s.archived.len();
-        let arrow = if s.archive_bin_open { "▾" } else { "▸" };
-        bin = bin.child(
-            row()
-                .key("archive-bin")
-                .role("button")
-                .label(format!("已归档（{arrow} {count} 个会话）"))
-                .focusable(true)
-                .w_full()
-                .h(24.0)
-                .px(8.0)
-                .gap(6.0)
-                .radius(4.0)
-                .center_y()
-                .child(text(format!("{arrow} 已归档")).font(type_::LABEL).color(t.text_secondary))
-                .child(spacer())
-                .child(text(format!("{count}")).font(type_::LABEL).color(t.text_secondary.alpha(0.5)))
-                .on_press(|s: &mut State| s.archive_bin_open = !s.archive_bin_open),
-        );
-        if s.archive_bin_open {
-            for id in s.archived.iter() {
-                let (title, _) = s.archive_meta.get(id).cloned().unwrap_or_default();
-                let label = if title.is_empty() {
-                    format!("会话 {}", &id[..id.len().min(12)])
-                } else {
-                    title
-                };
-                let id_restore = id.clone();
-                bin = bin.child(
-                    row()
-                        .key(format!("archived-{id}"))
-                        .w_full()
-                        .h(28.0)
-                        .px(10.0)
-                        .gap(6.0)
-                        .radius(4.0)
-                        .center_y()
-                        .child(
-                            text(label)
-                                .font(type_::LABEL)
-                                .color(t.text_secondary)
-                                .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
-                        )
-                        .child(
-                            row()
-                                .key(format!("restore-{id}"))
-                                .role("button")
-                                .label("恢复归档会话")
-                                .focusable(true)
-                                .h(20.0)
-                                .px(6.0)
-                                .radius(4.0)
-                                .center_y()
-                                .fill(t.control_off.alpha(0.5))
-                                .child(text("恢复").font(type_::LABEL).color(tok::accent(0, s.dark)))
-                                .on_press(move |s: &mut State| {
-                                    s.send(Cmd::UnarchiveSession { session_id: id_restore.clone() });
-                                }),
-                        ),
-                );
-            }
-        }
-    }
-    col()
-        .w(230.0)
-        .h_full()
-        .fill(t.card)
-        .child(
-            // 官方品牌头：deepseek HARNESS 字标（HARNESS 小胶囊后缀）。
-            row()
-                .w_full()
-                .h(40.0)
-                .px(12.0)
-                .gap(5.0)
-                .center_y()
-                .child(text("deepseek").font(type_::TITLE).color(t.text))
-                .child(
-                    row()
-                        .px(4.0)
-                        .h(14.0)
-                        .radius(3.0)
-                        .center_y()
-                        .fill(t.text)
-                        .child(text("HARNESS").font(type_::SECTION).color(t.card)),
-                )
-                .child(spacer())
-                .child(
-                    // 刷新降格为图标钮（官方无此物但功能保留——重拉会话列表）。
-                    row()
-                        .key("refresh")
-                        .role("button")
-                        .label("刷新")
-                        .focusable(true)
-                        .h(22.0)
-                        .px(5.0)
-                        .radius(4.0)
-                        .center_y()
-                        .child(text("⟳").font(type_::BODY).color(t.text_secondary))
-                        .on_press(|s: &mut State| s.send(Cmd::RefreshSessions)),
-                ),
-        )
-        .child(
-            // 官方 nav 行组：插件/自动化任务/更多——壳位（功能页后续立）。
-            col()
-                .w_full()
-                .px(10.0)
-                .pb(4.0)
-                .gap(1.0)
-                .child(nav_row("nav-plugins", "插件", "✦", t, s.dark))
-                .child(nav_row("nav-tasks", "自动化任务", "◷", t, s.dark))
-                .child(nav_row("nav-more", "更多", "⋯", t, s.dark)),
-        )
-        .child(
-            // 官方新会话大钮：全宽浅色圆角，+号居中——侧栏第一行动作。
-            row()
-                .w_full()
-                .px(10.0)
-                .pb(4.0)
-                .child(
-                    row()
-                        .key("new-session")
-                        .role("button")
-                        .label("新会话")
-                        .focusable(true)
-                        .w_full()
-                        .h(32.0)
-                        .radius(8.0)
-                        .center()
-                        .fill(t.hover)
-                        .child(text("+ 新会话").font(type_::BODY).color(t.text))
-                        .on_press(|s: &mut State| {
-                            let cwd = s.new_session_cwd.text.trim().to_string();
-                            s.send(Cmd::CreateSession { cwd });
-                        }),
-                ),
-        )
-        .child(
-            if s.cwd_input_open {
-
-            // 新会话工作目录：单行输入，空 = host 默认。编码助手的基本面——
-            // 会话指向哪个项目目录决定 agent 能看见什么。
-            row()
-                .w_full()
-                .h(30.0)
-                .px(10.0)
-                .gap(6.0)
-                .center_y()
-                .child(
-                    text("cwd")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary)
-                        .key("cwd-collapse")
-                        .role("button")
-                        .label("收起目录输入")
-                        .focusable(true)
-                        .on_press(|s: &mut State| s.cwd_input_open = false),
-                )
-                .child(
-                    text_input(&s.new_session_cwd, type_::LABEL)
-                        .key("new-session-cwd")
-                        .label("新会话工作目录")
-                        .single_line()
-                        .grow(1.0)
-                        .color(t.text)
-                        .placeholder("新会话目录（空=默认）", t.text_secondary.alpha(0.6))
-                        .on_edit(|s: &mut State| &mut s.new_session_cwd),
-                )
-                .child(
-                    // 原生目录选择器（rune file_dialog——Windows IFileOpenDialog）。
-                    row()
-                        .key("cwd-browse")
-                        .role("button")
-                        .label("浏览工作目录")
-                        .focusable(true)
-                        .h(22.0)
-                        .px(6.0)
-                        .radius(4.0)
-                        .center_y()
-                        .child(text("📁").font(type_::LABEL))
-                        .on_press_tx(|_s: &mut State, tx| {
-                            let options = rune::FileDialogOptions { title: "选择工作目录".into(), ..Default::default() };
-                            tx.open_folder(options, |s: &mut State, result, _| {
-                                if let Ok(Some(path)) = result {
-                                    let mut edit = TextEdit::default();
-                                    edit.insert(&path.display().to_string());
-                                    s.new_session_cwd = edit;
-                                }
-                            });
-                        }),
-                )
-            } else {
-                // 收起态：纤细开关行（官方侧栏无 cwd 常驻输入——功能经此展开）。
-                row()
-                    .w_full()
-                    .h(18.0)
-                    .px(10.0)
-                    .child(
-                        row()
-                            .key("cwd-toggle")
-                            .role("button")
-                            .label("指定新会话工作目录")
-                            .focusable(true)
-                            .px(4.0)
-                            .h(16.0)
-                            .radius(3.0)
-                            .center_y()
-                            .child(text("▸ 指定目录").font(type_::LABEL).color(t.text_secondary.alpha(0.6)))
-                            .on_press(|s: &mut State| s.cwd_input_open = true),
-                    )
-            }
-        )
-        .child(
-            // 全文搜索：Enter 提交 RPC（session/search 搜内容非只标题——
-            // 找「哪个会话讨论过 X」）；清空输入即退出结果模式。
-            row()
-                .w_full()
-                .h(30.0)
-                .px(10.0)
-                .gap(6.0)
-                .center_y()
-                .child(text("⌕").font(type_::LABEL).color(t.text_secondary))
-                .child(
-                    text_input(&s.search_edit, type_::LABEL)
-                        .key("session-search")
-                        .label("搜索会话内容")
-                        .single_line()
-                        .grow(1.0)
-                        .color(t.text)
-                        .placeholder("搜索会话内容，Enter…", t.text_secondary.alpha(0.6))
-                        .on_edit(|s: &mut State| &mut s.search_edit)
-                        .on_input_change(|s: &mut State, _tx| {
-                            // 清空即退出结果模式（普通列表回归）；非空编辑保留旧结果
-                            // 直到新提交——避免逐键清屏的闪烁感。
-                            if s.search_edit.text.trim().is_empty() {
-                                s.search_results = None;
-                            }
-                        })
-                        .on_submit(|s: &mut State, _tx| {
-                            let q = s.search_edit.text.trim().to_string();
-                            if !q.is_empty() {
-                                s.send(Cmd::SearchSessions { query: q });
-                            }
-                        }),
-                ),
-        )
-        .child(el().h(1.0).w_full().fill(t.separator))
-        .child(
-            col()
-                .key("session-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(list),
-        )
-        .child(bin)
-        .child(
-            // 官方底部用户卡片：头像位（首字圆）+用户名——余额入 settings 账号节。
-            // 未拉到（查询失败静默）不渲染——卡片是锦上添花不是骨位。
-            if s.account_name.is_empty() {
-                el().w(0.0).h(0.0)
-            } else {
-                let initial = s.account_name.chars().next().unwrap_or('?').to_string();
-                col()
-                    .w_full()
-                    .child(el().w_full().h(1.0).fill(t.separator))
-                    .child(
-                row()
-                    .w_full()
-                    .px(10.0)
-                    .py(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        row()
-                            .w(26.0)
-                            .h(26.0)
-                            .radius(13.0)
-                            .center()
-                            .fill(tok::accent(0, s.dark).alpha(0.7))
-                            .child(text(initial).font(type_::LABEL).color(Color::WHITE)),
-                    )
-                    .child(
-                        col()
-                            .gap(1.0)
-                            .min_w(0.0)
-                            .child(text(s.account_name.clone()).font(type_::LABEL).color(t.text).truncate())
-                            .child(text(format!("¥{}", s.account_balance)).font(type_::LABEL).color(t.text_secondary.alpha(0.7))),
-                    )
-                    )
-            },
-        )
-}
-
 fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     let t = tok::theme(s.dark);
+    let d = dsw(s.dark);
     let title = if !s.timeline.title.is_empty() {
         s.timeline.title.clone()
     } else if let Some(id) = &s.selected {
@@ -3230,8 +2599,8 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                         .w_full()
                         .center()
                         .child(
-                            text("有什么可以帮您？")
-                                .font(rune::tok::TextStyle { size: 24.0, weight: 500.0, ..type_::BODY })
+                            text("探索未至之境")
+                                .font(rune::tok::TextStyle { size: 26.0, weight: 500.0, line_height: 32.0, ..type_::BODY })
                                 .color(t.text),
                         ),
                 )
@@ -3560,64 +2929,19 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .scroll(ScrollSpec { stick_bottom: false })
         .child(plugins_body);
 
-    let off = Rc::clone(&s.scroll_off);
-    let max = Rc::clone(&s.scroll_max);
-    let timeline = col()
-        .key("timeline-scroll")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: true })
-        .on_scroll_offset(move |pos: rune::ScrollPos| {
-            off.set(pos.offset[1]);
-            max.set(pos.max[1]);
-        })
-        .child(if s.selected.is_none() {
-            // 主页 hero（官方空会话欢迎态）：居中大字问候——
-            // 视觉重心正中，下方 composer 即输入入口（hero restraint 原则：工具应用开门见山）。
-            col()
-                .w_full()
-                .h_full()
-                .center()
-                .gap(6.0)
-                .child(
-                    row()
-                        .w_full()
-                        .center()
-                        .child(
-                            text("deepseek")
-                                .font(rune::tok::TextStyle { size: 28.0, weight: 600.0, ..type_::TITLE })
-                                .color(t.text.alpha(0.85)),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .center()
-                        .child(
-                            text("有什么可以帮您？")
-                                .font(rune::tok::TextStyle { size: 16.0, ..type_::BODY })
-                                .color(t.text_secondary),
-                        ),
-                )
-        } else {
-            rows_el
-        });
-
     let field = text_input(&s.input, type_::BODY.lh(22.0))
         .key("composer")
         .label("输入消息")
         .w_full()
+        .min_h(if s.timeline.rows.is_empty() { 52.0 } else { 36.0 })
         .color(t.text)
         // 官方双态占位符（勘察实证）：home/blank=「描述构建目标」，
         // 已启动会话=「Message or run a task」——按 blank 态切换。
         .placeholder(
-            if s.selected.as_ref().is_some_and(|id| {
-                s.sessions.iter().find(|x| &x.id == id).is_some_and(|x| x.blank)
-            }) {
-                "描述你想构建的目标，/ 调用指令，@ 文件或对话"
+            if s.timeline.rows.is_empty() {
+                "描述你想要构建的内容, / 调用指令, @ 文件或对话"
             } else {
-                "发消息或创建任务，/ 调用指令，@ 文件或对话"
+                "发消息或创建任务, / 调用指令, @ 文件或对话"
             },
             t.text_secondary,
         )
@@ -3649,6 +2973,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                     s.at_token = t.clone();
                     s.at_candidates.clear();
                     if let Some(id) = s.selected.clone() {
+                        eprintln!("[dsh-shell] @refs query token={t:?}");
                         s.send(Cmd::FileRefs { session_id: id, query: t[1..].to_string() });
                     }
                 }
@@ -3676,6 +3001,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         let err = tok::accent(2, s.dark);
         row()
             .key("cancel-turn")
+            .ml(12.0)
             .role("button")
             .label("中断生成")
             .focusable(true)
@@ -3904,18 +3230,21 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .child(
             col()
                 .w_full()
-                .max_w(760.0)
-                .radius(14.0)
-                .fill(t.card)
-                .border(1.0, t.card_border)
+                .max_w(748.0)
+                .radius(28.0)
+                .fill(dsw(s.dark).input)
+                .border(0.5, dsw(s.dark).border_l2)
+                .shadow(10.0, 28.0, hexrgb(0x000000, if s.dark { 0.28 } else { 0.08 }))
                 .px(12.0)
-                .py(8.0)
+                .pt(8.0)
+                .pb(2.0)
                 .child(field)
                 .child(
                     row()
                         .w_full()
-                        .pt(6.0)
-                        .gap(6.0)
+                        .pt(2.0)
+                        .pb(6.0)
+                        .gap(0.0)
                         .center_y()
         .child(
             // 文件附件：原生多选 picker → 字节入内存（20MB/文件防卫——host admission
@@ -3925,13 +3254,14 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .role("button")
                 .label("添加文件附件")
                 .focusable(true)
-                .h(24.0)
-                .px(6.0)
-                .radius(4.0)
+                .h(28.0)
+                .px(0.0)
+                .radius(14.0)
                 .center_y()
-                .w(24.0)
+                .w(28.0)
                 .center()
-                .child(text("+").font(type_::TITLE).color(t.text_secondary))
+                .fill(dsw(s.dark).hover)
+                .child(icon(&icons::PLUS, 14.0).color(dsw(s.dark).text))
                 .on_press_tx(|_s: &mut State, tx| {
                     let options = rune::FileDialogOptions { title: "添加文件附件".into(), ..Default::default() };
                     tx.open_files(options, |s: &mut State, result, _| {
@@ -3946,7 +3276,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .child({
             // Standard mode chip——官方 composer 无此物（预设管理在设置域）。
             // 仅 blank 会话渲染（启动后锁死本就 inert——隐藏更贴官方形态）。
-            let preset_visible = s
+            let preset_visible = false && s
                 .sessions
                 .iter()
                 .find(|x| Some(&x.id) == s.selected.as_ref())
@@ -3967,14 +3297,14 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .role("button")
                 .label(format!("agent 预设，当前 {display}"))
                 .focusable(true)
-                .h(24.0)
-                .px(6.0)
-                .gap(3.0)
-                .radius(4.0)
+                .h(28.0)
+                .px(8.0)
+                .gap(4.0)
+                .radius(8.0)
                 .center_y()
                 .fill(if s.preset_menu_open { t.hover } else { Color::TRANSPARENT })
                 .help("agent 预设——仅未启动会话可切换（host 启动后锁死）")
-                .child(text(format!("✦ {display}")).font(type_::LABEL).color(t.text))
+                .child(text(display).font(type_xs13(500.0)).color(dsw(s.dark).secondary))
                 .on_press(|s: &mut State| {
                     // host 语义（agent-preset/locked 实证）：会话启动后预设锁死——
                     // 非 blank 会话菜单不开，chip 退化为纯信息展示。
@@ -4003,119 +3333,254 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 let mut c = w.chars();
                 c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
             }).collect::<Vec<_>>().join(" ");
-            let glyph = if machine == "danger-full-access" { "⚠" } else { "🛡" };
+
+            if s.timeline.rows.is_empty() && !s.view_jobs && !s.view_plugins {
+                el().w(0.0).h(0.0).into()
+            } else {
             row()
                 .key("perm-chip")
+                .ml(12.0)
                 .role("button")
                 .label(format!("权限模式，当前 {label}"))
                 .focusable(true)
-                .h(24.0)
-                .px(6.0)
-                .gap(3.0)
-                .radius(4.0)
+                .h(28.0)
+                .px(8.0)
+                .gap(4.0)
+                .radius(8.0)
                 .center_y()
                 .fill(if s.perm_menu_open { t.hover } else { Color::TRANSPARENT })
                 .help("切换权限模式")
-                .child(text(format!("{glyph} {label} ⌄")).font(type_::LABEL).color(t.text))
+                .child(text(format!("{label} ⌄")).font(type_xs13(500.0)).color(dsw(s.dark).secondary))
                 .on_press(|s: &mut State| s.perm_menu_open = !s.perm_menu_open)
+                .into()
+            }
         })
-        .child({
-            // Open in File Explorer（官方会话头 Ctrl+Shift+O 等价面）——
-            // 会话 cwd 已在 SessionInfo；空 cwd 禁用态渲染。
+        .child(stop_btn)
+        .child(spacer())
+        .child(model_select(s, layers))
+        .child(
+            // 圆形发送钮（官方实心蓝圆+白↑）：正方形+半径减半即圆。
+            row()
+                .key("send")
+                .ml(12.0)
+                .role("button")
+                .label("发送")
+                .focusable(true)
+                .w(34.0)
+                .h(34.0)
+                .radius(17.0)
+                .center()
+                .fill(if s.input.text.trim().is_empty() { d.blue.alpha(0.4) } else { d.blue })
+                .child(icon(&icons::SEND, 14.0).color(d.inverted_fg))
+                .on_press(|s: &mut State| s.submit_prompt()),
+        )
+                ),
+                ),
+        );
+
+    // 官方 hero 判定：未选择会话或尚未产生时间线的 blank/new session。
+    // hero 中 composer 是居中视觉组的一部分，不是底部dock。
+    let hero_mode = s.timeline.rows.is_empty() && !s.view_jobs && !s.view_plugins;
+    let mut composer_slot = Some(composer);
+    let off = Rc::clone(&s.scroll_off);
+    let max = Rc::clone(&s.scroll_max);
+    let timeline = col()
+        .key("timeline-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: true })
+        .on_scroll_offset(move |pos: rune::ScrollPos| {
+            off.set(pos.offset[1]);
+            max.set(pos.max[1]);
+        })
+        .child(if hero_mode {
             let cwd = s
                 .sessions
                 .iter()
                 .find(|x| Some(&x.id) == s.selected.as_ref())
                 .map(|x| x.cwd.clone())
                 .unwrap_or_default();
-            let has_cwd = !cwd.is_empty();
-        let cwd_empty = cwd.is_empty();
-            row()
-                .key("open-explorer")
-                .role("button")
-                .label("在文件管理器中打开工作目录")
-                .focusable(true)
-                .h(24.0)
-                .px(6.0)
-                .radius(4.0)
-                .center_y()
-                .fill(Color::TRANSPARENT)
-                .help(if has_cwd { cwd.clone() } else { "会话工作目录未知".to_string() })
-                .child(text(if s.editor_menu_open { "📂⚑" } else { "📂▾" }).font(type_::LABEL).color(if has_cwd { t.text } else { t.text_secondary.alpha(0.4) }))
-                .on_press(move |s: &mut State| {
-                    if !cwd_empty {
-                        s.editor_menu_open = !s.editor_menu_open;
-                    }
-                })
-        })
-        .child(stop_btn)
-        .child(spacer())
-        .child(model_select(s, layers))
-        .child({
-                    // reasoning effort chip——当前模型 catalog 带 efforts 才显形；
-                    // 显示当前档（timeline.model_effort 或默认档或「Default」）。
-                    let cur_spec = s.timeline.model_spec.clone().or_else(|| s.catalog.as_ref().and_then(|c| c.default_spec.clone())).unwrap_or_default();
-                    let mut model_display: Option<String> = None;
-                    let efforts: Vec<(String, String)> = s.catalog.as_ref().map(|c| {
-                        for g in &c.groups {
-                            for m in &g.models {
-                                if cur_spec == format!("{}/{}", g.id, m.id) {
-                                    model_display = Some(m.name.clone());
-                                    return m.efforts.clone();
-                                }
-                            }
-                        }
-                        Vec::new()
-                    }).unwrap_or_default();
-                    if efforts.is_empty() || s.selected.is_none() {
-                        el().w(0.0).h(0.0)
-                    } else {
-                        let default_eff = s.catalog.as_ref().and_then(|c| {
-                            for g in &c.groups {
-                                for m in &g.models {
-                                    if cur_spec == format!("{}/{}", g.id, m.id) {
-                                        return m.default_effort.clone();
+            let ws = cwd
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|x| !x.is_empty())
+                .unwrap_or("选择工作区")
+                .to_string();
+            let composer_in_hero = composer_slot.take().expect("hero composer");
+            let mut hero_col = col()
+                .w_full()
+                .h_full()
+                .center()
+                .gap(12.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center()
+                        .gap(10.0)
+                        .center_y()
+                        .child(el().w(34.0).h(25.0).pixels(&icons::deepseek_logo(s.dark)))
+                        .child(text("探索未至之境").font(rune::tok::TextStyle { size: 26.0, weight: 500.0, line_height: 32.0, ..type_::BODY }).color(d.text))
+                        .child(
+                            row()
+                                .px(6.0)
+                                .h(20.0)
+                                .radius(10.0)
+                                .center_y()
+                                .fill(hexrgb(0xe4edfd, if s.dark { 0.18 } else { 1.0 }))
+                                .child(text("预览版").font(type_xxs12(500.0)).color(hexrgb(0x0e3074, if s.dark { 0.9 } else { 1.0 }))),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .max_w(748.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            row()
+                                .key("hero-workspace")
+                                .role("button")
+                                .label("选择工作区")
+                                .focusable(true)
+                                .h(28.0)
+                                .px(8.0)
+                                .gap(4.0)
+                                .radius(8.0)
+                                .center_y()
+                                .child(icon(&icons::FOLDER_OPEN, 16.0).color(d.blue))
+                                .child(text(ws).font(type_xs13(500.0)).color(d.text))
+                                .child(icon(&icons::CHEVRON_DOWN, 14.0).color(d.secondary))
+                                .on_press_tx(|_s: &mut State, tx| {
+                                let options = rune::FileDialogOptions { title: "选择工作区".into(), ..Default::default() };
+                                tx.open_folder(options, |s: &mut State, result, _| {
+                                    if let Ok(Some(path)) = result {
+                                        let path = path.display().to_string();
+                                        let mut edit = TextEdit::default();
+                                        edit.insert(&path);
+                                        s.new_session_cwd = edit;
+                                        s.send(Cmd::CreateWorkspace { path });
+                                    }
+                                });
+                            }),
+                        )
+                        .child(
+                            row()
+                                .key("hero-agent-preset")
+                                .role("button")
+                                .label("Standard mode")
+                                .focusable(true)
+                                .h(28.0)
+                                .px(8.0)
+                                .gap(4.0)
+                                .radius(8.0)
+                                .center_y()
+                                .child(icon(&icons::AGENT_PRESET, 16.0).color(d.text))
+                                .child(text("Standard mode").font(type_xs13(500.0)).color(d.text))
+                                .child(icon(&icons::CHEVRON_DOWN, 14.0).color(d.secondary))
+                                .on_press(|s: &mut State| {
+                                    if s.selected.is_some() {
+                                        s.preset_menu_open = !s.preset_menu_open;
+                                        if s.preset_menu_open && !s.agent_presets_fetched {
+                                            s.agent_presets_fetched = true;
+                                            s.send(Cmd::FetchAgentPresets);
+                                        }
+                                    }
+                                }),
+                        ),
+                );
+
+            // hero 内的 chip 菜单也必须可用（上游是 popup；rune 无锚定定位，
+            // 这里作为视觉组内联菜单插在 chips 与 composer 之间，交互语义一致）。
+            if s.perm_menu_open && s.selected.is_some() {
+                let cur = s.timeline.permission_preset().unwrap_or("workspace-write").to_string();
+                let mut menu_row = row().center().gap(6.0).center_y();
+                for (value, label, danger) in [
+                    ("read-only", "Read Only", false),
+                    ("workspace-write", "Workspace Write", false),
+                    ("danger-full-access", "Full access", true),
+                ] {
+                    let on = cur == value;
+                    let line = format!("/permission {value}");
+                    let sid = s.selected.clone().unwrap_or_default();
+                    menu_row = menu_row.child(
+                        row()
+                            .key(format!("hero-perm-opt-{value}"))
+                            .role("button")
+                            .label(format!("{label}（权限模式）"))
+                            .focusable(true)
+                            .h(28.0)
+                            .px(10.0)
+                            .radius(8.0)
+                            .center_y()
+                            .fill(if on { d.hover } else { Color::TRANSPARENT })
+                            .child(text((if danger { "⚠ " } else { "" }).to_string() + label + if on { " ✓" } else { "" }).font(type_xs13(500.0)).color(if danger { tok::accent(2, s.dark) } else { d.text }))
+                            .on_press(move |s: &mut State| {
+                                s.perm_menu_open = false;
+                                if !on && !sid.is_empty() {
+                                    if danger {
+                                        s.perm_risk_pending = Some(line.clone());
+                                    } else {
+                                        s.send(Cmd::RunCommand { session_id: sid.clone(), line: line.clone() });
                                     }
                                 }
-                            }
-                            None
-                        });
-                        let cur_eff = s.timeline.model_effort.clone().or(default_eff);
-                        let label = cur_eff.as_deref().and_then(|id| efforts.iter().find(|e| e.0 == id).map(|e| e.1.clone())).unwrap_or_else(|| "Default".into());
+                            }),
+                    );
+                }
+                hero_col = hero_col.child(menu_row);
+            }
+            if s.preset_menu_open && s.selected.is_some() {
+                let cur = s.timeline.agent_preset.clone().unwrap_or_default();
+                let mut menu_col = col().w(420.0).max_w(420.0).radius(12.0).fill(d.input).border(0.5, d.border_l2).py(4.0).gap(2.0);
+                if s.agent_presets.is_empty() {
+                    menu_col = menu_col.child(text("预设目录加载中…").font(type_xs13(400.0)).color(d.secondary).px(10.0));
+                }
+                for (pid, pname, pdesc, is_default) in s.agent_presets.clone() {
+                    let on = cur == pid || (cur.is_empty() && is_default);
+                    let sid = s.selected.clone().unwrap_or_default();
+                    let label = if pname.is_empty() { pid.clone() } else { pname.clone() };
+                    menu_col = menu_col.child(
                         row()
-                            .key("effort-chip")
+                            .key(format!("hero-preset-opt-{pid}"))
                             .role("button")
-                            .label(format!("推理强度，当前 {label}"))
+                            .label(format!("{label}（agent 预设）"))
                             .focusable(true)
-                            .h(24.0)
-                            .px(6.0)
-                            .radius(4.0)
+                            .w_full()
+                            .h(30.0)
+                            .px(10.0)
+                            .gap(6.0)
+                            .radius(8.0)
                             .center_y()
-                            .fill(if s.effort_menu_open { t.control_off.alpha(0.9) } else { t.control_off.alpha(0.35) })
-                            .help(format!("切换推理强度——{}", model_display.as_deref().unwrap_or("当前模型")))
-                            .child(text(label).font(type_::LABEL).color(t.text))
-                            .on_press(|s: &mut State| s.effort_menu_open = !s.effort_menu_open)
-                            .into()
-                    }
-                })
-        .child(
-            // 圆形发送钮（官方实心蓝圆+白↑）：正方形+半径减半即圆。
-            row()
-                .key("send")
-                .role("button")
-                .label("发送")
-                .focusable(true)
-                .w(30.0)
-                .h(30.0)
-                .radius(15.0)
-                .center()
-                .fill(tok::accent(0, s.dark))
-                .child(text("↑").font(type_::TITLE).color(Color::WHITE))
-                .on_press(|s: &mut State| s.submit_prompt()),
-        )
-                ),
-                ),
-        );
+                            .fill(if on { d.hover } else { Color::TRANSPARENT })
+                            .child(text(label + if on { " ✓" } else { "" } + if is_default { "（默认）" } else { "" }).font(type_xs13(500.0)).color(d.text))
+                            .child(if pdesc.is_empty() { el().w(0.0).h(0.0) } else { text(pdesc).font(type_xxs12(400.0)).color(d.tertiary).truncate().into() })
+                            .on_press(move |s: &mut State| {
+                                s.preset_menu_open = false;
+                                if !on && !sid.is_empty() {
+                                    s.send(Cmd::SelectAgentPreset { session_id: sid.clone(), preset: pid.clone() });
+                                }
+                            }),
+                    );
+                }
+                hero_col = hero_col.child(row().w_full().center().child(menu_col));
+            }
+            hero_col.child(composer_in_hero)
+        } else {
+            rows_el
+        });
+
+    // 官方 hero 页面没有会话 header / 对话轨迹 tab / 底部 dock：hero、
+    // workspace+agent chips 与 composer 本身就是整个主区视觉组。
+    if hero_mode {
+        if s.settings_open {
+            settings_panel(s, layers);
+        }
+        preview_dialog(s, layers);
+        workspace_delete_dialog(s, layers);
+        perm_risk_dialog(s, layers);
+        return col().grow(1.0).h_full().min_w(0.0).fill(d.base).child(timeline);
+    }
 
     let pending_approvals = s
         .waterfalls
@@ -4573,8 +4038,9 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         });
     let mut header = row()
         .w_full()
-        .h(44.0)
-        .px(14.0)
+        .h(40.0)
+        .px(20.0)
+        .pt(10.0)
         .gap(10.0)
         .center_y();
     if let Some((pid, ptitle)) = parent_crumb {
@@ -4584,17 +4050,17 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                 .role("button")
                 .label(format!("返回父会话 {ptitle}"))
                 .focusable(true)
-                .h(24.0)
-                .px(6.0)
-                .gap(3.0)
-                .radius(4.0)
+                .h(28.0)
+                .px(8.0)
+                .gap(4.0)
+                .radius(8.0)
                 .center_y()
                 .fill(t.control_off.alpha(0.4))
                 .child(text(format!("← {ptitle}")).font(type_::LABEL).color(t.text_secondary))
                 .on_press(move |s: &mut State| s.select_session(pid.clone())),
         );
     }
-    header = header.child(text(title).font(type_::TITLE).color(t.text).truncate());
+    header = header.child(text(title).font(type_s14(500.0)).color(dsw(s.dark).text).truncate());
     // 标准模式 badge（官方 header 第二元素）——agent preset 的显影。
     let preset_name = s
         .timeline
@@ -4604,12 +4070,11 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .unwrap_or_else(|| "标准模式".to_string());
     header = header.child(
         row()
-            .px(6.0)
-            .h(18.0)
-            .radius(4.0)
+            .h(22.0)
+            .gap(4.0)
             .center_y()
-            .fill(t.hover)
-            .child(text(format!("◈ {preset_name}")).font(type_::LABEL).color(t.text_secondary)),
+            .child(icon(&icons::AGENT_PRESET, 14.0).color(dsw(s.dark).tertiary))
+            .child(text(preset_name).font(type_xxs12(400.0)).color(dsw(s.dark).tertiary)),
     );
 
     let mut root = col()
@@ -4620,29 +4085,67 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             header
                 .child(spacer())
 
-                .child(
+                .child({
+                    if matches!(s.conn, Conn::Ready(_)) {
+                        el().w(0.0).h(0.0)
+                    } else {
+                        text(status).font(type_::LABEL).color(t.text_secondary)
+                    }
+                })
+                .child({
+                    let cwd = s
+                        .sessions
+                        .iter()
+                        .find(|x| Some(&x.id) == s.selected.as_ref())
+                        .map(|x| x.cwd.clone())
+                        .unwrap_or_default();
                     row()
-                        .key("settings-gear")
-                        .role("button")
-                        .label("设置")
-                        .focusable(true)
-                        .h(28.0)
-                        .px(8.0)
-                        .radius(6.0)
+                        .key("open-in-app-split")
+                        .h(22.0)
                         .center_y()
-                        .fill(if s.settings_open { tok::accent(0, s.dark).alpha(0.25) } else { Color::TRANSPARENT })
-                        .child(text("⚙").font(type_::BODY).color(t.text_secondary))
-                        .on_press(|s: &mut State| s.settings_open = !s.settings_open),
-                )
-                .child(text(status).font(type_::LABEL).color(t.text_secondary)),
+                        .radius(6.0)
+                        .border(0.8, dsw(s.dark).border_l2)
+                        .child(
+                            row()
+                                .key("open-in-explorer")
+                                .role("button")
+                                .label("在文件资源管理器中打开")
+                                .focusable(true)
+                                .w(23.0)
+                                .h(22.0)
+                                .center()
+                                .child(icon(&icons::FOLDER_CLOSE, 13.0).color(dsw(s.dark).secondary))
+                                .on_press(move |_s: &mut State| {
+                                    if cwd.is_empty() { return; }
+                                    #[cfg(windows)]
+                                    {
+                                        let native = cwd.replace('/', "\\");
+                                        let _ = std::process::Command::new("explorer.exe").arg(&native).spawn();
+                                    }
+                                }),
+                        )
+                        .child(el().w(0.8).h(14.0).fill(dsw(s.dark).border_l2))
+                        .child(
+                            row()
+                                .key("open-in-app-more")
+                                .role("button")
+                                .label("更多打开方式")
+                                .focusable(true)
+                                .w(18.0)
+                                .h(22.0)
+                                .center()
+                                .child(icon(&icons::CHEVRON_DOWN, 10.0).color(dsw(s.dark).secondary))
+                                .on_press(|s: &mut State| s.editor_menu_open = !s.editor_menu_open),
+                        )
+                }),
         )
         .child(
             // 官方 tab 条：对话（活跃）| 轨迹（壳位——trajectory 浏览器待立）。
             row()
                 .w_full()
-                .h(30.0)
-                .px(14.0)
-                .gap(14.0)
+                .h(36.0)
+                .px(20.0)
+                .gap(18.0)
                 .center_y()
                 .child(
                     row()
@@ -4655,7 +4158,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                         .child(
                             col()
                                 .gap(2.0)
-                                .child(text("对话").font(type_::BODY).color(if s.view_trajectory { t.text_secondary } else { t.text }))
+                                .child(text("对话").font(type_xs13(500.0)).color(if s.view_trajectory { dsw(s.dark).tertiary } else { dsw(s.dark).blue }))
                                 .child(el().w_full().h(2.0).fill(if s.view_trajectory { Color::TRANSPARENT } else { tok::accent(0, s.dark) })),
                         )
                         .on_press(|s: &mut State| s.view_trajectory = false),
@@ -4671,7 +4174,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
                         .child(
                             col()
                                 .gap(2.0)
-                                .child(text("轨迹").font(type_::BODY).color(if s.view_trajectory { t.text } else { t.text_secondary }))
+                                .child(text("轨迹").font(type_xs13(500.0)).color(if s.view_trajectory { dsw(s.dark).blue } else { dsw(s.dark).tertiary }))
                                 .child(el().w_full().h(2.0).fill(if s.view_trajectory { tok::accent(0, s.dark) } else { Color::TRANSPARENT })),
                         )
                         .on_press(|s: &mut State| s.view_trajectory = true),
@@ -4717,57 +4220,10 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     // 文件预览 overlay——open 状态由内部 s.preview 决定（无 preview 时 render 空层）。
     preview_dialog(s, layers);
+    // workspace 删除确认 Dialog（官方 destructive confirm 语义）。
+    workspace_delete_dialog(s, layers);
     // danger-full-access 风险门 Dialog（上游 confirm.title 语义）。
     perm_risk_dialog(s, layers);
-    // effort 菜单——当前模型 efforts 集；选择 = 同 provider/model 重发 selectModel 带 effort。
-    if s.effort_menu_open && s.selected.is_some() {
-        let cur_spec = s.timeline.model_spec.clone().or_else(|| s.catalog.as_ref().and_then(|c| c.default_spec.clone())).unwrap_or_default();
-        let mut found: Option<(String, String, Vec<(String, String)>, Option<String>)> = None;
-        if let Some(c) = &s.catalog {
-            for g in &c.groups {
-                for m in &g.models {
-                    if cur_spec == format!("{}/{}", g.id, m.id) {
-                        found = Some((g.id.clone(), m.id.clone(), m.efforts.clone(), m.default_effort.clone()));
-                    }
-                }
-            }
-        }
-        if let Some((prov, mid, efforts, default_eff)) = found {
-            let cur_eff = s.timeline.model_effort.clone().or(default_eff);
-            let mut menu_row = row().w_full().px(12.0).pb(4.0).gap(6.0).center_y();
-            for (eid, ename) in efforts {
-                let on = cur_eff.as_deref() == Some(eid.as_str());
-                let sid = s.selected.clone().unwrap_or_default();
-                let prov_c = prov.clone();
-                let mid_c = mid.clone();
-                menu_row = menu_row.child(
-                    row()
-                        .key(format!("effort-opt-{eid}"))
-                        .role("button")
-                        .label(format!("{ename}（推理强度）"))
-                        .focusable(true)
-                        .h(24.0)
-                        .px(8.0)
-                        .radius(4.0)
-                        .center_y()
-                        .fill(if on { tok::accent(0, s.dark).alpha(0.5) } else { t.control_off.alpha(0.4) })
-                        .child(text(ename + if on { " ✓" } else { "" }).font(type_::LABEL).color(t.text))
-                        .on_press(move |s: &mut State| {
-                            s.effort_menu_open = false;
-                            if !on && !sid.is_empty() {
-                                s.send(Cmd::SelectModel {
-                                    session_id: sid.clone(),
-                                    provider: prov_c.clone(),
-                                    model: mid_c.clone(),
-                                    effort: Some(eid.clone()),
-                                });
-                            }
-                        }),
-                );
-            }
-            root = root.child(el().w_full().child(menu_row));
-        }
-    }
     // Standard mode 菜单——roster 驱动（懒拉取已在 chip on_press 触发）。
     if s.preset_menu_open && s.selected.is_some() && {
         let started = s.sessions.iter().find(|x| Some(&x.id) == s.selected.as_ref()).map(|x| !x.blank).unwrap_or(true);
@@ -4946,10 +4402,10 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     }
     // 指标 chip 行：官方在 composer 下方居中（⏱ 轮步/tok · 用量 · 上下文簇）。
     // jobs 全页时 composer/指标隐去（官方 nav 目的地是整页语义）。
-    let mut root_final = if s.view_jobs || s.view_plugins {
+    let mut root_final = if s.view_jobs || s.view_plugins || hero_mode {
         root
     } else {
-        root.child(el().h(1.0).w_full().fill(t.separator)).child(composer)
+        root.child(el().h(1.0).w_full().fill(t.separator)).child(composer_slot.take().expect("bottom composer"))
     };
     if !metrics.is_empty() {
         root_final = root_final.child(
@@ -4964,21 +4420,98 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
-    let t = tok::theme(s.dark);
-    // overlay 层模式（rune-kit root）：Select 的下拉 listbox 是模态 overlay，
-    // build 时收集进 layers，root 把层叠在 base 之上。
+    let d = dsw(s.dark);
     let mut layers = Vec::new();
-    // 键鼠分屏行：侧栏可经 Ctrl+Alt+B 收起（官方 Collapse sidebar 等价面——
-    // 宽 timeline 优先场景）。
     let mut split = row().w_full().grow(1.0).min_h(0.0);
-    if !s.sidebar_hidden {
-        split = split.child(sidebar(s)).child(el().w(1.0).h_full().fill(t.separator));
+    split = split.child(sidebar::sidebar(s, &mut layers));
+    if !s.sidebar_collapsed {
+        split = split.child(
+            el()
+                .key("sidebar-resize")
+                .w(4.0)
+                .h_full()
+                .fill(d.sidebar)
+                .cursor(Cursor::ResizeEw)
+                .on_drag(|s: &mut State, drag: &mut Drag, _tx| match drag.phase {
+                    Phase::Down => {
+                        s.sidebar_drag_start_w = s.sidebar_width;
+                    }
+                    Phase::Move => {
+                        s.sidebar_width = (s.sidebar_drag_start_w + drag.dx).clamp(264.0, 420.0);
+                    }
+                    Phase::Up => {
+                        if drag.cancelled() {
+                            s.sidebar_width = s.sidebar_drag_start_w;
+                        } else {
+                            s.sidebar_width = (s.sidebar_drag_start_w + drag.dx).clamp(264.0, 420.0);
+                            save_settings(s);
+                        }
+                    }
+                }),
+        );
     }
     split = split.child(main_area(s, &mut layers));
+    if let Some((sid, _)) = &s.archive_toast {
+        let undo_id = sid.clone();
+        let pill = row()
+            .key("archive-toast")
+            .h(38.0)
+            .px(14.0)
+            .gap(10.0)
+            .radius(12.0)
+            .center_y()
+            .fill(d.toast_bg)
+            .border(0.5, d.border_l2)
+            .shadow(8.0, 20.0, hexrgb(0x000000, if s.dark { 0.35 } else { 0.14 }))
+            .child(text("会话已归档，可").font(type_xs13(400.0)).color(d.toast_label))
+            .child(
+                row()
+                    .key("archive-toast-undo")
+                    .role("button")
+                    .label("撤销归档")
+                    .focusable(true)
+                    .h(24.0)
+                    .px(6.0)
+                    .radius(6.0)
+                    .center_y()
+                    .hover_fill(d.hover)
+                    .child(text("撤销").font(type_xs13(500.0)).color(d.blue))
+                    .on_press(move |s: &mut State| {
+                        s.archive_toast = None;
+                        s.send(Cmd::UnarchiveSession { session_id: undo_id.clone() });
+                    }),
+            )
+            .child(
+                row()
+                    .key("archive-toast-close")
+                    .role("button")
+                    .label("关闭提示")
+                    .focusable(true)
+                    .w(22.0)
+                    .h(22.0)
+                    .radius(6.0)
+                    .center()
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::CLOSE, 12.0).color(d.toast_label))
+                    .on_press(|s: &mut State| s.archive_toast = None),
+            );
+        layers.push(
+            row()
+                .w_full()
+                .pin(Some(0.0), Some(16.0), Some(0.0), None)
+                .center()
+                .child(pill)
+                .into(),
+        );
+    }
+    let modal_open = s.settings_open
+        || s.delete_workspace.is_some()
+        || s.perm_risk_pending.is_some()
+        || s.preview.is_some();
     let base = col()
         .w_full()
         .h_full()
-        .fill(t.bg)
+        .fill(d.base)
         // 拖拽附件（官方同形 UX）：文件拖入窗口任意处即入 pending_files——
         // 与 📎 picker 同 attach_pending 路径（20MB 防卫+host admission 兜底）。
         // 根容器挂载：innermost-first 语义下无更深接受者，全部落点归此。
@@ -4988,8 +4521,25 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             }
         })
         .child(split)
-        .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+        .on_key_preview(move |s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
             if tx.key_repeat() {
+                return false;
+            }
+            if modal_open {
+                return false;
+            }
+            if matches!(ev.key, rune::Key::Escape) {
+                if s.account_menu_open {
+                    s.account_menu_open = false;
+                    return true;
+                }
+                if s.workspace_search_open {
+                    s.workspace_search_open = false;
+                    s.search_edit = TextEdit::default();
+                    s.search_results = None;
+                    s.search_debounce_due = None;
+                    return true;
+                }
                 return false;
             }
             match shortcut_of(ev) {
@@ -4999,14 +4549,24 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     true
                 }
                 Some(Shortcut::ToggleSidebar) => {
-                    s.sidebar_hidden = !s.sidebar_hidden;
+                    s.sidebar_collapsed = !s.sidebar_collapsed;
                     true
                 }
                 Some(Shortcut::FocusSearch) => {
-                    if s.sidebar_hidden {
-                        s.sidebar_hidden = false;
+                    if s.sidebar_collapsed {
+                        s.sidebar_collapsed = false;
                     }
+                    s.workspace_search_open = true;
                     tx.focus("session-search", false);
+                    true
+                }
+                Some(Shortcut::AddWorkspace) => {
+                    let options = rune::FileDialogOptions { title: "添加工作区".into(), ..Default::default() };
+                    tx.open_folder(options, |s: &mut State, result, _| {
+                        if let Ok(Some(path)) = result {
+                            s.send(Cmd::CreateWorkspace { path: path.display().to_string() });
+                        }
+                    });
                     true
                 }
                 Some(Shortcut::ToggleSettings) => {
@@ -5030,6 +4590,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     }
                     true
                 }
+                Some(Shortcut::OpenShortcuts) => {
+                    // Wave 5 将实现 Shortcuts 模态；此处占位阻止漏传并切到设置或后续打开。
+                    s.settings_nav = "通用设置".to_string();
+                    s.settings_open = true;
+                    true
+                }
                 None => false,
             }
         });
@@ -5042,7 +4608,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 /// 按需加载——只有点击「在浏览器中打开」才产生浏览器进程，不用则零内存占用。
 fn settings_panel(s: &State, layers: &mut Vec<El>) {
     let t = tok::theme(s.dark);
-    let kit = Kit::neutral(s.dark);
+    let kit = dsw_kit(s.dark);
     let toggle_label = if s.compat_enabled { "● 已启用" } else { "○ 已关闭" };
     let toggle_color = if s.compat_enabled { tok::accent(0, s.dark) } else { t.text_secondary };
     let can_open = s.compat_enabled && s.web_url.is_some();
@@ -5266,9 +4832,102 @@ fn settings_panel(s: &State, layers: &mut Vec<El>) {
 /// 文本走 markdown 围栏（语法高亮零成本）；错误/二进制给引导文案。
 /// danger-full-access 风险门：上游 confirm.title "Enable Full access?" 的等价确认。
 /// 确认 = 执行挂起的 /permission 命令；取消 = 丢弃。
+fn workspace_delete_dialog(s: &State, layers: &mut Vec<El>) {
+    let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
+    let Some((ws_id, title)) = &s.delete_workspace else {
+        Dialog::new("workspace-delete-dialog", "删除工作区").open(false).build(&kit, layers);
+        return;
+    };
+    let confirm_id = ws_id.clone();
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(
+            text(format!("将把“{title}”从工作区列表中移除。文件夹与会话记录会保留，其会话将显示在“未分组”下。"))
+                .font(type_s14(400.0))
+                .color(d.secondary)
+                .w_full()
+                .wrap(),
+        );
+    let body = if s.delete_workspace_pending {
+        body.child(text("正在删除工作区…").font(type_xxs12(400.0)).color(d.tertiary))
+    } else if let Some(error) = &s.delete_workspace_error {
+        body.child(text(format!("删除失败：{error}")).font(type_xxs12(400.0)).color(d.error))
+    } else {
+        body
+    };
+    let body = body
+        .child(
+            row()
+                .w_full()
+                .pt(4.0)
+                .gap(8.0)
+                .child(spacer())
+                .child(
+                    row()
+                        .key("workspace-delete-cancel")
+                        .role("button")
+                        .label("取消删除工作区")
+                        .focusable(!s.delete_workspace_pending)
+                        .h(36.0)
+                        .px(14.0)
+                        .radius(10.0)
+                        .center()
+                        .border(0.8, d.border_l2)
+                        .hover_fill(d.hover)
+                        .child(text("取消").font(type_xs13(500.0)).color(d.text))
+                        .on_press(|s: &mut State| {
+                            if !s.delete_workspace_pending {
+                                s.delete_workspace = None;
+                                s.delete_workspace_error = None;
+                            }
+                        }),
+                )
+                .child(
+                    row()
+                        .key("workspace-delete-confirm")
+                        .role("button")
+                        .label("确认删除工作区")
+                        .focusable(!s.delete_workspace_pending)
+                        .h(36.0)
+                        .px(14.0)
+                        .radius(10.0)
+                        .center()
+                        .border(0.8, d.border_l2)
+                        .hover_fill(d.hover_danger)
+                        .child(
+                            text(if s.delete_workspace_pending { "删除中…" } else { "删除工作区" })
+                                .font(type_xs13(500.0))
+                                .color(if s.delete_workspace_pending { d.tertiary } else { d.error }),
+                        )
+                        .on_press(move |s: &mut State| {
+                            if !s.delete_workspace_pending {
+                                s.delete_workspace_pending = true;
+                                s.delete_workspace_error = None;
+                                s.send(Cmd::DeleteWorkspace { workspace_id: confirm_id.clone() });
+                            }
+                        }),
+                ),
+        );
+    Dialog::new("workspace-delete-dialog", "删除工作区")
+        .open(true)
+        .fit()
+        .width(380.0)
+        .close_label("关闭工作区删除确认")
+        .on_close(|s: &mut State| {
+            if !s.delete_workspace_pending {
+                s.delete_workspace = None;
+                s.delete_workspace_error = None;
+            }
+        })
+        .child(body)
+        .build(&kit, layers);
+}
+
 fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
     let t = tok::theme(s.dark);
-    let kit = Kit::neutral(s.dark);
+    let kit = dsw_kit(s.dark);
     let Some(line) = &s.perm_risk_pending else {
         Dialog::new("perm-risk-dialog", "启用完全权限？").open(false).build(&kit, layers);
         return;
@@ -5333,7 +4992,7 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
 
 fn preview_dialog(s: &State, layers: &mut Vec<El>) {
     let t = tok::theme(s.dark);
-    let kit = Kit::neutral(s.dark);
+    let kit = dsw_kit(s.dark);
     let Some((path, content, truncated)) = &s.preview else {
         Dialog::new("preview-dialog", "文件预览").open(false).build(&kit, layers);
         return;
@@ -5401,69 +5060,350 @@ fn preview_dialog(s: &State, layers: &mut Vec<El>) {
         .build(&kit, layers);
 }
 
+/// modelCatalog 搜索的 ordered-subsequence 命中位置（上游 rankByName 的简化等价面）。
+/// 返回（是否前缀命中，首字符命中位置）：排序时前缀优先、越早命中越前、目录序兜底。
+fn model_query_rank(name: &str, query: &str) -> Option<(u8, usize)> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Some((0, 0));
+    }
+    let n = name.to_lowercase();
+    let prefix = n.starts_with(&q);
+    let mut qc = q.chars().peekable();
+    let mut first = None;
+    for (pos, ch) in n.chars().enumerate() {
+        if Some(&ch) == qc.peek() {
+            if first.is_none() {
+                first = Some(pos);
+            }
+            qc.next();
+            if qc.peek().is_none() {
+                break;
+            }
+        }
+    }
+    if qc.peek().is_some() {
+        None
+    } else {
+        Some((if prefix { 0 } else { 1 }, first.unwrap_or(usize::MAX)))
+    }
+}
+
+/// 官方 root pane 的导航 cell：label 左、当前值右、chevron-right。
+fn model_nav_cell(key: String, label: &str, value: &str, dark: bool) -> El {
+    let d = dsw(dark);
+    row()
+        .key(key)
+        .role("menuitem")
+        .label(format!("{label}，当前 {value}"))
+        .focusable(true)
+        .min_w(224.0)
+        .h(34.0)
+        .px(8.0)
+        .gap(6.0)
+        .radius(8.0)
+        .center_y()
+        .focus_highlight(d.hover)
+        .child(text(label.to_string()).font(type_xs13(400.0)).color(d.text))
+        .child(spacer())
+        .child(text(value.to_string()).font(type_xs13(400.0)).color(d.tertiary).truncate())
+        .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(d.tertiary))
+}
+
+/// 官方 model/effort option row：13px 文本 + 右端 14px check。
+fn model_option_row(key: String, label: &str, checked: bool, dark: bool) -> El {
+    let d = dsw(dark);
+    row()
+        .key(key)
+        .role("menuitemradio")
+        .label(label.to_string())
+        .focusable(true)
+        .checked(checked)
+        .min_w(224.0)
+        .min_h(34.0)
+        .px(7.0)
+        .py(5.0)
+        .gap(6.0)
+        .radius(8.0)
+        .center_y()
+        .focus_highlight(d.hover)
+        .child(text(label.to_string()).font(type_xs13(400.0)).color(d.text).truncate().grow(1.0).min_w(0.0))
+        .child(
+            el()
+                .w(14.0)
+                .h(14.0)
+                .center()
+                .child(icon(&icons::CHECK, 14.0).color(d.text).opacity(if checked { 1.0 } else { 0.0 })),
+        )
+}
+
 fn model_select(s: &State, layers: &mut Vec<El>) -> El {
     let Some(cat) = &s.catalog else {
         return el().w(0.0).h(0.0).into();
     };
-    // 官方 trigger 形态：显示模型名（MiniMax-M2.7）而非 provider/model 机内 spec。
-    // 选项串 = 显示名（重名缀组名消歧）；choose 时反查 spec——spec 仍是内部唯一真值。
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    let mut display_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for g in &cat.groups {
-        for m in &g.models {
-            let spec = format!("{}/{}", g.id, m.id);
-            let base = if m.name.is_empty() { m.id.clone() } else { m.name.clone() };
-            // 同名冲突：缀 provider 组名消歧（minimax-cn 与 stepfun 可能同名模型）。
-            let clash = cat.groups.iter().any(|g2| g2.id != g.id && g2.models.iter().any(|m2| (if m2.name.is_empty() { &m2.id } else { &m2.name }) == &base));
-            let display = if clash { format!("{base}（{}）", g.name) } else { base };
-            display_of.insert(spec, display.clone());
-            pairs.push((g.name.clone(), display));
+    let current_spec = s.timeline.model_spec.as_deref().or(cat.default_spec.as_deref()).unwrap_or("");
+    let mut current_idx: Option<(usize, usize)> = None;
+    for (gi, g) in cat.groups.iter().enumerate() {
+        for (mi, m) in g.models.iter().enumerate() {
+            if current_spec == format!("{}/{}", g.id, m.id) {
+                current_idx = Some((gi, mi));
+            }
         }
     }
-    if pairs.is_empty() {
-        return el().w(0.0).h(0.0).into();
-    }
-    let refs: Vec<(&str, &str)> = pairs.iter().map(|(g, o)| (g.as_str(), o.as_str())).collect();
-    let current_spec = s.timeline.model_spec.as_deref().or(cat.default_spec.as_deref());
-    let current = current_spec.and_then(|sp| display_of.get(sp).map(|x| x.as_str()));
-    let kit = Kit::neutral(s.dark);
+    let current = current_idx.map(|(gi, mi)| (&cat.groups[gi], &cat.groups[gi].models[mi]));
+    let model_label = current
+        .map(|(g, m)| if m.name.is_empty() { format!("{}/{}", g.id, m.id) } else { m.name.clone() })
+        .unwrap_or_else(|| "选择模型".to_string());
+    let effective_effort = current.and_then(|(_, m)| s.timeline.model_effort.clone().or_else(|| m.default_effort.clone()));
+    let effort_label = current.and_then(|(_, m)| {
+        if m.efforts.is_empty() && m.default_effort.is_none() {
+            None
+        } else {
+            Some(match effective_effort.as_deref() {
+                None => "Default".to_string(),
+                Some(id) => m.efforts.iter().find(|(eid, _)| eid == id).map(|(_, name)| name.clone()).unwrap_or_else(|| id.to_string()),
+            })
+        }
+    });
+    let has_current = current.is_some();
     let has_session = s.selected.is_some();
-    Select::grouped("model-select", &refs)
-        .placeholder("选择模型")
-        .width(210.0)
-        .menu_width(280.0)
-        .current(current)
-        .open(s.model_open)
-        .disabled(!has_session)
-        .on_toggle(|s: &mut State| s.model_open = !s.model_open)
-        .on_close(|s: &mut State| s.model_open = false)
-        .on_choose(|s: &mut State, v: &str, _tx| {
-            s.model_open = false;
-            let Some(session_id) = s.selected.clone() else { return };
-            // 显示名反查 spec（与上方 display_of 同规则重建——catalog 是唯一真源）。
-            let mut found: Option<(String, String)> = None;
-            if let Some(cat) = &s.catalog {
-                'outer: for g in &cat.groups {
-                    for m in &g.models {
-                        let base = if m.name.is_empty() { m.id.clone() } else { m.name.clone() };
-                        let clash = cat.groups.iter().any(|g2| g2.id != g.id && g2.models.iter().any(|m2| (if m2.name.is_empty() { &m2.id } else { &m2.name }) == &base));
-                        let display = if clash { format!("{base}（{}）", g.name) } else { base };
-                        if display == v {
-                            found = Some((g.id.clone(), m.id.clone()));
-                            break 'outer;
-                        }
+
+    // 官方 trigger：h28、透明、8/4 padding、13px/20；模型名 secondary，
+    // effort caption，右端 chevron。视觉上是两个 span，不是拼接胶囊。
+    let mut trigger_label = format!("选择模型，当前 {model_label}");
+    if let Some(eff) = &effort_label {
+        trigger_label = format!("{trigger_label}，推理等级 {eff}");
+    }
+    let mut trigger = row()
+        .key("model-select-visual")
+        .h(28.0)
+        .pl(8.0)
+        .pr(4.0)
+        .gap(4.0)
+        .radius(6.0)
+        .center_y()
+        .fill(if s.model_open { dsw(s.dark).hover } else { Color::TRANSPARENT })
+        .child(
+            text(model_label.clone())
+                .font(type_xs13(400.0))
+                .color(if has_session { dsw(s.dark).secondary } else { dsw(s.dark).caption })
+                .truncate(),
+        );
+    if let Some(eff) = &effort_label {
+        trigger = trigger.child(text(eff.clone()).font(type_xs13(400.0)).color(dsw(s.dark).caption).truncate());
+    }
+    trigger = trigger.child(icon(&icons::CHEVRON_DOWN, 12.0).color(dsw(s.dark).tertiary));
+    let trigger = trigger;
+
+    let d = dsw(s.dark);
+    let mut body = col().w_full().min_w(0.0);
+    match s.model_menu_pane {
+        ModelMenuPane::Root => {
+            body = body.child(
+                model_nav_cell("model-root-model".into(), "模型", &model_label, s.dark).on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.model_menu_pane = ModelMenuPane::Model;
+                    s.model_search_edit = TextEdit::default();
+                    tx.focus("model-menu-search", false);
+                }),
+            );
+            if let Some(eff) = &effort_label {
+                body = body.child(
+                    model_nav_cell("model-root-effort".into(), "推理等级", eff, s.dark).on_press(|s: &mut State| {
+                        s.model_menu_pane = ModelMenuPane::Effort;
+                    }),
+                );
+            }
+        }
+        ModelMenuPane::Model => {
+            let total_models: usize = cat.groups.iter().map(|g| g.models.len()).sum();
+            let show_search = total_models > 4;
+            let query = s.model_search_edit.text.trim().to_string();
+            if show_search {
+                let mut search_row = row()
+                    .key("model-search-row")
+                    .w_full()
+                    .h(28.0)
+                    .mt(2.0)
+                    .mb(3.0)
+                    .center_y()
+                    .child(
+                        text_input(&s.model_search_edit, type_xxs12(400.0))
+                            .key("model-menu-search")
+                            .label("搜索模型")
+                            .single_line()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .color(d.text)
+                            .placeholder("搜索模型…", d.caption)
+                            .on_edit(|s: &mut State| &mut s.model_search_edit),
+                    );
+                if !query.is_empty() {
+                    search_row = search_row.child(
+                        row()
+                            .key("model-search-clear")
+                            .role("button")
+                            .label("清除模型搜索")
+                            .focusable(true)
+                            .w(24.0)
+                            .h(24.0)
+                            .radius(12.0)
+                            .center()
+                            .child(icon(&icons::CLOSE, 12.0).color(d.tertiary))
+                            .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                                s.model_search_edit = TextEdit::default();
+                                tx.focus("model-menu-search", false);
+                            }),
+                    );
+                }
+                body = body.child(search_row);
+            }
+
+            // Provider 顺序：deepseek-account、deepseek-official 优先，其余保留目录相对序。
+            let mut group_order: Vec<usize> = (0..cat.groups.len()).collect();
+            group_order.sort_by_key(|&gi| {
+                let id = cat.groups[gi].id.as_str();
+                if id == "deepseek-account" { 0 } else if id == "deepseek-official" { 1 } else { 2 }
+            });
+            let mut groups_el = col().w_full().min_w(0.0);
+            let mut visible_count = 0usize;
+            for gi in group_order {
+                let g = &cat.groups[gi];
+                let mut ranked: Vec<(usize, (u8, usize, usize))> = Vec::new();
+                for (mi, m) in g.models.iter().enumerate() {
+                    let name = if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() };
+                    if let Some((prefix_rank, first_pos)) = model_query_rank(name, &query) {
+                        ranked.push((mi, (prefix_rank, first_pos, mi)));
                     }
                 }
+                if query.is_empty() {
+                    ranked.sort_by_key(|(mi, _)| *mi);
+                } else {
+                    ranked.sort_by_key(|(_, key)| *key);
+                }
+                if ranked.is_empty() {
+                    continue;
+                }
+                if visible_count > 0 {
+                    groups_el = groups_el.child(el().h(3.0).w_full().a11y_hidden());
+                }
+                let group_title = if g.id == "deepseek-account" { "账号" } else { g.name.as_str() };
+                groups_el = groups_el.child(
+                    row()
+                        .key(format!("model-group-{gi}"))
+                        .w_full()
+                        .px(7.0)
+                        .pt(4.0)
+                        .pb(2.0)
+                        .child(text(group_title.to_string()).font(rune::tok::TextStyle { size: 11.0, weight: 500.0, line_height: 16.0, ..type_::LABEL }).color(d.tertiary)),
+                );
+                for (mi, _) in ranked {
+                    let m = &g.models[mi];
+                    visible_count += 1;
+                    let name = if m.name.is_empty() { m.id.clone() } else { m.name.clone() };
+                    let selected = current_idx == Some((gi, mi));
+                    let provider = g.id.clone();
+                    let model = m.id.clone();
+                    let default_effort = m.default_effort.clone();
+                    let row_el = model_option_row(format!("model-option-{gi}-{mi}"), &name, selected, s.dark).on_press(move |s: &mut State| {
+                        if !selected && let Some(session_id) = s.selected.clone() {
+                            s.send(Cmd::SelectModel { session_id, provider: provider.clone(), model: model.clone(), effort: default_effort.clone() });
+                        }
+                        s.model_open = false;
+                        s.model_menu_pane = ModelMenuPane::Root;
+                        s.model_search_edit = TextEdit::default();
+                    });
+                    groups_el = groups_el.child(row_el);
+                }
             }
-            let Some((provider, model)) = found else { return };
-            s.send(Cmd::SelectModel {
-                session_id,
-                provider,
-                model,
-                effort: None,
-            });
+            if visible_count == 0 {
+                groups_el = groups_el.child(
+                    row().key("model-empty").w_full().px(8.0).py(8.0).child(
+                        text(if total_models == 0 { "没有可用的模型。" } else { "没有匹配的模型。" })
+                            .font(type_xxs12(400.0))
+                            .color(d.tertiary),
+                    ),
+                );
+            }
+            body = body.child(rune_kit::popover::fit_scroll(groups_el));
+        }
+        ModelMenuPane::Effort => {
+            if current.is_none() {
+                body = body.child(row().px(8.0).py(8.0).child(text("当前模型未提供推理等级。").font(type_xxs12(400.0)).color(d.tertiary)));
+            }
+            if let Some((g, m)) = current {
+                let mut rows = col().w_full().min_w(0.0);
+                let mut count = 0usize;
+                // Provider Default 只在 host 没有 defaultEffort 时出现；出现时 effort=None。
+                if m.default_effort.is_none() {
+                    count += 1;
+                    let checked = effective_effort.is_none();
+                    let provider = g.id.clone();
+                    let model = m.id.clone();
+                    rows = rows.child(model_option_row("effort-provider-default".into(), "Default", checked, s.dark).on_press(move |s: &mut State| {
+                        if !checked && let Some(session_id) = s.selected.clone() {
+                            s.send(Cmd::SelectModel { session_id, provider: provider.clone(), model: model.clone(), effort: None });
+                        }
+                        s.model_open = false;
+                        s.model_menu_pane = ModelMenuPane::Root;
+                    }));
+                }
+                for (ei, (eid, ename)) in m.efforts.iter().enumerate() {
+                    count += 1;
+                    let checked = effective_effort.as_deref() == Some(eid.as_str());
+                    let provider = g.id.clone();
+                    let model = m.id.clone();
+                    let effort = eid.clone();
+                    rows = rows.child(model_option_row(format!("effort-option-{ei}"), ename, checked, s.dark).on_press(move |s: &mut State| {
+                        if !checked && let Some(session_id) = s.selected.clone() {
+                            s.send(Cmd::SelectModel { session_id, provider: provider.clone(), model: model.clone(), effort: Some(effort.clone()) });
+                        }
+                        s.model_open = false;
+                        s.model_menu_pane = ModelMenuPane::Root;
+                    }));
+                }
+                if count == 0 {
+                    rows = rows.child(row().px(8.0).py(8.0).child(text("当前模型未提供推理等级。").font(type_xxs12(400.0)).color(d.tertiary)));
+                }
+                body = body.child(rows);
+            }
+        }
+    }
+
+    Popover::new("model-select")
+        .label("模型与推理等级")
+        .trigger(trigger)
+        .open(s.model_open)
+        .placement(Placement::TopEnd)
+        .gutter(8.0)
+        .padding(4.0)
+        .child(body)
+        .on_close(|s: &mut State| {
+            s.model_open = false;
+            s.model_menu_pane = ModelMenuPane::Root;
+            s.model_search_edit = TextEdit::default();
         })
-        .build(&kit, layers)
+        .build(&dsw_kit(s.dark), layers)
+        .role("button")
+        .label(trigger_label)
+        .focusable(has_session)
+        .focus_ring_radius(6.0)
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            if !has_session {
+                return;
+            }
+            if s.model_open {
+                s.model_open = false;
+                s.model_menu_pane = ModelMenuPane::Root;
+                s.model_search_edit = TextEdit::default();
+                return;
+            }
+            s.model_open = true;
+            s.model_search_edit = TextEdit::default();
+            s.model_menu_pane = if has_current { ModelMenuPane::Root } else { ModelMenuPane::Model };
+            if s.model_menu_pane == ModelMenuPane::Model {
+                tx.focus("model-menu-search", false);
+            }
+        })
         .into()
 }
 
@@ -5936,33 +5876,40 @@ mod tests {
 
     #[test]
     fn shortcut_chords_match_official_set() {
-        // Ctrl+Alt+N/B/K 与 Ctrl+Shift+O、Ctrl+Alt+, ——is_command 对 Windows
-        // 的 Command(char) 与 ctrl-text 双形兼容。
-        let n = keyev(rune::Key::Command('n'), false, true, true, true);
-        assert!(matches!(shortcut_of(&n), Some(Shortcut::NewSession)));
-        let b = keyev(rune::Key::Command('b'), false, true, true, true);
-        assert!(matches!(shortcut_of(&b), Some(Shortcut::ToggleSidebar)));
-        let k = keyev(rune::Key::Command('k'), false, true, true, true);
-        assert!(matches!(shortcut_of(&k), Some(Shortcut::FocusSearch)));
-        let comma = keyev(rune::Key::Command(','), false, true, true, true);
-        assert!(matches!(shortcut_of(&comma), Some(Shortcut::ToggleSettings)));
-        let o = keyev(rune::Key::Command('o'), true, true, false, true);
-        assert!(matches!(shortcut_of(&o), Some(Shortcut::OpenExplorer)));
+        // 桌面默认 Ctrl+N/B/K/O/,// 与 Web 安全组 Ctrl+Alt+N/B/K/, / Ctrl+Shift+O / Ctrl+Alt+O。
+        for alt in [false, true] {
+            let n = keyev(rune::Key::Command('n'), false, true, alt, true);
+            assert!(matches!(shortcut_of(&n), Some(Shortcut::NewSession)));
+            let b = keyev(rune::Key::Command('b'), false, true, alt, true);
+            assert!(matches!(shortcut_of(&b), Some(Shortcut::ToggleSidebar)));
+            let k = keyev(rune::Key::Command('k'), false, true, alt, true);
+            assert!(matches!(shortcut_of(&k), Some(Shortcut::FocusSearch)));
+            let comma = keyev(rune::Key::Command(','), false, true, alt, true);
+            assert!(matches!(shortcut_of(&comma), Some(Shortcut::ToggleSettings)));
+        }
+        let add_ws = keyev(rune::Key::Command('o'), false, true, false, true);
+        assert!(matches!(shortcut_of(&add_ws), Some(Shortcut::AddWorkspace)));
+        let o_shift = keyev(rune::Key::Command('o'), true, true, false, true);
+        assert!(matches!(shortcut_of(&o_shift), Some(Shortcut::OpenExplorer)));
+        let o_alt = keyev(rune::Key::Command('o'), false, true, true, true);
+        assert!(matches!(shortcut_of(&o_alt), Some(Shortcut::OpenExplorer)));
+        let slash = keyev(rune::Key::Command('/'), false, true, false, true);
+        assert!(matches!(shortcut_of(&slash), Some(Shortcut::OpenShortcuts)));
     }
 
     #[test]
     fn shortcut_rejects_wrong_mods() {
-        // 无 alt 的 Ctrl+N 不是新会话（避免误占浏览器惯用键）；裸键不触发。
-        let plain_n = keyev(rune::Key::Command('n'), false, true, false, true);
-        assert!(shortcut_of(&plain_n).is_none());
+        // 裸键不触发；extra shift/alt 不串扰。
         let text_n = keyev(rune::Key::Text("n".into()), false, false, false, false);
         assert!(shortcut_of(&text_n).is_none());
-        // Ctrl+Alt+Shift+N 不触发（修饰键精确匹配防串扰）。
         let shifted = keyev(rune::Key::Command('n'), true, true, true, true);
         assert!(shortcut_of(&shifted).is_none());
-        // Ctrl+Shift+O 带 alt 不触发 explorer（无此官方键）。
-        let alt_o = keyev(rune::Key::Command('o'), true, true, true, true);
-        assert!(shortcut_of(&alt_o).is_none());
+        let shifted_b = keyev(rune::Key::Command('b'), true, true, false, true);
+        assert!(shortcut_of(&shifted_b).is_none());
+        let alt_shift_o = keyev(rune::Key::Command('o'), true, true, true, true);
+        assert!(shortcut_of(&alt_shift_o).is_none());
+        let alt_slash = keyev(rune::Key::Command('/'), false, true, true, true);
+        assert!(shortcut_of(&alt_slash).is_none());
     }
 
     fn state_with_history(items: &[&str]) -> State {

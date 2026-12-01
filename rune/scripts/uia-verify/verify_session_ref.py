@@ -19,7 +19,9 @@ if not pid:
 app = Application(backend='uia').connect(process=pid)
 def win():
     vis = [e for e in fw.find_elements(process=pid, backend='uia') if e.visible]
-    return app.window(handle=vis[0].handle)
+    main = [e for e in vis if e.name == 'dsh — DeepSeek Harness' or e.class_name == 'Window Class']
+    cand = main[0] if main else vis[0]
+    return app.window(handle=cand.handle)
 def invoke(el):
     try: el.iface_invoke.Invoke(); return True
     except Exception: return False

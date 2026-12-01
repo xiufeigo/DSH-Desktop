@@ -128,13 +128,16 @@ pub enum Cmd {
     /// 选择会话模型：provider/model 两半（catalog 的 group.id / model.id）。
     SelectModel { session_id: String, provider: String, model: String, effort: Option<String> },
     /// 归档会话（host 的"删除"语义是归档——durable 日志不销毁）。
-    ArchiveSession { session_id: String },
+    ArchiveSession { session_id: String, stop_activity: bool },
     UnarchiveSession { session_id: String },
     PinSession { session_id: String },
     UnpinSession { session_id: String },
     RenameSession { session_id: String, title: String },
     RenameWorkspace { workspace_id: String, title: String },
     CreateWorkspace { path: String },
+    DeleteWorkspace { workspace_id: String },
+    /// 官方 workspace 行尾新会话：session/create 直传 workspaceId（而非仅靠 cwd 归组）。
+    CreateSessionInWorkspace { workspace_id: String },
     /// messageFeedback/put：评价 assistant 消息。rating: "positive"|"negative"；
     /// version 是乐观并发键——首评 None（wire ifVersion=null），改评带现版本。
     FeedbackPut { session_id: String, message_id: String, rating: String, version: Option<String> },
@@ -239,6 +242,9 @@ pub enum NetEvent {
     /// workspace 全集更新（durable order 语义——baseline.items 数组序 +
     /// order 帧 workspaceIds 重排；upsert/remove 增量维护后全集上行）。
     Workspaces(Vec<WorkspaceInfo>),
+    /// workspace/delete RPC 终局——Dialog 的 pending/error 语义依赖显式结果；
+    /// 成功后的 remove 全集仍经 workspace/follow 被动确认。
+    WorkspaceDeleteResult { workspace_id: String, result: Result<(), String> },
     /// archiveSession RPC 失败（成功时集合经 ArchivedSessions 到达）。
     ArchiveError { session_id: String, error: String },
     /// 账号投影（account/getProfile+getBalance 双查合一）——侧栏底部用户卡片数据源。
@@ -499,6 +505,16 @@ fn list_sessions(port: u16, cookie: &str) -> Result<Vec<SessionInfo>, String> {
     Ok(parse_session_list(&v))
 }
 
+fn create_session_in_workspace(port: u16, cookie: &str, workspace_id: &str) -> Result<String, String> {
+    let payload = json!({"args":{"request":{"workspaceId": workspace_id}}});
+    let v = rpc(port, cookie, "session/create", payload).map_err(|e| format!("session/create: {e}"))?;
+    v.get("sessionId")
+        .or_else(|| v.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("session/create: no sessionId in {}", preview(&v, 300)))
+}
+
 fn create_session(port: u16, cookie: &str, cwd: Option<&str>) -> Result<String, String> {
     // cwd 缺席=host 默认（spawn 目录）——wire schema 全 optional（typert 实证）。
     let request = match cwd {
@@ -672,9 +688,19 @@ fn edit_queued(port: u16, cookie: &str, session_id: &str, item_id: &str, text: &
 ///（typert 描述符形状；host 的"删除"语义是归档——durable 日志不销毁）。
 /// 活跃会话会被 `workspace/session-active` 拒绝，stopActivity 可强制——shell 不强制，
 /// 归档失败原样报给 UI（用户先停止生成再归档，语义更清晰）。
-fn archive_session(port: u16, cookie: &str, session_id: &str) -> Result<Vec<String>, String> {
-    let payload = json!({"args":{"request":{"sessionId": session_id}}});
-    let v = rpc(port, cookie, "workspace/archiveSession", payload).map_err(|e| format!("workspace/archiveSession: {e}"))?;
+fn archive_session(
+    port: u16,
+    cookie: &str,
+    session_id: &str,
+    stop_activity: bool,
+) -> Result<Vec<String>, String> {
+    let mut req = json!({"sessionId": session_id});
+    if stop_activity {
+        req["stopActivity"] = json!(true);
+    }
+    let payload = json!({"args":{"request": req}});
+    let v = rpc(port, cookie, "workspace/archiveSession", payload)
+        .map_err(|e| format!("workspace/archiveSession: {e}"))?;
     Ok(v.get("archivedSessionIds")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
@@ -843,6 +869,13 @@ fn create_workspace(port: u16, cookie: &str, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// workspace/delete：`{workspaceId}` → `{deleted:true}`；workspace/follow remove 是权威回声。
+fn delete_workspace(port: u16, cookie: &str, workspace_id: &str) -> Result<(), String> {
+    let payload = json!({"args":{"request":{"workspaceId": workspace_id}}});
+    rpc(port, cookie, "workspace/delete", payload).map_err(|e| format!("workspace/delete: {e}"))?;
+    Ok(())
+}
+
 /// session/modelCatalog：零参数端点（payload `{args:{}}`，wire-facts 实证）。
 /// 防御解析：default/groups 缺席容忍，models 畸形项跳过。
 /// 账号投影双查：profile（名字/联系）+balance（充值余额）——wire 实证
@@ -856,23 +889,25 @@ fn query_account(port: u16, cookie: &str) -> Result<(String, String, String), St
     let inner = pv.get("value").cloned().unwrap_or(Value::Null);
     let name = inner.get("name").and_then(Value::as_str).unwrap_or("").to_string();
     let contact = inner.get("contact").and_then(Value::as_str).unwrap_or("").to_string();
-    let bv = rpc(port, cookie, "account/getBalance", serde_json::json!({"args": {"client": client}}))
-        .map_err(|e| format!("account/getBalance: {e}"))?;
-    let bal = bv
-        .get("value")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|w| w.get("balance"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    // balance 是增强信息，失败不应吞掉 profile（上游 details 也是分离投影）。
+    let bal = rpc(port, cookie, "account/getBalance", serde_json::json!({"args": {"client": client}}))
+        .ok()
+        .and_then(|bv| {
+            bv.get("value")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|w| w.get("balance"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
     // 余额串是多位小数十进制——截两位展示（¥57.74 官方形态）。
     let short = bal.find('.').map(|i| {
         let end = (i + 3).min(bal.len());
         bal[..end].to_string()
     }).unwrap_or(bal);
-    if name.is_empty() {
-        return Err("account: empty profile name".to_string());
+    if name.is_empty() && contact.is_empty() {
+        return Err("account: empty profile identity".to_string());
     }
     Ok((name, contact, short))
 }
@@ -1460,6 +1495,7 @@ pub fn run(
                     continue;
                 }
                 Cmd::FileRefs { session_id, query } => {
+                    eprintln!("[dsh-shell] fileReferences/list query={query:?}");
                     let result = list_file_references(port, &cookie, &session_id, &query);
                     let results = match &result {
                         Ok(v) => v
@@ -1480,6 +1516,7 @@ pub fn run(
                             Vec::new()
                         }
                     };
+                    eprintln!("[dsh-shell] fileReferences/list results={} err={}", results.len(), result.is_err());
                     send(&ui, &waker, NetEvent::FileRefs { query, results });
                     continue;
                 }
@@ -1671,9 +1708,12 @@ pub fn run(
                         }
                     }
             }
-            Cmd::ArchiveSession { session_id } => {
-                    eprintln!("[dsh-shell] workspace: archiving {session_id}");
-                    match archive_session(port, &cookie, &session_id) {
+            Cmd::ArchiveSession {
+                session_id,
+                stop_activity,
+            } => {
+                eprintln!("[dsh-shell] workspace: archiving {session_id} (stop={stop_activity})");
+                match archive_session(port, &cookie, &session_id, stop_activity) {
                         Ok(ids) => {
                             eprintln!("[dsh-shell] workspace: archived ok, set size {}", ids.len());
                             send(&ui, &waker, NetEvent::ArchivedSessions(ids));
@@ -1712,8 +1752,25 @@ pub fn run(
                         eprintln!("[dsh-shell] workspace create FAILED: {e}");
                     }
                 }
+                Cmd::DeleteWorkspace { workspace_id } => {
+                    let result = delete_workspace(port, &cookie, &workspace_id);
+                    if let Err(e) = &result {
+                        eprintln!("[dsh-shell] workspace delete FAILED: {e}");
+                    }
+                    send(&ui, &waker, NetEvent::WorkspaceDeleteResult { workspace_id, result });
+                }
+                Cmd::CreateSessionInWorkspace { workspace_id } => match create_session_in_workspace(port, &cookie, &workspace_id) {
+                    Ok(id) => {
+                        if let MuxConn::Live(live) = &mut mux_conn {
+                            open_follow(live, &id, None);
+                        }
+                        follow_session = Some(id.clone());
+                        send(&ui, &waker, NetEvent::SessionCreated(id));
+                    }
+                    Err(e) => send(&ui, &waker, NetEvent::Error(e)),
+                },
                 Cmd::SelectModel { session_id, provider, model, effort } => {
-                    eprintln!("[dsh-shell] model: selecting {provider}/{model} for {session_id}");
+                    eprintln!("[dsh-shell] model: selecting {provider}/{model} effort={effort:?} for {session_id}");
                     let result = select_model(port, &cookie, &session_id, &provider, &model, effort.as_deref());
                     if let Err(e) = &result {
                         eprintln!("[dsh-shell] model: selectModel FAILED: {e}");
@@ -2050,7 +2107,7 @@ pub fn run(
                                         if code == 0
                                             && std::env::var("DSH_SHELL_SMOKE_ARCHIVE").is_ok_and(|v| v != "0")
                                         {
-                                            match archive_session(port, &cookie, &session_id) {
+                                            match archive_session(port, &cookie, &session_id, false) {
                                                 Ok(ids) if ids.iter().any(|i| i == &session_id) => {
                                                     eprintln!("[dsh-shell] smoke: archive verified — set size {}", ids.len());
                                                 }
