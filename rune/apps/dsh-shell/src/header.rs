@@ -7,7 +7,7 @@ use crate::net::Cmd;
 use crate::theme::{dsw, dsw_kit, hexrgb, type_s14, type_xs13, type_xxs12};
 use crate::{Conn, State, ViewTab, close_all_popovers, conn_label};
 use rune::tok;
-use rune::{Color, El, TextEdit, col, el, icon, row, spacer, text};
+use rune::{Color, El, col, el, icon, row, spacer, text};
 use rune_kit::{Placement, Popover};
 
 fn session_title_for(s: &State, id: &str) -> String {
@@ -218,21 +218,9 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
                 .hover_fill(d.floating_hover)
                 .child(icon(&icons::PROJECT_ADD, 14.0).color(d.secondary))
                 .child(text("添加工作区…").font(type_xs13(400.0)).color(d.text))
-                .on_press_tx(|s: &mut State, tx| {
+                .on_press(|s: &mut State| {
                     s.hero_workspace_open = false;
-                    let options = rune::FileDialogOptions {
-                        title: "选择工作区".into(),
-                        ..Default::default()
-                    };
-                    tx.open_folder(options, |s: &mut State, result, _| {
-                        if let Ok(Some(path)) = result {
-                            let path = path.display().to_string();
-                            let mut edit = TextEdit::default();
-                            edit.insert(&path);
-                            s.new_session_cwd = edit;
-                            s.send(Cmd::CreateWorkspace { path });
-                        }
-                    });
+                    s.open_dir_picker(crate::settings_view::DirPickerTarget::SetNewSessionCwd);
                 }),
         );
 
@@ -1270,8 +1258,10 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                 .on_press(|s: &mut State| {
                     s.set_view_tab(ViewTab::Conversation);
                 }),
-        )
-        .child(
+        );
+    let mut tab_row = tab_row;
+    if s.developer_tools {
+        tab_row = tab_row.child(
             row()
                 .key("tab-trajectory")
                 .role("button")
@@ -1298,6 +1288,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                     s.set_view_tab(ViewTab::Trajectory);
                 }),
         );
+    }
 
     col().w_full().child(top_row).child(tab_row).into()
 }

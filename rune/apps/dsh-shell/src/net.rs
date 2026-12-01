@@ -278,6 +278,51 @@ pub enum Cmd {
     /// 翻更老一页历史：through_seq = follow opening 的固定 cursor（cut），
     /// before_seq = 已加载最老 seq（排他——页覆盖严格更老的事件）。
     LoadOlder { session_id: String, through_seq: i64, before_seq: i64 },
+    // ── Wave 5: 设置 / 凭据 / 账号 / 模型 / 插件 / 自动化 / 目录浏览器 ──
+    FetchSettings,
+    MutateSettings { ns: String, ops: Value, expected_revision: Option<u64> },
+    UpdateSettings { ns: String, patch: Value, expected_revision: Option<u64> },
+    OpenSettingsDocument,
+    DescribeCredentials { refs: Vec<String> },
+    SetCredential { cred_ref: String, value: String },
+    UnsetCredential { cred_ref: String },
+    ListConfigurableProviders,
+    DiscoverModels {
+        settings_ns: String,
+        provider: Option<String>,
+        base_url: Option<String>,
+        api: Option<String>,
+        api_key: Option<String>,
+    },
+    FetchAccountState,
+    AccountStartSignIn { callback_origin: String },
+    AccountCancelSignIn { attempt_id: String },
+    AccountSignOut,
+    FetchPluginsAll,
+    SetBundleEnabled { name: String, enabled: bool },
+    SetPluginEnabled { id: String, enabled: bool },
+    InspectPluginSpec { spec: String, registry: Option<String> },
+    InstallPluginBundle {
+        spec: String,
+        registry: Option<String>,
+        request_id: String,
+        approved_builds: Option<Vec<String>>,
+    },
+    CancelPluginInstall { request_id: String },
+    RemovePluginBundle { name: String },
+    FetchSchedules,
+    FetchScheduleHistory { session_id: String, id: String, limit: u32, before: Option<String>, append: bool },
+    UpdateSchedule {
+        session_id: String,
+        id: String,
+        expected: Value,
+        title: Option<String>,
+        prompt: Option<String>,
+        change: Option<Value>,
+    },
+    DeleteSchedule { session_id: String, id: String },
+    DirPickerList { path: Option<String> },
+    DirPickerCreate { path: String, name: String },
     Shutdown,
 }
 
@@ -416,6 +461,32 @@ pub enum NetEvent {
     /// through_seq 回显请求时的 cut——重同步会重设 cut，UI 借此丢弃过期页。
     PageLoaded { session_id: String, records: Vec<Value>, has_more: bool, through_seq: i64 },
     PageError { session_id: String, error: String },
+    // ── Wave 5 ──
+    SettingsLoaded(Result<SettingsSnapshot, String>),
+    SettingsMutated { ns: String, result: Result<SettingsNamespaceView, String> },
+    SettingsDocOpened(Result<(), String>),
+    CredentialsLoaded(Result<std::collections::HashMap<String, CredentialStatus>, String>),
+    CredentialUpdated { cred_ref: String, result: Result<(), String> },
+    ConfigurableProviders(Result<Vec<ConfigurableProvider>, String>),
+    #[allow(dead_code)]
+    ModelsDiscovered { settings_ns: String, result: Result<Vec<DiscoveredModel>, String> },
+    AccountStateUpdated(Result<AccountStateDto, String>),
+    PluginsLoaded {
+        bundles: Result<Vec<BundleInfoDto>, String>,
+        plugins: Result<Vec<PluginEntryDto>, String>,
+        inventory: Result<PluginInventorySnapshotDto, String>,
+        registries: Result<PluginRegistriesDto, String>,
+    },
+    PluginOpDone { message: Result<String, String> },
+    PluginInspected(Result<Value, String>),
+    PluginInstallFinished(Result<Value, String>),
+    PluginManagerChanged,
+    SchedulesLoaded(Result<Vec<ScheduleEntryDto>, String>),
+    ScheduleHistoryLoaded { id: String, append: bool, result: Result<ScheduleHistoryPageDto, String> },
+    ScheduleMutated { id: String, result: Result<String, String> },
+    ScheduleChanged,
+    DirPickerListed(Result<DirPickerListing, String>),
+    DirPickerCreated(Result<String, String>),
     Error(String),
     /// mux 死亡（终止事件或 channel 断开），net 进入自动重连——UI 转降级态，
     /// 待决 waterfall 句柄随连接作废应清除。reason 是诊断串（close code/io error）。
@@ -489,6 +560,7 @@ fn open_follow(live: &mut Live, session_id: &str, parent_id: Option<&str>) {
 
 /// 后台任务花名册行（job/list 帧的 JobView 子集——output 坐标系 v2 follow 才用）。
 /// schema 实证：dsh-jobs/view.d.ts——status 五态、progress 进度行、detail 终局原因。
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct JobInfo {
     pub id: String,
@@ -1762,6 +1834,829 @@ fn export_session_zip(port: u16, cookie: &str, session_id: &str, dest_path: &str
 /// session/modelCatalog：零参数端点（payload `{args:{}}`，wire-facts 实证）。
 /// 防御解析：default/groups 缺席容忍，models 畸形项跳过。
 /// 账号投影双查：profile（名字/联系）+balance（充值余额）——wire 实证
+// ═════════════════════════════════════════════════════════════════════════════
+// Wave 5 DTO 与 RPC：Settings / Credentials / Models / Account / Plugins / Schedule / DirPicker
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct SettingsNamespaceView {
+    pub ns: String,
+    pub auto_generate: bool,
+    pub value: Value,
+    pub base: Option<Value>,
+    pub user: Option<Value>,
+    pub secrets: Vec<(Vec<String>, bool)>,
+    pub revision: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct SettingsSnapshot {
+    pub writable: bool,
+    pub has_document: bool,
+    pub namespaces: std::collections::HashMap<String, SettingsNamespaceView>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct CredentialStatus {
+    pub configured: bool,
+    pub source: Option<String>,
+    pub writable: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct ConfigurableProvider {
+    pub provider: String,
+    pub display_name: String,
+    pub settings_ns: String,
+    pub settings_path: Vec<String>,
+    pub declared: bool,
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub name: Option<String>,
+    pub context_window: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub input_modalities: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct AccountStateDto {
+    pub status: String,
+    pub usage_url: String,
+    pub top_up_url: String,
+    pub attempt_id: Option<String>,
+    pub attempt_phase: Option<String>,
+    pub authorize_url: Option<String>,
+    pub error_code: Option<String>,
+    pub bonus_balance: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct BundleRowDto {
+    pub row_id: String,
+    pub module_name: String,
+    pub title: String,
+    pub description: String,
+    pub error: Option<String>,
+    pub entry_id: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct BundleInfoDto {
+    pub name: String,
+    pub version: Option<String>,
+    pub title: String,
+    pub description: String,
+    pub meta_error: Option<String>,
+    pub enabled: bool,
+    pub installed: bool,
+    pub optional: bool,
+    pub removable: bool,
+    pub read_only_reason: Option<String>,
+    pub error_code: Option<String>,
+    pub error_diagnostic: Option<String>,
+    pub rows: Vec<BundleRowDto>,
+    pub overrides: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct PluginEntryDto {
+    pub entry_id: String,
+    pub module_name: String,
+    pub title: String,
+    pub description: String,
+    pub error: Option<String>,
+    pub enabled: bool,
+    pub fiber_phase: Option<String>,
+    pub patch_id: Option<String>,
+    pub read_only_reason: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct InventoryPresetRowDto {
+    pub entry_id: Option<String>,
+    pub module_name: String,
+    pub title: String,
+    pub description: String,
+    pub error: Option<String>,
+    pub enabled: String,
+    pub condition: Option<String>,
+    pub fiber_phase: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct InventoryPresetDto {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub broken: Option<String>,
+    pub rows: Vec<InventoryPresetRowDto>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct PluginInventorySnapshotDto {
+    pub management_available: bool,
+    pub entries: Vec<PluginEntryDto>,
+    pub agent_presets: Vec<InventoryPresetDto>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct PluginRegistriesDto {
+    pub registry: Option<String>,
+    pub fallback_registries: Vec<String>,
+    pub resolved: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct ScheduleDeliveryDto {
+    pub scheduled_at: String,
+    pub delivered_at: String,
+    pub message_id: String,
+    pub prompt: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct ScheduleEntryDto {
+    pub id: String,
+    pub session_id: String,
+    pub kind: String,
+    pub title: String,
+    pub prompt: String,
+    pub scheduled_at: String,
+    pub status: String,
+    pub after_seconds: Option<u64>,
+    pub every_seconds: Option<u64>,
+    pub time: String,
+    pub time_zone: String,
+    pub weekdays: Vec<u8>,
+    pub expression: String,
+    pub last_delivery: Option<ScheduleDeliveryDto>,
+    pub raw_record: Value,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct ScheduleHistoryPageDto {
+    pub id: String,
+    pub records: Vec<ScheduleDeliveryDto>,
+    pub earlier_unavailable: bool,
+    pub earlier_pruned: bool,
+    pub retention_days: u64,
+    pub retention_records: u64,
+    pub next_before: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct DirPickerCrumb {
+    pub name: String,
+    pub path: String,
+    pub hidden: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct DirPickerEntry {
+    pub name: String,
+    pub path: String,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DirPickerListing {
+    pub path: String,
+    pub home: String,
+    pub crumbs: Vec<DirPickerCrumb>,
+    pub entries: Vec<DirPickerEntry>,
+    pub truncated: bool,
+}
+
+pub fn resolve_localized_text(v: Option<&Value>) -> String {
+    let Some(val) = v else { return String::new() };
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    if let Some(obj) = val.as_object() {
+        for key in ["zh-CN", "zh", "zh_CN", "en"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str)
+                && !s.is_empty()
+            {
+                return s.to_string();
+            }
+        }
+        for v in obj.values() {
+            if let Some(s) = v.as_str()
+                && !s.is_empty()
+            {
+                return s.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_settings_ns(v: &Value) -> Option<SettingsNamespaceView> {
+    let ns = v.get("ns").and_then(Value::as_str)?.to_string();
+    let auto_generate = v.get("autoGenerate").and_then(Value::as_bool).unwrap_or(false);
+    let value = v.get("value").cloned().unwrap_or(Value::Null);
+    let base = v.get("base").cloned();
+    let user = v.get("user").cloned();
+    let secrets = v
+        .get("secrets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let path = s
+                        .get("path")
+                        .and_then(Value::as_array)
+                        .map(|p| p.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    let set = s.get("set").and_then(Value::as_bool).unwrap_or(false);
+                    Some((path, set))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let revision = v.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    Some(SettingsNamespaceView { ns, auto_generate, value, base, user, secrets, revision })
+}
+
+fn fetch_settings_snapshot(port: u16, cookie: &str) -> Result<SettingsSnapshot, String> {
+    let v = rpc(port, cookie, "settings/describe", json!({"args":{}}))
+        .map_err(|e| format!("settings/describe: {e}"))?;
+    let writable = v.get("writable").and_then(Value::as_bool).unwrap_or(false);
+    let has_document = v.get("hasDocument").and_then(Value::as_bool).unwrap_or(false);
+    let mut namespaces = std::collections::HashMap::new();
+    if let Some(arr) = v.get("namespaces").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(ns_view) = parse_settings_ns(item) {
+                namespaces.insert(ns_view.ns.clone(), ns_view);
+            }
+        }
+    }
+    Ok(SettingsSnapshot { writable, has_document, namespaces })
+}
+
+fn mutate_settings(port: u16, cookie: &str, ns: &str, ops: &Value, expected_revision: Option<u64>) -> Result<SettingsNamespaceView, String> {
+    let mut args = json!({"ns": ns, "ops": ops});
+    if let Some(rev) = expected_revision {
+        args["expectedRevision"] = json!(rev);
+    }
+    let v = rpc(port, cookie, "settings/mutate", json!({"args": args}))
+        .map_err(|e| format!("settings/mutate({ns}): {e}"))?;
+    parse_settings_ns(&v).ok_or_else(|| format!("settings/mutate({ns}): unexpected response {}", preview(&v, 180)))
+}
+
+fn update_settings(port: u16, cookie: &str, ns: &str, patch: &Value, expected_revision: Option<u64>) -> Result<SettingsNamespaceView, String> {
+    let mut args = json!({"ns": ns, "patch": patch});
+    if let Some(rev) = expected_revision {
+        args["expectedRevision"] = json!(rev);
+    }
+    let v = rpc(port, cookie, "settings/update", json!({"args": args}))
+        .map_err(|e| format!("settings/update({ns}): {e}"))?;
+    parse_settings_ns(&v).ok_or_else(|| format!("settings/update({ns}): unexpected response {}", preview(&v, 180)))
+}
+
+fn describe_credentials(port: u16, cookie: &str, refs: &[String]) -> Result<std::collections::HashMap<String, CredentialStatus>, String> {
+    if refs.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let v = rpc(port, cookie, "credentials/describe", json!({"args": {"refs": refs}}))
+        .map_err(|e| format!("credentials/describe: {e}"))?;
+    let mut out = std::collections::HashMap::new();
+    if let Some(obj) = v.as_object() {
+        for (k, val) in obj {
+            out.insert(
+                k.clone(),
+                CredentialStatus {
+                    configured: val.get("configured").and_then(Value::as_bool).unwrap_or(false),
+                    source: val.get("source").and_then(Value::as_str).map(str::to_string),
+                    writable: val.get("writable").and_then(Value::as_bool).unwrap_or(false),
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+fn list_configurable_providers(port: u16, cookie: &str) -> Result<Vec<ConfigurableProvider>, String> {
+    let v = rpc(port, cookie, "llm/listConfigurableProviders", json!({"args":{}}))
+        .map_err(|e| format!("llm/listConfigurableProviders: {e}"))?;
+    Ok(v.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    let provider = p.get("provider").and_then(Value::as_str)?.to_string();
+                    let display_name = p.get("displayName").and_then(Value::as_str).unwrap_or(&provider).to_string();
+                    let settings_ns = p.get("settingsNs").and_then(Value::as_str).unwrap_or("").to_string();
+                    let settings_path = p
+                        .get("settingsPath")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    let declared = p.get("declared").and_then(Value::as_bool).unwrap_or(true);
+                    let error = p.get("error").and_then(Value::as_str).map(str::to_string);
+                    Some(ConfigurableProvider { provider, display_name, settings_ns, settings_path, declared, error })
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+fn discover_models(
+    port: u16,
+    cookie: &str,
+    settings_ns: &str,
+    provider: Option<&str>,
+    base_url: Option<&str>,
+    api: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<Vec<DiscoveredModel>, String> {
+    let mut req = serde_json::Map::new();
+    if let Some(p) = provider.filter(|s| !s.is_empty()) {
+        req.insert("provider".into(), json!(p));
+    }
+    if let Some(u) = base_url.filter(|s| !s.is_empty()) {
+        req.insert("baseURL".into(), json!(u));
+    }
+    if let Some(a) = api.filter(|s| !s.is_empty()) {
+        req.insert("api".into(), json!(a));
+    }
+    if let Some(k) = api_key.filter(|s| !s.is_empty()) {
+        req.insert("apiKey".into(), json!(k));
+    }
+    let v = rpc(port, cookie, "llm/discoverModels", json!({"args": {"settingsNs": settings_ns, "request": Value::Object(req)}}))
+        .map_err(|e| format!("llm/discoverModels: {e}"))?;
+    Ok(v.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let id = m.get("id").and_then(Value::as_str)?.to_string();
+                    let name = m.get("name").and_then(Value::as_str).map(str::to_string);
+                    let context_window = m.get("contextWindow").and_then(Value::as_u64);
+                    let max_tokens = m.get("maxTokens").and_then(Value::as_u64);
+                    let input_modalities = m
+                        .get("inputModalities")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    Some(DiscoveredModel { id, name, context_window, max_tokens, input_modalities })
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+fn parse_account_view(v: &Value, bonus_balance: String) -> AccountStateDto {
+    let links = v.get("links");
+    let attempt = v.get("attempt").filter(|a| !a.is_null());
+    AccountStateDto {
+        status: v.get("status").and_then(Value::as_str).unwrap_or("signed-out").to_string(),
+        usage_url: links.and_then(|l| l.get("usageUrl")).and_then(Value::as_str).unwrap_or("").to_string(),
+        top_up_url: links.and_then(|l| l.get("topUpUrl")).and_then(Value::as_str).unwrap_or("").to_string(),
+        attempt_id: attempt.and_then(|a| a.get("id")).and_then(Value::as_str).map(str::to_string),
+        attempt_phase: attempt.and_then(|a| a.get("phase")).and_then(Value::as_str).map(str::to_string),
+        authorize_url: attempt.and_then(|a| a.get("authorizeUrl")).and_then(Value::as_str).map(str::to_string),
+        error_code: attempt.and_then(|a| a.get("errorCode")).and_then(Value::as_str).map(str::to_string),
+        bonus_balance,
+    }
+}
+
+fn short_decimal(bal: &str) -> String {
+    bal.find('.')
+        .map(|i| bal[..(i + 3).min(bal.len())].to_string())
+        .unwrap_or_else(|| bal.to_string())
+}
+
+fn query_bonus_balance(port: u16, cookie: &str) -> String {
+    let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": "zh-CN", "timezoneOffsetSeconds": 28800});
+    let Ok(bv) = rpc(port, cookie, "account/getBalance", json!({"args": {"client": client}})) else {
+        return String::new();
+    };
+    bv.get("bonusWallets")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|w| w.get("balance"))
+        .and_then(Value::as_str)
+        .map(short_decimal)
+        .unwrap_or_default()
+}
+
+fn fetch_account_state(port: u16, cookie: &str) -> Result<AccountStateDto, String> {
+    let v = rpc(port, cookie, "account/getState", json!({"args":{}}))
+        .map_err(|e| format!("account/getState: {e}"))?;
+    let bonus = query_bonus_balance(port, cookie);
+    Ok(parse_account_view(&v, bonus))
+}
+
+fn parse_plugin_entry(v: &Value) -> Option<PluginEntryDto> {
+    let entry_id = v.get("entryId").and_then(Value::as_str)?.to_string();
+    let module_name = v.get("moduleName").and_then(Value::as_str).unwrap_or("").to_string();
+    let meta = v.get("meta");
+    let title = resolve_localized_text(meta.and_then(|m| m.get("title")));
+    let description = resolve_localized_text(meta.and_then(|m| m.get("description")));
+    let error = meta.and_then(|m| m.get("error")).and_then(Value::as_str).map(str::to_string);
+    Some(PluginEntryDto {
+        entry_id,
+        module_name,
+        title,
+        description,
+        error,
+        enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        fiber_phase: v.get("fiberPhase").and_then(Value::as_str).map(str::to_string),
+        patch_id: v.get("patchId").and_then(Value::as_str).map(str::to_string),
+        read_only_reason: v.get("readOnlyReason").and_then(Value::as_str).map(str::to_string),
+    })
+}
+
+fn fetch_plugin_bundles(port: u16, cookie: &str) -> Result<Vec<BundleInfoDto>, String> {
+    let v = rpc(port, cookie, "pluginManager/listBundles", json!({"args":{}}))
+        .map_err(|e| format!("pluginManager/listBundles: {e}"))?;
+    let Some(arr) = v.as_array() else {
+        return Ok(Vec::new());
+    };
+    Ok(arr
+        .iter()
+        .filter_map(|b| {
+            let name = b.get("name").and_then(Value::as_str)?.to_string();
+            let meta = b.get("meta");
+            let meta_title = resolve_localized_text(meta.and_then(|m| m.get("title")));
+            let title = if meta_title.is_empty() { name.clone() } else { meta_title };
+            let meta_desc = resolve_localized_text(meta.and_then(|m| m.get("description")));
+            let description = if meta_desc.is_empty() {
+                b.get("description").and_then(Value::as_str).unwrap_or("").to_string()
+            } else {
+                meta_desc
+            };
+            let rows = b
+                .get("rows")
+                .and_then(Value::as_array)
+                .map(|rs| {
+                    rs.iter()
+                        .filter_map(|r| {
+                            let row_id = r.get("rowId").and_then(Value::as_str).unwrap_or("").to_string();
+                            let module_name = r.get("moduleName").and_then(Value::as_str)?.to_string();
+                            let rmeta = r.get("meta");
+                            Some(BundleRowDto {
+                                row_id,
+                                module_name,
+                                title: resolve_localized_text(rmeta.and_then(|m| m.get("title"))),
+                                description: resolve_localized_text(rmeta.and_then(|m| m.get("description"))),
+                                error: rmeta.and_then(|m| m.get("error")).and_then(Value::as_str).map(str::to_string),
+                                entry_id: r.get("entryId").and_then(Value::as_str).map(str::to_string),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let overrides = b
+                .get("overrides")
+                .and_then(Value::as_array)
+                .map(|o| o.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let err_obj = b.get("error");
+            Some(BundleInfoDto {
+                name,
+                version: b.get("version").and_then(Value::as_str).map(str::to_string),
+                title,
+                description,
+                meta_error: meta.and_then(|m| m.get("error")).and_then(Value::as_str).map(str::to_string),
+                enabled: b.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                installed: b.get("installed").and_then(Value::as_bool).unwrap_or(false),
+                optional: b.get("optional").and_then(Value::as_bool).unwrap_or(false),
+                removable: b.get("removable").and_then(Value::as_bool).unwrap_or(false),
+                read_only_reason: b.get("readOnlyReason").and_then(Value::as_str).map(str::to_string),
+                error_code: err_obj.and_then(|e| e.get("code")).and_then(Value::as_str).map(str::to_string),
+                error_diagnostic: err_obj.and_then(|e| e.get("diagnostic")).and_then(Value::as_str).map(str::to_string),
+                rows,
+                overrides,
+            })
+        })
+        .collect())
+}
+
+fn fetch_plugin_list(port: u16, cookie: &str) -> Result<Vec<PluginEntryDto>, String> {
+    let v = rpc(port, cookie, "pluginManager/listPlugins", json!({"args":{}}))
+        .map_err(|e| format!("pluginManager/listPlugins: {e}"))?;
+    Ok(v.as_array()
+        .map(|a| a.iter().filter_map(parse_plugin_entry).collect())
+        .unwrap_or_default())
+}
+
+fn fetch_plugin_inventory(port: u16, cookie: &str) -> Result<PluginInventorySnapshotDto, String> {
+    let v = rpc(port, cookie, "pluginInventory/list", json!({"args":{}}))
+        .map_err(|e| format!("pluginInventory/list: {e}"))?;
+    let management_available = v.get("managementAvailable").and_then(Value::as_bool).unwrap_or(false);
+    let entries = v
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(parse_plugin_entry).collect())
+        .unwrap_or_default();
+    let agent_presets = v
+        .get("agentPresets")
+        .and_then(Value::as_array)
+        .map(|ps| {
+            ps.iter()
+                .filter_map(|p| {
+                    let id = p.get("id").and_then(Value::as_str)?.to_string();
+                    let name = p.get("name").and_then(Value::as_str).unwrap_or(&id).to_string();
+                    let is_default = p.get("isDefault").and_then(Value::as_bool).unwrap_or(false);
+                    let broken = p.get("broken").and_then(Value::as_str).map(str::to_string);
+                    let rows = p
+                        .get("rows")
+                        .and_then(Value::as_array)
+                        .map(|rs| {
+                            rs.iter()
+                                .filter_map(|r| {
+                                    let module_name = r.get("moduleName").and_then(Value::as_str)?.to_string();
+                                    let rmeta = r.get("meta");
+                                    let enabled = match r.get("enabled") {
+                                        Some(Value::Bool(true)) => "true".to_string(),
+                                        Some(Value::String(s)) => s.clone(),
+                                        _ => "false".to_string(),
+                                    };
+                                    Some(InventoryPresetRowDto {
+                                        entry_id: r.get("entryId").and_then(Value::as_str).map(str::to_string),
+                                        module_name,
+                                        title: resolve_localized_text(rmeta.and_then(|m| m.get("title"))),
+                                        description: resolve_localized_text(rmeta.and_then(|m| m.get("description"))),
+                                        error: rmeta.and_then(|m| m.get("error")).and_then(Value::as_str).map(str::to_string),
+                                        enabled,
+                                        condition: r.get("condition").and_then(Value::as_str).map(str::to_string),
+                                        fiber_phase: r.get("fiberPhase").and_then(Value::as_str).map(str::to_string),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(InventoryPresetDto { id, name, is_default, broken, rows })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(PluginInventorySnapshotDto { management_available, entries, agent_presets })
+}
+
+fn fetch_plugin_registries(port: u16, cookie: &str) -> Result<PluginRegistriesDto, String> {
+    let v = rpc(port, cookie, "pluginManager/registries", json!({"args":{}}))
+        .map_err(|e| format!("pluginManager/registries: {e}"))?;
+    Ok(PluginRegistriesDto {
+        registry: v.get("registry").and_then(Value::as_str).map(str::to_string),
+        fallback_registries: v
+            .get("fallbackRegistries")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default(),
+        resolved: v.get("resolved").and_then(Value::as_str).map(str::to_string),
+    })
+}
+
+fn format_plugin_change_result(v: &Value, default_ok: &str) -> Result<String, String> {
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        let code = err.get("code").and_then(Value::as_str).unwrap_or("error");
+        let diag = err.get("diagnostic").and_then(Value::as_str).unwrap_or("");
+        return Err(if diag.is_empty() { code.to_string() } else { format!("{code}: {diag}") });
+    }
+    match v.get("application").and_then(Value::as_str) {
+        Some("restart-required") => Ok("更改已保存，将在下次启动时生效".to_string()),
+        Some("overridden") => Ok("已保存，但当前被更高优先级配置覆盖".to_string()),
+        Some("failed") => Err("操作未能应用".to_string()),
+        Some("cancelled") => Err("操作已取消".to_string()),
+        _ => Ok(default_ok.to_string()),
+    }
+}
+
+fn parse_delivery(v: &Value) -> Option<ScheduleDeliveryDto> {
+    Some(ScheduleDeliveryDto {
+        scheduled_at: v.get("scheduledAt").and_then(Value::as_str).unwrap_or("").to_string(),
+        delivered_at: v.get("deliveredAt").and_then(Value::as_str)?.to_string(),
+        message_id: v.get("messageId").and_then(Value::as_str).unwrap_or("").to_string(),
+        prompt: v.get("prompt").and_then(Value::as_str).map(str::to_string),
+    })
+}
+
+pub fn parse_schedule_catalog(v: &Value) -> Vec<ScheduleEntryDto> {
+    let Some(arr) = v.as_array() else { return Vec::new() };
+    arr.iter()
+        .filter_map(|it| {
+            let id = it.get("id").and_then(Value::as_str)?.to_string();
+            let session_id = it.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string();
+            let kind = it.get("kind").and_then(Value::as_str).unwrap_or("after").to_string();
+            let title = it.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+            let prompt = it.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
+            let scheduled_at = it.get("scheduledAt").and_then(Value::as_str).unwrap_or("").to_string();
+            let status = it.get("status").and_then(Value::as_str).unwrap_or("active").to_string();
+            let weekdays = it
+                .get("weekdays")
+                .and_then(Value::as_array)
+                .map(|ws| ws.iter().filter_map(Value::as_u64).map(|n| n as u8).collect())
+                .unwrap_or_default();
+            Some(ScheduleEntryDto {
+                id,
+                session_id,
+                kind,
+                title,
+                prompt,
+                scheduled_at,
+                status,
+                after_seconds: it.get("afterSeconds").and_then(Value::as_u64),
+                every_seconds: it.get("everySeconds").and_then(Value::as_u64),
+                time: it.get("time").and_then(Value::as_str).unwrap_or("").to_string(),
+                time_zone: it.get("timeZone").and_then(Value::as_str).unwrap_or("").to_string(),
+                weekdays,
+                expression: it.get("expression").and_then(Value::as_str).unwrap_or("").to_string(),
+                last_delivery: it.get("lastDelivery").and_then(parse_delivery),
+                raw_record: it.clone(),
+            })
+        })
+        .collect()
+}
+
+fn fetch_schedule_catalog(port: u16, cookie: &str) -> Result<Vec<ScheduleEntryDto>, String> {
+    let v = rpc(port, cookie, "schedule/catalog", json!({"args":{}}))
+        .map_err(|e| format!("schedule/catalog: {e}"))?;
+    Ok(parse_schedule_catalog(&v))
+}
+
+fn fetch_schedule_history(
+    port: u16,
+    cookie: &str,
+    session_id: &str,
+    id: &str,
+    limit: u32,
+    before: Option<&str>,
+) -> Result<ScheduleHistoryPageDto, String> {
+    let mut req = json!({"sessionId": session_id, "id": id, "limit": limit});
+    if let Some(b) = before.filter(|s| !s.is_empty()) {
+        req["before"] = json!(b);
+    }
+    let v = rpc(port, cookie, "schedule/history", json!({"args": {"request": req}}))
+        .map_err(|e| format!("schedule/history: {e}"))?;
+    if let Some(code) = v.get("code").and_then(Value::as_str) {
+        return Err(code.to_string());
+    }
+    let records = v
+        .get("records")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(parse_delivery).collect())
+        .unwrap_or_default();
+    let ret = v.get("retention");
+    Ok(ScheduleHistoryPageDto {
+        id: v.get("id").and_then(Value::as_str).unwrap_or(id).to_string(),
+        records,
+        earlier_unavailable: v.get("earlierRecordsUnavailable").and_then(Value::as_bool).unwrap_or(false),
+        earlier_pruned: v.get("earlierRecordsPruned").and_then(Value::as_bool).unwrap_or(false),
+        retention_days: ret.and_then(|r| r.get("days")).and_then(Value::as_u64).unwrap_or(0),
+        retention_records: ret.and_then(|r| r.get("records")).and_then(Value::as_u64).unwrap_or(0),
+        next_before: v.get("nextBefore").and_then(Value::as_str).map(str::to_string),
+    })
+}
+
+fn build_local_crumbs(target: &std::path::Path) -> Vec<DirPickerCrumb> {
+    let mut crumbs = Vec::new();
+    let mut cur = Some(target);
+    while let Some(p) = cur {
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| p.to_str().unwrap_or("/"))
+            .to_string();
+        crumbs.push(DirPickerCrumb {
+            name,
+            path: p.to_string_lossy().to_string(),
+            hidden: false,
+        });
+        let parent = p.parent();
+        if parent == Some(p) {
+            break;
+        }
+        cur = parent;
+    }
+    crumbs.reverse();
+    crumbs
+}
+
+pub fn dir_picker_list_local(path: Option<&str>) -> Result<DirPickerListing, String> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    let target = path
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(&home));
+    let rd = std::fs::read_dir(&target).map_err(|e| format!("无法读取目录 {}: {e}", target.display()))?;
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    for item in rd {
+        let Ok(ent) = item else { continue };
+        let Ok(ft) = ent.file_type() else { continue };
+        if !ft.is_dir() {
+            continue;
+        }
+        if entries.len() >= 1000 {
+            truncated = true;
+            break;
+        }
+        let name = ent.file_name().to_string_lossy().to_string();
+        let hidden = name.starts_with('.');
+        entries.push(DirPickerEntry {
+            path: ent.path().to_string_lossy().to_string(),
+            name,
+            hidden,
+        });
+    }
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    let path_str = target.to_string_lossy().to_string();
+    Ok(DirPickerListing {
+        crumbs: build_local_crumbs(&target),
+        path: path_str,
+        home,
+        entries,
+        truncated,
+    })
+}
+
+fn dir_picker_list_rpc_or_local(port: u16, cookie: &str, path: Option<&str>) -> Result<DirPickerListing, String> {
+    let args = match path.filter(|s| !s.trim().is_empty()) {
+        Some(p) => json!({"args": {"path": p}}),
+        None => json!({"args": {}}),
+    };
+    if let Ok(v) = rpc(port, cookie, "directoryPicker/list", args)
+        && let Some(resolved) = v.get("path").and_then(Value::as_str)
+    {
+        let home = v.get("home").and_then(Value::as_str).unwrap_or(resolved).to_string();
+        let parse_items = |key: &str| -> Vec<(String, String, bool)> {
+            v.get(key)
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| {
+                            Some((
+                                e.get("name").and_then(Value::as_str)?.to_string(),
+                                e.get("path").and_then(Value::as_str)?.to_string(),
+                                e.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        return Ok(DirPickerListing {
+            path: resolved.to_string(),
+            home,
+            crumbs: parse_items("crumbs")
+                .into_iter()
+                .map(|(name, path, hidden)| DirPickerCrumb { name, path, hidden })
+                .collect(),
+            entries: parse_items("entries")
+                .into_iter()
+                .map(|(name, path, hidden)| DirPickerEntry { name, path, hidden })
+                .collect(),
+            truncated: v.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+        });
+    }
+    dir_picker_list_local(path)
+}
+
+fn dir_picker_create_rpc_or_local(port: u16, cookie: &str, path: &str, name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains(['/', '\\']) {
+        return Err("请输入合法的文件夹名称".to_string());
+    }
+    if let Ok(v) = rpc(
+        port,
+        cookie,
+        "directoryPicker/createDirectory",
+        json!({"args": {"path": path, "name": trimmed}}),
+    ) && let Some(created) = v.as_str()
+    {
+        return Ok(created.to_string());
+    }
+    let full = std::path::Path::new(path).join(trimmed);
+    std::fs::create_dir(&full).map_err(|e| format!("创建文件夹失败：{e}"))?;
+    Ok(full.to_string_lossy().to_string())
+}
+
 /// client metadata 形状 {version,locale,timezoneOffsetSeconds}；
 /// 响应 {status:"ready",value:{…}} 二层解包。东八区硬编码的替代：时区偏移
 /// 对 profile/balance 内容无影响（server 用它本地化文案，数值不变）。
@@ -2925,6 +3820,229 @@ pub fn run(
                     eprintln!("[dsh-shell] net: shutdown");
                     return;
                 }
+                Cmd::FetchSettings => {
+                    let res = fetch_settings_snapshot(port, &cookie);
+                    send(&ui, &waker, NetEvent::SettingsLoaded(res));
+                }
+                Cmd::MutateSettings { ns, ops, expected_revision } => {
+                    let result = mutate_settings(port, &cookie, &ns, &ops, expected_revision);
+                    send(&ui, &waker, NetEvent::SettingsMutated { ns, result });
+                }
+                Cmd::UpdateSettings { ns, patch, expected_revision } => {
+                    let result = update_settings(port, &cookie, &ns, &patch, expected_revision);
+                    send(&ui, &waker, NetEvent::SettingsMutated { ns, result });
+                }
+                Cmd::OpenSettingsDocument => {
+                    let result = rpc(port, &cookie, "settings/openSettingsDocument", json!({"args":{}}))
+                        .map(|_| ())
+                        .map_err(|e| format!("settings/openSettingsDocument: {e}"));
+                    send(&ui, &waker, NetEvent::SettingsDocOpened(result));
+                }
+                Cmd::DescribeCredentials { refs } => {
+                    let result = describe_credentials(port, &cookie, &refs);
+                    send(&ui, &waker, NetEvent::CredentialsLoaded(result));
+                }
+                Cmd::SetCredential { cred_ref, value } => {
+                    let result = rpc(port, &cookie, "credentials/set", json!({"args": {"ref": cred_ref, "value": value}}))
+                        .map(|_| ())
+                        .map_err(|e| format!("credentials/set: {e}"));
+                    send(&ui, &waker, NetEvent::CredentialUpdated { cred_ref, result });
+                }
+                Cmd::UnsetCredential { cred_ref } => {
+                    let result = rpc(port, &cookie, "credentials/unset", json!({"args": {"ref": cred_ref}}))
+                        .map(|_| ())
+                        .map_err(|e| format!("credentials/unset: {e}"));
+                    send(&ui, &waker, NetEvent::CredentialUpdated { cred_ref, result });
+                }
+                Cmd::ListConfigurableProviders => {
+                    let result = list_configurable_providers(port, &cookie);
+                    send(&ui, &waker, NetEvent::ConfigurableProviders(result));
+                }
+                Cmd::DiscoverModels { settings_ns, provider, base_url, api, api_key } => {
+                    let result = discover_models(
+                        port,
+                        &cookie,
+                        &settings_ns,
+                        provider.as_deref(),
+                        base_url.as_deref(),
+                        api.as_deref(),
+                        api_key.as_deref(),
+                    );
+                    send(&ui, &waker, NetEvent::ModelsDiscovered { settings_ns, result });
+                }
+                Cmd::FetchAccountState => {
+                    let result = fetch_account_state(port, &cookie);
+                    send(&ui, &waker, NetEvent::AccountStateUpdated(result));
+                }
+                Cmd::AccountStartSignIn { callback_origin } => {
+                    let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": "zh-CN", "timezoneOffsetSeconds": 28800});
+                    let result = rpc(
+                        port,
+                        &cookie,
+                        "account/startSignIn",
+                        json!({"args": {"client": client, "callbackOrigin": callback_origin, "loginSource": "desktop"}}),
+                    )
+                    .map(|v| parse_account_view(&v, String::new()))
+                    .map_err(|e| format!("account/startSignIn: {e}"));
+                    send(&ui, &waker, NetEvent::AccountStateUpdated(result));
+                }
+                Cmd::AccountCancelSignIn { attempt_id } => {
+                    let result = rpc(
+                        port,
+                        &cookie,
+                        "account/cancelSignIn",
+                        json!({"args": {"attemptId": attempt_id}}),
+                    )
+                    .map(|v| parse_account_view(&v, String::new()))
+                    .map_err(|e| format!("account/cancelSignIn: {e}"));
+                    send(&ui, &waker, NetEvent::AccountStateUpdated(result));
+                }
+                Cmd::AccountSignOut => {
+                    let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": "zh-CN", "timezoneOffsetSeconds": 28800});
+                    let result = rpc(port, &cookie, "account/signOut", json!({"args": {"client": client}}))
+                        .map(|v| parse_account_view(&v, String::new()))
+                        .map_err(|e| format!("account/signOut: {e}"));
+                    send(&ui, &waker, NetEvent::AccountStateUpdated(result));
+                }
+                Cmd::FetchPluginsAll => {
+                    let bundles = fetch_plugin_bundles(port, &cookie);
+                    let plugins = fetch_plugin_list(port, &cookie);
+                    let inventory = fetch_plugin_inventory(port, &cookie);
+                    let registries = fetch_plugin_registries(port, &cookie);
+                    send(&ui, &waker, NetEvent::PluginsLoaded { bundles, plugins, inventory, registries });
+                }
+                Cmd::SetBundleEnabled { name, enabled } => {
+                    let message = rpc(
+                        port,
+                        &cookie,
+                        "pluginManager/setBundleEnabled",
+                        json!({"args": {"name": name, "enabled": enabled}}),
+                    )
+                    .map_err(|e| format!("pluginManager/setBundleEnabled: {e}"))
+                    .and_then(|v| format_plugin_change_result(&v, "已更新插件开关"));
+                    send(&ui, &waker, NetEvent::PluginOpDone { message });
+                }
+                Cmd::SetPluginEnabled { id, enabled } => {
+                    let message = rpc(
+                        port,
+                        &cookie,
+                        "pluginManager/setPluginEnabled",
+                        json!({"args": {"id": id, "enabled": enabled}}),
+                    )
+                    .map_err(|e| format!("pluginManager/setPluginEnabled: {e}"))
+                    .and_then(|v| format_plugin_change_result(&v, "已更新组件开关"));
+                    send(&ui, &waker, NetEvent::PluginOpDone { message });
+                }
+                Cmd::InspectPluginSpec { spec, registry } => {
+                    let mut args = json!({"spec": spec});
+                    if let Some(reg) = registry.filter(|s| !s.is_empty()) {
+                        args["options"] = json!({"registry": reg});
+                    }
+                    let res = rpc(port, &cookie, "pluginManager/inspect", json!({"args": args}))
+                        .map_err(|e| format!("pluginManager/inspect: {e}"));
+                    send(&ui, &waker, NetEvent::PluginInspected(res));
+                }
+                Cmd::InstallPluginBundle { spec, registry, request_id, approved_builds } => {
+                    let mut opts = json!({"enabled": true, "requestId": request_id});
+                    if let Some(reg) = registry.filter(|s| !s.is_empty()) {
+                        opts["registry"] = json!(reg);
+                    }
+                    if let Some(builds) = approved_builds.filter(|b| !b.is_empty()) {
+                        opts["approvedBuilds"] = json!(builds);
+                    }
+                    let res = rpc(
+                        port,
+                        &cookie,
+                        "pluginManager/installBundle",
+                        json!({"args": {"spec": spec, "options": opts}}),
+                    )
+                    .map_err(|e| format!("pluginManager/installBundle: {e}"));
+                    send(&ui, &waker, NetEvent::PluginInstallFinished(res));
+                }
+                Cmd::CancelPluginInstall { request_id } => {
+                    let message = rpc(
+                        port,
+                        &cookie,
+                        "pluginManager/cancelInstall",
+                        json!({"args": {"requestId": request_id}}),
+                    )
+                    .map(|v| match v.get("status").and_then(Value::as_str) {
+                        Some("cancelled") => "已取消安装".to_string(),
+                        Some("too-late") => "正在应用安装包，无法取消".to_string(),
+                        _ => "安装任务已结束".to_string(),
+                    })
+                    .map_err(|e| format!("pluginManager/cancelInstall: {e}"));
+                    send(&ui, &waker, NetEvent::PluginOpDone { message });
+                }
+                Cmd::RemovePluginBundle { name } => {
+                    let message = rpc(
+                        port,
+                        &cookie,
+                        "pluginManager/removeBundle",
+                        json!({"args": {"name": name}}),
+                    )
+                    .map_err(|e| format!("pluginManager/removeBundle: {e}"))
+                    .and_then(|v| format_plugin_change_result(&v, "已卸载插件"));
+                    send(&ui, &waker, NetEvent::PluginOpDone { message });
+                }
+                Cmd::FetchSchedules => {
+                    let res = fetch_schedule_catalog(port, &cookie);
+                    send(&ui, &waker, NetEvent::SchedulesLoaded(res));
+                }
+                Cmd::FetchScheduleHistory { session_id, id, limit, before, append } => {
+                    let result = fetch_schedule_history(port, &cookie, &session_id, &id, limit, before.as_deref());
+                    send(&ui, &waker, NetEvent::ScheduleHistoryLoaded { id, append, result });
+                }
+                Cmd::UpdateSchedule { session_id, id, expected, title, prompt, change } => {
+                    let mut req = json!({"sessionId": session_id, "id": id, "expected": expected});
+                    if let Some(t) = title {
+                        req["title"] = json!(t);
+                    }
+                    if let Some(p) = prompt {
+                        req["prompt"] = json!(p);
+                    }
+                    if let Some(c) = change {
+                        req["change"] = c;
+                    }
+                    let result = rpc(port, &cookie, "schedule/update", json!({"args": {"request": req}}))
+                        .map_err(|e| format!("schedule/update: {e}"))
+                        .and_then(|v| {
+                            if v.get("updated").and_then(Value::as_bool) == Some(true) {
+                                Ok("自动化任务已更新".to_string())
+                            } else {
+                                let code = v.get("code").and_then(Value::as_str).unwrap_or("error");
+                                let msg = v.get("message").and_then(Value::as_str).unwrap_or("");
+                                Err(if msg.is_empty() { code.to_string() } else { format!("{code}: {msg}") })
+                            }
+                        });
+                    send(&ui, &waker, NetEvent::ScheduleMutated { id, result });
+                }
+                Cmd::DeleteSchedule { session_id, id } => {
+                    let result = rpc(
+                        port,
+                        &cookie,
+                        "schedule/delete",
+                        json!({"args": {"request": {"sessionId": session_id, "id": id}}}),
+                    )
+                    .map_err(|e| format!("schedule/delete: {e}"))
+                    .and_then(|v| {
+                        if v.get("deleted").and_then(Value::as_bool) == Some(true) {
+                            Ok("自动化任务已删除".to_string())
+                        } else {
+                            let code = v.get("code").and_then(Value::as_str).unwrap_or("schedule_not_found");
+                            Err(format!("删除失败：{code}"))
+                        }
+                    });
+                    send(&ui, &waker, NetEvent::ScheduleMutated { id, result });
+                }
+                Cmd::DirPickerList { path } => {
+                    let res = dir_picker_list_rpc_or_local(port, &cookie, path.as_deref());
+                    send(&ui, &waker, NetEvent::DirPickerListed(res));
+                }
+                Cmd::DirPickerCreate { path, name } => {
+                    let res = dir_picker_create_rpc_or_local(port, &cookie, &path, &name);
+                    send(&ui, &waker, NetEvent::DirPickerCreated(res));
+                }
             }
         }
 
@@ -3128,6 +4246,12 @@ pub fn run(
                                                 Ok(cat) => send(&ui, &waker, NetEvent::PermissionCatalog(cat)),
                                                 Err(e) => eprintln!("[dsh-shell] permissionPresets/catalog refetch FAILED: {e}"),
                                             }
+                                        }
+                                        "schedule/changed" => {
+                                            send(&ui, &waker, NetEvent::ScheduleChanged);
+                                        }
+                                        "plugin-manager/changed" => {
+                                            send(&ui, &waker, NetEvent::PluginManagerChanged);
                                         }
                                         "goal/activation-changed" => {
                                             let sid = args
@@ -3468,5 +4592,59 @@ mod tests {
         assert_eq!(val["absolutePath"], "/tmp/a.png");
         assert_eq!(val["version"], "v1");
         assert_eq!(bytes, vec![0x89, b'P', b'N', b'G']);
+    }
+
+    #[test]
+    fn resolve_localized_text_prefers_zh_then_en() {
+        assert_eq!(resolve_localized_text(Some(&json!("plain"))), "plain");
+        assert_eq!(resolve_localized_text(Some(&json!({"en": "Hello", "zh": "你好"}))), "你好");
+        assert_eq!(resolve_localized_text(Some(&json!({"en": "Fallback", "zh-CN": "简体"}))), "简体");
+        assert_eq!(resolve_localized_text(Some(&json!({"en": "OnlyEn"}))), "OnlyEn");
+        assert_eq!(resolve_localized_text(None), "");
+    }
+
+    #[test]
+    fn parse_schedule_catalog_handles_all_kinds() {
+        let raw = json!([
+            {
+                "id": "sch-1",
+                "sessionId": "sess-a",
+                "kind": "daily",
+                "title": "每日早报",
+                "prompt": "汇总昨日工作",
+                "time": "09:30",
+                "timeZone": "Asia/Shanghai",
+                "scheduledAt": "2026-12-02T09:30:00+08:00",
+                "status": "active"
+            },
+            {
+                "id": "sch-2",
+                "sessionId": "sess-b",
+                "kind": "every",
+                "title": "轮询状态",
+                "prompt": "检查构建",
+                "everySeconds": 1800,
+                "scheduledAt": "2026-12-01T21:00:00+08:00",
+                "status": "inactive"
+            }
+        ]);
+        let items = parse_schedule_catalog(&raw);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].kind, "daily");
+        assert_eq!(items[0].time, "09:30");
+        assert_eq!(items[0].status, "active");
+        assert_eq!(items[1].every_seconds, Some(1800));
+        assert_eq!(items[1].status, "inactive");
+    }
+
+    #[test]
+    fn dir_picker_list_local_lists_temp_dir() {
+        let tmp = std::env::temp_dir().join("dsh-dirpicker-unit-test");
+        let sub = tmp.join("alpha-dir");
+        let _ = std::fs::create_dir_all(&sub);
+        let listing = dir_picker_list_local(tmp.to_str()).unwrap();
+        assert!(!listing.crumbs.is_empty());
+        assert!(listing.entries.iter().any(|e| e.name == "alpha-dir" && !e.hidden));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

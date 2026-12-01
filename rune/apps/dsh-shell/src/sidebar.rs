@@ -731,8 +731,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .shortcut("Ctrl+,")
                         .on_select(|s: &mut State| {
                             s.account_menu_open = false;
-                            s.settings_nav = "通用设置".to_string();
-                            s.settings_open = true;
+                            s.open_settings("通用设置");
                         }),
                 )
                 .item(
@@ -741,8 +740,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .lead(icon(&icons::USER, 16.0).color(d.menu_icon))
                         .on_select(|s: &mut State| {
                             s.account_menu_open = false;
-                            s.settings_nav = "账号与余额".to_string();
-                            s.settings_open = true;
+                            s.open_settings("账号与余额");
                         }),
                 )
                 .item(
@@ -756,8 +754,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                             {
                                 crate::open_in_browser(&url);
                             } else {
-                                s.settings_nav = "通用设置".to_string();
-                                s.settings_open = true;
+                                s.open_settings("通用设置");
                             }
                         }),
                 )
@@ -774,8 +771,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .label("设置")
                 .focusable(true)
                 .on_press(|s: &mut State| {
-                    s.settings_nav = "通用设置".to_string();
-                    s.settings_open = true;
+                    s.open_settings("通用设置");
                 })
                 .into()
         };
@@ -861,8 +857,11 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                             .hover_fill(d.hover)
                             .child(icon(&icons::PLUGIN_PINWHEEL, 18.0).color(d.text))
                             .on_press(|s: &mut State| {
-                                s.view_plugins = !s.view_plugins;
-                                s.view_jobs = false;
+                                if s.view_plugins {
+                                    s.view_plugins = false;
+                                } else {
+                                    s.open_plugins_page();
+                                }
                             }),
                     )
                     .child(
@@ -875,12 +874,15 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                             .h(36.0)
                             .radius(12.0)
                             .center()
-                            .fill(if s.view_jobs { d.hover } else { Color::TRANSPARENT })
+                            .fill(if s.view_schedules { d.hover } else { Color::TRANSPARENT })
                             .hover_fill(d.hover)
                             .child(icon(&icons::CLOCK, 18.0).color(d.text))
                             .on_press(|s: &mut State| {
-                                s.view_jobs = !s.view_jobs;
-                                s.view_plugins = false;
+                                if s.view_schedules {
+                                    s.view_schedules = false;
+                                } else {
+                                    s.open_schedules_page();
+                                }
                             }),
                     ),
             )
@@ -897,18 +899,8 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .center()
                         .hover_fill(d.hover)
                         .child(icon(&icons::PROJECT_ADD, 18.0).color(d.text))
-                        .on_press_tx(|_s: &mut State, tx| {
-                            let options = rune::FileDialogOptions {
-                                title: "添加工作区".into(),
-                                ..Default::default()
-                            };
-                            tx.open_folder(options, |s: &mut State, result, _| {
-                                if let Ok(Some(path)) = result {
-                                    s.send(Cmd::CreateWorkspace {
-                                        path: path.display().to_string(),
-                                    });
-                                }
-                            });
+                        .on_press(|s: &mut State| {
+                            s.open_dir_picker(crate::settings_view::DirPickerTarget::AddWorkspace);
                         }),
                 ),
             )
@@ -2034,18 +2026,8 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     .center()
                     .hover_fill(d.hover)
                     .child(icon(&icons::PROJECT_ADD, 16.0).color(d.secondary))
-                    .on_press_tx(|_s: &mut State, tx| {
-                        let options = rune::FileDialogOptions {
-                            title: "添加工作区".into(),
-                            ..Default::default()
-                        };
-                        tx.open_folder(options, |s: &mut State, result, _| {
-                            if let Ok(Some(path)) = result {
-                                s.send(Cmd::CreateWorkspace {
-                                    path: path.display().to_string(),
-                                });
-                            }
-                        });
+                    .on_press(|s: &mut State| {
+                        s.open_dir_picker(crate::settings_view::DirPickerTarget::AddWorkspace);
                     }),
             )
             .into()
@@ -2164,8 +2146,11 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .child(icon(&icons::PLUGIN_PINWHEEL, 16.0).color(d.text))
                         .child(text("插件").font(type_s14(400.0)).color(d.text))
                         .on_press(|s: &mut State| {
-                            s.view_plugins = !s.view_plugins;
-                            s.view_jobs = false;
+                            if s.view_plugins {
+                                s.view_plugins = false;
+                            } else {
+                                s.open_plugins_page();
+                            }
                         }),
                 )
                 .child(
@@ -2180,7 +2165,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .gap(8.0)
                         .radius(12.0)
                         .center_y()
-                        .fill(if s.view_jobs {
+                        .fill(if s.view_schedules {
                             d.hover
                         } else {
                             Color::TRANSPARENT
@@ -2189,8 +2174,11 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .child(icon(&icons::CLOCK, 16.0).color(d.text))
                         .child(text("自动化任务").font(type_s14(400.0)).color(d.text))
                         .on_press(|s: &mut State| {
-                            s.view_jobs = !s.view_jobs;
-                            s.view_plugins = false;
+                            if s.view_schedules {
+                                s.view_schedules = false;
+                            } else {
+                                s.open_schedules_page();
+                            }
                         }),
                 ),
         )

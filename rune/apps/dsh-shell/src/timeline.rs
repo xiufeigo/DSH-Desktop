@@ -2,7 +2,7 @@
 //! 变更文件摘要/Diff、交付物网格、单回合页脚 & 用量 Popover、TurnNavigator、消息差评弹窗。
 
 use crate::net::{ChangesDiff, Cmd};
-use crate::theme::{dsw, dsw_kit, hexrgb, type_s14, type_t11, type_xs13, type_xxs12};
+use crate::theme::{dsw, dsw_kit, hexrgb, scaled_text, type_s14, type_t11, type_xs13, type_xxs12};
 use crate::{State, abs_time, close_all_popovers, fmt_tokens, icons, open_in_browser, tools, waterfall_for};
 use dsh_session::reduce::{ApprovalInfo, Row, RowKind, TurnBoundaryInfo};
 use rune::tok::{self, TextStyle};
@@ -20,7 +20,7 @@ const FEEDBACK_CATEGORIES: [(&str, &str); 7] = [
     ("other", "其他"),
 ];
 
-pub(crate) fn md_style(dark: bool) -> MarkdownStyle {
+pub(crate) fn md_style_scaled(dark: bool, font_size: f32) -> MarkdownStyle {
     let d = dsw(dark);
     let kit = dsw_kit(dark);
     MarkdownStyle::from_kit(&kit)
@@ -31,15 +31,19 @@ pub(crate) fn md_style(dark: bool) -> MarkdownStyle {
         .inline_code_bg(d.inline_code)
         .code_block(d.code_bg, d.border_l2)
         .code_block_radius(8.0)
-        .body_font(type_s14(400.0))
+        .body_font(scaled_text(14.0, 400.0, 22.0, font_size))
         .text_width(724.0)
         .diagram_surface(d.layer_1, d.border_l2, d.layer_2)
+}
+
+pub(crate) fn md_style(dark: bool) -> MarkdownStyle {
+    md_style_scaled(dark, 14.0)
 }
 
 pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -> El {
     let dark = s.dark;
     let d = dsw(dark);
-    let style = md_style(dark);
+    let style = md_style_scaled(dark, s.font_size);
     let copied_key_match = s.copied_feedback.as_ref().map(|(k, _)| k.clone());
     let wrapped_set = s.wrapped_code_blocks.clone();
     let wrapped_for_frame = wrapped_set.clone();
@@ -227,8 +231,12 @@ pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -
                     .into()
             }
         })
-        .on_link(|_s: &mut State, url| {
-            open_in_browser(url);
+        .on_link(|s: &mut State, url| {
+            if s.link_opening == "sidebar" {
+                s.open_browser_tab(Some(url.to_string()));
+            } else {
+                open_in_browser(url);
+            }
         })
         .render(&style)
 }
@@ -1364,10 +1372,15 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             .copied()
             .find(|&idx| s.timeline.rows[idx].kind == RowKind::Assistant);
 
-        // 对标上游 turnProcessAlwaysOpen：仅在已完结、非中止/失败、且存在最终正文回答时自动折叠过程抽屉。
-        let auto_fold = completed
-            && closing_asst_idx.is_some()
-            && !matches!(reason_kind, Some("aborted" | "interrupted" | "error"));
+        // 对标上游 transcriptView（compact/standard/verbose）与 turnProcessAlwaysOpen：
+        // verbose 全展开；compact 已完结且非失败自动折叠；standard（默认）仅在已完结、非中止/失败且存在最终正文回答时自动折叠。
+        let auto_fold = match s.transcript_view.as_str() {
+            "verbose" => false,
+            "compact" => completed && !matches!(reason_kind, Some("error")),
+            _ => completed
+                && closing_asst_idx.is_some()
+                && !matches!(reason_kind, Some("aborted" | "interrupted" | "error")),
+        };
 
         // 提取第一句用户输入标题供 TurnNavigator 使用。
         let disp_turn = seg.turn_num.unwrap_or((seg_idx + 1) as u64);

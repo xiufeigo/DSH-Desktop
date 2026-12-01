@@ -1586,11 +1586,13 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
     let mut left = row().gap(8.0).center_y().flex_wrap().min_w(0.0);
     if steps > 0 {
         let mut summary = format!("{turns} 轮 · {steps} 步");
-        if s.timeline.decode_ms > 0 && s.timeline.decode_tokens > 0 {
-            let tps = s.timeline.decode_tokens as f64 / (s.timeline.decode_ms as f64 / 1000.0);
-            summary.push_str(&format!(" · {tps:.1} tok/s"));
-        } else if let Some(tps) = s.timeline.tok_rate() {
-            summary.push_str(&format!(" · {tps:.1} tok/s"));
+        if s.performance_usage != "compact" {
+            if s.timeline.decode_ms > 0 && s.timeline.decode_tokens > 0 {
+                let tps = s.timeline.decode_tokens as f64 / (s.timeline.decode_ms as f64 / 1000.0);
+                summary.push_str(&format!(" · {tps:.1} tok/s"));
+            } else if let Some(tps) = s.timeline.tok_rate() {
+                summary.push_str(&format!(" · {tps:.1} tok/s"));
+            }
         }
         let open = s.stats_popover == Some(StatsPopover::Time);
         let trigger = row()
@@ -1654,7 +1656,11 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
         } else {
             cr as f64 / billed_in as f64 * 100.0
         };
-        let pill_txt = format!("输入 {} · 输出 {} · 缓存 {hit_pct:.0}%", fmt_tokens(billed_in), fmt_tokens(out));
+        let pill_txt = if s.performance_usage == "compact" {
+            format!("{} / {}", fmt_tokens(billed_in), fmt_tokens(out))
+        } else {
+            format!("输入 {} · 输出 {} · 缓存 {hit_pct:.0}%", fmt_tokens(billed_in), fmt_tokens(out))
+        };
         let open = s.stats_popover == Some(StatsPopover::Usage);
         let trigger = row()
             .key("stats-usage-vis")

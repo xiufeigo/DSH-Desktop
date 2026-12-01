@@ -507,3 +507,29 @@ composer（官方布局全选择器/附件/拖拽/粘贴/历史召回）、侧�
 4. @mention pill 视觉——rune 实证不支持可编辑输入静态 pill
 5. compaction 账本条目——事件稀有，frame 下发未实证（到达时安全忽略）
 6. emoji 图标字形——用户豁免项
+
+
+## Rune Native 1:1 Parity Audit Summary (Waves 1–5)
+
+### Implemented Desktop Surfaces (1:1 w/ Web Client)
+- **Wave 1 (`4d9118b`)**: Light/Dark semantic tokens (`Dsw`), icon set, collapsible 56px rail + resizable left sidebar, workspace groups, session pin/rename/archive/search/filter.
+- **Wave 2 (`1595c7b`)**: Hero/Session header bar, composer with slash/skill/@file/@session popovers, queued steering, binary file upload & image attachment strip, confirmation/feedback/preview dialogs.
+- **Wave 3 (`67fd3f8`)**: Turn-grouped timeline with 50+ tool renderers, collapsible reasoning/process drawers, Markdown (`mermaid` + `math`), diff/changed-files/deliverables cards, 3-lane Trajectory view + Inspector.
+- **Wave 4 (`ff4f7b6`)**: 3-column Right Sidebar Dock (collapsible/fullscreen/split max 2 panes), `workspaceFiles/*` tree + multipart `readBytes` preview + `changes` watch, `terminal/*` ANSI shell panes, Guide/Plan/Subagent/Browser/ChangesReview panels.
+- **Wave 5**:
+  - **Settings Modal (`settings_view.rs`)**: 5 navigation sections (`账号与余额`, `通用设置` 12-row live preference matrix, `模型`, `内置插件`, `Agent 预设`), host schema/secrets (`settings/*`, `credentials/*`, `llm/*`, `account/*`), live theme/font-size/developer-tools/link-opening/transcript-view/usage preferences, React compat card.
+  - **Plugins Manager (`pages.rs`)**: Master-detail bundle list, bundle & per-component enable/disable toggles, uninstall confirmation, inventory presets, CLI/registry inspect & install modal.
+  - **Schedule / Automation (`pages.rs`)**: Rule list with search & status filters, rule detail + create/edit/delete forms, paginated delivery history.
+  - **Shortcuts & Directory Browser (`settings_view.rs`)**: 4-group searchable keyboard shortcuts dialog (`Ctrl+/`), interactive server directory picker (`directoryPicker/{list,createDirectory}` + local/native fallback).
+
+### Closed Wave 5 Wire RPC & Event Surfaces
+- `settings/{getSnapshot,openDocument,mutate}`, `credentials/{describe,set}`
+- `llm/{listConfigurableProviders,discoverModels}`, `account/{getState,startSignIn,cancelSignIn,signOut}`
+- `pluginManager/{listBundles,setBundleEnabled,setPluginEnabled,inspectInstall,installBundle,cancelInstall,removeBundle,listRegistries}`, `pluginInventory/list`
+- `schedule/{catalog,history,update,delete}` (`{args:{request:{...}}}` wrapper), `$events` `schedule/changed` & `plugin-manager/changed`
+- `directoryPicker/{list,createDirectory}` (with local `std::fs` fallback)
+
+### Intentional Native Boundaries
+- Browser OAuth login & optional React compat view launch the system browser on demand (zero background Electron/Chromium tax).
+- Native folder picker (`tx.open_folder`) remains available as a fallback button inside the directory browser dialog.
+- Remote JPEG user avatar fetching (requires TLS client dependency) uses clean initial-letter circular avatars; editable-input inline `@mention` pills and intra-group drag-reorder remain documented Rune widget boundaries.

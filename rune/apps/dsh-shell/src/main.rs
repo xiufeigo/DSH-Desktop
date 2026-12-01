@@ -15,7 +15,9 @@ mod files_panel;
 mod header;
 mod icons;
 mod net;
+mod pages;
 mod right_sidebar;
+mod settings_view;
 mod sidebar;
 mod terminal_panel;
 mod theme;
@@ -30,7 +32,7 @@ use dsh_session::reduce;
 use dsh_session::reduce::{ApprovalInfo, RowKind, Timeline};
 use rune::tok::{self, type_};
 use rune::{
-    App, AppSpec, Color, Cursor, Cx, Drag, El, Phase, ScrollSpec, TextEdit, Tx, Waker, col, el,
+    App, AppSpec, Color, Cursor, Cx, Drag, El, Phase, TextEdit, Tx, Waker, col, el,
     icon, row, spacer, text, text_input,
 };
 use rune_kit::{Dialog, Markdown};
@@ -343,7 +345,7 @@ pub(crate) struct State {
     /// 兼容层总开关（持久化 %APPDATA%/dsh-shell/settings.json）。
     pub(crate) compat_enabled: bool,
     /// 本次运行内是否开过浏览器（状态行显示用，不持久化）。
-    compat_opened_once: bool,
+    pub(crate) compat_opened_once: bool,
     /// 当前会话的后台任务花名册（job/list 整集替换帧驱动；空=隐藏条带）。
     pub(crate) jobs: Vec<net::JobInfo>,
     /// 展开观察中的任务 id（None=全部收起——v1 单任务展开）。
@@ -364,8 +366,8 @@ pub(crate) struct State {
     pub(crate) session_tabs: std::collections::HashMap<String, ViewTab>,
     /// 轨迹视图折叠的回合键集合。
     pub(crate) collapsed_turns: std::collections::HashSet<u64>,
-    /// 自动化任务页（官方 nav 目的地）：true 时主区换为 jobs 全页视图。
-    pub(crate) view_jobs: bool,
+    /// 自动化任务页（官方 nav 目的地）：true 时主区换为 schedule 全页视图。
+    pub(crate) view_schedules: bool,
     /// 插件页（官方 nav 目的地）：true 时主区换为插件全页视图。
     pub(crate) view_plugins: bool,
     /// chat 视图折叠的回合集合。
@@ -395,7 +397,7 @@ pub(crate) struct State {
     /// 账号投影（侧栏底部用户卡片）——启动时 account/getProfile+getBalance 双查。
     pub(crate) account_name: String,
     pub(crate) account_contact: String,
-    account_balance: String,
+    pub(crate) account_balance: String,
     /// 设置模态左 nav 当前节（官方五节：账号与余额/通用设置/模型/内置插件/Agent 预设）。
     pub(crate) settings_nav: String,
     /// 每组当前可见会话条数上限（默认 5，每次 +5 递增或收起重置为 5）。
@@ -408,6 +410,19 @@ pub(crate) struct State {
     pub(crate) toast_msg: Option<(String, f64)>,
     /// 系统主题：启动时注册表检测（true=dark）。
     pub(crate) dark: bool,
+    pub(crate) theme_mode: String,
+    pub(crate) font_size: f32,
+    pub(crate) locale: String,
+    pub(crate) transcript_view: String,
+    pub(crate) developer_tools: bool,
+    pub(crate) link_opening: String,
+    pub(crate) performance_usage: String,
+    pub(crate) default_permission: String,
+    pub(crate) settings_ui: settings_view::SettingsUiState,
+    pub(crate) shortcuts_ui: settings_view::ShortcutsUiState,
+    pub(crate) dir_picker: settings_view::DirPickerUiState,
+    pub(crate) plugins_ui: pages::PluginsUiState,
+    pub(crate) schedule_ui: pages::ScheduleUiState,
     pub(crate) math: rune_kit::math::Client,
     /// 待发送图片附件（composer 粘贴捕获）——发送后清空。
     pub(crate) pending_images: Vec<PendingImage>,
@@ -594,7 +609,7 @@ impl State {
             trigger_highlight: 0,
             session_tabs: std::collections::HashMap::new(),
             collapsed_turns: std::collections::HashSet::new(),
-            view_jobs: false,
+            view_schedules: false,
             view_plugins: false,
             collapsed_chat_turns: std::collections::HashSet::new(),
             expanded_chat_turns: std::collections::HashSet::new(),
@@ -627,7 +642,22 @@ impl State {
             pending_archive_toast: None,
             archive_toast: None,
             toast_msg: None,
-            dark: system_dark(),
+            dark: cli_theme_override().unwrap_or_else(|| {
+                settings_view::resolve_dark_mode(&settings.theme_mode, detect_system_dark())
+            }),
+            theme_mode: settings.theme_mode.clone(),
+            font_size: settings.font_size,
+            locale: settings.locale.clone(),
+            transcript_view: settings.transcript_view.clone(),
+            developer_tools: settings.developer_tools,
+            link_opening: settings.link_opening.clone(),
+            performance_usage: settings.performance_usage.clone(),
+            default_permission: settings.default_permission.clone(),
+            settings_ui: settings_view::SettingsUiState::new(),
+            shortcuts_ui: settings_view::ShortcutsUiState::default(),
+            dir_picker: settings_view::DirPickerUiState::default(),
+            plugins_ui: pages::PluginsUiState::default(),
+            schedule_ui: pages::ScheduleUiState::default(),
             math: rune_kit::math::Client::default(),
             pending_images: Vec::new(),
             image_lightbox: None,
@@ -664,7 +694,7 @@ impl State {
     }
 
     pub(crate) fn is_hero_mode(&self) -> bool {
-        if self.view_jobs || self.view_plugins {
+        if self.view_schedules || self.view_plugins {
             return false;
         }
         if self.selected.is_none() {
@@ -759,8 +789,8 @@ impl State {
     }
 
     pub(crate) fn select_session(&mut self, id: String) {
-        // 选中即退出 jobs/插件全页（页面是 nav 上下文，选会话=回会话语义）。
-        self.view_jobs = false;
+        // 选中即退出 schedule/插件全页（页面是 nav 上下文，选会话=回会话语义）。
+        self.view_schedules = false;
         self.view_plugins = false;
         self.unread_done.remove(&id);
         close_all_popovers(self);
@@ -1991,6 +2021,262 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     format!("连接中断（{}）— 自动重连中…", if reason.len() > 60 { reduce::floor_char_boundary(&reason, 60) } else { &reason }),
                 );
             }
+            NetEvent::SettingsLoaded(res) => match res {
+                Ok(snap) => s.apply_settings_snapshot(snap),
+                Err(e) => {
+                    s.settings_ui.loading = false;
+                    s.settings_ui.error = Some(e);
+                }
+            },
+            NetEvent::SettingsMutated { ns, result } => match result {
+                Ok(view) => {
+                    if ns == "permission"
+                        && let Some(p) = view.value.get("defaultPreset").and_then(serde_json::Value::as_str)
+                        && !p.is_empty()
+                    {
+                        s.default_permission = p.to_string();
+                    }
+                    if ns == "ui-settings"
+                        && let Some(en) = view
+                            .user
+                            .as_ref()
+                            .and_then(|u| u.get("enabled"))
+                            .and_then(serde_json::Value::as_bool)
+                    {
+                        s.developer_tools = en;
+                    }
+                    s.apply_mutated_namespace(view);
+                    s.settings_ui.status_notice = Some(format!("已保存 {ns} 配置"));
+                    if ns == "llm" || ns.starts_with("llm-") {
+                        s.send(Cmd::ListConfigurableProviders);
+                    }
+                }
+                Err(e) => {
+                    s.settings_ui.status_notice = Some(format!("保存失败（{ns}）：{e}"));
+                }
+            },
+            NetEvent::SettingsDocOpened(res) => {
+                s.settings_ui.status_notice = Some(match res {
+                    Ok(()) => "已在默认编辑器中打开 settings.json".to_string(),
+                    Err(e) => format!("打开配置文件失败：{e}"),
+                });
+            }
+            NetEvent::CredentialsLoaded(res) => match res {
+                Ok(map) => s.settings_ui.credentials.extend(map),
+                Err(e) => s.settings_ui.status_notice = Some(format!("读取密钥状态失败：{e}")),
+            },
+            NetEvent::CredentialUpdated { cred_ref, result } => match result {
+                Ok(()) => {
+                    s.settings_ui.status_notice = Some(format!("已更新密钥凭据：{cred_ref}"));
+                    s.send(Cmd::DescribeCredentials { refs: vec![cred_ref] });
+                    s.send(Cmd::ListConfigurableProviders);
+                }
+                Err(e) => {
+                    s.settings_ui.status_notice = Some(format!("更新密钥失败（{cred_ref}）：{e}"));
+                }
+            },
+            NetEvent::ConfigurableProviders(res) => {
+                if let Ok(list) = res {
+                    s.settings_ui.configurable_providers = list;
+                    s.sync_provider_drafts();
+                }
+            }
+            NetEvent::ModelsDiscovered { settings_ns: _, result } => {
+                s.settings_ui.discovering = false;
+                match result {
+                    Ok(models) => {
+                        s.settings_ui.discovered_models = models;
+                        s.settings_ui.discover_err = None;
+                    }
+                    Err(e) => {
+                        s.settings_ui.discovered_models.clear();
+                        s.settings_ui.discover_err = Some(e);
+                    }
+                }
+            }
+            NetEvent::AccountStateUpdated(res) => match res {
+                Ok(st) => {
+                    let was_signed_in = s
+                        .settings_ui
+                        .account_state
+                        .as_ref()
+                        .is_some_and(|p| p.status == "credential-stored");
+                    if was_signed_in && st.status != "credential-stored" {
+                        s.account_name.clear();
+                        s.account_contact.clear();
+                        s.account_balance.clear();
+                    }
+                    let is_new_attempt = st.attempt_id.is_some()
+                        && s.settings_ui.account_state.as_ref().and_then(|p| p.attempt_id.as_ref())
+                            != st.attempt_id.as_ref();
+                    if is_new_attempt
+                        && st.attempt_phase.as_deref() == Some("waiting-browser")
+                        && let Some(url) = st.authorize_url.as_deref()
+                        && !url.is_empty()
+                    {
+                        open_in_browser(url);
+                    }
+                    s.settings_ui.account_state = Some(st);
+                }
+                Err(e) => {
+                    s.settings_ui.status_notice = Some(format!("读取账号状态失败：{e}"));
+                }
+            },
+            NetEvent::PluginsLoaded { bundles, plugins, inventory, registries } => {
+                s.plugins_ui.loading = false;
+                match bundles {
+                    Ok(list) => {
+                        if let Some(sel) = &s.plugins_ui.selected_bundle
+                            && !list.iter().any(|b| &b.name == sel)
+                        {
+                            s.plugins_ui.selected_bundle = None;
+                        }
+                        s.plugins_ui.bundles = Some(list);
+                        s.plugins_ui.error = None;
+                    }
+                    Err(e) => {
+                        s.plugins_ui.error = Some(e);
+                    }
+                }
+                if let Ok(list) = plugins {
+                    s.plugins_ui.plugins = list;
+                }
+                if let Ok(inv) = inventory {
+                    s.plugins_ui.inventory = Some(inv);
+                }
+                if let Ok(reg) = registries {
+                    s.plugins_ui.registries = Some(reg);
+                }
+            }
+            NetEvent::PluginOpDone { message } => {
+                s.plugins_ui.notice = Some(message);
+                s.send(Cmd::FetchPluginsAll);
+            }
+            NetEvent::PluginInspected(res) => {
+                s.plugins_ui.inspecting = false;
+                s.plugins_ui.inspect_result = Some(res);
+            }
+            NetEvent::PluginInstallFinished(res) => {
+                s.plugins_ui.installing = false;
+                let ok = res.is_ok();
+                s.plugins_ui.install_result = Some(res);
+                if ok {
+                    s.send(Cmd::FetchPluginsAll);
+                }
+            }
+            NetEvent::PluginManagerChanged => {
+                if s.view_plugins || s.settings_open {
+                    s.send(Cmd::FetchPluginsAll);
+                }
+            }
+            NetEvent::SchedulesLoaded(res) => {
+                s.schedule_ui.loading = false;
+                match res {
+                    Ok(list) => {
+                        let keep_sel = s
+                            .schedule_ui
+                            .selected_id
+                            .as_ref()
+                            .is_some_and(|sid| list.iter().any(|it| &it.id == sid));
+                        if !keep_sel {
+                            s.schedule_ui.selected_id = list.first().map(|it| it.id.clone());
+                        }
+                        if s.view_schedules
+                            && let Some(sel_id) = s.schedule_ui.selected_id.clone()
+                            && let Some(it) = list.iter().find(|x| x.id == sel_id)
+                        {
+                            s.schedule_ui.history_loading = true;
+                            s.send(Cmd::FetchScheduleHistory {
+                                session_id: it.session_id.clone(),
+                                id: it.id.clone(),
+                                limit: 20,
+                                before: None,
+                                append: false,
+                            });
+                        }
+                        s.schedule_ui.items = Some(list);
+                        s.schedule_ui.error = None;
+                    }
+                    Err(e) => {
+                        s.schedule_ui.error = Some(e);
+                    }
+                }
+            }
+            NetEvent::ScheduleHistoryLoaded { id, append, result } => {
+                s.schedule_ui.history_loading = false;
+                match result {
+                    Ok(page) => {
+                        if append && let Some(prev) = s.schedule_ui.history.get_mut(&id) {
+                            prev.records.extend(page.records);
+                            prev.earlier_unavailable = page.earlier_unavailable;
+                            prev.earlier_pruned = page.earlier_pruned;
+                            prev.retention_days = page.retention_days;
+                            prev.retention_records = page.retention_records;
+                            prev.next_before = page.next_before;
+                        } else {
+                            s.schedule_ui.history.insert(id, page);
+                        }
+                        s.schedule_ui.history_error = None;
+                    }
+                    Err(e) => {
+                        s.schedule_ui.history_error = Some(e);
+                    }
+                }
+            }
+            NetEvent::ScheduleMutated { id, result } => {
+                let ok = result.is_ok();
+                s.schedule_ui.notice = Some(result);
+                if ok {
+                    s.schedule_ui.editing = false;
+                    s.schedule_ui.delete_confirm_id = None;
+                    s.send(Cmd::FetchSchedules);
+                    if s.schedule_ui.selected_id.as_deref() == Some(id.as_str())
+                        && let Some(sess_id) = s
+                            .schedule_ui
+                            .items
+                            .as_ref()
+                            .and_then(|v| v.iter().find(|x| x.id == id))
+                            .map(|x| x.session_id.clone())
+                    {
+                        s.send(Cmd::FetchScheduleHistory {
+                            session_id: sess_id,
+                            id,
+                            limit: 20,
+                            before: None,
+                            append: false,
+                        });
+                    }
+                }
+            }
+            NetEvent::ScheduleChanged => {
+                if s.view_schedules {
+                    s.send(Cmd::FetchSchedules);
+                }
+            }
+            NetEvent::DirPickerListed(res) => {
+                s.dir_picker.loading = false;
+                match res {
+                    Ok(listing) => {
+                        s.dir_picker.selected_path = listing.path.clone();
+                        s.dir_picker.listing = Some(listing);
+                        s.dir_picker.error = None;
+                    }
+                    Err(e) => {
+                        s.dir_picker.error = Some(e);
+                    }
+                }
+            }
+            NetEvent::DirPickerCreated(res) => match res {
+                Ok(path) => {
+                    s.dir_picker.creating_folder = false;
+                    s.dir_picker.loading = true;
+                    s.dir_picker.error = None;
+                    s.send(Cmd::DirPickerList { path: Some(path) });
+                }
+                Err(e) => {
+                    s.dir_picker.error = Some(e);
+                }
+            },
         }
     }
 
@@ -2127,6 +2413,104 @@ struct AppSettings {
     right_sidebar_width: f32,
     open_in_app_choice: String,
     busy_enter_mode: String,
+    theme_mode: String,
+    font_size: f32,
+    locale: String,
+    transcript_view: String,
+    developer_tools: bool,
+    link_opening: String,
+    performance_usage: String,
+    default_permission: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            compat_enabled: true,
+            open_groups: Default::default(),
+            collapsed_groups: Default::default(),
+            group_by: WorkspaceGroupBy::Workspace,
+            order_by: SessionOrderBy::Updated,
+            archived_filter: ArchivedFilter::Default,
+            sidebar_width: 280.0,
+            right_sidebar_width: 460.0,
+            open_in_app_choice: String::new(),
+            busy_enter_mode: "queue".to_string(),
+            theme_mode: "system".to_string(),
+            font_size: 14.0,
+            locale: "zh".to_string(),
+            transcript_view: "standard".to_string(),
+            developer_tools: true,
+            link_opening: "browser".to_string(),
+            performance_usage: "detailed".to_string(),
+            default_permission: "workspace-write".to_string(),
+        }
+    }
+}
+
+fn parse_app_settings_json(v: &serde_json::Value) -> AppSettings {
+    let strings = |key: &str| -> std::collections::HashSet<String> {
+        v.get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let pick_enum = |key: &str, allowed: &[&str], def: &str| -> String {
+        v.get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| allowed.contains(s))
+            .unwrap_or(def)
+            .to_string()
+    };
+    AppSettings {
+        compat_enabled: v.get("compat_enabled").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        open_groups: strings("open_groups"),
+        collapsed_groups: strings("collapsed_groups"),
+        group_by: v
+            .get("group_by")
+            .and_then(serde_json::Value::as_str)
+            .map(WorkspaceGroupBy::parse)
+            .unwrap_or(WorkspaceGroupBy::Workspace),
+        order_by: v
+            .get("order_by")
+            .and_then(serde_json::Value::as_str)
+            .map(SessionOrderBy::parse)
+            .unwrap_or(SessionOrderBy::Updated),
+        archived_filter: v
+            .get("archived_filter")
+            .and_then(serde_json::Value::as_str)
+            .map(ArchivedFilter::parse)
+            .unwrap_or(ArchivedFilter::Default),
+        sidebar_width: v
+            .get("sidebar_width")
+            .and_then(serde_json::Value::as_f64)
+            .map(|x| (x as f32).clamp(264.0, 420.0))
+            .unwrap_or(280.0),
+        right_sidebar_width: v
+            .get("right_sidebar_width")
+            .and_then(serde_json::Value::as_f64)
+            .map(|x| (x as f32).clamp(right_sidebar::RIGHT_MIN_W, right_sidebar::RIGHT_MAX_W))
+            .unwrap_or(460.0),
+        open_in_app_choice: v.get("open_in_app_choice").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+        busy_enter_mode: pick_enum("busy_enter_mode", &["queue", "steer"], "queue"),
+        theme_mode: pick_enum("theme_mode", &["system", "light", "dark"], "system"),
+        font_size: v
+            .get("font_size")
+            .and_then(serde_json::Value::as_f64)
+            .map(|x| (x as f32).clamp(10.0, 22.0))
+            .unwrap_or(14.0),
+        locale: pick_enum("locale", &["zh", "en"], "zh"),
+        transcript_view: pick_enum("transcript_view", &["compact", "standard", "verbose"], "standard"),
+        developer_tools: v.get("developer_tools").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        link_opening: pick_enum("link_opening", &["browser", "sidebar"], "browser"),
+        performance_usage: pick_enum("performance_usage", &["compact", "detailed"], "detailed"),
+        default_permission: v
+            .get("default_permission")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace-write")
+            .to_string(),
+    }
 }
 
 fn settings_path() -> Option<std::path::PathBuf> {
@@ -2136,46 +2520,10 @@ fn settings_path() -> Option<std::path::PathBuf> {
 }
 
 fn load_settings() -> AppSettings {
-    let default = AppSettings {
-        compat_enabled: true,
-        open_groups: Default::default(),
-        collapsed_groups: Default::default(),
-        group_by: WorkspaceGroupBy::Workspace,
-        order_by: SessionOrderBy::Updated,
-        archived_filter: ArchivedFilter::Default,
-        sidebar_width: 280.0,
-        right_sidebar_width: 460.0,
-        open_in_app_choice: String::new(),
-        busy_enter_mode: "queue".to_string(),
-    };
-    let Some(path) = settings_path() else { return default };
-    let Ok(text) = std::fs::read_to_string(&path) else { return default };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return default };
-    let strings = |key: &str| -> std::collections::HashSet<String> {
-        v.get(key)
-            .and_then(serde_json::Value::as_array)
-            .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
-            .unwrap_or_default()
-    };
-    AppSettings {
-        compat_enabled: v.get("compat_enabled").and_then(serde_json::Value::as_bool).unwrap_or(true),
-        open_groups: strings("open_groups"),
-        collapsed_groups: strings("collapsed_groups"),
-        group_by: v.get("group_by").and_then(serde_json::Value::as_str).map(WorkspaceGroupBy::parse).unwrap_or(WorkspaceGroupBy::Workspace),
-        order_by: v.get("order_by").and_then(serde_json::Value::as_str).map(SessionOrderBy::parse).unwrap_or(SessionOrderBy::Updated),
-        archived_filter: v.get("archived_filter").and_then(serde_json::Value::as_str).map(ArchivedFilter::parse).unwrap_or(ArchivedFilter::Default),
-        sidebar_width: v.get("sidebar_width").and_then(serde_json::Value::as_f64).map(|x| (x as f32).clamp(264.0, 420.0)).unwrap_or(280.0),
-        right_sidebar_width: v
-            .get("right_sidebar_width")
-            .and_then(serde_json::Value::as_f64)
-            .map(|x| (x as f32).clamp(right_sidebar::RIGHT_MIN_W, right_sidebar::RIGHT_MAX_W))
-            .unwrap_or(460.0),
-        open_in_app_choice: v.get("open_in_app_choice").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
-        busy_enter_mode: match v.get("busy_enter_mode").and_then(serde_json::Value::as_str) {
-            Some("steer") => "steer".to_string(),
-            _ => "queue".to_string(),
-        },
-    }
+    let Some(path) = settings_path() else { return AppSettings::default() };
+    let Ok(text) = std::fs::read_to_string(&path) else { return AppSettings::default() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return AppSettings::default() };
+    parse_app_settings_json(&v)
 }
 
 pub(crate) fn save_settings(s: &State) {
@@ -2198,6 +2546,14 @@ pub(crate) fn save_settings(s: &State) {
         "right_sidebar_width": s.right_dock.width.clamp(right_sidebar::RIGHT_MIN_W, right_sidebar::RIGHT_MAX_W),
         "open_in_app_choice": s.open_in_app_choice,
         "busy_enter_mode": s.busy_enter_mode,
+        "theme_mode": s.theme_mode,
+        "font_size": s.font_size.clamp(10.0, 22.0),
+        "locale": s.locale,
+        "transcript_view": s.transcript_view,
+        "developer_tools": s.developer_tools,
+        "link_opening": s.link_opening,
+        "performance_usage": s.performance_usage,
+        "default_permission": s.default_permission,
     });
     if let Err(e) = std::fs::write(&path, v.to_string()) {
         eprintln!("[dsh-shell] settings 写入失败: {e}");
@@ -2263,39 +2619,41 @@ pub(crate) fn format_mention(path: &str, is_dir: bool) -> String {
     if p.contains(' ') { format!("@\"{p}\"") } else { format!("@{p}") }
 }
 
-/// Windows 系统主题检测：HKCU\…\Personalize\AppsUseLightTheme（rune 内部 titlebar
-/// 同款真相源）。用 `reg query` 免依赖——一次进程代价换 winreg crate 不值。
-/// 读失败/非 Windows 默认 dark（原硬编码行为，保守回归）。启动时读一次：
-/// 会话中翻转主题是稀有事件，重启即跟随——live 监听不值那点复杂度。
-fn system_dark() -> bool {
+fn cli_theme_override() -> Option<bool> {
     let mut args = std::env::args();
     while let Some(arg) = args.next() {
         if let Some(val) = arg.strip_prefix("--theme=") {
             if val.eq_ignore_ascii_case("dark") {
-                return true;
+                return Some(true);
             }
             if val.eq_ignore_ascii_case("light") {
-                return false;
+                return Some(false);
             }
         } else if arg == "--theme" {
             if let Some(val) = args.next() {
                 if val.eq_ignore_ascii_case("dark") {
-                    return true;
+                    return Some(true);
                 }
                 if val.eq_ignore_ascii_case("light") {
-                    return false;
+                    return Some(false);
                 }
             }
         }
     }
     if let Ok(v) = std::env::var("DSH_SHELL_THEME") {
         if v.eq_ignore_ascii_case("dark") {
-            return true;
+            return Some(true);
         }
         if v.eq_ignore_ascii_case("light") {
-            return false;
+            return Some(false);
         }
     }
+    None
+}
+
+/// Windows 系统主题检测：HKCU\…\Personalize\AppsUseLightTheme（rune 内部 titlebar
+/// 同款真相源）。读失败/非 Windows 默认 dark（保守回归）。
+pub(crate) fn detect_system_dark() -> bool {
     let out = std::process::Command::new("reg")
         .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "/v", "AppsUseLightTheme"])
         .output();
@@ -2674,156 +3032,12 @@ pub(crate) fn fmt_tokens(n: u64) -> String {
 }
 
 fn main_area(s: &State, layers: &mut Vec<El>) -> El {
-    let t = tok::theme(s.dark);
     let d = dsw(s.dark);
 
-    // 自动化任务页 v1（官方 nav 目的地全页）：roster 行表——
-    // label+kind+status 色签+progress/detail；空态引导。返回钮退出。
-    let mut jobs_body = col().w_full().px(18.0).py(10.0).gap(6.0);
-    jobs_body = jobs_body.child(
-        row()
-            .w_full()
-            .h(30.0)
-            .center_y()
-            .child(text("自动化任务").font(type_::BODY).color(t.text))
-            .child(spacer())
-            .child(
-                row()
-                    .key("jobs-close")
-                    .role("button")
-                    .label("返回会话")
-                    .focusable(true)
-                    .h(24.0)
-                    .px(8.0)
-                    .radius(4.0)
-                    .center_y()
-                    .fill(t.control_off.alpha(0.5))
-                    .child(text("← 返回").font(type_::LABEL).color(t.text_secondary))
-                    .on_press(|s: &mut State| s.view_jobs = false),
-            ),
-    );
-    if s.jobs.is_empty() {
-        jobs_body = jobs_body.child(
-            text("暂无自动化任务——在 composer 用 / 指令或让 Agent 创建定时任务后在此管理")
-                .font(type_::BODY)
-                .color(t.text_secondary)
-                .py(12.0),
-        );
-    } else {
-        for j in &s.jobs {
-            let st_color = match j.status.as_str() {
-                "running" => tok::accent(0, s.dark),
-                "failed" | "error" => tok::accent(2, s.dark),
-                _ => t.text_secondary,
-            };
-            let mut line = format!("{}", j.label);
-            if line.is_empty() {
-                line = j.id.clone();
-            }
-            jobs_body = jobs_body.child(
-                row()
-                    .w_full()
-                    .h(30.0)
-                    .px(10.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(6.0)
-                    .fill(t.control_off.alpha(0.25))
-                    .child(text(line).font(type_::BODY).color(t.text).truncate().grow(1.0).min_w(0.0))
-                    .child(text(j.kind.clone()).font(type_::LABEL).color(t.text_secondary.alpha(0.7)))
-                    .child(
-                        row()
-                            .px(5.0)
-                            .py(1.0)
-                            .radius(3.0)
-                            .fill(st_color.alpha(0.14))
-                            .child(text(j.status.clone()).font(type_::LABEL).color(st_color)),
-                    )
-                    .child(text(j.progress.clone().unwrap_or_default()).font(type_::LABEL).color(t.text_secondary.alpha(0.7))),
-            );
-        }
-    }
-    let jobs_page = col()
-        .key("jobs-page")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(jobs_body);
-
-    // 插件页 v1（官方 nav 目的地整页）：兼容层状态卡+设置入口——
-    // inventory 是纯客户端面（cordis web runtime，架构性无 wire），
-    // 本页诚实呈现可管理面而非伪造列表。
-    let mut plugins_body = col().w_full().px(18.0).py(10.0).gap(8.0);
-    plugins_body = plugins_body.child(
-        row()
-            .w_full()
-            .h(30.0)
-            .center_y()
-            .child(text("插件").font(type_::BODY).color(t.text))
-            .child(spacer())
-            .child(
-                row()
-                    .key("plugins-close")
-                    .role("button")
-                    .label("返回会话")
-                    .focusable(true)
-                    .h(24.0)
-                    .px(8.0)
-                    .radius(4.0)
-                    .center_y()
-                    .fill(t.control_off.alpha(0.5))
-                    .child(text("← 返回").font(type_::LABEL).color(t.text_secondary))
-                    .on_press(|s: &mut State| s.view_plugins = false),
-            ),
-    );
-    plugins_body = plugins_body.child(
-        col()
-            .w_full()
-            .px(12.0)
-            .py(10.0)
-            .gap(6.0)
-            .radius(8.0)
-            .fill(t.control_off.alpha(0.25))
-            .child(text("React 兼容层").font(type_::BODY).color(t.text))
-            .child(
-                text(if s.compat_enabled {
-                    "已启用——React 插件宿主按需拉起（仅在插件渲染时驻留进程）"
-                } else {
-                    "已关闭——宿主进程零占用；React 插件将不可渲染"
-                })
-                .font(type_::BODY)
-                .color(t.text_secondary),
-            )
-            .child(
-                row()
-                    .key("plugins-open-settings")
-                    .role("button")
-                    .label("打开插件设置")
-                    .focusable(true)
-                    .h(24.0)
-                    .px(8.0)
-                    .radius(4.0)
-                    .center_y()
-                    .fill(tok::accent(0, s.dark).alpha(0.15))
-                    .child(text("管理设置").font(type_::LABEL).color(tok::accent(0, s.dark)))
-                    .on_press(|s: &mut State| {
-                        s.settings_nav = "内置插件".to_string();
-                        s.settings_open = true;
-                    }),
-            ),
-    );
-    let plugins_page = col()
-        .key("plugins-page")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(plugins_body);
-
-    if s.settings_open {
-        settings_panel(s, layers);
-    }
+    settings_view::settings_dialog(s, layers);
+    settings_view::shortcuts_dialog(s, layers);
+    settings_view::dir_picker_dialog(s, layers);
+    pages::install_plugin_dialog(s, layers);
     preview_dialog(s, layers);
     workspace_delete_dialog(s, layers);
     perm_risk_dialog(s, layers);
@@ -2841,11 +3055,11 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             .into();
     }
 
-    let center: El = if s.view_jobs {
-        jobs_page.into()
+    let center: El = if s.view_schedules {
+        pages::schedule_page(s, layers)
     } else if s.view_plugins {
-        plugins_page.into()
-    } else if s.view_tab() == ViewTab::Trajectory {
+        pages::plugins_page(s, layers)
+    } else if s.developer_tools && s.view_tab() == ViewTab::Trajectory {
         trajectory::trajectory_view(s, layers)
     } else {
         timeline::conversation_view(s, layers)
@@ -2858,7 +3072,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .fill(d.base)
         .child(header::session_header(s, layers))
         .child(center);
-    if !(s.view_jobs || s.view_plugins) {
+    if !(s.view_schedules || s.view_plugins) {
         root = root.child(composer::composer_area(s, layers, false));
     }
     root.into()
@@ -2979,6 +3193,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         );
     }
     let modal_open = s.settings_open
+        || s.shortcuts_ui.open
+        || s.dir_picker.open
+        || s.plugins_ui.install_open
         || s.delete_workspace.is_some()
         || s.perm_risk_pending.is_some()
         || s.preview.is_some()
@@ -3111,16 +3328,16 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     true
                 }
                 Some(Shortcut::AddWorkspace) => {
-                    let options = rune::FileDialogOptions { title: "添加工作区".into(), ..Default::default() };
-                    tx.open_folder(options, |s: &mut State, result, _| {
-                        if let Ok(Some(path)) = result {
-                            s.send(Cmd::CreateWorkspace { path: path.display().to_string() });
-                        }
-                    });
+                    s.open_dir_picker(settings_view::DirPickerTarget::AddWorkspace);
                     true
                 }
                 Some(Shortcut::ToggleSettings) => {
-                    s.settings_open = !s.settings_open;
+                    if s.settings_open {
+                        s.settings_open = false;
+                    } else {
+                        let nav = s.settings_nav.clone();
+                        s.open_settings(&nav);
+                    }
                     true
                 }
                 Some(Shortcut::OpenExplorer) => {
@@ -3141,9 +3358,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     true
                 }
                 Some(Shortcut::OpenShortcuts) => {
-                    // Wave 5 将实现 Shortcuts 模态；此处占位阻止漏传并切到设置或后续打开。
-                    s.settings_nav = "通用设置".to_string();
-                    s.settings_open = true;
+                    s.shortcuts_ui.open = !s.shortcuts_ui.open;
+                    if s.shortcuts_ui.open {
+                        s.shortcuts_ui.search_edit = TextEdit::default();
+                    }
                     true
                 }
                 None => false,
@@ -3152,228 +3370,6 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     rune_kit::root(base, layers)
 }
 
-/// 设置面板（rune-kit Dialog 模态）：React 兼容层开关 + 按需打开入口。
-/// 设计要点（用户决策 2026-11-30）：不用 Tauri——host 的 web profile 本身已 serve
-/// 官方 React web GUI，兼容层 = 系统浏览器打开 token URL，零额外进程；
-/// 按需加载——只有点击「在浏览器中打开」才产生浏览器进程，不用则零内存占用。
-fn settings_panel(s: &State, layers: &mut Vec<El>) {
-    let t = tok::theme(s.dark);
-    let kit = dsw_kit(s.dark);
-    let toggle_label = if s.compat_enabled { "● 已启用" } else { "○ 已关闭" };
-    let toggle_color = if s.compat_enabled { tok::accent(0, s.dark) } else { t.text_secondary };
-    let can_open = s.compat_enabled && s.web_url.is_some();
-    let status_text = if s.web_url.is_none() {
-        "host 未就绪——连接后可打开".to_string()
-    } else if !s.compat_enabled {
-        "已关闭——React 插件（client plugins）依赖 web GUI 表面运行，关闭时这些插件的功能可能报错或不生效".to_string()
-    } else if s.compat_opened_once {
-        "本次已在浏览器打开过——页面独立存活，可重复点击".to_string()
-    } else {
-        "未打开——按需加载：不打开则零内存占用".to_string()
-    };
-    let body = col()
-        .w_full()
-        .gap(10.0)
-        .child(
-            row()
-                .key("compat-toggle")
-                .role("button")
-                .label("切换 React 兼容层")
-                .focusable(true)
-                .w_full()
-                .h(30.0)
-                .center_y()
-                .gap(8.0)
-                .radius(6.0)
-                .child(text(toggle_label).font(type_::BODY).color(toggle_color))
-                .child(text("React 兼容层（web GUI 表面）").font(type_::BODY).color(t.text))
-                .on_press(|s: &mut State| {
-                    s.compat_enabled = !s.compat_enabled;
-                    save_settings(s);
-                }),
-        )
-        .child(
-            text("React 插件（client plugins）是运行在官方 web GUI 内的 React 组件；本客户端为原生渲染，插件界面需在浏览器表面打开。按需加载：只有点击打开才启动浏览器，不打开零占用；若从未打开，依赖该表面的插件功能可能报错或不生效。")
-                .font(type_::LABEL.lh(18.0))
-                .color(t.text_secondary),
-        )
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(10.0)
-                .child(
-                    row()
-                        .key("compat-open")
-                        .role("button")
-                        .label("在浏览器中打开 React 兼容层")
-                        .focusable(can_open)
-                        .h(30.0)
-                        .px(12.0)
-                        .radius(6.0)
-                        .center_y()
-                        .fill(if can_open { tok::accent(0, s.dark).alpha(0.75) } else { t.separator.alpha(0.4) })
-                        .child(text("在浏览器中打开").font(type_::LABEL).color(if can_open { Color::WHITE } else { t.text_secondary }))
-                        .on_press(move |s: &mut State| {
-                            if !s.compat_enabled {
-                                return;
-                            }
-                            if let Some(url) = s.web_url.clone() {
-                                s.compat_opened_once = true;
-                                open_in_browser(&url);
-                            }
-                        }),
-                )
-                .child(text(status_text).font(type_::LABEL).color(t.text_secondary).truncate()),
-        );
-    // 官方设置模态形态：左 nav 五节+右内容区（~760px 宽卡）。
-    let nav_items = [
-        ("account", "账号与余额", "◉"),
-        ("general", "通用设置", "⚙"),
-        ("models", "模型", "◈"),
-        ("plugins", "内置插件", "✦"),
-        ("presets", "Agent 预设", "▣"),
-    ];
-    let mut nav = col().w(150.0).h_full().gap(2.0).py(4.0);
-    for (id, label, glyph) in nav_items {
-        let active = s.settings_nav == label;
-        let label_owned = label.to_string();
-        nav = nav.child(
-            row()
-                .key(format!("snav-{id}"))
-                .role("button")
-                .label(label)
-                .focusable(true)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .radius(6.0)
-                .center_y()
-                .fill(if active { t.hover } else { Color::TRANSPARENT })
-                .child(text(glyph).font(type_::LABEL).color(if active { t.text } else { t.text_secondary }).w(16.0))
-                .child(text(label).font(type_::BODY).color(if active { t.text } else { t.text_secondary }))
-                .on_press(move |s: &mut State| s.settings_nav = label_owned.clone()),
-        );
-    }
-    // 内容区按节分发：通用=React 兼容层本体；模型/预设=catalog 只读陈列；账号/插件=壳位。
-    let content: El = match s.settings_nav.as_str() {
-        "模型" => {
-            let mut c = col().w_full().gap(6.0);
-            if let Some(cat) = &s.catalog {
-                for g in &cat.groups {
-                    c = c.child(text(g.name.clone()).font(type_::LABEL).color(t.text_secondary));
-                    for mdl in &g.models {
-                        c = c.child(
-                            row()
-                                .w_full()
-                                .h(24.0)
-                                .px(8.0)
-                                .center_y()
-                                .child(text(if mdl.name.is_empty() { mdl.id.clone() } else { mdl.name.clone() }).font(type_::BODY).color(t.text)),
-                        );
-                    }
-                }
-            } else {
-                c = c.child(text("模型目录加载中…").font(type_::BODY).color(t.text_secondary));
-            }
-            c.into()
-        }
-        "Agent 预设" => {
-            let mut c = col().w_full().gap(4.0);
-            if s.agent_presets.is_empty() {
-                c = c.child(text("预设目录未拉取——在 blank 会话 composer 打开预设菜单即拉取").font(type_::BODY).color(t.text_secondary));
-            }
-            for (id, name, desc, is_default) in &s.agent_presets {
-                c = c.child(
-                    col()
-                        .w_full()
-                        .px(8.0)
-                        .py(4.0)
-                        .child(
-                            text(format!("{}{}", if name.is_empty() { id.clone() } else { name.clone() }, if *is_default { "（默认）" } else { "" }))
-                                .font(type_::BODY)
-                                .color(t.text),
-                        )
-                        .child(text(desc.lines().next().unwrap_or("")).font(type_::LABEL).color(t.text_secondary).truncate()),
-                );
-            }
-            c.into()
-        }
-        "账号与余额" => {
-            let mut c = col().w_full().gap(8.0);
-            if s.account_name.is_empty() {
-                c = c.child(text("账号信息加载中…").font(type_::BODY).color(t.text_secondary));
-            } else {
-                c = c
-                    .child(
-                        row()
-                            .w_full()
-                            .h(30.0)
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                row()
-                                    .w(30.0)
-                                    .h(30.0)
-                                    .radius(15.0)
-                                    .center()
-                                    .fill(tok::accent(0, s.dark).alpha(0.7))
-                                    .child(text(s.account_name.chars().next().unwrap_or('?').to_string()).font(type_::LABEL).color(Color::WHITE)),
-                            )
-                            .child(
-                                col()
-                                    .gap(1.0)
-                                    .child(text(s.account_name.clone()).font(type_::BODY).color(t.text))
-                                    .child(text(s.account_contact.clone()).font(type_::LABEL).color(t.text_secondary)),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .h(24.0)
-                            .center_y()
-                            .child(text("可用余额").font(type_::BODY).color(t.text_secondary).w(110.0))
-                            .child(text(format!("¥{}", s.account_balance)).font(type_::BODY).color(t.text)),
-                    );
-            }
-            c.into()
-        }
-        "内置插件" => {
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(text("React 兼容层状态").font(type_::BODY).color(t.text))
-                .child(
-                    text(if s.compat_enabled {
-                        "已启用——React 插件宿主按需拉起（插件渲染时）"
-                    } else {
-                        "已关闭——宿主进程零占用"
-                    })
-                    .font(type_::BODY)
-                    .color(t.text_secondary),
-                )
-                .child(text("开关在「通用设置」节").font(type_::LABEL).color(t.text_secondary.alpha(0.6)))
-                .into()
-        }
-        _ => body.into(),
-    };
-    let shell = row()
-        .w_full()
-        .h(420.0)
-        .gap(10.0)
-        .child(nav)
-        .child(el().w(1.0).h_full().fill(t.separator))
-        .child(col().grow(1.0).min_w(0.0).h_full().py(4.0).px(6.0).child(content));
-    Dialog::new("settings-dialog", "设置")
-        .open(s.settings_open)
-        .fit()
-        .width(720.0)
-        .close_label("关闭设置")
-        .on_close(|s: &mut State| s.settings_open = false)
-        .child(shell)
-        .build(&kit, layers);
-}
 
 /// 模型选择下拉（rune-kit Select）：catalog 未到/无会话时降级为空占位。
 /// 选项值 = "provider/model" 组合串（唯一且能拆回 selectModel 的两半实参），
@@ -4666,6 +4662,282 @@ fn hero_scene(s: &mut State) {
     });
 }
 
+fn seed_non_hero_session(s: &mut State, title: &str) {
+    s.sessions = vec![SessionInfo {
+        id: "01JZX5WAVE500001".into(),
+        title: title.into(),
+        running: false,
+        blank: false,
+        cwd: "C:/projects/dsh-desktop".into(),
+        updated_at: 1_760_000_000_000,
+        parent_id: String::new(),
+    }];
+    s.selected = Some("01JZX5WAVE500001".into());
+}
+
+fn settings_scene(s: &mut State) {
+    hero_scene(s);
+    s.web_url = Some("http://127.0.0.1:57760/?token=wave5-demo".into());
+    s.account_name = "Alex Chen".into();
+    s.account_contact = "alex@example.com".into();
+    s.account_balance = "42.50".into();
+    s.settings_open = true;
+    s.settings_nav = "通用设置".into();
+
+    let mut namespaces = std::collections::HashMap::new();
+    namespaces.insert(
+        "permission".into(),
+        net::SettingsNamespaceView {
+            ns: "permission".into(),
+            auto_generate: false,
+            value: json!({"defaultPreset": "workspace-write"}),
+            base: None,
+            user: Some(json!({"defaultPreset": "workspace-write"})),
+            secrets: vec![],
+            revision: 3,
+        },
+    );
+    namespaces.insert(
+        "ui-settings".into(),
+        net::SettingsNamespaceView {
+            ns: "ui-settings".into(),
+            auto_generate: false,
+            value: json!({"enabled": true}),
+            base: None,
+            user: Some(json!({"enabled": true})),
+            secrets: vec![],
+            revision: 2,
+        },
+    );
+    s.settings_ui.snapshot = Some(net::SettingsSnapshot {
+        writable: true,
+        has_document: true,
+        namespaces,
+    });
+    s.settings_ui.configurable_providers = vec![
+        net::ConfigurableProvider {
+            provider: "deepseek".into(),
+            display_name: "DeepSeek".into(),
+            settings_ns: "llm".into(),
+            settings_path: vec!["deepseek".into()],
+            declared: true,
+            error: None,
+        },
+        net::ConfigurableProvider {
+            provider: "stepfun".into(),
+            display_name: "StepFun".into(),
+            settings_ns: "llm".into(),
+            settings_path: vec!["stepfun".into()],
+            declared: true,
+            error: None,
+        },
+    ];
+    s.settings_ui.account_state = Some(net::AccountStateDto {
+        status: "credential-stored".into(),
+        usage_url: "https://platform.deepseek.com/usage".into(),
+        top_up_url: "https://platform.deepseek.com/top_up".into(),
+        attempt_id: None,
+        attempt_phase: None,
+        authorize_url: None,
+        error_code: None,
+        bonus_balance: "10.00".into(),
+    });
+}
+
+fn plugins_scene(s: &mut State) {
+    hero_scene(s);
+    seed_non_hero_session(s, "插件管理预览");
+    s.view_plugins = true;
+    s.plugins_ui.bundles = Some(vec![
+        net::BundleInfoDto {
+            name: "dsh-plugin-git".into(),
+            version: Some("1.4.2".into()),
+            title: "Git 工作区工具".into(),
+            description: "提供状态检查、分支管理与增量 Diff 提交能力".into(),
+            meta_error: None,
+            enabled: true,
+            installed: true,
+            optional: false,
+            removable: false,
+            read_only_reason: None,
+            error_code: None,
+            error_diagnostic: None,
+            rows: vec![net::BundleRowDto {
+                row_id: "git-status".into(),
+                module_name: "@dsh/plugin-git/status".into(),
+                title: "Git 状态与变更检查".into(),
+                description: "向 Agent 暴露只读 git status / diff 工具".into(),
+                error: None,
+                entry_id: Some("entry-git-status".into()),
+            }],
+            overrides: vec![],
+        },
+        net::BundleInfoDto {
+            name: "dsh-plugin-web-search".into(),
+            version: Some("0.9.8".into()),
+            title: "联网检索".into(),
+            description: "网页检索与文档摘要工具集".into(),
+            meta_error: None,
+            enabled: true,
+            installed: true,
+            optional: true,
+            removable: true,
+            read_only_reason: None,
+            error_code: None,
+            error_diagnostic: None,
+            rows: vec![net::BundleRowDto {
+                row_id: "web-fetch".into(),
+                module_name: "@dsh/plugin-web/search".into(),
+                title: "DeepSeek 搜索端点".into(),
+                description: "执行网页抓取与引用摘录".into(),
+                error: None,
+                entry_id: Some("entry-web-search".into()),
+            }],
+            overrides: vec![],
+        },
+        net::BundleInfoDto {
+            name: "dsh-plugin-whale-pet".into(),
+            version: Some("0.3.1".into()),
+            title: "桌面鲸鱼伙伴".into(),
+            description: "在工作间隙展示陪伴动效".into(),
+            meta_error: None,
+            enabled: false,
+            installed: true,
+            optional: true,
+            removable: true,
+            read_only_reason: None,
+            error_code: None,
+            error_diagnostic: None,
+            rows: vec![],
+            overrides: vec![],
+        },
+    ]);
+    s.plugins_ui.selected_bundle = Some("dsh-plugin-git".into());
+    s.plugins_ui.plugins = vec![
+        net::PluginEntryDto {
+            entry_id: "entry-git-status".into(),
+            module_name: "@dsh/plugin-git/status".into(),
+            title: "Git 状态与变更检查".into(),
+            description: "向 Agent 暴露只读 git status / diff 工具".into(),
+            error: None,
+            enabled: true,
+            fiber_phase: Some("agent".into()),
+            patch_id: None,
+            read_only_reason: None,
+        },
+        net::PluginEntryDto {
+            entry_id: "entry-web-search".into(),
+            module_name: "@dsh/plugin-web/search".into(),
+            title: "DeepSeek 搜索端点".into(),
+            description: "执行网页抓取与引用摘录".into(),
+            error: None,
+            enabled: true,
+            fiber_phase: Some("tool".into()),
+            patch_id: None,
+            read_only_reason: None,
+        },
+    ];
+    s.plugins_ui.registries = Some(net::PluginRegistriesDto {
+        registry: Some("https://registry.npmmirror.com".into()),
+        fallback_registries: vec![],
+        resolved: Some("https://registry.npmmirror.com".into()),
+    });
+}
+
+fn schedules_scene(s: &mut State) {
+    hero_scene(s);
+    seed_non_hero_session(s, "自动化任务预览");
+    s.view_schedules = true;
+    let d1 = net::ScheduleDeliveryDto {
+        scheduled_at: "2026-12-01T01:00:00Z".into(),
+        delivered_at: "2026-12-01T01:00:03Z".into(),
+        message_id: "msg-sch-101".into(),
+        prompt: Some("巡检过去 24h 构建日志并总结异常".into()),
+    };
+    let d2 = net::ScheduleDeliveryDto {
+        scheduled_at: "2026-11-30T01:00:00Z".into(),
+        delivered_at: "2026-11-30T01:00:02Z".into(),
+        message_id: "msg-sch-100".into(),
+        prompt: Some("巡检过去 24h 构建日志并总结异常".into()),
+    };
+    s.schedule_ui.items = Some(vec![
+        net::ScheduleEntryDto {
+            id: "sch-daily-audit".into(),
+            session_id: "01JZX5WAVE500001".into(),
+            kind: "daily".into(),
+            title: "每日构建巡检日报".into(),
+            prompt: "巡检过去 24h 构建日志与单测告警，给出优先级汇总。".into(),
+            scheduled_at: String::new(),
+            status: "active".into(),
+            after_seconds: None,
+            every_seconds: None,
+            time: "09:00".into(),
+            time_zone: "Asia/Shanghai".into(),
+            weekdays: vec![],
+            expression: String::new(),
+            last_delivery: Some(d1.clone()),
+            raw_record: json!({"id":"sch-daily-audit","revision":4}),
+        },
+        net::ScheduleEntryDto {
+            id: "sch-pr-watch".into(),
+            session_id: "01JZX5WAVE500001".into(),
+            kind: "every".into(),
+            title: "待审 PR 提醒".into(),
+            prompt: "检查未合并分支的状态冲突并提醒处理。".into(),
+            scheduled_at: String::new(),
+            status: "paused".into(),
+            after_seconds: None,
+            every_seconds: Some(1800),
+            time: String::new(),
+            time_zone: "Asia/Shanghai".into(),
+            weekdays: vec![],
+            expression: String::new(),
+            last_delivery: None,
+            raw_record: json!({"id":"sch-pr-watch","revision":2}),
+        },
+    ]);
+    s.schedule_ui.selected_id = Some("sch-daily-audit".into());
+    s.schedule_ui.history.insert(
+        "sch-daily-audit".into(),
+        net::ScheduleHistoryPageDto {
+            id: "sch-daily-audit".into(),
+            records: vec![d1, d2],
+            earlier_unavailable: false,
+            earlier_pruned: false,
+            retention_days: 30,
+            retention_records: 200,
+            next_before: None,
+        },
+    );
+}
+
+fn shortcuts_scene(s: &mut State) {
+    demo_scene(s);
+    s.shortcuts_ui.open = true;
+}
+
+fn dirpicker_scene(s: &mut State) {
+    hero_scene(s);
+    s.dir_picker.open = true;
+    s.dir_picker.selected_path = "C:/projects/dsh-desktop".into();
+    s.dir_picker.listing = Some(net::DirPickerListing {
+        path: "C:/projects/dsh-desktop".into(),
+        home: "C:/Users/demo".into(),
+        crumbs: vec![
+            net::DirPickerCrumb { name: "C:".into(), path: "C:/".into(), hidden: false },
+            net::DirPickerCrumb { name: "projects".into(), path: "C:/projects".into(), hidden: false },
+            net::DirPickerCrumb { name: "dsh-desktop".into(), path: "C:/projects/dsh-desktop".into(), hidden: false },
+        ],
+        entries: vec![
+            net::DirPickerEntry { name: "apps".into(), path: "C:/projects/dsh-desktop/apps".into(), hidden: false },
+            net::DirPickerEntry { name: "crates".into(), path: "C:/projects/dsh-desktop/crates".into(), hidden: false },
+            net::DirPickerEntry { name: "docs".into(), path: "C:/projects/dsh-desktop/docs".into(), hidden: false },
+            net::DirPickerEntry { name: ".git".into(), path: "C:/projects/dsh-desktop/.git".into(), hidden: true },
+        ],
+        truncated: false,
+    });
+}
+
 fn main() {
     env_logger_init();
 let spec = AppSpec::<State> {
@@ -4680,6 +4952,11 @@ let spec = AppSpec::<State> {
             ("trajectory", trajectory_scene),
             ("rightbar", rightbar_scene),
             ("rightbar-diff", rightbar_diff_scene),
+            ("settings", settings_scene),
+            ("plugins", plugins_scene),
+            ("schedules", schedules_scene),
+            ("shortcuts", shortcuts_scene),
+            ("dirpicker", dirpicker_scene),
         ],
         ..AppSpec::new("dsh — DeepSeek Harness", (1100.0, 760.0), State::new, view)
     };
@@ -4850,6 +5127,53 @@ mod tests {
             s.submit_prompt();
         }
         assert!(s.history.len() <= 100);
+    }
+
+    #[test]
+    fn app_settings_wave5_roundtrip_and_clamp() {
+        let parsed = parse_app_settings_json(&json!({
+            "theme_mode": "light",
+            "font_size": 40.0,
+            "locale": "en",
+            "transcript_view": "verbose",
+            "developer_tools": false,
+            "link_opening": "sidebar",
+            "performance_usage": "compact",
+            "default_permission": "read-only"
+        }));
+        assert_eq!(parsed.theme_mode, "light");
+        assert!((parsed.font_size - 22.0).abs() < f32::EPSILON);
+        assert_eq!(parsed.locale, "en");
+        assert_eq!(parsed.transcript_view, "verbose");
+        assert!(!parsed.developer_tools);
+        assert_eq!(parsed.link_opening, "sidebar");
+        assert_eq!(parsed.performance_usage, "compact");
+        assert_eq!(parsed.default_permission, "read-only");
+
+        let fallback = parse_app_settings_json(&json!({
+            "theme_mode": "neon",
+            "font_size": 4.0,
+            "locale": "fr",
+            "transcript_view": "all",
+            "link_opening": "popup",
+            "performance_usage": "tiny",
+            "default_permission": ""
+        }));
+        assert_eq!(fallback.theme_mode, "system");
+        assert!((fallback.font_size - 10.0).abs() < f32::EPSILON);
+        assert_eq!(fallback.locale, "zh");
+        assert_eq!(fallback.transcript_view, "standard");
+        assert_eq!(fallback.link_opening, "browser");
+        assert_eq!(fallback.performance_usage, "detailed");
+        assert_eq!(fallback.default_permission, "workspace-write");
+    }
+
+    #[test]
+    fn resolve_dark_mode_respects_mode() {
+        assert!(settings_view::resolve_dark_mode("dark", false));
+        assert!(!settings_view::resolve_dark_mode("light", true));
+        assert!(settings_view::resolve_dark_mode("system", true));
+        assert!(!settings_view::resolve_dark_mode("system", false));
     }
 }
 
