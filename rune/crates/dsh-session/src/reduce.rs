@@ -110,6 +110,31 @@ impl Working {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalState {
+    pub id: String,
+    pub revision: u64,
+    pub objective: String,
+    pub phase: String,
+    pub blocked_reason: Option<String>,
+    pub rounds_started: u64,
+    pub max_rounds: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContextBreakdown {
+    pub system_tokens: u64,
+    pub tools_tokens: u64,
+    pub message_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentEntry {
+    pub id: String,
+    pub mode: String,
+    pub label: String,
+}
+
 #[derive(Default)]
 pub struct Timeline {
     pub rows: Vec<Row>,
@@ -129,9 +154,31 @@ pub struct Timeline {
     /// host token-meter 同构——usage 按 step 替换式累计（同 step 重发覆盖，
     /// 跨 step 求和）；assistant/message 的 data.usage 直取（usageOf 实证路径）。
     usage_steps: std::collections::BTreeMap<(u64, u64), (u64, u64, u64, u64)>,
-    /// 当前模型的上下文窗口：request/context 事件的 data.contextWindow
-    /// （实证形状 {provider,model,contextWindow}）——模型切换会重发，覆盖语义。
+    reasoning_steps: std::collections::BTreeMap<(u64, u64), u64>,
+    /// 当前模型的上下文窗口：request/context 事件的 data.contextWindow 或 contextPressure 投影。
     pub context_window: u64,
+    /// contextPressure 投影给出的当前占用 tokens（surfaceTokens / pressureTokens）。
+    pub context_used_tokens: u64,
+    /// contextBreakdown 投影（系统提示词 / 工具定义 / 对话消息 tokens）。
+    pub context_breakdown: Option<ContextBreakdown>,
+    /// GoalBar 状态：来自 snapshot.projections.values.goal 与 goal/change 事件。
+    pub goal: Option<GoalState>,
+    /// Plan 模式开关（projections.values.plan 与 plan/mode 事件）。
+    pub plan_active: bool,
+    /// 当前子智能体身份模式（"one-shot" | "continuable" | "unknown"）。
+    pub subagent_mode: Option<String>,
+    /// 子智能体目录：来自 projections.values.subagentCatalog 与 subagent/catalog 事件。
+    pub subagents: Vec<SubagentEntry>,
+    /// 活跃会话统计：turn / step 计数与累计时长/首字延迟/解码速率（来自 sessionStats 投影或运行期累计）。
+    pub turn_count: u64,
+    pub step_count: u64,
+    pub total_duration_ms: u64,
+    pub llm_ms: u64,
+    pub tool_ms: u64,
+    pub ttft_ms: u64,
+    pub ttft_steps: u64,
+    pub decode_ms: u64,
+    pub decode_tokens: u64,
     /// 审批 id → outcome 的暂存：decided 先于 asked 折叠（跨页边界）时存这里，
     /// asked 到达时取出——避免跨页断链的卡片永远 pending。
     decided_outcomes: std::collections::BTreeMap<String, String>,
@@ -311,10 +358,27 @@ impl Timeline {
         (inp, out)
     }
 
-    /// 当前上下文占用：最新 (turn,step) 的全量输入（uncached+cache_read+cache_write
-    /// 三 bucket 不相交——host bucketsFrom 实证 uncachedInputTokens 就是 usage.inputTokens
-    /// 原值）。占用语义≠累计：每 turn 输入已含前文，累计和是花费不是填充度。
+    /// 详细 token 分桶：(uncached_input, output, cache_read, cache_write, reasoning)。
+    pub fn token_usage_detailed(&self) -> (u64, u64, u64, u64, u64) {
+        let mut ui = 0u64;
+        let mut out = 0u64;
+        let mut cr = 0u64;
+        let mut cw = 0u64;
+        for &(i, o, r, w) in self.usage_steps.values() {
+            ui += i;
+            out += o;
+            cr += r;
+            cw += w;
+        }
+        let reas: u64 = self.reasoning_steps.values().sum();
+        (ui, out, cr, cw, reas)
+    }
+
+    /// 当前上下文占用：优先使用 contextPressure 投影，回落最新 step 的全量输入。
     pub fn latest_input(&self) -> u64 {
+        if self.context_used_tokens > 0 {
+            return self.context_used_tokens;
+        }
         self.usage_steps
             .iter()
             .next_back()
@@ -330,7 +394,23 @@ impl Timeline {
         self.tool_rows.clear();
         self.tool_results.clear();
         self.usage_steps.clear();
+        self.reasoning_steps.clear();
         self.context_window = 0;
+        self.context_used_tokens = 0;
+        self.context_breakdown = None;
+        self.goal = None;
+        self.plan_active = false;
+        self.subagent_mode = None;
+        self.subagents.clear();
+        self.turn_count = 0;
+        self.step_count = 0;
+        self.total_duration_ms = 0;
+        self.llm_ms = 0;
+        self.tool_ms = 0;
+        self.ttft_ms = 0;
+        self.ttft_steps = 0;
+        self.decode_ms = 0;
+        self.decode_tokens = 0;
         self.decided_outcomes.clear();
         self.pending_commands.clear();
         self.last_permission_preset = None;
@@ -353,6 +433,184 @@ impl Timeline {
     fn alloc_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// 应用单条投影键值（snapshot.projections.values.* 与实时 session/projection 帧同源入口）。
+    pub fn apply_projection_value(&mut self, key: &str, v: &Value) {
+        match key {
+            "title" => {
+                if let Some(t) = v.as_str() {
+                    self.title = t.to_string();
+                } else if v.is_null() {
+                    self.title.clear();
+                }
+            }
+            "agentPreset" => {
+                self.agent_preset = v.as_str().map(str::to_string);
+            }
+            "modelSelection" => {
+                let pick = v.get("next").filter(|n| !n.is_null()).or_else(|| v.get("lastUsed"));
+                self.model_effort = pick
+                    .and_then(|sel| sel.get("reasoningEffort"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                self.model_spec = pick.and_then(|sel| {
+                    let p = sel.get("provider").and_then(Value::as_str)?;
+                    let m = sel.get("model").and_then(Value::as_str)?;
+                    Some(format!("{p}/{m}"))
+                });
+            }
+            "inbox" => {
+                self.inbox_next_turn =
+                    parse_inbox_box(v.get("next-turn").or_else(|| v.get("nextTurn")));
+                self.inbox_next_step =
+                    parse_inbox_box(v.get("next-step").or_else(|| v.get("nextStep")));
+            }
+            "todos" => {
+                self.todos = parse_todos(v);
+            }
+            "goal" => {
+                let gobj = v.get("goal").unwrap_or(v);
+                if gobj.is_null() {
+                    self.goal = None;
+                } else if let Some(id) = gobj.get("id").and_then(Value::as_str) {
+                    let revision = gobj.get("revision").and_then(Value::as_u64).unwrap_or(0);
+                    let objective = gobj
+                        .get("objective")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let phase = gobj
+                        .get("phase")
+                        .and_then(Value::as_str)
+                        .unwrap_or("active")
+                        .to_string();
+                    let blocked_reason = gobj
+                        .get("blockedReason")
+                        .and_then(|r| {
+                            r.get("message")
+                                .and_then(Value::as_str)
+                                .or_else(|| r.as_str())
+                        })
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let max_rounds = gobj
+                        .get("maxGoalRounds")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let rounds_started = v
+                        .get("roundsStarted")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    self.goal = Some(GoalState {
+                        id: id.to_string(),
+                        revision,
+                        objective,
+                        phase,
+                        blocked_reason,
+                        rounds_started,
+                        max_rounds,
+                    });
+                }
+            }
+            "plan" => {
+                if v.is_null() {
+                    self.plan_active = false;
+                } else if let Some(b) = v.as_bool() {
+                    self.plan_active = b;
+                } else if let Some(active) = v.get("active").and_then(Value::as_bool) {
+                    let pending = v.get("pending").and_then(Value::as_bool).unwrap_or(false);
+                    self.plan_active = if pending { !active } else { active };
+                }
+            }
+            "contextPressure" => {
+                if let Some(cw) = v.get("contextWindow").and_then(Value::as_u64) {
+                    self.context_window = cw;
+                }
+                if let Some(used) = v
+                    .get("projectedTokens")
+                    .and_then(Value::as_u64)
+                    .or_else(|| v.get("pressureTokens").and_then(Value::as_u64))
+                {
+                    self.context_used_tokens = used;
+                }
+            }
+            "contextBreakdown" => {
+                if v.is_null() {
+                    self.context_breakdown = None;
+                } else {
+                    self.context_breakdown = Some(ContextBreakdown {
+                        system_tokens: v.get("systemTokens").and_then(Value::as_u64).unwrap_or(0),
+                        tools_tokens: v.get("toolsTokens").and_then(Value::as_u64).unwrap_or(0),
+                        message_tokens: v.get("messageTokens").and_then(Value::as_u64).unwrap_or(0),
+                    });
+                }
+            }
+            "subagent" => {
+                if v.is_null() {
+                    self.subagent_mode = None;
+                } else if let Some(mode) = v.get("mode").and_then(Value::as_str) {
+                    self.subagent_mode = Some(mode.to_string());
+                }
+            }
+            "subagentCatalog" => {
+                if let Some(arr) = v.as_array() {
+                    self.subagents = arr
+                        .iter()
+                        .filter_map(|e| {
+                            let id = e.get("id").and_then(Value::as_str)?.to_string();
+                            let mode = e
+                                .get("mode")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown")
+                                .to_string();
+                            let label = e
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            Some(SubagentEntry { id, mode, label })
+                        })
+                        .collect();
+                }
+            }
+            "sessionStats" => {
+                if let Some(turns) = v.get("turns").and_then(Value::as_u64) {
+                    self.turn_count = turns;
+                }
+                if let Some(steps) = v.get("steps").and_then(Value::as_u64) {
+                    self.step_count = steps;
+                }
+                if let Some(llm) = v.get("llmMs").and_then(Value::as_u64) {
+                    self.llm_ms = llm;
+                }
+                if let Some(tool) = v.get("toolMs").and_then(Value::as_u64) {
+                    self.tool_ms = tool;
+                }
+                if let Some(ttft) = v.get("ttftMs").and_then(Value::as_u64) {
+                    self.ttft_ms = ttft;
+                }
+                if let Some(ttft_n) = v.get("ttftSteps").and_then(Value::as_u64) {
+                    self.ttft_steps = ttft_n;
+                }
+                if let Some(dec_ms) = v.get("decodeMs").and_then(Value::as_u64) {
+                    self.decode_ms = dec_ms;
+                }
+                if let Some(dec_tok) = v.get("decodeTokens").and_then(Value::as_u64) {
+                    self.decode_tokens = dec_tok;
+                }
+                if self.llm_ms > 0 || self.tool_ms > 0 {
+                    self.total_duration_ms = self.llm_ms + self.tool_ms;
+                }
+            }
+            "permissions" => {
+                if let Some(p) = v.get("preset").and_then(Value::as_str) {
+                    self.last_permission_preset =
+                        if p.is_empty() { None } else { Some(p.to_string()) };
+                }
+            }
+            _ => {}
+        }
     }
 
     /// 当前 open step 覆盖的行区间 [start, end)（rows 下标，None = 无打开的 step）。
@@ -396,6 +654,14 @@ impl Timeline {
                 self.fold_snapshot(value);
             }
             "event" => self.fold_record(value),
+            "projection" => {
+                if let (Some(k), Some(val)) = (
+                    value.get("key").and_then(Value::as_str),
+                    value.get("value"),
+                ) {
+                    self.apply_projection_value(k, val);
+                }
+            }
             other => self.log_once(
                 format!("frame:{other}"),
                 format!("未知帧类型 {other}: {}", compact(value, 160)),
@@ -436,16 +702,10 @@ impl Timeline {
             });
         }
         // inbox 投影：snapshot 是权威全量——两箱整体替换（重同步语义与行数据同源）。
-        if let Some(ap) = value.get("projections").and_then(|p| p.get("values")).and_then(|v| v.get("agentPreset")).and_then(Value::as_str) {
-            self.agent_preset = if ap.is_empty() { None } else { Some(ap.to_string()) };
-        }
-        if let Some(inbox) = value.get("projections").and_then(|p| p.get("values")).and_then(|v| v.get("inbox")) {
-            self.inbox_next_turn = parse_inbox_box(inbox.get("next-turn"));
-            self.inbox_next_step = parse_inbox_box(inbox.get("next-step"));
-        }
-        // todos 投影：nullable——null/缺席视为空清单。
-        if let Some(tv) = value.get("projections").and_then(|p| p.get("values")).and_then(|v| v.get("todos")) {
-            self.todos = parse_todos(tv);
+        if let Some(values) = value.get("projections").and_then(|p| p.get("values")).and_then(Value::as_object) {
+            for (k, v) in values {
+                self.apply_projection_value(k, v);
+            }
         }
         let Some(records) = value.get("records").and_then(Value::as_array) else {
             let keys = value
@@ -468,6 +728,14 @@ impl Timeline {
         self.has_more = value.get("hasMore").and_then(Value::as_bool) == Some(true);
         for r in records {
             self.fold_record(r);
+        }
+        // tail records 里的 turn/end·step/end 不得把整日志权威 sessionStats 累加偏大：重涂一次投影值。
+        if let Some(ss) = value
+            .get("projections")
+            .and_then(|p| p.get("values"))
+            .and_then(|v| v.get("sessionStats"))
+        {
+            self.apply_projection_value("sessionStats", ss);
         }
     }
 
@@ -552,6 +820,15 @@ impl Timeline {
                             last.time = Some(time);
                         }
                     }
+                } else if kind == "goal" {
+                    if let Some(round) = data
+                        .get("source")
+                        .and_then(|s| s.get("round"))
+                        .and_then(Value::as_u64)
+                        && let Some(g) = self.goal.as_mut()
+                    {
+                        g.rounds_started = round;
+                    }
                 }
                 // host 注入上下文（runtime-context/skill-catalog/time-context）：
                 // 官方 GUI 从不渲染——视觉噪声；capture 帧留档即开发排查面。
@@ -628,7 +905,19 @@ impl Timeline {
             "turn/end" => {
                 self.close_step();
                 self.working = None;
+                self.turn_count += 1;
                 let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
+                let dur = if time > 0 {
+                    self.turn_starts.remove(&turn).and_then(|t0| {
+                        let ms = time.saturating_sub(t0);
+                        if ms == 0 { None } else { Some(ms) }
+                    })
+                } else {
+                    None
+                };
+                if let Some(ms) = dur {
+                    self.total_duration_ms += ms;
+                }
                 let reason = data
                     .get("reason")
                     .and_then(|r| r.get("kind"))
@@ -646,20 +935,12 @@ impl Timeline {
                     self.push(RowKind::Error, format!("turn {turn} 失败: {msg}"));
                 } else if reason == "aborted" {
                     self.push(RowKind::Boundary, format!("turn {turn} 已中止"));
-                if let Some(row) = self.rows.last_mut() {
-                    row.time = if time > 0 { Some(time) } else { None };
-                }
+                    if let Some(row) = self.rows.last_mut() {
+                        row.time = if time > 0 { Some(time) } else { None };
+                    }
                 } else {
                     // 时长后缀（官方「Completed in 3s」等价面）——start 缺失
                     //（跨页快照）则不显；<1s  granularity 抹平为 1s 防抖。
-                    let dur = if time > 0 {
-                        self.turn_starts.remove(&turn).and_then(|t0| {
-                            let ms = time.saturating_sub(t0);
-                            if ms == 0 { None } else { Some(ms) }
-                        })
-                    } else {
-                        None
-                    };
                     if let Some(ms) = dur {
                         let out_total: u64 = self
                             .usage_steps
@@ -683,10 +964,10 @@ impl Timeline {
                     // 官方形态：「已完成，用时 3 秒」——turn/原因细节不出现。
                     let head = if reason == "completed" { "已完成" } else { "已结束" };
                     self.push(RowKind::Boundary, format!("{head}{suffix}"));
-                if let Some(row) = self.rows.last_mut() {
-                    row.time = if time > 0 { Some(time) } else { None };
-                    row.turn_dur = dur;
-                }
+                    if let Some(row) = self.rows.last_mut() {
+                        row.time = if time > 0 { Some(time) } else { None };
+                        row.turn_dur = dur;
+                    }
                 }
             }
             "approval/asked" => {
@@ -783,6 +1064,7 @@ impl Timeline {
             }
             "step/end" => {
                 self.working = None;
+                self.step_count += 1;
             }
             "session/title" => {
                 if let Some(t) = data.get("title").and_then(Value::as_str).or_else(|| data.as_str()) {
@@ -867,6 +1149,37 @@ impl Timeline {
                 // 不落行：todos 是状态而非事件，UI 常驻条渲染（与 inbox 同哲学）。
                 if let Some(tv) = data.get("todos") {
                     self.todos = parse_todos(tv);
+                }
+            }
+            "goal/change" => {
+                if data.get("operation").and_then(Value::as_str) == Some("clear") {
+                    self.goal = None;
+                } else {
+                    self.apply_projection_value("goal", data);
+                }
+            }
+            "plan/mode" => {
+                if let Some(active) = data.get("active").and_then(Value::as_bool) {
+                    self.plan_active = active;
+                }
+            }
+            "subagent/descriptor" => {
+                if let Some(mode) = data.get("mode").and_then(Value::as_str) {
+                    self.subagent_mode = Some(mode.to_string());
+                }
+            }
+            "subagent/catalog" => {
+                if let Some(id) = data.get("childId").and_then(Value::as_str) {
+                    let mode = data.get("mode").and_then(Value::as_str).unwrap_or("unknown").to_string();
+                    let label = data.get("label").and_then(Value::as_str).unwrap_or("").to_string();
+                    if let Some(existing) = self.subagents.iter_mut().find(|e| e.id == id) {
+                        existing.mode = mode;
+                        if !label.is_empty() {
+                            existing.label = label;
+                        }
+                    } else {
+                        self.subagents.push(SubagentEntry { id: id.to_string(), mode, label });
+                    }
                 }
             }
             "command/run" => {
@@ -1002,7 +1315,11 @@ impl Timeline {
             let out = u.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
             let cr = u.get("cacheReadTokens").and_then(Value::as_u64).unwrap_or(0);
             let cw = u.get("cacheWriteTokens").and_then(Value::as_u64).unwrap_or(0);
+            let reas = u.get("reasoningTokens").and_then(Value::as_u64).unwrap_or(0);
             self.usage_steps.insert((turn, step), (inp, out, cr, cw));
+            if reas > 0 {
+                self.reasoning_steps.insert((turn, step), reas);
+            }
             if inp > 0 {
                 usage_input = Some(inp);
             }
@@ -1928,6 +2245,131 @@ mod tests {
         let a = tl.deliverables.iter().find(|(p, _)| p == "out/a.md").unwrap();
         assert_eq!(a.1, "终稿");
         assert!(tl.deliverables.iter().any(|(p, _)| p == "out/b.txt"));
+    }
+
+    #[test]
+    fn wave2_projections_and_live_events() {
+        let mut tl = Timeline::default();
+        tl.fold(&serde_json::json!({
+            "type": "snapshot",
+            "projections": {
+                "values": {
+                    "title": "Demo",
+                    "goal": {
+                        "goal": {
+                            "id": "g-1",
+                            "revision": 3,
+                            "objective": "完成 1:1 复刻",
+                            "phase": "blocked",
+                            "blockedReason": { "code": "USER", "message": "需要确认" },
+                            "maxGoalRounds": 10
+                        },
+                        "roundsStarted": 2
+                    },
+                    "plan": { "active": false, "pending": true },
+                    "contextPressure": { "projectedTokens": 45000, "contextWindow": 128000 },
+                    "contextBreakdown": { "systemTokens": 3000, "toolsTokens": 12000, "messageTokens": 30000 },
+                    "subagent": { "mode": "continuable", "label": "研究员", "seq": 1 },
+                    "subagentCatalog": [
+                        { "id": "sub-1", "mode": "continuable", "label": "研究员", "createdAt": 1 }
+                    ],
+                    "sessionStats": {
+                        "turns": 4,
+                        "steps": 9,
+                        "llmMs": 8000,
+                        "toolMs": 2000,
+                        "ttftMs": 1800,
+                        "ttftSteps": 4,
+                        "decodeMs": 4000,
+                        "decodeTokens": 200
+                    }
+                }
+            },
+            "records": [
+                { "type": "event", "event": { "seq": 1, "type": "turn/start", "time": 1000, "data": { "turn": 5 } } },
+                { "type": "event", "event": { "seq": 2, "type": "step/start", "time": 1010, "data": { "turn": 5, "step": 10 } } },
+                { "type": "event", "event": { "seq": 3, "type": "step/end", "time": 1500, "data": { "turn": 5, "step": 10 } } },
+                { "type": "event", "event": { "seq": 4, "type": "turn/end", "time": 2000, "data": { "turn": 5, "reason": { "kind": "completed" } } } }
+            ]
+        }));
+        assert!(tl.plan_active);
+        assert_eq!(tl.context_window, 128000);
+        assert_eq!(tl.context_used_tokens, 45000);
+        assert_eq!(tl.latest_input(), 45000);
+        assert_eq!(
+            tl.context_breakdown,
+            Some(ContextBreakdown {
+                system_tokens: 3000,
+                tools_tokens: 12000,
+                message_tokens: 30000,
+            })
+        );
+        assert_eq!(tl.subagent_mode.as_deref(), Some("continuable"));
+        assert_eq!(tl.subagents.len(), 1);
+        assert_eq!(tl.turn_count, 4);
+        assert_eq!(tl.step_count, 9);
+        assert_eq!(tl.total_duration_ms, 10000);
+        let g = tl.goal.as_ref().unwrap();
+        assert_eq!(g.id, "g-1");
+        assert_eq!(g.rounds_started, 2);
+        assert_eq!(g.blocked_reason.as_deref(), Some("需要确认"));
+
+        // 实时事件：goal round 递增 + plan/mode 关闭 + subagent/catalog 新增 + assistant reasoningTokens
+        tl.fold(&serde_json::json!({
+            "type": "event",
+            "event": {
+                "seq": 5,
+                "type": "user/message",
+                "time": 3000,
+                "data": {
+                    "source": { "kind": "goal", "round": 3 },
+                    "message": { "content": [{ "type": "text", "text": "go" }] }
+                }
+            }
+        }));
+        assert_eq!(tl.goal.as_ref().unwrap().rounds_started, 3);
+        tl.fold(&serde_json::json!({
+            "type": "event",
+            "event": { "seq": 6, "type": "plan/mode", "data": { "active": false } }
+        }));
+        assert!(!tl.plan_active);
+        tl.fold(&serde_json::json!({
+            "type": "event",
+            "event": { "seq": 7, "type": "subagent/catalog", "data": { "childId": "sub-2", "mode": "one-shot", "label": "侦察" } }
+        }));
+        assert_eq!(tl.subagents.len(), 2);
+        tl.fold(&serde_json::json!({
+            "type": "event",
+            "event": {
+                "seq": 8,
+                "type": "assistant/message",
+                "data": {
+                    "turn": 6,
+                    "step": 1,
+                    "usage": { "inputTokens": 100, "outputTokens": 50, "reasoningTokens": 12 },
+                    "message": { "content": [{ "type": "text", "text": "ok" }] }
+                }
+            }
+        }));
+        let (ui, out, cr, cw, reas) = tl.token_usage_detailed();
+        assert_eq!(ui, 100);
+        assert_eq!(cr, 0);
+        assert_eq!(cw, 0);
+        assert_eq!(reas, 12);
+        assert_eq!(out, 50);
+
+        tl.fold(&serde_json::json!({
+            "type": "event",
+            "event": { "seq": 9, "type": "goal/change", "data": { "operation": "clear" } }
+        }));
+        assert!(tl.goal.is_none());
+
+        tl.fold(&serde_json::json!({
+            "type": "projection",
+            "key": "plan",
+            "value": { "active": true }
+        }));
+        assert!(tl.plan_active);
     }
 
 }

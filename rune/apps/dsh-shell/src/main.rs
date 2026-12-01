@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+mod composer;
+mod header;
 mod icons;
 mod net;
 mod sidebar;
@@ -25,7 +27,7 @@ use rune::{
     App, AppSpec, Color, Cursor, Cx, Drag, El, Phase, ScrollSpec, TextEdit, Tx, Waker, col, el,
     icon, row, spacer, text, text_input,
 };
-use rune_kit::{Dialog, Markdown, MarkdownStyle, Placement, Popover};
+use rune_kit::{Dialog, Markdown, MarkdownStyle};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -57,37 +59,73 @@ pub(crate) struct Waterfall {
     answer_error: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct QuestionIntent {
+    pub(crate) kind: String,
+    pub(crate) approve: String,
+    #[allow(dead_code)]
+    pub(crate) call_id: Option<String>,
+}
+
 /// user-questions waterfall 的单个问题（host dsh-user-questions questionSchema 形状）。
 #[derive(Debug, Clone)]
 pub(crate) struct Question {
-    id: String,
-    question: String,
-    header: Option<String>,
-    detail: Option<String>,
+    pub(crate) id: String,
+    pub(crate) question: String,
+    pub(crate) header: Option<String>,
+    pub(crate) detail: Option<String>,
     /// (label, description?) 选项对；空数组 = 纯文本回答题。
-    options: Vec<(String, Option<String>)>,
-    multi_select: bool,
+    pub(crate) options: Vec<(String, Option<String>)>,
+    pub(crate) multi_select: bool,
+    pub(crate) intent: Option<QuestionIntent>,
 }
 
-/// 一个进行中的 user-questions waterfall 卡片。与审批不同：waterfall 请求里
-/// 没有 callId（host ask() 只传 {questions,agent?,signal}），无法可靠关联
-/// 时间线行——渲染为 composer 上方的独立卡片区，按 eventId 管理生命周期。
 #[derive(Debug)]
 pub(crate) struct QuestionCard {
-    event_id: String,
+    pub(crate) event_id: String,
     /// waterfall 帧的 agentId（同审批，实证等于 session id）。
     pub(crate) session_id: String,
-    questions: Vec<Question>,
+    pub(crate) questions: Vec<Question>,
     /// 与 questions 同索引的作答状态：已选 label 集。
-    selections: Vec<Vec<String>>,
+    pub(crate) selections: Vec<Vec<String>>,
     /// 与 questions 同索引的自定义文本输入（"Other" 自由文本路径）。
-    customs: Vec<TextEdit>,
+    pub(crate) customs: Vec<TextEdit>,
+    pub(crate) current_index: usize,
+    pub(crate) minimized: bool,
     pub(crate) submitted: bool,
-    answer_error: Option<String>,
+    pub(crate) answer_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UploadStatus {
+    Uploading,
+    Ready(String),
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingUpload {
+    pub(crate) local_id: u64,
+    pub(crate) name: String,
+    pub(crate) bytes: std::sync::Arc<[u8]>,
+    pub(crate) status: UploadStatus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ModelMenuPane {
+pub(crate) enum ViewTab {
+    Conversation,
+    Trajectory,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatsPopover {
+    Time,
+    Usage,
+    Context,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelMenuPane {
     Root,
     Model,
     Effort,
@@ -163,11 +201,11 @@ impl ArchivedFilter {
 }
 
 pub(crate) struct State {
-    input: TextEdit,
+    pub(crate) input: TextEdit,
     pub(crate) conn: Conn,
     pub(crate) sessions: Vec<SessionInfo>,
     pub(crate) selected: Option<String>,
-    timeline: Timeline,
+    pub(crate) timeline: Timeline,
     global_events: u64,
     host: Option<net::SharedHost>,
     smoke: bool,
@@ -180,7 +218,7 @@ pub(crate) struct State {
     /// 进行中的 user-questions 卡片（同 waterfall 生命周期：连接死即作废）。
     pub(crate) question_cards: Vec<QuestionCard>,
     /// 已移除卡片的编辑孤儿接收槽（on_edit 必须返回 &mut TextEdit，无处可写时落这里）。
-    orphan_edit: TextEdit,
+    pub(crate) orphan_edit: TextEdit,
     /// smoke 自动应答：approve=true / deny=false（DSH_SHELL_SMOKE_ANSWER）。
     smoke_answer: Option<bool>,
     /// 工作指示动画节拍（poll 按 clock 推进）。
@@ -197,12 +235,12 @@ pub(crate) struct State {
     /// 触发 load_older，端到端验证翻页链路；0 = 不自动。
     smoke_pages_left: u8,
     /// modelCatalog 的 UI 投影：mux 连通后到达（重连重查覆盖）。
-    catalog: Option<net::CatalogInfo>,
+    pub(crate) catalog: Option<net::CatalogInfo>,
     /// 模型选择下拉的开合与两级 pane（官方 root/model/effort drill 菜单）。
-    model_open: bool,
-    model_menu_pane: ModelMenuPane,
+    pub(crate) model_open: bool,
+    pub(crate) model_menu_pane: ModelMenuPane,
     /// 模型 pane 的搜索框（choices > 4 时官方显示）。
-    model_search_edit: TextEdit,
+    pub(crate) model_search_edit: TextEdit,
     /// 归档会话全集（workspace/follow baseline / archive 响应同语义替换）。
     pub(crate) archived: std::collections::BTreeSet<String>,
     /// 行内二段确认的待归档会话 id（一点 ✕ armed，二点确认执行）。
@@ -253,7 +291,7 @@ pub(crate) struct State {
     /// 最近一次删除失败（保留 Dialog 并展示错误）。
     pub(crate) delete_workspace_error: Option<String>,
     /// hero 首条 prompt：session/create 受理后随 SessionCreated 补发（官方 home composer 语义）。
-    pending_launch_prompt: Option<(String, Vec<String>, Vec<(String, String)>)>,
+    pending_launch_prompt: Option<(String, Vec<String>, Vec<(String, String)>, String)>,
     /// workspace 注册表镜像（workspace/follow 全集上行——net 层维护增量）。
     /// 侧栏分组标题/成员序的权威来源；空=host 无注册 workspace（纯 cwd 回落）。
     pub(crate) workspaces: Vec<net::WorkspaceInfo>,
@@ -273,45 +311,51 @@ pub(crate) struct State {
     /// query 回显做过期守卫（旧查询后到丢弃）。
     pub(crate) search_results: Option<(String, Vec<(String, String)>)>,
     /// composer 历史：已发 prompt（新→旧 push 尾，上限 100 滚动）。
-    history: std::collections::VecDeque<String>,
+    pub(crate) history: std::collections::VecDeque<String>,
     /// 召回导航位：None = 未在召回；Some(i) = history[i] 正在输入框。
-    history_nav: Option<usize>,
+    pub(crate) history_nav: Option<usize>,
     /// 召回开始时输入框的草稿（Down 越过最新条恢复——shell 语义）。
-    history_draft: String,
+    pub(crate) history_draft: String,
     /// React 兼容层（web GUI 表面）的 token URL——boot/重生时由 net 更新；
     /// None = host 未就绪。按需加载语义：仅用户点击才开浏览器，否则零占用。
     pub(crate) web_url: Option<String>,
     /// 设置面板开关（⚙ 触发，overlay 模态）。
     pub(crate) settings_open: bool,
     /// 文件预览 overlay：(路径, 内容或错误文案, 截断标记)——交付物/文件引用点击的内联预览。
-    preview: Option<(String, Result<String, String>, bool)>,
+    pub(crate) preview: Option<(String, Result<String, String>, bool)>,
     /// access-mode 菜单开合——composer 权限 chip 的下拉。
-    perm_menu_open: bool,
+    pub(crate) perm_menu_open: bool,
     /// Standard mode 菜单开合 + agent 预设目录缓存（懒拉取）：(id, name, description, isDefault)。
-    preset_menu_open: bool,
-    /// 编辑器打开菜单（📂▾——官方 More ways to open 等价面）。
-    editor_menu_open: bool,
+    pub(crate) preset_menu_open: bool,
     /// danger-full-access 风险门挂起态：Some(line) = 待确认的 /permission 命令。
-    perm_risk_pending: Option<String>,
-    agent_presets: Vec<(String, String, String, bool)>,
-    agent_presets_fetched: bool,
+    pub(crate) perm_risk_pending: Option<String>,
+    pub(crate) perm_risk_ack: bool,
+    pub(crate) perm_catalog: Option<net::PermissionCatalog>,
+    pub(crate) staged_agent_preset: Option<String>,
+    pub(crate) agent_presets: Vec<(String, String, String, bool)>,
+    pub(crate) agent_presets_fetched: bool,
     /// 兼容层总开关（持久化 %APPDATA%/dsh-shell/settings.json）。
     pub(crate) compat_enabled: bool,
     /// 本次运行内是否开过浏览器（状态行显示用，不持久化）。
     compat_opened_once: bool,
     /// 当前会话的后台任务花名册（job/list 整集替换帧驱动；空=隐藏条带）。
-    jobs: Vec<net::JobInfo>,
+    pub(crate) jobs: Vec<net::JobInfo>,
     /// 展开观察中的任务 id（None=全部收起——v1 单任务展开）。
-    job_expanded: Option<String>,
+    pub(crate) job_expanded: Option<String>,
     /// 任务输出累积尾部（有界滚动——8KB 截头保尾；lossy=retention 丢头标记）。
-    job_output: String,
-    job_output_lossy: bool,
+    pub(crate) job_output: String,
+    pub(crate) job_output_lossy: bool,
+    pub(crate) job_kill_armed: Option<(String, f64)>,
+    pub(crate) cleared_job_ids: std::collections::BTreeSet<String>,
+    pub(crate) jobs_settled_open: Option<bool>,
     /// @ 文件提及：活动 token 文本（含 @，用于过期判定——空串=无活动 token）。
-    at_token: String,
+    pub(crate) at_token: String,
     /// 候选结果（path, is_dir）——仅在 at_token 非空时有意义。
-    at_candidates: Vec<(String, bool)>,
-    /// 主区视图 tab：false=对话 true=轨迹（官方双 tab——轨迹为执行账本视图）。
-    view_trajectory: bool,
+    pub(crate) at_candidates: Vec<(String, bool)>,
+    pub(crate) session_ref_candidates: Vec<net::SessionRefCandidate>,
+    pub(crate) trigger_highlight: usize,
+    /// 按会话记忆的 tab：Conversation | Trajectory。
+    pub(crate) session_tabs: std::collections::HashMap<String, ViewTab>,
     /// 轨迹账本折叠的回合集合（boundary 行 id）——官方组头折叠等价面。
     collapsed_turns: std::collections::HashSet<u64>,
     /// 轨迹账本展开全文的行集合——官方单元格展开等价面。
@@ -337,21 +381,47 @@ pub(crate) struct State {
     /// 本端发起归档后等待 ArchivedSessions 回执触发 6 秒撤销 toast。
     pub(crate) pending_archive_toast: Option<String>,
     archive_toast: Option<(String, f64)>,
+    pub(crate) toast_msg: Option<(String, f64)>,
     /// 系统主题：启动时注册表检测（true=dark）。
     pub(crate) dark: bool,
     /// 待发送图片附件（composer 粘贴捕获）——发送后清空。
-    pending_images: Vec<PendingImage>,
-    /// 待发送文件附件（📎 选取，字节已入内存——receipt 上传在发送时进行）。
-    pending_files: Vec<(String, std::sync::Arc<[u8]>)>,
+    pub(crate) pending_images: Vec<PendingImage>,
+    pub(crate) image_lightbox: Option<usize>,
+    /// 待发送文件附件（选中/拖入后立即 eager 二进制上传换取 receiptId）。
+    pub(crate) pending_uploads: Vec<PendingUpload>,
+    pub(crate) next_upload_id: u64,
+    /// 每个会话独立草稿 + 失败发送恢复缓冲。
+    pub(crate) drafts: std::collections::HashMap<String, String>,
+    pub(crate) last_sent_draft: Option<(String, String)>,
+    pub(crate) busy_enter_mode: String,
     /// 排队项编辑态：正在行内编辑的 itemId；queue_edit 是其文本模型。
-    queue_editing: Option<String>,
-    queue_edit: TextEdit,
+    pub(crate) queue_editing: Option<String>,
+    pub(crate) queue_edit: TextEdit,
     /// 斜杠命令目录缓存：sessionId → (name, description) 列表——自动补全数据源。
-    command_catalogs: std::collections::HashMap<String, Vec<(String, String)>>,
+    pub(crate) command_catalogs: std::collections::HashMap<String, Vec<(String, String)>>,
     /// skill 目录缓存：与命令同生命周期——合并进斜杠候选（上游 skill 触发符同为 "/"）。
-    skill_catalogs: std::collections::HashMap<String, Vec<(String, String)>>,
+    pub(crate) skill_catalogs: std::collections::HashMap<String, Vec<(String, String)>>,
     /// 已请求过目录的会话（懒加载去重——输入 `/` 才触发，失败不重复打扰）。
-    catalog_requested: std::collections::HashSet<String>,
+    pub(crate) catalog_requested: std::collections::HashSet<String>,
+    /// Wave 2 头部 & 底部弹出层与状态。
+    pub(crate) hero_workspace_open: bool,
+    pub(crate) hero_preset_open: bool,
+    pub(crate) subagent_popover_open: bool,
+    pub(crate) jobs_popover_open: bool,
+    pub(crate) open_in_app_open: bool,
+    pub(crate) header_more_open: bool,
+    pub(crate) feedback_dialog_open: bool,
+    pub(crate) feedback_category: String,
+    pub(crate) feedback_edit: TextEdit,
+    pub(crate) open_in_apps: Vec<net::OpenInAppInfo>,
+    pub(crate) open_in_app_choice: String,
+    pub(crate) right_sidebar_open: bool,
+    pub(crate) goal_editing: bool,
+    pub(crate) goal_edit: TextEdit,
+    pub(crate) goal_armed: bool,
+    pub(crate) todo_collapsed: bool,
+    pub(crate) stats_popover: Option<StatsPopover>,
+    pub(crate) esc_stop_armed_at: Option<f64>,
 }
 
 fn smoke_enabled() -> bool {
@@ -477,8 +547,10 @@ impl State {
             preview: None,
             perm_menu_open: false,
             preset_menu_open: false,
-            editor_menu_open: false,
             perm_risk_pending: None,
+            perm_risk_ack: false,
+            perm_catalog: None,
+            staged_agent_preset: None,
             agent_presets: Vec::new(),
             agent_presets_fetched: false,
             compat_enabled: settings.compat_enabled,
@@ -487,9 +559,14 @@ impl State {
             job_expanded: None,
             job_output: String::new(),
             job_output_lossy: false,
+            job_kill_armed: None,
+            cleared_job_ids: std::collections::BTreeSet::new(),
+            jobs_settled_open: None,
             at_token: String::new(),
             at_candidates: Vec::new(),
-            view_trajectory: false,
+            session_ref_candidates: Vec::new(),
+            trigger_highlight: 0,
+            session_tabs: std::collections::HashMap::new(),
             collapsed_turns: std::collections::HashSet::new(),
             expanded_traj_rows: std::collections::HashSet::new(),
             view_jobs: false,
@@ -504,14 +581,81 @@ impl State {
             unread_done: std::collections::HashSet::new(),
             pending_archive_toast: None,
             archive_toast: None,
+            toast_msg: None,
             dark: system_dark(),
             pending_images: Vec::new(),
-            pending_files: Vec::new(),
+            image_lightbox: None,
+            pending_uploads: Vec::new(),
+            next_upload_id: 1,
+            drafts: std::collections::HashMap::new(),
+            last_sent_draft: None,
+            busy_enter_mode: settings.busy_enter_mode,
             queue_editing: None,
             queue_edit: TextEdit::default(),
             command_catalogs: std::collections::HashMap::new(),
             skill_catalogs: std::collections::HashMap::new(),
             catalog_requested: std::collections::HashSet::new(),
+            hero_workspace_open: false,
+            hero_preset_open: false,
+            subagent_popover_open: false,
+            jobs_popover_open: false,
+            open_in_app_open: false,
+            header_more_open: false,
+            feedback_dialog_open: false,
+            feedback_category: "task-result".to_string(),
+            feedback_edit: TextEdit::default(),
+            open_in_apps: Vec::new(),
+            open_in_app_choice: settings.open_in_app_choice,
+            right_sidebar_open: false,
+            goal_editing: false,
+            goal_edit: TextEdit::default(),
+            goal_armed: false,
+            todo_collapsed: false,
+            stats_popover: None,
+            esc_stop_armed_at: None,
+        }
+    }
+
+    pub(crate) fn is_hero_mode(&self) -> bool {
+        if self.view_jobs || self.view_plugins {
+            return false;
+        }
+        if self.selected.is_none() {
+            return true;
+        }
+        if !self.timeline.rows.is_empty() || self.timeline.working.is_some() {
+            return false;
+        }
+        !self.sessions.iter().any(|x| Some(&x.id) == self.selected.as_ref() && (!x.blank || x.running))
+    }
+
+    pub(crate) fn current_cwd(&self) -> String {
+        self.selected
+            .as_deref()
+            .and_then(|sid| self.sessions.iter().find(|x| x.id == sid))
+            .map(|x| x.cwd.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn current_session_running(&self) -> bool {
+        let s_running = self
+            .selected
+            .as_deref()
+            .and_then(|sid| self.sessions.iter().find(|x| x.id == sid))
+            .is_some_and(|x| x.running);
+        s_running || self.timeline.working.is_some()
+    }
+
+    pub(crate) fn view_tab(&self) -> ViewTab {
+        self.selected
+            .as_deref()
+            .and_then(|sid| self.session_tabs.get(sid).copied())
+            .unwrap_or(ViewTab::Conversation)
+    }
+
+    pub(crate) fn set_view_tab(&mut self, tab: ViewTab) {
+        if let Some(sid) = self.selected.clone() {
+            self.session_tabs.insert(sid, tab);
         }
     }
 
@@ -544,9 +688,36 @@ impl State {
         self.view_jobs = false;
         self.view_plugins = false;
         self.unread_done.remove(&id);
+        close_all_popovers(self);
         if self.selected.as_deref() == Some(id.as_str()) {
             return;
         }
+        // Per-session 草稿保存与恢复
+        if let Some(prev) = self.selected.clone() {
+            if self.input.text.is_empty() {
+                self.drafts.remove(&prev);
+            } else {
+                self.drafts.insert(prev, self.input.text.clone());
+            }
+        }
+        let restored = self.drafts.get(&id).cloned().unwrap_or_default();
+        let mut next_input = TextEdit::default();
+        if !restored.is_empty() {
+            next_input.insert(&restored);
+        }
+        self.input = next_input;
+        self.at_token.clear();
+        self.at_candidates.clear();
+        self.session_ref_candidates.clear();
+        self.pending_images.clear();
+        self.pending_uploads.clear();
+        self.job_kill_armed = None;
+        self.cleared_job_ids.clear();
+        self.jobs_settled_open = None;
+        self.job_expanded = None;
+        self.goal_editing = false;
+        self.goal_armed = false;
+
         self.selected = Some(id.clone());
         expand_current_group_once(self);
         self.jobs.clear();
@@ -555,6 +726,7 @@ impl State {
         self.page_anchor = None;
         self.page_exhausted = false;
         self.send(Cmd::FeedbackList { session_id: id.clone() });
+        self.send(Cmd::GoalAction { session_id: id.clone(), kind: net::GoalActionKind::Get });
         // subagent 子会话寻址：parent_id 来自 sessions 元数据（api-session/added
         // 实证携带）——kind:"subagent" 直 follow 才不出 session/ 错误。
         let parent_id = self.sessions.iter().find(|x| x.id == id).and_then(|x| {
@@ -563,27 +735,81 @@ impl State {
         self.send(Cmd::Follow { id, parent_id });
     }
 
-    fn submit_prompt(&mut self) {
+    pub(crate) fn submit_prompt(&mut self) {
+        let mode = if self.current_session_running() && self.busy_enter_mode == "steer" {
+            "steer"
+        } else {
+            "queue"
+        };
+        self.submit_prompt_with_mode(mode);
+    }
+
+    pub(crate) fn submit_complementary(&mut self) {
+        let running = self.current_session_running();
+        let empty = self.input.text.trim().is_empty()
+            && self.pending_images.is_empty()
+            && self.pending_uploads.is_empty();
+        if running && empty {
+            if let Some(sid) = self.selected.clone() {
+                let ids: Vec<String> = self
+                    .timeline
+                    .inbox_next_step
+                    .iter()
+                    .chain(self.timeline.inbox_next_turn.iter())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for item_id in ids {
+                    self.send(Cmd::SteerQueued {
+                        session_id: sid.clone(),
+                        item_id,
+                    });
+                }
+            }
+            return;
+        }
+        let mode = if running {
+            if self.busy_enter_mode == "steer" { "queue" } else { "steer" }
+        } else {
+            "queue"
+        };
+        self.submit_prompt_with_mode(mode);
+    }
+
+    fn submit_prompt_with_mode(&mut self, mode: &str) {
         let text = self.input.text.trim().to_string();
-        // 空文本+有附件可发（官方客户端同行为——附件本身就是 prompt）。
-        if text.is_empty() && self.pending_images.is_empty() && self.pending_files.is_empty() {
+        if text.is_empty() && self.pending_images.is_empty() && self.pending_uploads.is_empty() {
+            return;
+        }
+        if self.pending_uploads.iter().any(|u| matches!(u.status, UploadStatus::Uploading | UploadStatus::Failed(_))) {
             return;
         }
         let images: Vec<String> = self.pending_images.iter().map(|pi| base64_encode(&pi.png)).collect();
-        let files: Vec<(String, String)> = self.pending_files.iter().map(|(n, b)| (n.clone(), base64_encode(b))).collect();
+        let mut receipts = Vec::new();
+        let mut raw_files = Vec::new();
+        for u in &self.pending_uploads {
+            match &u.status {
+                UploadStatus::Ready(r) => receipts.push(r.clone()),
+                _ => raw_files.push((u.name.clone(), base64_encode(&u.bytes))),
+            }
+        }
         let Some(session_id) = self.selected.clone() else {
             // 官方 home/hero composer：第一条输入隐式创建会话，而不是报错赶用户去左侧。
             self.input.clear();
             self.pending_images.clear();
-            self.pending_files.clear();
-            self.pending_launch_prompt = Some((text, images, files));
+            self.pending_uploads.clear();
+            self.pending_launch_prompt = Some((text, images, raw_files, mode.to_string()));
             let cwd = self.new_session_cwd.text.trim().to_string();
             self.send(Cmd::CreateSession { cwd });
             return;
         };
+        self.last_sent_draft = Some((session_id.clone(), self.input.text.clone()));
         self.input.clear();
+        self.drafts.remove(&session_id);
+        self.at_token.clear();
+        self.at_candidates.clear();
+        self.session_ref_candidates.clear();
         // 历史入栈：连续重复去重（shell 惯例）；上限 100 滚动淘汰最旧。
-        if self.history.back().map(String::as_str) != Some(text.as_str()) {
+        if !text.is_empty() && self.history.back().map(String::as_str) != Some(text.as_str()) {
             self.history.push_back(text.clone());
             while self.history.len() > 100 {
                 self.history.pop_front();
@@ -591,26 +817,41 @@ impl State {
         }
         self.history_nav = None;
         self.history_draft.clear();
-        // 斜杠命令路由：host 有独立命令执行系统（commands/execute），prompt 路径
-        // 不拦截 `/`（实证：`/permission` 作 prompt 落普通 user/message 进 LLM）。
-        // NoMatch 时回退 prompt——用户真心想发的斜杠文本不会被吞。
-        // 斜杠路由只对纯文本生效（带图必是 prompt——命令系统不理解附件）。
-        if images.is_empty() && files.is_empty() && text.starts_with('/') && text.len() > 1 && text.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()) {
+        if images.is_empty()
+            && self.pending_uploads.is_empty()
+            && text.starts_with('/')
+            && text.len() > 1
+            && text.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic())
+        {
             self.send(Cmd::RunCommand { session_id, line: text });
         } else {
             self.pending_images.clear();
-            self.pending_files.clear();
-            self.send(Cmd::Prompt { session_id, text, images, files });
+            self.pending_uploads.clear();
+            self.send(Cmd::Prompt {
+                session_id,
+                text,
+                images,
+                files: raw_files,
+                file_receipts: receipts,
+                mode: mode.to_string(),
+            });
         }
     }
 
     /// NoMatch 回退：命令未注册时把原文当普通 prompt 重发（绕过命令路由防循环）。
     fn send_as_prompt(&mut self, session_id: String, text: String) {
-        self.send(Cmd::Prompt { session_id, text, images: Vec::new(), files: Vec::new() });
+        self.send(Cmd::Prompt {
+            session_id,
+            text,
+            images: Vec::new(),
+            files: Vec::new(),
+            file_receipts: Vec::new(),
+            mode: "queue".to_string(),
+        });
     }
 
     /// 回答审批——按钮处理器与 smoke 自动应答共用同一入口（wire 路径完全一致）。
-    fn answer_waterfall(&mut self, event_id: &str, approve: bool) {
+    pub(crate) fn answer_waterfall(&mut self, event_id: &str, approve: bool) {
         if let Some(w) = self.waterfalls.iter_mut().find(|w| w.event_id == event_id) {
             if w.answered.is_some() {
                 return;
@@ -623,7 +864,7 @@ impl State {
     }
 
     /// 切换问题选项选中态。单选替换整个选中集，多选 toggle。
-    fn toggle_option(&mut self, event_id: &str, question_id: &str, label: &str) {
+    pub(crate) fn toggle_option(&mut self, event_id: &str, question_id: &str, label: &str) {
         let Some(card) = self.question_cards.iter_mut().find(|c| c.event_id == event_id) else { return };
         if card.submitted {
             return;
@@ -641,9 +882,63 @@ impl State {
         }
     }
 
+    pub(crate) fn select_single_and_answer(&mut self, event_id: &str, question_id: &str, label: &str) {
+        if let Some(card) = self.question_cards.iter_mut().find(|c| c.event_id == event_id)
+            && !card.submitted
+            && let Some(qi) = card.questions.iter().position(|q| q.id == question_id)
+        {
+            card.selections[qi] = vec![label.to_string()];
+        }
+        self.answer_questions(event_id);
+    }
+
+    pub(crate) fn skip_or_advance_question(&mut self, event_id: &str, qi: usize) {
+        let should_submit = if let Some(card) = self.question_cards.iter_mut().find(|c| c.event_id == event_id) {
+            if card.submitted {
+                return;
+            }
+            card.selections[qi].clear();
+            card.customs[qi].clear();
+            if qi + 1 < card.questions.len() {
+                card.current_index = qi + 1;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if should_submit {
+            self.answer_questions(event_id);
+        }
+    }
+
+    pub(crate) fn dismiss_questions(&mut self, event_id: &str) {
+        self.question_cards.retain(|c| c.event_id != event_id);
+        self.send(Cmd::AnswerWaterfall {
+            event_id: event_id.to_string(),
+            value: serde_json::json!({"answers": []}),
+        });
+    }
+
+    pub(crate) fn retry_upload(&mut self, local_id: u64) {
+        let Some(sid) = self.selected.clone() else { return };
+        if let Some(u) = self.pending_uploads.iter_mut().find(|u| u.local_id == local_id) {
+            u.status = UploadStatus::Uploading;
+            let name = u.name.clone();
+            let bytes = u.bytes.to_vec();
+            self.send(Cmd::UploadFileBinary {
+                session_id: sid,
+                local_id,
+                name,
+                bytes,
+            });
+        }
+    }
+
     /// 提交问题卡片回答：每题聚合 selected + custom 为 `{answers:[…]}` 批次
     /// （host answerSchema 形状），与按钮处理器/smoke 自动应答共用同一入口。
-    fn answer_questions(&mut self, event_id: &str) {
+    pub(crate) fn answer_questions(&mut self, event_id: &str) {
         let Some(card) = self.question_cards.iter_mut().find(|c| c.event_id == event_id) else { return };
         if card.submitted {
             return;
@@ -666,17 +961,15 @@ impl State {
         self.send(Cmd::AnswerWaterfall { event_id: event_id.to_string(), value: serde_json::json!({"answers": answers}) });
     }
 
-    /// 卡片可提交性：每题至少有一个选中或一段自定义文本。
-    fn questions_answerable(card: &QuestionCard) -> bool {
-        card.questions.iter().enumerate().all(|(i, _q)| {
-            !card.selections[i].is_empty() || !card.customs[i].text.trim().is_empty()
-        })
+    /// 卡片可提交性：至少有一题回答、或纯确认（允许跳过）。
+    pub(crate) fn questions_answerable(card: &QuestionCard) -> bool {
+        !card.questions.is_empty()
     }
 
     /// 顶部分页触发（手动按钮与滚到顶自动都走这里）。
     /// host 语义（实证）：throughSeq 固定为 follow opening 的 cursor（cut），
     /// beforeSeq 排他——传已加载最老 seq，页覆盖严格更老的事件。
-    fn load_older(&mut self) {
+    pub(crate) fn load_older(&mut self) {
         if self.page_loading || self.page_exhausted || !self.timeline.has_more {
             return;
         }
@@ -696,6 +989,23 @@ impl State {
             before_seq: oldest as i64,
         });
     }
+}
+
+pub(crate) fn close_all_popovers(s: &mut State) {
+    s.account_menu_open = false;
+    s.view_options_open = false;
+    s.session_menu_open = None;
+    s.workspace_menu_open = None;
+    s.model_open = false;
+    s.perm_menu_open = false;
+    s.preset_menu_open = false;
+    s.hero_workspace_open = false;
+    s.hero_preset_open = false;
+    s.subagent_popover_open = false;
+    s.jobs_popover_open = false;
+    s.open_in_app_open = false;
+    s.header_more_open = false;
+    s.stats_popover = None;
 }
 
 /// waterfall ↔ 审批卡片关联：优先 callId 精确匹配（审批问到的工具调用），
@@ -755,7 +1065,13 @@ fn parse_questions(v: &serde_json::Value) -> Option<QuestionCard> {
             })
             .unwrap_or_default();
         let multi_select = q.get("multiSelect").and_then(serde_json::Value::as_bool) == Some(true);
-        questions.push(Question { id, question, header, detail, options, multi_select });
+        let intent = q.get("intent").and_then(|iv| {
+            let kind = iv.get("kind").and_then(serde_json::Value::as_str)?.to_string();
+            let approve = iv.get("approve").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+            let call_id = iv.get("callId").and_then(serde_json::Value::as_str).map(str::to_string);
+            Some(QuestionIntent { kind, approve, call_id })
+        });
+        questions.push(Question { id, question, header, detail, options, multi_select, intent });
     }
     let n = questions.len();
     Some(QuestionCard {
@@ -764,6 +1080,8 @@ fn parse_questions(v: &serde_json::Value) -> Option<QuestionCard> {
         questions,
         selections: vec![Vec::new(); n],
         customs: (0..n).map(|_| TextEdit::new("")).collect(),
+        current_index: 0,
+        minimized: false,
         submitted: false,
         answer_error: None,
     })
@@ -880,11 +1198,21 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.page_loading = false;
                 s.page_exhausted = false;
                 s.send(Cmd::RefreshSessions);
-                if let Some((text, images, files)) = s.pending_launch_prompt.take() {
+                if let Some(preset) = s.staged_agent_preset.clone() {
+                    s.send(Cmd::SelectAgentPreset { session_id: id.clone(), preset });
+                }
+                if let Some((text, images, files, mode)) = s.pending_launch_prompt.take() {
                     if images.is_empty() && files.is_empty() && text.starts_with('/') && text.len() > 1 && text.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()) {
                         s.send(Cmd::RunCommand { session_id: id.clone(), line: text });
                     } else {
-                        s.send(Cmd::Prompt { session_id: id.clone(), text, images, files });
+                        s.send(Cmd::Prompt {
+                            session_id: id.clone(),
+                            text,
+                            images,
+                            files,
+                            file_receipts: Vec::new(),
+                            mode,
+                        });
                     }
                 }
             }
@@ -987,10 +1315,87 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
             }
             NetEvent::PromptResult { session_id, result } => {
+                match result {
+                    Ok(_) => {
+                        if s.last_sent_draft.as_ref().is_some_and(|(sid, _)| sid == &session_id) {
+                            s.last_sent_draft = None;
+                        }
+                    }
+                    Err(e) => {
+                        if s.selected.as_deref() == Some(session_id.as_str()) {
+                            if s.input.text.is_empty()
+                                && let Some((sid, draft)) = s.last_sent_draft.take()
+                                && sid == session_id
+                                && !draft.is_empty()
+                            {
+                                let mut ed = TextEdit::default();
+                                ed.insert(&draft);
+                                s.input = ed;
+                            }
+                            s.timeline.push(RowKind::Error, format!("prompt 被拒: {e}"));
+                        }
+                    }
+                }
+            }
+            NetEvent::DefaultWorkspaceInitialized { workspace, error } => {
+                if let Some(ws) = workspace {
+                    let wid = ws.id.clone();
+                    if !s.workspaces.iter().any(|x| x.id == wid) {
+                        s.workspaces.push(ws);
+                    }
+                    s.send(Cmd::CreateSessionInWorkspace { workspace_id: wid });
+                } else if let Some(err) = error {
+                    s.toast_msg = Some((format!("无法创建默认工作区: {err}"), clock + 5.0));
+                }
+            }
+            NetEvent::PermissionCatalog(cat) => {
+                s.perm_catalog = Some(cat);
+            }
+            NetEvent::OpenInApps(apps) => {
+                s.open_in_apps = apps;
+            }
+            NetEvent::OpenInAppResult { app_id, result } => {
+                if let Err(e) = result {
+                    s.toast_msg = Some((format!("打开 {app_id} 失败: {e}"), clock + 4.0));
+                }
+            }
+            NetEvent::FileUploadDone { session_id, local_id, result } => {
+                if s.selected.as_deref() == Some(session_id.as_str())
+                    && let Some(u) = s.pending_uploads.iter_mut().find(|u| u.local_id == local_id)
+                {
+                    u.status = match result {
+                        Ok(receipt) => UploadStatus::Ready(receipt),
+                        Err(e) => UploadStatus::Failed(e),
+                    };
+                }
+            }
+            NetEvent::SessionRefCandidates { query, candidates } => {
+                if s.at_token.strip_prefix('@').unwrap_or(&s.at_token) == query {
+                    s.session_ref_candidates = candidates;
+                }
+            }
+            NetEvent::GoalActivation { session_id, active } => {
+                if s.selected.as_deref() == Some(session_id.as_str()) {
+                    s.goal_armed = active;
+                }
+            }
+            NetEvent::GoalActionResult { session_id, result } => {
                 if s.selected.as_deref() == Some(session_id.as_str())
                     && let Err(e) = result
                 {
-                    s.timeline.push(RowKind::Error, format!("prompt 被拒: {e}"));
+                    s.toast_msg = Some((format!("目标操作失败: {e}"), clock + 4.0));
+                }
+            }
+            NetEvent::SessionFeedbackResult { result } => {
+                match result {
+                    Ok(()) => s.toast_msg = Some(("感谢反馈，已记录".into(), clock + 4.0)),
+                    Err(e) => s.toast_msg = Some((format!("反馈提交失败: {e}"), clock + 4.0)),
+                }
+            }
+            NetEvent::SessionExportResult { result } => {
+                match result {
+                    Ok(path) => s.toast_msg = Some((format!("已导出日志至 {path}"), clock + 5.0)),
+                    Err(e) => s.toast_msg = Some((format!("导出失败: {e}"), clock + 5.0)),
                 }
             }
             NetEvent::PageLoaded { session_id, records, has_more, through_seq } => {
@@ -1378,6 +1783,32 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    if let Some((_, exp)) = &s.job_kill_armed {
+        if clock >= *exp {
+            s.job_kill_armed = None;
+            changed = true;
+        } else {
+            tx.wake_after(Duration::from_millis(((*exp - clock) * 1000.0).ceil().clamp(100.0, 1000.0) as u64));
+        }
+    }
+
+    if let Some(arm_at) = s.esc_stop_armed_at
+        && clock >= arm_at + 1.5
+    {
+        s.esc_stop_armed_at = None;
+        changed = true;
+    }
+
+    if let Some((_, exp)) = &s.toast_msg {
+        let exp = *exp;
+        if clock >= exp {
+            s.toast_msg = None;
+            changed = true;
+        } else {
+            tx.wake_after(Duration::from_millis(((exp - clock) * 1000.0).ceil().clamp(100.0, 1000.0) as u64));
+        }
+    }
+
     changed
 }
 
@@ -1391,6 +1822,8 @@ struct AppSettings {
     order_by: SessionOrderBy,
     archived_filter: ArchivedFilter,
     sidebar_width: f32,
+    open_in_app_choice: String,
+    busy_enter_mode: String,
 }
 
 fn settings_path() -> Option<std::path::PathBuf> {
@@ -1408,6 +1841,8 @@ fn load_settings() -> AppSettings {
         order_by: SessionOrderBy::Updated,
         archived_filter: ArchivedFilter::Default,
         sidebar_width: 280.0,
+        open_in_app_choice: String::new(),
+        busy_enter_mode: "queue".to_string(),
     };
     let Some(path) = settings_path() else { return default };
     let Ok(text) = std::fs::read_to_string(&path) else { return default };
@@ -1426,6 +1861,11 @@ fn load_settings() -> AppSettings {
         order_by: v.get("order_by").and_then(serde_json::Value::as_str).map(SessionOrderBy::parse).unwrap_or(SessionOrderBy::Updated),
         archived_filter: v.get("archived_filter").and_then(serde_json::Value::as_str).map(ArchivedFilter::parse).unwrap_or(ArchivedFilter::Default),
         sidebar_width: v.get("sidebar_width").and_then(serde_json::Value::as_f64).map(|x| (x as f32).clamp(264.0, 420.0)).unwrap_or(280.0),
+        open_in_app_choice: v.get("open_in_app_choice").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+        busy_enter_mode: match v.get("busy_enter_mode").and_then(serde_json::Value::as_str) {
+            Some("steer") => "steer".to_string(),
+            _ => "queue".to_string(),
+        },
     }
 }
 
@@ -1446,6 +1886,8 @@ pub(crate) fn save_settings(s: &State) {
         "order_by": s.order_by.as_str(),
         "archived_filter": s.archived_filter.as_str(),
         "sidebar_width": s.sidebar_width.clamp(264.0, 420.0),
+        "open_in_app_choice": s.open_in_app_choice,
+        "busy_enter_mode": s.busy_enter_mode,
     });
     if let Err(e) = std::fs::write(&path, v.to_string()) {
         eprintln!("[dsh-shell] settings 写入失败: {e}");
@@ -1455,27 +1897,55 @@ pub(crate) fn save_settings(s: &State) {
 /// 活动 @ token 检测：输入末尾的尾随非空白 run，以 @ 开头即活跃。
 /// 语法实证（dsh-file-reference/grammar）：@path / @"quoted"——v1 不展开引号态
 ///（输入 @" 时 query 含引号字符，host 自然无匹配，无害降级）。
-fn active_at_token(text: &str) -> Option<String> {
+pub(crate) fn active_at_token(text: &str) -> Option<String> {
     let start = text.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
     let token = &text[start..];
     if token.starts_with('@') && !token[1..].contains('@') { Some(token.to_string()) } else { None }
 }
 
-/// 附件入库共享逻辑（📎 picker 与拖拽同路径）：20MB/文件防卫——
-/// host admission 还有自己的批量上限，超限错误经 PromptResult 落时间线。
-fn attach_pending(s: &mut State, path: &std::path::Path) {
+/// 附件入库共享逻辑（+ picker 与拖拽同路径）：20MB/文件防卫；选中有会话时立即 eager 二进制上传。
+pub(crate) fn attach_pending(s: &mut State, path: &std::path::Path) {
     if let Ok(bytes) = std::fs::read(path) {
         if bytes.len() > 20 * 1024 * 1024 {
             s.timeline.push(RowKind::Error, format!("附件过大（>20MB）：{}", path.display()));
             return;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file.bin".into());
-        s.pending_files.push((name, bytes.into()));
+        let local_id = s.next_upload_id;
+        s.next_upload_id += 1;
+        let raw_arc: std::sync::Arc<[u8]> = bytes.clone().into();
+        let status = if let Some(sid) = s.selected.clone() {
+            s.send(Cmd::UploadFileBinary {
+                session_id: sid,
+                local_id,
+                name: name.clone(),
+                bytes,
+            });
+            UploadStatus::Uploading
+        } else {
+            UploadStatus::Ready(String::new())
+        };
+        s.pending_uploads.push(PendingUpload {
+            local_id,
+            name,
+            bytes: raw_arc,
+            status,
+        });
     }
 }
 
+pub(crate) fn attach_image(s: &mut State, png: Vec<u8>, size: (u32, u32)) {
+    let png_arc: std::sync::Arc<[u8]> = png.into();
+    let pixels = decode_thumb(&png_arc).unwrap_or_else(rune::Pixels::new);
+    s.pending_images.push(PendingImage {
+        png: png_arc,
+        size,
+        pixels,
+    });
+}
+
 /// mention 格式化（formatFileMention 规则实证）：目录补尾斜杠、含空格引号包裹。
-fn format_mention(path: &str, is_dir: bool) -> String {
+pub(crate) fn format_mention(path: &str, is_dir: bool) -> String {
     let mut p = path.to_string();
     if is_dir && !p.ends_with('/') {
         p.push('/');
@@ -1526,14 +1996,14 @@ fn base64_encode(bytes: &[u8]) -> String {
 
 /// 待发送图片附件：clipboard 抓到的 PNG 字节 + 解码后的 Pixels 缩略图句柄。
 /// wire 形状实证（typert.host.js）：`{type:"image",mediaType:"image/png",data:base64,name?}`。
-struct PendingImage {
-    png: std::sync::Arc<[u8]>,
-    size: (u32, u32),
-    pixels: rune::Pixels,
+pub(crate) struct PendingImage {
+    pub(crate) png: std::sync::Arc<[u8]>,
+    pub(crate) size: (u32, u32),
+    pub(crate) pixels: rune::Pixels,
 }
 
 /// PNG 字节 → Pixels 缩略图句柄；解码失败退回 None（仍可按字节发送，只是没预览）。
-fn decode_thumb(png: &[u8]) -> Option<rune::Pixels> {
+pub(crate) fn decode_thumb(png: &[u8]) -> Option<rune::Pixels> {
     let img = rune::image::png_rgba8(png).ok()?;
     let p = rune::Pixels::new();
     p.set(img.width(), img.height(), img.into_raw());
@@ -1550,7 +2020,7 @@ fn decode_thumb(png: &[u8]) -> Option<rune::Pixels> {
 /// 交付物是历史声明不是现存保证）。
 /// 预览加载：本地直读（原生优势——web GUI 需 RPC 往返）。512KB 截断；
 /// UTF-8 失败判二进制——explorer 是唯一合理出路，错误文案引导。
-fn load_preview(path: &str, cwd: &str) -> (String, Result<String, String>, bool) {
+pub(crate) fn load_preview(path: &str, cwd: &str) -> (String, Result<String, String>, bool) {
     let full = if std::path::Path::new(path).is_absolute() {
         std::path::PathBuf::from(path)
     } else {
@@ -1609,7 +2079,7 @@ pub(crate) fn open_in_browser(url: &str) {
     }
 }
 
-fn conn_label(s: &State) -> String {
+pub(crate) fn conn_label(s: &State) -> String {
     match &s.conn {
         Conn::Booting => "连接 host 中…".to_string(),
         Conn::Ready(_) => "已连接".to_string(),
@@ -1623,7 +2093,7 @@ fn conn_label(s: &State) -> String {
 /// - 进入后 ↑/↓ 自由走位（此刻输入框内容是历史条目，光标导航价值让位）；
 /// - 进入瞬间草稿入 stash，↓ 越过最新条恢复草稿并退出召回；
 /// - 返回 true = 键已消费。文本替换整体重置 TextEdit，光标落末尾（召回的自然位）。
-fn history_key(s: &mut State, up: bool) -> bool {
+pub(crate) fn history_key(s: &mut State, up: bool) -> bool {
     if s.history.is_empty() {
         return false;
     }
@@ -1786,7 +2256,7 @@ fn escape_ref_label(label: &str) -> String {
     label.replace('\\', "\\\\").replace(']', "\\]")
 }
 
-fn format_session_ref_mention(session_id: &str, label: &str) -> String {
+pub(crate) fn format_session_ref_mention(session_id: &str, label: &str) -> String {
     format!("@[{}]({})", escape_ref_label(label), encode_session_ref_uri(session_id))
 }
 
@@ -1841,7 +2311,7 @@ fn rel_time(epoch_ms: u64) -> String {
 }
 
 /// token 数紧凑格式化（官方 2M/125K 形态）。
-fn fmt_tokens(n: u64) -> String {
+pub(crate) fn fmt_tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {
@@ -1854,157 +2324,6 @@ fn fmt_tokens(n: u64) -> String {
 /// 审批卡片：strip（状态色）+ 原因正文 + 交互按钮。
 /// 状态机：pending + waterfall 在 → 可答；answered → 已发送等待决议；
 /// outcome 到 → 决议态定色。无 waterfall 的 pending（历史/竞态）：只读提示。
-/// user-questions 卡片：waterfall 无 callId 无法锚定时间线行，
-/// 渲染为 composer 上方的交互卡片区（host 等待回答期间 turn 暂停）。
-fn question_card_view(s: &State, card: &QuestionCard) -> El {
-    let t = tok::theme(s.dark);
-    let accent = tok::accent(5, s.dark);
-    let warn = tok::accent(3, s.dark);
-    let err = tok::accent(2, s.dark);
-
-    let mut body = col().w_full().px(10.0).py(6.0).gap(10.0);
-    for (qi, q) in card.questions.iter().enumerate() {
-        let mut qb = col().w_full().gap(4.0);
-        // 题面：header chip（host 约定 ≤12 字符）+ 问题正文。
-        let mut head = row().w_full().gap(6.0).center_y();
-        if let Some(h) = &q.header {
-            head = head.child(
-                row()
-                    .px(6.0)
-                    .py(1.0)
-                    .radius(4.0)
-                    .fill(accent.alpha(0.18))
-                    .child(text(h.clone()).font(type_::LABEL).color(accent)),
-            );
-        }
-        if q.multi_select {
-            head = head.child(text("（可多选）").font(type_::LABEL).color(t.text_secondary));
-        }
-        qb = qb.child(head);
-        qb = qb.child(text(q.question.clone()).font(type_::BODY.lh(19.0)).color(t.text).selectable(true).w_full().wrap());
-        if let Some(d) = &q.detail {
-            qb = qb.child(text(d.clone()).font(type_::LABEL.lh(16.0)).color(t.text_secondary).selectable(true).w_full().wrap());
-        }
-        // 选项：纵向行列表（描述换行友好），点击 toggle；选中态填充 + ✓。
-        for (oi, (label, desc)) in q.options.iter().enumerate() {
-            let selected = card.selections[qi].iter().any(|l| l == label);
-            let eid = card.event_id.clone();
-            let qid = q.id.clone();
-            let lab = label.clone();
-            let mark = if selected { "✓ " } else { "" };
-            let mut rowtext = format!("{mark}{label}");
-            if let Some(d) = desc {
-                rowtext.push_str(&format!(" — {d}"));
-            }
-            let opt = row()
-                .key(format!("qa-{}-{qi}-{oi}", card.event_id))
-                .role("button")
-                .label(label.clone())
-                .focusable(true)
-                .w_full()
-                .min_h(24.0)
-                .px(10.0)
-                .py(3.0)
-                .radius(6.0)
-                .center_y()
-                .fill(if selected { accent.alpha(0.35) } else { t.control_off.alpha(0.5) })
-                .child(text(rowtext).font(type_::LABEL.lh(17.0)).color(if selected { t.text } else { t.text_secondary }).wrap());
-            if !card.submitted {
-                qb = qb.child(opt.on_press(move |s: &mut State| s.toggle_option(&eid, &qid, &lab)));
-            } else {
-                qb = qb.child(opt);
-            }
-        }
-        // 自定义文本输入：所选选项之外总有 "Other" 自由文本路径（host answerSchema custom）。
-        if !card.submitted {
-            let eid2 = card.event_id.clone();
-            let qid2 = q.id.clone();
-            let input = text_input(&card.customs[qi], type_::LABEL.lh(18.0))
-                .key(format!("qa-input-{}-{qi}", card.event_id))
-                .label("自定义回答")
-                .w_full()
-                .color(t.text)
-                .placeholder("补充说明或自定义回答（可选）…", t.text_secondary)
-                .on_edit(move |s: &mut State| {
-                    let pos = s
-                        .question_cards
-                        .iter()
-                        .position(|c| c.event_id == eid2)
-                        .and_then(|ci| {
-                            s.question_cards[ci].questions.iter().position(|q| q.id == qid2).map(|qi2| (ci, qi2))
-                        });
-                    match pos {
-                        Some((ci, qi2)) => &mut s.question_cards[ci].customs[qi2],
-                        None => &mut s.orphan_edit,
-                    }
-                });
-            qb = qb.child(input);
-        } else if !card.customs[qi].text.trim().is_empty() {
-            qb = qb.child(
-                text(format!("自定义：{}", card.customs[qi].text.trim()))
-                    .font(type_::LABEL)
-                    .color(t.text_secondary),
-            );
-        }
-        body = body.child(qb);
-    }
-
-    // 尾条：提交按钮 / 已提交状态 / 错误提示。
-    let mut foot = row().w_full().px(10.0).py(6.0).gap(8.0).center_y();
-    if card.submitted {
-        foot = foot.child(text("已提交回答，等待生效…").font(type_::LABEL).color(t.text_secondary));
-    } else {
-        if let Some(e) = &card.answer_error {
-            foot = foot.child(text(format!("应答失败: {e}")).font(type_::LABEL).color(err));
-        }
-        let ok = tok::accent(4, s.dark);
-        let answerable = State::questions_answerable(card);
-        let eid = card.event_id.clone();
-        let mut btn = row()
-            .key(format!("qa-submit-{}", card.event_id))
-            .role("button")
-            .label("提交回答")
-            .focusable(true)
-            .h(26.0)
-            .px(12.0)
-            .radius(6.0)
-            .center_y()
-            .fill(if answerable { ok.alpha(0.85) } else { t.control_off.alpha(0.5) })
-            .child(text("提交回答").font(type_::LABEL).color(if answerable { Color::WHITE } else { t.text_secondary }));
-        if answerable {
-            btn = btn.on_press(move |s: &mut State| s.answer_questions(&eid));
-        }
-        foot = foot.child(btn);
-        if !answerable {
-            foot = foot.child(text("每题至少选择一项或填写自定义回答").font(type_::LABEL).color(t.text_secondary));
-        }
-    }
-
-    let _ = s;
-    col()
-        .grow(1.0)
-        .min_w(0.0)
-        .radius(8.0)
-        .fill(t.card)
-        .child(
-            row()
-                .w_full()
-                .px(10.0)
-                .py(5.0)
-                .gap(6.0)
-                .center_y()
-                .fill(warn.alpha(0.22))
-                .child(
-                    text(format!("❓ 用户提问 · {} 个问题", card.questions.len()))
-                        .font(type_::LABEL)
-                        .color(warn),
-                ),
-        )
-        .child(body)
-        .child(foot)
-        .into()
-}
-
 fn approval_card(s: &State, r: &reduce::Row, info: &ApprovalInfo) -> El {
     let t = tok::theme(s.dark);
     let warn = tok::accent(3, s.dark);
@@ -2522,15 +2841,6 @@ fn working_row(s: &State) -> El {
 fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     let t = tok::theme(s.dark);
     let d = dsw(s.dark);
-    let title = if !s.timeline.title.is_empty() {
-        s.timeline.title.clone()
-    } else if let Some(id) = &s.selected {
-        format!("会话 {}", &id[..id.len().min(12)])
-    } else {
-        "未选择会话".to_string()
-    };
-    // 选中会话的 cwd（emit/list 双源汇总于 sessions 表）——标题栏右侧小字，
-    // 一眼确认 agent 在哪个项目目录里干活。
     let mut rows_el = col().w_full().px(12.0).py(10.0).gap(4.0);
 
     // 顶部「加载更早」行：hasMore 时常驻（手动兜底），加载中禁用态。
@@ -2587,40 +2897,17 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     if s.timeline.working.is_some() {
         rows_el = rows_el.child(working_row(s));
     }
-    if s.timeline.rows.is_empty() && s.selected.is_some() {
-        // 官方空会话是居中问候 hero（非技术噪声）——大字号居中。
+    if s.timeline.rows.is_empty() {
         rows_el = rows_el.child(
-            col()
+            row()
                 .w_full()
-                .pt(120.0)
-                .gap(8.0)
+                .pt(80.0)
+                .center()
                 .child(
-                    row()
-                        .w_full()
-                        .center()
-                        .child(
-                            text("探索未至之境")
-                                .font(rune::tok::TextStyle { size: 26.0, weight: 500.0, line_height: 32.0, ..type_::BODY })
-                                .color(t.text),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .center()
-                        .child(
-                            text("在下方输入框发消息，/ 调用指令，@ 引用文件或会话")
-                                .font(type_::BODY)
-                                .color(t.text_secondary),
-                        ),
+                    text("本会话尚无消息")
+                        .font(type_xs13(400.0))
+                        .color(d.tertiary),
                 ),
-        );
-    } else if s.timeline.rows.is_empty() {
-        rows_el = rows_el.child(
-            text("选择左侧会话，或点「+ 新会话」开始")
-            .font(type_::BODY)
-            .color(t.text_secondary)
-            .py(8.0),
         );
     }
 
@@ -2929,459 +3216,6 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .scroll(ScrollSpec { stick_bottom: false })
         .child(plugins_body);
 
-    let field = text_input(&s.input, type_::BODY.lh(22.0))
-        .key("composer")
-        .label("输入消息")
-        .w_full()
-        .min_h(if s.timeline.rows.is_empty() { 52.0 } else { 36.0 })
-        .color(t.text)
-        // 官方双态占位符（勘察实证）：home/blank=「描述构建目标」，
-        // 已启动会话=「Message or run a task」——按 blank 态切换。
-        .placeholder(
-            if s.timeline.rows.is_empty() {
-                "描述你想要构建的内容, / 调用指令, @ 文件或对话"
-            } else {
-                "发消息或创建任务, / 调用指令, @ 文件或对话"
-            },
-            t.text_secondary,
-        )
-        .on_edit(|s: &mut State| &mut s.input)
-        .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx| match ev.key {
-            rune::Key::Up => history_key(s, true),
-            rune::Key::Down => history_key(s, false),
-            _ => false,
-        })
-        .on_input_paste(|s: &mut State, content: &rune::ClipboardContent, _tx| {
-            // 图片粘贴捕获：截图进 prompt 是编码助手高频（wire 实证 image 块 base64 内联）。
-            // 返回 true = 消费（图片不作为文本插入）；纯文本粘贴走默认路径。
-            if let Some(img) = content.image() {
-                let png: std::sync::Arc<[u8]> = img.png().into();
-                let pixels = decode_thumb(&png).unwrap_or_else(rune::Pixels::new);
-                s.pending_images.push(PendingImage { png, size: img.size(), pixels });
-                return true;
-            }
-            false
-        })
-        .on_input_change(|s: &mut State, _tx| {
-            // 键入即退出召回（编辑中的历史条目不再受 ↑↓ 走位绑架）。
-            s.history_nav = None;
-            // @ 文件提及：尾随 token 变化即查（host 本地 RPC 代价低；
-            // 键入乱序由响应 query 回显丢弃——见 NetEvent::FileRefs）。
-            let token = active_at_token(&s.input.text);
-            match &token {
-                Some(t) if *t != s.at_token => {
-                    s.at_token = t.clone();
-                    s.at_candidates.clear();
-                    if let Some(id) = s.selected.clone() {
-                        eprintln!("[dsh-shell] @refs query token={t:?}");
-                        s.send(Cmd::FileRefs { session_id: id, query: t[1..].to_string() });
-                    }
-                }
-                None if !s.at_token.is_empty() => {
-                    s.at_token.clear();
-                    s.at_candidates.clear();
-                }
-                _ => {}
-            }
-            // 斜杠前缀懒触发命令目录拉取（去重：每会话一次，失败不重扰）。
-            if s.input.text.starts_with('/')
-                && let Some(id) = s.selected.clone()
-                && !s.catalog_requested.contains(&id)
-            {
-                s.catalog_requested.insert(id.clone());
-                s.send(Cmd::FetchCommands { session_id: id.clone() });
-                s.send(Cmd::FetchSkills { session_id: id });
-            }
-        })
-        .on_submit(|s: &mut State, _tx| s.submit_prompt());
-
-    // 中断按钮：working 相位（turn 进行中）渲染在发送旁——红色实心方块语义=停止。
-    // 无脑可点：host 对 idle cancel 幂等 accepted（wire-facts），无需 running 预判。
-    let stop_btn = if s.timeline.working.is_some() && s.selected.is_some() {
-        let err = tok::accent(2, s.dark);
-        row()
-            .key("cancel-turn")
-            .ml(12.0)
-            .role("button")
-            .label("中断生成")
-            .focusable(true)
-            .h(28.0)
-            .px(10.0)
-            .radius(6.0)
-            .center_y()
-            .fill(err.alpha(0.75))
-            .child(text("■ 中断").font(type_::LABEL).color(Color::WHITE))
-            .on_press(|s: &mut State| {
-                if let Some(session_id) = s.selected.clone() {
-                    s.send(Cmd::CancelSession { session_id });
-                }
-            })
-    } else {
-        row().key("cancel-turn-absent").w(0.0).h(0.0)
-    };
-
-    // 斜杠命令建议：输入 `/前缀`（未含空格）且有目录缓存时——过滤行渲染于
-    // composer 上方，点击补全命令名进输入框。发现性设计：空前缀列出全部。
-    // @ 文件提及候选行：host 排序结果直渲——目录带 / 尾标可钻取
-    //（选中目录回填 @dir/ 仍是活动 token，补全自然续进——零额外状态机）。
-    let mut at_suggestions = col().w_full().px(12.0).py(2.0).gap(2.0);
-    let mut has_at = false;
-    // session 候选（官方「@ files or sessions」合流面）：本地列表过滤——
-    // query=token 去 @ 前缀；标题/	id 片段匹配，最多 3 个（文件候选为主，
-    // 会话引用是低频高价值操作）。自身会话排除（引用自己无意义）。
-    let session_matches: Vec<(String, String)> = if !s.at_token.is_empty() {
-        let q = s.at_token.trim_start_matches('@').to_lowercase();
-        let mut v: Vec<(String, String)> = s
-            .sessions
-            .iter()
-            .filter(|x| Some(&x.id) != s.selected.as_ref())
-            .filter(|x| !s.archived.contains(&x.id))
-            .filter(|x| {
-                q.is_empty()
-                    || x.title.to_lowercase().contains(&q)
-                    || x.id.to_lowercase().contains(&q)
-            })
-            .take(3)
-            .map(|x| {
-                let label = if x.title.is_empty() { format!("会话 {}", &x.id[..x.id.len().min(8)]) } else { x.title.clone() };
-                (x.id.clone(), label)
-            })
-            .collect();
-        v.sort_by(|a, b| a.1.len().cmp(&b.1.len()));
-        v
-    } else {
-        Vec::new()
-    };
-    if !s.at_token.is_empty() && s.at_candidates.is_empty() && session_matches.is_empty() {
-        // 两侧皆空不渲染——保持现状静默。
-    }
-    if !s.at_token.is_empty() && !s.at_candidates.is_empty() {
-        for (path, is_dir) in s.at_candidates.iter().take(6) {
-            has_at = true;
-            let mention = format_mention(path, *is_dir);
-            let icon = if *is_dir { "📁" } else { "📄" };
-            let label_text = format!("{icon} {path}");
-            at_suggestions = at_suggestions.child(
-                row()
-                    .key(format!("at-sug-{path}"))
-                    .role("button")
-                    .label(format!("引用 {path}"))
-                    .focusable(true)
-                    .w_full()
-                    .h(24.0)
-                    .px(8.0)
-                    .radius(4.0)
-                    .center_y()
-                    .fill(tok::accent(0, s.dark).alpha(0.08))
-                    .child(text(label_text).font(type_::LABEL).color(t.text_secondary).truncate())
-                    .on_press(move |s: &mut State| {
-                        // 回填：token 整体置换为格式化 mention + 尾随空格（token 是末尾
-                        // 子串——字节切片安全：边界即字符边界）。目录 mention 以 / 结尾
-                        // 不加空格——保持活动 token 续钻（query 变 dir/ 触发下一级查询）。
-                        let is_dir_pick = mention.ends_with('/');
-                        let keep = s.input.text.len() - s.at_token.len();
-                        let suffix = if is_dir_pick { "" } else { " " };
-                        let new_text = format!("{}{}{}", &s.input.text[..keep], mention, suffix);
-                        let mut edit = TextEdit::default();
-                        edit.insert(&new_text);
-                        s.input = edit;
-                        if is_dir_pick {
-                            // 目录钻取：mention 即新活动 token——立即查下一级，
-                            // 不等用户再敲一个字符（官方客户端同行为）。
-                            s.at_token = mention.clone();
-                            s.at_candidates.clear();
-                            if let Some(id) = s.selected.clone() {
-                                s.send(Cmd::FileRefs { session_id: id, query: mention[1..].to_string() });
-                            }
-                        } else {
-                            s.at_token.clear();
-                            s.at_candidates.clear();
-                        }
-                    }),
-            );
-        }
-    }
-    // session 候选行（💬 图标区分文件）——选中插入 mention 编码文本，
-    // host 侧 parseSessionReferenceText 自动提取（wire 实证无需专道）。
-    if !s.at_token.is_empty() {
-        for (sid, label) in session_matches.iter() {
-            has_at = true;
-            let mention = format_session_ref_mention(sid, label);
-            let label_c = label.clone();
-            at_suggestions = at_suggestions.child(
-                row()
-                    .key(format!("at-sess-{sid}"))
-                    .role("button")
-                    .label(format!("引用会话 {label}"))
-                    .focusable(true)
-                    .w_full()
-                    .h(24.0)
-                    .px(8.0)
-                    .radius(4.0)
-                    .center_y()
-                    .fill(tok::accent(4, s.dark).alpha(0.10))
-                    .child(
-                        text(format!("💬 {label_c}"))
-                            .font(type_::LABEL)
-                            .color(t.text_secondary)
-                            .truncate(),
-                    )
-                    .on_press(move |s: &mut State| {
-                        // 与文件回填同械：token 整体置换为 mention + 尾随空格。
-                        let keep = s.input.text.len() - s.at_token.len();
-                        let new_text = format!("{}{} ", &s.input.text[..keep], mention);
-                        let mut edit = TextEdit::default();
-                        edit.insert(&new_text);
-                        s.input = edit;
-                        s.at_token.clear();
-                        s.at_candidates.clear();
-                    }),
-            );
-        }
-    }
-
-    let mut cmd_suggestions = col().w_full().px(12.0).py(2.0).gap(2.0);
-    let mut has_suggestions = false;
-    {
-        let input_text = s.input.text.trim_start_matches('/');
-        let slash_mode = s.input.text.starts_with('/') && !input_text.contains(' ') && !input_text.contains('\n');
-        if slash_mode
-            && let Some(id) = s.selected.as_deref()
-            && let Some(catalog) = s.command_catalogs.get(id)
-        {
-            let prefix = input_text.to_lowercase();
-            for (name, desc) in catalog.iter().filter(|(n, _)| prefix.is_empty() || n.to_lowercase().starts_with(&prefix)).take(6) {
-                has_suggestions = true;
-                let completion = format!("/{name} ");
-                let label_text = format!("/{name} — {desc}");
-                cmd_suggestions = cmd_suggestions.child(
-                    row()
-                        .key(format!("cmd-sug-{name}"))
-                        .role("button")
-                        .label(format!("补全 /{name}"))
-                        .focusable(true)
-                        .w_full()
-                        .h(24.0)
-                        .px(8.0)
-                        .radius(4.0)
-                        .center_y()
-                        .fill(tok::accent(0, s.dark).alpha(0.08))
-                        .child(text(label_text).font(type_::LABEL).color(t.text_secondary).truncate())
-                        .on_press(move |s: &mut State| {
-                            // 整体置换 TextEdit（与历史召回同模式）——光标自然落末尾。
-                            let mut edit = TextEdit::default();
-                            edit.insert(&completion);
-                            s.input = edit;
-                        }),
-                );
-            }
-        }
-        // subagent 子会话屏蔽 skill 候选（上游 input-trigger return [] 实证——
-        // 子会话 skill 不可引）。parent_id 非空即子会话。
-        let is_subagent = s.selected.as_deref()
-            .and_then(|id| s.sessions.iter().find(|x| x.id == id))
-            .map(|x| !x.parent_id.is_empty())
-            .unwrap_or(false);
-        if slash_mode
-            && !is_subagent
-            && let Some(id) = s.selected.as_deref()
-            && let Some(skills) = s.skill_catalogs.get(id)
-        {
-            let prefix = input_text.trim_start_matches('/').to_lowercase();
-            for (name, desc) in skills.iter().filter(|(n, _)| prefix.is_empty() || n.to_lowercase().starts_with(&prefix)).take(4) {
-                has_suggestions = true;
-                let completion = format!("/{name} ");
-                let label_text = format!("/{name} — skill · {desc}");
-                cmd_suggestions = cmd_suggestions.child(
-                    row()
-                        .key(format!("skill-sug-{name}"))
-                        .role("button")
-                        .label(format!("补全 skill /{name}"))
-                        .focusable(true)
-                        .w_full()
-                        .h(24.0)
-                        .px(8.0)
-                        .radius(4.0)
-                        .center_y()
-                        .fill(tok::accent(0, s.dark).alpha(0.08))
-                        .child(text(label_text).font(type_::LABEL).color(t.text_secondary).truncate())
-                        .on_press(move |s: &mut State| {
-                            let mut edit = TextEdit::default();
-                            edit.insert(&completion);
-                            s.input = edit;
-                        }),
-                );
-            }
-        }
-
-    }
-
-    // 官方 composer 形态：圆角卡片（border+fill），输入区置顶，
-    // 底部内嵌工具行（+附件/权限/预设/编辑器 … spacer … 中断/圆形发送）。
-    let composer = col()
-        .w_full()
-        .px(12.0)
-        .pb(6.0)
-        .pt(2.0)
-        .child(
-            row()
-                .w_full()
-                .center()
-                .child(
-            col()
-                .w_full()
-                .max_w(748.0)
-                .radius(28.0)
-                .fill(dsw(s.dark).input)
-                .border(0.5, dsw(s.dark).border_l2)
-                .shadow(10.0, 28.0, hexrgb(0x000000, if s.dark { 0.28 } else { 0.08 }))
-                .px(12.0)
-                .pt(8.0)
-                .pb(2.0)
-                .child(field)
-                .child(
-                    row()
-                        .w_full()
-                        .pt(2.0)
-                        .pb(6.0)
-                        .gap(0.0)
-                        .center_y()
-        .child(
-            // 文件附件：原生多选 picker → 字节入内存（20MB/文件防卫——host admission
-            // 还有自己的批量上限，超限错误经 PromptResult 落时间线）。
-            row()
-                .key("attach-file")
-                .role("button")
-                .label("添加文件附件")
-                .focusable(true)
-                .h(28.0)
-                .px(0.0)
-                .radius(14.0)
-                .center_y()
-                .w(28.0)
-                .center()
-                .fill(dsw(s.dark).hover)
-                .child(icon(&icons::PLUS, 14.0).color(dsw(s.dark).text))
-                .on_press_tx(|_s: &mut State, tx| {
-                    let options = rune::FileDialogOptions { title: "添加文件附件".into(), ..Default::default() };
-                    tx.open_files(options, |s: &mut State, result, _| {
-                        if let Ok(Some(paths)) = result {
-                            for path in paths {
-                                attach_pending(s, &path);
-                            }
-                        }
-                    });
-                }),
-        )
-        .child({
-            // Standard mode chip——官方 composer 无此物（预设管理在设置域）。
-            // 仅 blank 会话渲染（启动后锁死本就 inert——隐藏更贴官方形态）。
-            let preset_visible = false && s
-                .sessions
-                .iter()
-                .find(|x| Some(&x.id) == s.selected.as_ref())
-                .map(|x| x.blank)
-                .unwrap_or(true);
-            // 当前值：timeline.agent_preset（事件基线）；None = roster 默认项或 standard。
-            let cur_id = s.timeline.agent_preset.clone().unwrap_or_default();
-            let display = if cur_id.is_empty() {
-                s.agent_presets.iter().find(|p| p.3).map(|p| if p.1.is_empty() { p.0.clone() } else { p.1.clone() }).unwrap_or_else(|| "Standard mode".to_string())
-            } else {
-                s.agent_presets.iter().find(|p| p.0 == cur_id).map(|p| if p.1.is_empty() { p.0.clone() } else { p.1.clone() }).unwrap_or(cur_id.clone())
-            };
-            if !preset_visible {
-                el().w(0.0).h(0.0)
-            } else {
-            row()
-                .key("preset-chip")
-                .role("button")
-                .label(format!("agent 预设，当前 {display}"))
-                .focusable(true)
-                .h(28.0)
-                .px(8.0)
-                .gap(4.0)
-                .radius(8.0)
-                .center_y()
-                .fill(if s.preset_menu_open { t.hover } else { Color::TRANSPARENT })
-                .help("agent 预设——仅未启动会话可切换（host 启动后锁死）")
-                .child(text(display).font(type_xs13(500.0)).color(dsw(s.dark).secondary))
-                .on_press(|s: &mut State| {
-                    // host 语义（agent-preset/locked 实证）：会话启动后预设锁死——
-                    // 非 blank 会话菜单不开，chip 退化为纯信息展示。
-                    let started = s
-                        .sessions
-                        .iter()
-                        .find(|x| Some(&x.id) == s.selected.as_ref())
-                        .map(|x| !x.blank)
-                        .unwrap_or(true);
-                    if started {
-                        return;
-                    }
-                    s.preset_menu_open = !s.preset_menu_open;
-                    if s.preset_menu_open && !s.agent_presets_fetched {
-                        s.agent_presets_fetched = true;
-                        s.send(Cmd::FetchAgentPresets);
-                    }
-                })
-            }
-        })
-        .child({
-            // access-mode chip——官方 composer 权限选择器等价面。
-            // 机器值 → Title Case 显示（上游 displayPresetName 规则）；无基线前显示默认档。
-            let machine = s.timeline.permission_preset().unwrap_or("workspace-write");
-            let label = machine.split('-').map(|w| {
-                let mut c = w.chars();
-                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
-            }).collect::<Vec<_>>().join(" ");
-
-            if s.timeline.rows.is_empty() && !s.view_jobs && !s.view_plugins {
-                el().w(0.0).h(0.0).into()
-            } else {
-            row()
-                .key("perm-chip")
-                .ml(12.0)
-                .role("button")
-                .label(format!("权限模式，当前 {label}"))
-                .focusable(true)
-                .h(28.0)
-                .px(8.0)
-                .gap(4.0)
-                .radius(8.0)
-                .center_y()
-                .fill(if s.perm_menu_open { t.hover } else { Color::TRANSPARENT })
-                .help("切换权限模式")
-                .child(text(format!("{label} ⌄")).font(type_xs13(500.0)).color(dsw(s.dark).secondary))
-                .on_press(|s: &mut State| s.perm_menu_open = !s.perm_menu_open)
-                .into()
-            }
-        })
-        .child(stop_btn)
-        .child(spacer())
-        .child(model_select(s, layers))
-        .child(
-            // 圆形发送钮（官方实心蓝圆+白↑）：正方形+半径减半即圆。
-            row()
-                .key("send")
-                .ml(12.0)
-                .role("button")
-                .label("发送")
-                .focusable(true)
-                .w(34.0)
-                .h(34.0)
-                .radius(17.0)
-                .center()
-                .fill(if s.input.text.trim().is_empty() { d.blue.alpha(0.4) } else { d.blue })
-                .child(icon(&icons::SEND, 14.0).color(d.inverted_fg))
-                .on_press(|s: &mut State| s.submit_prompt()),
-        )
-                ),
-                ),
-        );
-
-    // 官方 hero 判定：未选择会话或尚未产生时间线的 blank/new session。
-    // hero 中 composer 是居中视觉组的一部分，不是底部dock。
-    let hero_mode = s.timeline.rows.is_empty() && !s.view_jobs && !s.view_plugins;
-    let mut composer_slot = Some(composer);
     let off = Rc::clone(&s.scroll_off);
     let max = Rc::clone(&s.scroll_max);
     let timeline = col()
@@ -3394,1029 +3228,48 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
             off.set(pos.offset[1]);
             max.set(pos.max[1]);
         })
-        .child(if hero_mode {
-            let cwd = s
-                .sessions
-                .iter()
-                .find(|x| Some(&x.id) == s.selected.as_ref())
-                .map(|x| x.cwd.clone())
-                .unwrap_or_default();
-            let ws = cwd
-                .trim_end_matches(['/', '\\'])
-                .rsplit(['/', '\\'])
-                .next()
-                .filter(|x| !x.is_empty())
-                .unwrap_or("选择工作区")
-                .to_string();
-            let composer_in_hero = composer_slot.take().expect("hero composer");
-            let mut hero_col = col()
-                .w_full()
-                .h_full()
-                .center()
-                .gap(12.0)
-                .child(
-                    row()
-                        .w_full()
-                        .center()
-                        .gap(10.0)
-                        .center_y()
-                        .child(el().w(34.0).h(25.0).pixels(&icons::deepseek_logo(s.dark)))
-                        .child(text("探索未至之境").font(rune::tok::TextStyle { size: 26.0, weight: 500.0, line_height: 32.0, ..type_::BODY }).color(d.text))
-                        .child(
-                            row()
-                                .px(6.0)
-                                .h(20.0)
-                                .radius(10.0)
-                                .center_y()
-                                .fill(hexrgb(0xe4edfd, if s.dark { 0.18 } else { 1.0 }))
-                                .child(text("预览版").font(type_xxs12(500.0)).color(hexrgb(0x0e3074, if s.dark { 0.9 } else { 1.0 }))),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .max_w(748.0)
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            row()
-                                .key("hero-workspace")
-                                .role("button")
-                                .label("选择工作区")
-                                .focusable(true)
-                                .h(28.0)
-                                .px(8.0)
-                                .gap(4.0)
-                                .radius(8.0)
-                                .center_y()
-                                .child(icon(&icons::FOLDER_OPEN, 16.0).color(d.blue))
-                                .child(text(ws).font(type_xs13(500.0)).color(d.text))
-                                .child(icon(&icons::CHEVRON_DOWN, 14.0).color(d.secondary))
-                                .on_press_tx(|_s: &mut State, tx| {
-                                let options = rune::FileDialogOptions { title: "选择工作区".into(), ..Default::default() };
-                                tx.open_folder(options, |s: &mut State, result, _| {
-                                    if let Ok(Some(path)) = result {
-                                        let path = path.display().to_string();
-                                        let mut edit = TextEdit::default();
-                                        edit.insert(&path);
-                                        s.new_session_cwd = edit;
-                                        s.send(Cmd::CreateWorkspace { path });
-                                    }
-                                });
-                            }),
-                        )
-                        .child(
-                            row()
-                                .key("hero-agent-preset")
-                                .role("button")
-                                .label("Standard mode")
-                                .focusable(true)
-                                .h(28.0)
-                                .px(8.0)
-                                .gap(4.0)
-                                .radius(8.0)
-                                .center_y()
-                                .child(icon(&icons::AGENT_PRESET, 16.0).color(d.text))
-                                .child(text("Standard mode").font(type_xs13(500.0)).color(d.text))
-                                .child(icon(&icons::CHEVRON_DOWN, 14.0).color(d.secondary))
-                                .on_press(|s: &mut State| {
-                                    if s.selected.is_some() {
-                                        s.preset_menu_open = !s.preset_menu_open;
-                                        if s.preset_menu_open && !s.agent_presets_fetched {
-                                            s.agent_presets_fetched = true;
-                                            s.send(Cmd::FetchAgentPresets);
-                                        }
-                                    }
-                                }),
-                        ),
-                );
+        .child(rows_el);
 
-            // hero 内的 chip 菜单也必须可用（上游是 popup；rune 无锚定定位，
-            // 这里作为视觉组内联菜单插在 chips 与 composer 之间，交互语义一致）。
-            if s.perm_menu_open && s.selected.is_some() {
-                let cur = s.timeline.permission_preset().unwrap_or("workspace-write").to_string();
-                let mut menu_row = row().center().gap(6.0).center_y();
-                for (value, label, danger) in [
-                    ("read-only", "Read Only", false),
-                    ("workspace-write", "Workspace Write", false),
-                    ("danger-full-access", "Full access", true),
-                ] {
-                    let on = cur == value;
-                    let line = format!("/permission {value}");
-                    let sid = s.selected.clone().unwrap_or_default();
-                    menu_row = menu_row.child(
-                        row()
-                            .key(format!("hero-perm-opt-{value}"))
-                            .role("button")
-                            .label(format!("{label}（权限模式）"))
-                            .focusable(true)
-                            .h(28.0)
-                            .px(10.0)
-                            .radius(8.0)
-                            .center_y()
-                            .fill(if on { d.hover } else { Color::TRANSPARENT })
-                            .child(text((if danger { "⚠ " } else { "" }).to_string() + label + if on { " ✓" } else { "" }).font(type_xs13(500.0)).color(if danger { tok::accent(2, s.dark) } else { d.text }))
-                            .on_press(move |s: &mut State| {
-                                s.perm_menu_open = false;
-                                if !on && !sid.is_empty() {
-                                    if danger {
-                                        s.perm_risk_pending = Some(line.clone());
-                                    } else {
-                                        s.send(Cmd::RunCommand { session_id: sid.clone(), line: line.clone() });
-                                    }
-                                }
-                            }),
-                    );
-                }
-                hero_col = hero_col.child(menu_row);
-            }
-            if s.preset_menu_open && s.selected.is_some() {
-                let cur = s.timeline.agent_preset.clone().unwrap_or_default();
-                let mut menu_col = col().w(420.0).max_w(420.0).radius(12.0).fill(d.input).border(0.5, d.border_l2).py(4.0).gap(2.0);
-                if s.agent_presets.is_empty() {
-                    menu_col = menu_col.child(text("预设目录加载中…").font(type_xs13(400.0)).color(d.secondary).px(10.0));
-                }
-                for (pid, pname, pdesc, is_default) in s.agent_presets.clone() {
-                    let on = cur == pid || (cur.is_empty() && is_default);
-                    let sid = s.selected.clone().unwrap_or_default();
-                    let label = if pname.is_empty() { pid.clone() } else { pname.clone() };
-                    menu_col = menu_col.child(
-                        row()
-                            .key(format!("hero-preset-opt-{pid}"))
-                            .role("button")
-                            .label(format!("{label}（agent 预设）"))
-                            .focusable(true)
-                            .w_full()
-                            .h(30.0)
-                            .px(10.0)
-                            .gap(6.0)
-                            .radius(8.0)
-                            .center_y()
-                            .fill(if on { d.hover } else { Color::TRANSPARENT })
-                            .child(text(label + if on { " ✓" } else { "" } + if is_default { "（默认）" } else { "" }).font(type_xs13(500.0)).color(d.text))
-                            .child(if pdesc.is_empty() { el().w(0.0).h(0.0) } else { text(pdesc).font(type_xxs12(400.0)).color(d.tertiary).truncate().into() })
-                            .on_press(move |s: &mut State| {
-                                s.preset_menu_open = false;
-                                if !on && !sid.is_empty() {
-                                    s.send(Cmd::SelectAgentPreset { session_id: sid.clone(), preset: pid.clone() });
-                                }
-                            }),
-                    );
-                }
-                hero_col = hero_col.child(row().w_full().center().child(menu_col));
-            }
-            hero_col.child(composer_in_hero)
-        } else {
-            rows_el
-        });
+    if s.settings_open {
+        settings_panel(s, layers);
+    }
+    preview_dialog(s, layers);
+    workspace_delete_dialog(s, layers);
+    perm_risk_dialog(s, layers);
+    feedback_dialog(s, layers);
+    image_lightbox_dialog(s, layers);
 
-    // 官方 hero 页面没有会话 header / 对话轨迹 tab / 底部 dock：hero、
-    // workspace+agent chips 与 composer 本身就是整个主区视觉组。
-    if hero_mode {
-        if s.settings_open {
-            settings_panel(s, layers);
-        }
-        preview_dialog(s, layers);
-        workspace_delete_dialog(s, layers);
-        perm_risk_dialog(s, layers);
-        return col().grow(1.0).h_full().min_w(0.0).fill(d.base).child(timeline);
+    if s.is_hero_mode() {
+        return col()
+            .grow(1.0)
+            .h_full()
+            .min_w(0.0)
+            .fill(d.base)
+            .child(header::hero_view(s, layers))
+            .into();
     }
 
-    let pending_approvals = s
-        .waterfalls
-        .iter()
-        .filter(|w| w.answered.is_none())
-        .count();
-    // 会话指标段（官方底部 chip 族：tokens/cache-hit/context%——数据本就在
-    // reducer 投影里，此前完全未暴露）。仅活跃会话有时间线数据时追加。
-    let mut metrics = String::new();
-    // 单时间线架构：s.timeline 即选中会话投影（切换即 clear 重建）。
-    if s.selected.is_some() {
-        let tl = &s.timeline;
-        let (inp, out) = tl.token_usage();
-        if inp > 0 || out > 0 {
-            let (turns, steps) = tl.turn_step_counts();
-            if turns > 0 {
-                metrics += &format!("{turns} 转 {steps} 步");
-                // tok/s（官方首枚 chip 组件「54 tok/s」）：最近完成 turn 的速率。
-                if let Some(rate) = tl.tok_rate() {
-                    metrics += &format!(" · {:.0} tok/s", rate);
-                }
-            }
-            metrics += &format!(" · 入{}/出{}", fmt_tokens(inp), fmt_tokens(out));
-            let hit = tl.cache_hit_rate();
-            if hit > 0.0 {
-                metrics += &format!(" · 缓存 {:.0}%", hit * 100.0);
-            }
-            if tl.context_window > 0 {
-                metrics += &format!(" · 上下文 {:.0}%", tl.latest_input() as f64 / tl.context_window as f64 * 100.0);
-            }
-        }
-    }
-    // 头部只留连接态与行动信号——端口/事件计数等开发噪声不入壳面；
-    // 指标族独立为时间线下方居中 chip 行（官方 54 tok/s · 入/出 · 缓存形态）。
-    let status = format!(
-        "{}{}{}",
-        conn_label(s),
-        if pending_approvals > 0 { format!(" · {pending_approvals} 待审批") } else { String::new() },
-        if s.smoke { " · smoke" } else { "" },
-    );
-
-    // user-questions 卡片区：当前会话的进行中卡片（waterfall 无 callId，
-    // 不锚定时间线行——composer 上方独立区域，eventId 键控生命周期）。
-    let mut qa_area = col().w_full().px(12.0).py(6.0).gap(6.0);
-    let mut has_qa = false;
-    for card in &s.question_cards {
-        if card.session_id == s.selected.as_deref().unwrap_or("") {
-            has_qa = true;
-            qa_area = qa_area.child(question_card_view(s, card));
-        }
-    }
-
-    // 任务清单条：todo/write 全量重写的当前状态——常驻条而非时间线行（与 inbox 同哲学）。
-    // 状态符号：☑ completed（淡）/ ◐ in_progress（accent 高亮）/ ☐ pending。
-    let mut todo_area = col().w_full().px(12.0).py(4.0).gap(2.0);
-    let mut todo_done = 0usize;
-    for (content, status) in &s.timeline.todos {
-        let (icon, alpha) = match status.as_str() {
-            "completed" => { todo_done += 1; ("☑", 0.45) }
-            "in_progress" => ("◐", 1.0),
-            _ => ("☐", 0.8),
-        };
-        let one_line = content.lines().next().unwrap_or("");
-        todo_area = todo_area.child(
-            row()
-                .key(format!("todo-{content}"))
-                .w_full()
-                .h(20.0)
-                .px(8.0)
-                .gap(6.0)
-                .center_y()
-                .child(text(icon).font(type_::LABEL).color(if status == "in_progress" { tok::accent(0, s.dark) } else { t.text_secondary.alpha(alpha) }))
-                .child(text(one_line).font(type_::LABEL).color(t.text_secondary.alpha(alpha)).truncate()),
-        );
-    }
-    if !s.timeline.todos.is_empty() {
-        let header = format!("任务清单 {}/{}", todo_done, s.timeline.todos.len());
-        todo_area = col().w_full().px(12.0).pt(4.0).child(
-            text(header).font(type_::LABEL).color(t.text_secondary.alpha(0.6)),
-        ).child(todo_area);
-    }
-
-    // 后台任务条带：job/list roster 驱动——bash job/subagent 的 ambient 状态。
-    // running/stopping 可 ✕ kill（job.kill RPC）；终态行展示 detail 原因。
-    let mut jobs_area = col().w_full().px(12.0).py(4.0).gap(2.0);
-    for job in &s.jobs {
-        let (icon, live) = match job.status.as_str() {
-            "running" => ("▶", true),
-            "stopping" => ("⏸", true),
-            "completed" => ("✓", false),
-            "failed" => ("✗", false),
-            _ => ("⊘", false),
-        };
-        let alpha = if live { 1.0 } else { 0.55 };
-        let mut line = format!("{} · {}", job.kind, job.label);
-        if let Some(p) = &job.progress {
-            line.push_str(&format!(" · {p}"));
-        }
-        if !live && let Some(d) = &job.detail {
-            line.push_str(&format!(" · {d}"));
-        }
-        let job_id = job.id.clone();
-        let sid = s.selected.clone().unwrap_or_default();
-        let mut r = row()
-            .key(format!("job-{}", job.id))
-            .w_full()
-            .h(20.0)
-            .px(8.0)
-            .gap(6.0)
-            .center_y()
-            .child(
-                text(icon)
-                    .font(type_::LABEL)
-                    .color(if live { tok::accent(0, s.dark) } else { t.text_secondary.alpha(alpha) }),
-            )
-            .child(text(line).font(type_::LABEL).color(t.text_secondary.alpha(alpha)).truncate());
-        // 展开/收起 chevron：点击切换 job/follow 输出观察（kill 并列不嵌套——行本身非按钮）。
-        let chevron = if s.job_expanded.as_deref() == Some(job.id.as_str()) { "▾" } else { "▸" };
-        let exp_job = job.id.clone();
-        let exp_sid = s.selected.clone().unwrap_or_default();
-        let expanding = s.job_expanded.as_deref() != Some(job.id.as_str());
-        r = r.child(
-            row()
-                .key(format!("jobexp-{}", job.id))
-                .role("button")
-                .label(format!("{}输出", if expanding { "展开" } else { "收起" }))
-                .focusable(true)
-                .h(18.0)
-                .px(4.0)
-                .radius(4.0)
-                .center_y()
-                .child(text(chevron).font(type_::LABEL).color(t.text_secondary))
-                .on_press(move |s: &mut State| {
-                    if expanding {
-                        s.job_expanded = Some(exp_job.clone());
-                        s.job_output.clear();
-                        s.job_output_lossy = false;
-                        if !exp_sid.is_empty() {
-                            s.send(net::Cmd::FollowJob { session_id: exp_sid.clone(), job_id: exp_job.clone() });
-                        }
-                    } else {
-                        s.job_expanded = None;
-                        s.send(net::Cmd::UnfollowJob);
-                    }
-                }),
-        );
-        if live {
-            r = r.child(
-                row()
-                    .key(format!("jobkill-{}", job.id))
-                    .role("button")
-                    .label(format!("取消任务 {}", job.label))
-                    .focusable(true)
-                    .h(18.0)
-                    .px(5.0)
-                    .radius(4.0)
-                    .center_y()
-                    .child(text("✕").font(type_::LABEL).color(t.text_secondary))
-                    .on_press(move |s: &mut State| {
-                        if !sid.is_empty() {
-                            s.send(net::Cmd::KillJob { session_id: sid.clone(), job_id: job_id.clone() });
-                        }
-                    }),
-            );
-        }
-        jobs_area = jobs_area.child(r);
-        // 输出扩展区：展开的忙内任务输出尾（8KB 有界滚动）；lossy 标头注 retention 丢头。
-        if s.job_expanded.as_deref() == Some(job.id.as_str()) {
-            let tail: String = s.job_output.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("
-");
-            let body = if tail.is_empty() { "（尚无输出）".to_string() } else { tail };
-            let body = if s.job_output_lossy { format!("…
-{body}") } else { body };
-            jobs_area = jobs_area.child(
-                el().key(format!("jobout-{}", job.id))
-                    .w_full()
-                    .px(14.0)
-                    .py(3.0)
-                    .child(text(body).font(type_::LABEL).color(t.text_secondary.alpha(0.85))),
-            );
-        }
-    }
-    let jobs_strip = if s.jobs.is_empty() {
-        None
+    let center: El = if s.view_jobs {
+        jobs_page.into()
+    } else if s.view_plugins {
+        plugins_page.into()
+    } else if s.view_tab() == ViewTab::Trajectory {
+        trajectory.into()
     } else {
-        let running = s.jobs.iter().filter(|j| j.status == "running" || j.status == "stopping").count();
-        let header = if running > 0 { format!("后台任务 {running} 运行中 / 共 {}", s.jobs.len()) } else { format!("后台任务 {}", s.jobs.len()) };
-        Some(
-            col().w_full().px(12.0).pt(4.0)
-                .child(text(header).font(type_::LABEL).color(t.text_secondary.alpha(0.6)))
-                .child(jobs_area),
-        )
+        timeline.into()
     };
-
-    // 交付物条带：present 工具声明的产出文件——点击行 OS 默认打开。
-    // 与 jobs 同哲学：当前状态而非时间线行（不落行重复信息）。
-    let deliver_strip = if s.timeline.deliverables.is_empty() {
-        None
-    } else {
-        let cwd = s.sessions.iter().find(|x| Some(x.id.as_str()) == s.selected.as_deref()).map(|x| x.cwd.clone()).unwrap_or_default();
-        let mut rows = row().w_full().px(12.0).py(4.0).gap(8.0).center_y().wrap();
-        for (i, (path, desc)) in s.timeline.deliverables.iter().enumerate() {
-            let base = path.replace('\\', "/");
-            let base = base.rsplit('/').next().unwrap_or(&base).to_string();
-            let path_c = path.clone();
-            let cwd_c = cwd.clone();
-            let tip = if desc.is_empty() { path.clone() } else { format!("{path}
-{desc}") };
-            rows = rows.child(
-                row()
-                    .key(format!("dlvr-{i}"))
-                    .role("button")
-                    .label(format!("打开交付物 {base}"))
-                    .focusable(true)
-                    .h(24.0)
-                    .px(8.0)
-                    .gap(4.0)
-                    .radius(5.0)
-                    .center_y()
-                    .fill(t.control_off.alpha(0.4))
-                    .help(tip)
-                    .child(text(format!("📦 {base}")).font(type_::LABEL).color(t.text))
-                    .on_press(move |s: &mut State| {
-                            // 内联预览优先（官方右侧栏资源预览等价面）；explorer 兜底二进制/大文件。
-                            s.preview = Some(load_preview(&path_c, &cwd_c));
-                        }),
-            );
-        }
-        Some(
-            col().w_full().px(0.0).pt(2.0)
-                .child(text(format!("交付物 {}", s.timeline.deliverables.len())).font(type_::LABEL).color(t.text_secondary.alpha(0.6)).px(12.0))
-                .child(rows),
-        )
-    };
-
-    let mut pending_strip: Option<El> = None;
-    // 待发送图片条：粘贴捕获的缩略图 + ✕ 移除——发送后随 composer 清空。
-    if !s.pending_images.is_empty() || !s.pending_files.is_empty() {
-        let mut strip = row().w_full().px(12.0).py(4.0).gap(8.0).center_y();
-        for (i, (name, bytes)) in s.pending_files.iter().enumerate() {
-            let kb = bytes.len() as f64 / 1024.0;
-            strip = strip.child(
-                row()
-                    .key(format!("pfile-{i}"))
-                    .center_y()
-                    .gap(4.0)
-                    .child(text(format!("📄 {name}")).font(type_::LABEL).color(t.text_secondary).help(format!("{name} · {kb:.0} KB")))
-                    .child(
-                        row()
-                            .key(format!("pfile-x-{i}"))
-                            .role("button")
-                            .label(format!("移除文件 {name}"))
-                            .focusable(true)
-                            .h(20.0)
-                            .px(5.0)
-                            .radius(4.0)
-                            .center_y()
-                            .child(text("✕").font(type_::LABEL).color(t.text_secondary))
-                            .on_press(move |s: &mut State| {
-                                if i < s.pending_files.len() {
-                                    s.pending_files.remove(i);
-                                }
-                            }),
-                    ),
-            );
-        }
-        for (i, pi) in s.pending_images.iter().enumerate() {
-            let mut thumb = el().size(40.0, 40.0).radius(5.0).clip_rounded(5.0).fill(t.separator.alpha(0.3));
-            if pi.pixels.size() != (0, 0) {
-                thumb = thumb.pixels(&pi.pixels);
-            }
-            strip = strip.child(
-                row()
-                    .key(format!("pimg-{i}"))
-                    .center_y()
-                    .gap(4.0)
-                    .child(thumb.help(format!("{}×{} · {:.0} KB", pi.size.0, pi.size.1, pi.png.len() as f64 / 1024.0)))
-                    .child(
-                        row()
-                            .key(format!("pimg-x-{i}"))
-                            .role("button")
-                            .label(format!("移除图片 {}", i + 1))
-                            .focusable(true)
-                            .h(20.0)
-                            .px(5.0)
-                            .radius(4.0)
-                            .center_y()
-                            .child(text("✕").font(type_::LABEL).color(t.text_secondary))
-                            .on_press(move |s: &mut State| {
-                                if i < s.pending_images.len() {
-                                    s.pending_images.remove(i);
-                                }
-                            }),
-                    ),
-            );
-        }
-        strip = strip.child(
-            text(format!("{} 张图片待发送", s.pending_images.len())).font(type_::LABEL).color(t.text_secondary),
-        );
-        pending_strip = Some(strip);
-    }
-
-    // 排队输入区：inbox 投影非空时一行一项（⏳ 预览 + ✕ 移除）。
-    // next-step 在前（step 间隙即消费）——箱位语义只影响排序，remove 按 itemId 寻址。
-    let queued: Vec<&(String, String)> = s.timeline.inbox_next_step.iter().chain(s.timeline.inbox_next_turn.iter()).collect();
-    let mut queue_area = col().w_full().px(12.0).py(4.0).gap(3.0);
-    for (item_id, preview) in &queued {
-        let one_line = preview.lines().next().unwrap_or("");
-        let preview_text = if one_line.chars().count() > 60 { format!("{}…", one_line.chars().take(60).collect::<String>()) } else { one_line.to_string() };
-        let id = item_id.clone();
-        // 编辑态：行内替换为输入行（与重命名同模式）——Enter 提交走 updateQueue edit，
-        // 权威回写靠 splice 回声（host 落日志后折回），不做乐观更新。
-        if s.queue_editing.as_deref() == Some(item_id.as_str()) {
-            let id_commit = item_id.clone();
-            let edit_field = text_input(&s.queue_edit, type_::BODY)
-                .key(format!("queue-edit-{item_id}"))
-                .label("编辑排队输入")
-                .grow(1.0)
-                .color(t.text)
-                .on_edit(|s: &mut State| &mut s.queue_edit)
-                .on_submit(move |s: &mut State, _tx| {
-                    let text = s.queue_edit.text.trim().to_string();
-                    if !text.is_empty()
-                        && let Some(session_id) = s.selected.clone()
-                    {
-                        s.send(Cmd::EditQueued { session_id, item_id: id_commit.clone(), text });
-                    }
-                    s.queue_editing = None;
-                });
-            let id_cancel = item_id.clone();
-            queue_area = queue_area.child(
-                row()
-                    .key(format!("queued-{item_id}"))
-                    .w_full()
-                    .h(30.0)
-                    .px(8.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(5.0)
-                    .fill(tok::accent(0, s.dark).alpha(0.14))
-                    .child(edit_field)
-                    .child(
-                        row()
-                            .key(format!("queue-edit-confirm-{item_id}"))
-                            .role("button")
-                            .label("确认编辑")
-                            .focusable(true)
-                            .h(20.0)
-                            .px(6.0)
-                            .center_y()
-                            .radius(4.0)
-                            .child(text("✓").font(type_::LABEL).color(tok::accent(4, s.dark)))
-                            .on_press({
-                                let id_ok = item_id.clone();
-                                move |s: &mut State| {
-                                    // 与 on_submit 同语义——鼠标可达确认路径
-                                    // （Enter 是唯一键盘通道，UIA/鼠标用户依赖此钮）。
-                                    let text = s.queue_edit.text.trim().to_string();
-                                    if !text.is_empty()
-                                        && let Some(session_id) = s.selected.clone()
-                                    {
-                                        s.send(Cmd::EditQueued { session_id, item_id: id_ok.clone(), text });
-                                    }
-                                    s.queue_editing = None;
-                                }
-                            }),
-                    )
-                    .child(
-                        row()
-                            .key(format!("queue-edit-cancel-{item_id}"))
-                            .role("button")
-                            .label("取消编辑")
-                            .focusable(true)
-                            .h(20.0)
-                            .px(6.0)
-                            .center_y()
-                            .radius(4.0)
-                            .child(text("×").font(type_::LABEL).color(t.text_secondary))
-                            .on_press(move |s: &mut State| {
-                                if s.queue_editing.as_deref() == Some(id_cancel.as_str()) {
-                                    s.queue_editing = None;
-                                }
-                            }),
-                    ),
-            );
-            continue;
-        }
-        let id_edit = item_id.clone();
-        let full_text = preview.clone();
-        queue_area = queue_area.child(
-            row()
-                .key(format!("queued-{item_id}"))
-                .w_full()
-                .h(26.0)
-                .px(8.0)
-                .gap(6.0)
-                .center_y()
-                .radius(5.0)
-                .fill(tok::accent(0, s.dark).alpha(0.10))
-                .child(text("⏳").font(type_::LABEL))
-                .child(text(preview_text).font(type_::LABEL).color(t.text_secondary).truncate())
-                .child(spacer())
-                .child(
-                    row()
-                        .key(format!("queued-edit-{item_id}"))
-                        .role("button")
-                        .label("编辑排队输入")
-                        .focusable(true)
-                        .h(20.0)
-                        .px(6.0)
-                        .center_y()
-                        .radius(4.0)
-                        .child(text("✎").font(type_::LABEL).color(t.text_secondary))
-                        .on_press(move |s: &mut State| {
-                            // 预填全文（reducer 存的就是未截断全文）进入编辑态。
-                            let mut edit = TextEdit::default();
-                            edit.insert(&full_text);
-                            s.queue_edit = edit;
-                            s.queue_editing = Some(id_edit.clone());
-                        }),
-                )
-                .child(
-                    row()
-                        .key(format!("queued-x-{item_id}"))
-                        .role("button")
-                        .label("移除排队")
-                        .focusable(true)
-                        .h(20.0)
-                        .px(6.0)
-                        .center_y()
-                        .radius(4.0)
-                        .fill(tok::accent(2, s.dark).alpha(0.55))
-                        .child(text("✕").font(type_::LABEL).color(Color::WHITE))
-                        .on_press(move |s: &mut State| {
-                            if let Some(session_id) = s.selected.clone() {
-                                s.send(Cmd::RemoveQueued { session_id, item_id: id.clone() });
-                            }
-                        }),
-                ),
-        );
-    }
-
-    // 会话层级面包屑（官方 Session hierarchy 导航等价面）：subagent 子会话
-    // 打开时头部渲染父会话回跳 chip；顶层会话无渲染零噪声。
-    let parent_crumb: Option<(String, String)> = s
-        .selected
-        .as_deref()
-        .and_then(|id| s.sessions.iter().find(|i| i.id == id))
-        .filter(|i| !i.parent_id.is_empty())
-        .and_then(|i| {
-            s.sessions
-                .iter()
-                .find(|p| p.id == i.parent_id)
-                .map(|p| (p.id.clone(), if p.title.is_empty() { format!("会话 {}", &p.id[..p.id.len().min(8)]) } else { p.title.clone() }))
-        });
-    let mut header = row()
-        .w_full()
-        .h(40.0)
-        .px(20.0)
-        .pt(10.0)
-        .gap(10.0)
-        .center_y();
-    if let Some((pid, ptitle)) = parent_crumb {
-        header = header.child(
-            row()
-                .key("parent-crumb")
-                .role("button")
-                .label(format!("返回父会话 {ptitle}"))
-                .focusable(true)
-                .h(28.0)
-                .px(8.0)
-                .gap(4.0)
-                .radius(8.0)
-                .center_y()
-                .fill(t.control_off.alpha(0.4))
-                .child(text(format!("← {ptitle}")).font(type_::LABEL).color(t.text_secondary))
-                .on_press(move |s: &mut State| s.select_session(pid.clone())),
-        );
-    }
-    header = header.child(text(title).font(type_s14(500.0)).color(dsw(s.dark).text).truncate());
-    // 标准模式 badge（官方 header 第二元素）——agent preset 的显影。
-    let preset_name = s
-        .timeline
-        .agent_preset
-        .clone()
-        .and_then(|id| s.agent_presets.iter().find(|p| p.0 == id).map(|p| if p.1.is_empty() { p.0.clone() } else { p.1.clone() }))
-        .unwrap_or_else(|| "标准模式".to_string());
-    header = header.child(
-        row()
-            .h(22.0)
-            .gap(4.0)
-            .center_y()
-            .child(icon(&icons::AGENT_PRESET, 14.0).color(dsw(s.dark).tertiary))
-            .child(text(preset_name).font(type_xxs12(400.0)).color(dsw(s.dark).tertiary)),
-    );
 
     let mut root = col()
         .grow(1.0)
         .h_full()
         .min_w(0.0)
-        .child(
-            header
-                .child(spacer())
-
-                .child({
-                    if matches!(s.conn, Conn::Ready(_)) {
-                        el().w(0.0).h(0.0)
-                    } else {
-                        text(status).font(type_::LABEL).color(t.text_secondary)
-                    }
-                })
-                .child({
-                    let cwd = s
-                        .sessions
-                        .iter()
-                        .find(|x| Some(&x.id) == s.selected.as_ref())
-                        .map(|x| x.cwd.clone())
-                        .unwrap_or_default();
-                    row()
-                        .key("open-in-app-split")
-                        .h(22.0)
-                        .center_y()
-                        .radius(6.0)
-                        .border(0.8, dsw(s.dark).border_l2)
-                        .child(
-                            row()
-                                .key("open-in-explorer")
-                                .role("button")
-                                .label("在文件资源管理器中打开")
-                                .focusable(true)
-                                .w(23.0)
-                                .h(22.0)
-                                .center()
-                                .child(icon(&icons::FOLDER_CLOSE, 13.0).color(dsw(s.dark).secondary))
-                                .on_press(move |_s: &mut State| {
-                                    if cwd.is_empty() { return; }
-                                    #[cfg(windows)]
-                                    {
-                                        let native = cwd.replace('/', "\\");
-                                        let _ = std::process::Command::new("explorer.exe").arg(&native).spawn();
-                                    }
-                                }),
-                        )
-                        .child(el().w(0.8).h(14.0).fill(dsw(s.dark).border_l2))
-                        .child(
-                            row()
-                                .key("open-in-app-more")
-                                .role("button")
-                                .label("更多打开方式")
-                                .focusable(true)
-                                .w(18.0)
-                                .h(22.0)
-                                .center()
-                                .child(icon(&icons::CHEVRON_DOWN, 10.0).color(dsw(s.dark).secondary))
-                                .on_press(|s: &mut State| s.editor_menu_open = !s.editor_menu_open),
-                        )
-                }),
-        )
-        .child(
-            // 官方 tab 条：对话（活跃）| 轨迹（壳位——trajectory 浏览器待立）。
-            row()
-                .w_full()
-                .h(36.0)
-                .px(20.0)
-                .gap(18.0)
-                .center_y()
-                .child(
-                    row()
-                        .key("tab-chat")
-                        .role("button")
-                        .label("对话")
-                        .focusable(true)
-                        .px(4.0)
-                        .center_y()
-                        .child(
-                            col()
-                                .gap(2.0)
-                                .child(text("对话").font(type_xs13(500.0)).color(if s.view_trajectory { dsw(s.dark).tertiary } else { dsw(s.dark).blue }))
-                                .child(el().w_full().h(2.0).fill(if s.view_trajectory { Color::TRANSPARENT } else { tok::accent(0, s.dark) })),
-                        )
-                        .on_press(|s: &mut State| s.view_trajectory = false),
-                )
-                .child(
-                    row()
-                        .key("tab-trajectory")
-                        .role("button")
-                        .label("轨迹")
-                        .focusable(true)
-                        .px(4.0)
-                        .center_y()
-                        .child(
-                            col()
-                                .gap(2.0)
-                                .child(text("轨迹").font(type_xs13(500.0)).color(if s.view_trajectory { dsw(s.dark).blue } else { dsw(s.dark).tertiary }))
-                                .child(el().w_full().h(2.0).fill(if s.view_trajectory { tok::accent(0, s.dark) } else { Color::TRANSPARENT })),
-                        )
-                        .on_press(|s: &mut State| s.view_trajectory = true),
-                ),
-        )
-        .child(el().h(1.0).w_full().fill(t.separator))
-        .child(if s.view_jobs {
-            jobs_page
-        } else if s.view_plugins {
-            plugins_page
-        } else if s.view_trajectory {
-            trajectory
-        } else {
-            timeline
-        });
-    if has_qa {
-        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(qa_area);
+        .fill(d.base)
+        .child(header::session_header(s, layers))
+        .child(center);
+    if !(s.view_jobs || s.view_plugins) {
+        root = root.child(composer::composer_area(s, layers, false));
     }
-    if !s.timeline.todos.is_empty() {
-        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(todo_area);
-    }
-    if let Some(strip) = deliver_strip {
-        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(strip);
-    }
-    if let Some(strip) = jobs_strip {
-        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(strip);
-    }
-    if !queued.is_empty() {
-        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(queue_area);
-    }
-    if let Some(strip) = pending_strip {
-        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(strip);
-    }
-    if has_suggestions {
-        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(cmd_suggestions);
-    }
-    if has_at {
-        root = root.child(el().h(1.0).w_full().fill(t.separator)).child(at_suggestions);
-    }
-    // 设置面板：overlay 层模态（backdrop 点击关闭）——React 兼容层开关 + 按需打开。
-    if s.settings_open {
-        settings_panel(s, layers);
-    }
-    // 文件预览 overlay——open 状态由内部 s.preview 决定（无 preview 时 render 空层）。
-    preview_dialog(s, layers);
-    // workspace 删除确认 Dialog（官方 destructive confirm 语义）。
-    workspace_delete_dialog(s, layers);
-    // danger-full-access 风险门 Dialog（上游 confirm.title 语义）。
-    perm_risk_dialog(s, layers);
-    // Standard mode 菜单——roster 驱动（懒拉取已在 chip on_press 触发）。
-    if s.preset_menu_open && s.selected.is_some() && {
-        let started = s.sessions.iter().find(|x| Some(&x.id) == s.selected.as_ref()).map(|x| !x.blank).unwrap_or(true);
-        !started
-    } {
-        let cur = s.timeline.agent_preset.clone().unwrap_or_default();
-        if s.agent_presets.is_empty() {
-            root = root.child(el().w_full().child(row().px(12.0).pb(4.0).child(text("预设目录加载中…").font(type_::LABEL).color(t.text_secondary))));
-        } else {
-            let mut menu_col = col().w_full().px(12.0).pb(4.0).gap(4.0);
-            for (pid, pname, pdesc, is_default) in s.agent_presets.clone() {
-                let on = cur == pid || (cur.is_empty() && is_default);
-                let sid = s.selected.clone().unwrap_or_default();
-                let label = if pname.is_empty() { pid.clone() } else { pname.clone() };
-                let mut rowb = row()
-                    .key(format!("preset-opt-{pid}"))
-                    .role("button")
-                    .label(format!("{label}（agent 预设）"))
-                    .focusable(true)
-                    .h(24.0)
-                    .px(8.0)
-                    .gap(6.0)
-                    .radius(4.0)
-                    .center_y()
-                    .fill(if on { tok::accent(0, s.dark).alpha(0.5) } else { t.control_off.alpha(0.4) })
-                    .child(text(label + if on { " ✓" } else { "" } + if is_default { "（默认）" } else { "" }).font(type_::LABEL).color(t.text));
-                if !pdesc.is_empty() {
-                    rowb = rowb.child(text(pdesc).font(type_::LABEL).color(t.text_secondary.alpha(0.7)).truncate());
-                }
-                menu_col = menu_col.child(rowb.on_press(move |s: &mut State| {
-                    s.preset_menu_open = false;
-                    if !on && !sid.is_empty() {
-                        s.send(Cmd::SelectAgentPreset { session_id: sid.clone(), preset: pid.clone() });
-                    }
-                }));
-            }
-            root = root.child(el().w_full().child(menu_col));
-        }
-    }
-    // access-mode 菜单——chip 上方内联三档（上游菜单语义；
-    // danger-full-access 上游有额外风险门，v1 用警告色标注， gap 已录审计）。
-    if s.editor_menu_open && s.selected.is_some() {
-        // 编辑器打开菜单（官方 More ways to open 等价面：File Explorer/
-        // Cursor/VS Code/Git Bash 实证四族——Android Studio 受众过窄略）。
-        // 检测每次开菜单重算（轻量 PATH/定路径探测，启动期零成本）。
-        let cwd = s
-            .sessions
-            .iter()
-            .find(|x| Some(&x.id) == s.selected.as_ref())
-            .map(|x| x.cwd.clone())
-            .unwrap_or_default();
-        let cwd_spawn = cwd.clone();
-        let scan_path = |names: &[&str]| -> bool {
-            if let Ok(path_var) = std::env::var("PATH") {
-                for dir in path_var.split(';').filter(|d| !d.is_empty()) {
-                    for n in names {
-                        if std::path::Path::new(dir).join(n).exists() {
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
-        };
-        let has_code = scan_path(&["code.cmd", "code.exe", "code"]);
-        let cursor_local = std::env::var("LOCALAPPDATA")
-            .map(|l| format!("{}\\Programs\\cursor\\Cursor.exe", l))
-            .unwrap_or_default();
-        let has_cursor = scan_path(&["cursor.cmd", "cursor.exe"])
-            || std::path::Path::new(&cursor_local).exists();
-        let gitbash = "C:\\Program Files\\Git\\git-bash.exe";
-        let has_gitbash = std::path::Path::new(gitbash).exists();
-
-        let mut menu_row = row().w_full().px(12.0).pb(4.0).gap(6.0).center_y();
-        // （值，标签，启动方式）——启动方式闭包内联分发。
-        let mut entries: Vec<(&str, &str)> = vec![("explorer", "文件资源管理器")];
-        if has_code {
-            entries.push(("code", "VS Code"));
-        }
-        if has_cursor {
-            entries.push(("cursor", "Cursor"));
-        }
-        if has_gitbash {
-            entries.push(("gitbash", "Git Bash"));
-        }
-        for (kind, label) in entries {
-            let cwd_one = cwd_spawn.clone();
-            let kind_s = kind.to_string();
-            menu_row = menu_row.child(
-                row()
-                    .key(format!("editor-opt-{kind}"))
-                    .role("button")
-                    .label(format!("在{label}中打开"))
-                    .focusable(true)
-                    .h(24.0)
-                    .px(8.0)
-                    .radius(4.0)
-                    .center_y()
-                    .fill(t.control_off.alpha(0.4))
-                    .child(text(label).font(type_::LABEL).color(t.text))
-                    .on_press(move |s: &mut State| {
-                        s.editor_menu_open = false;
-                        if cwd_one.is_empty() {
-                            return;
-                        }
-                        #[cfg(windows)]
-                        {
-                            let native = cwd_one.replace('/', "\\");
-                            let spawned = match kind_s.as_str() {
-                                "explorer" => std::process::Command::new("explorer.exe").arg(&native).spawn().is_ok(),
-                                // .cmd shim 需经 cmd 解释——/c 直执。
-                                "code" => std::process::Command::new("cmd").args(["/c", "code", &native]).spawn().is_ok(),
-                                "cursor" => std::process::Command::new("cmd").args(["/c", "cursor", &native]).spawn().is_ok(),
-                                // git-bash 以工作目录启动——current_dir 即生效。
-                                "gitbash" => std::process::Command::new("C:\\Program Files\\Git\\git-bash.exe")
-                                    .current_dir(&native)
-                                    .spawn()
-                                    .is_ok(),
-                                _ => false,
-                            };
-                            if !spawned {
-                                // 检测过但启动失败的罕见边缘——菜单按检测结果渲染，
-                                // 此处仅日志（State 无 flash 机制，不为此单点发明）。
-                                eprintln!("[editor] spawn {kind_s} failed");
-                            }
-                        }
-                    }),
-            );
-        }
-        root = root.child(el().w_full().child(menu_row));
-    }
-
-    if s.perm_menu_open && s.selected.is_some() {
-        let cur = s.timeline.permission_preset().unwrap_or("workspace-write").to_string();
-        let mut menu_row = row().w_full().px(12.0).pb(4.0).gap(6.0).center_y();
-        for (value, label, danger) in [
-            ("read-only", "Read Only", false),
-            ("workspace-write", "Workspace Write", false),
-            ("danger-full-access", "Full access", true),
-        ] {
-            let on = cur == value;
-            let line = format!("/permission {value}");
-            let sid = s.selected.clone().unwrap_or_default();
-            menu_row = menu_row.child(
-                row()
-                    .key(format!("perm-opt-{value}"))
-                    .role("button")
-                    .label(format!("{label}（权限模式）"))
-                    .focusable(true)
-                    .h(24.0)
-                    .px(8.0)
-                    .radius(4.0)
-                    .center_y()
-                    .fill(if on { tok::accent(0, s.dark).alpha(0.5) } else { t.control_off.alpha(0.4) })
-                    .child(
-                        text((if danger { "⚠ " } else { "" }).to_string() + label + if on { " ✓" } else { "" })
-                            .font(type_::LABEL)
-                            .color(if danger { tok::accent(2, s.dark) } else { t.text }),
-                    )
-                    .on_press(move |s: &mut State| {
-                        s.perm_menu_open = false;
-                        if !on && !sid.is_empty() {
-                            if danger {
-                                // 上游风险门语义（confirm.title "Enable Full access?" 实证）：
-                                // danger-full-access 需显式确认——挂起等 Dialog 裁决。
-                                s.perm_risk_pending = Some(line.clone());
-                            } else {
-                                // 与 composer 输入 /permission xxx + Enter 完全同径（RunCommand 直执）。
-                                s.send(Cmd::RunCommand { session_id: sid.clone(), line: line.clone() });
-                            }
-                        }
-                    }),
-            );
-        }
-        root = root.child(el().w_full().child(menu_row));
-    }
-    // 指标 chip 行：官方在 composer 下方居中（⏱ 轮步/tok · 用量 · 上下文簇）。
-    // jobs 全页时 composer/指标隐去（官方 nav 目的地是整页语义）。
-    let mut root_final = if s.view_jobs || s.view_plugins || hero_mode {
-        root
-    } else {
-        root.child(el().h(1.0).w_full().fill(t.separator)).child(composer_slot.take().expect("bottom composer"))
-    };
-    if !metrics.is_empty() {
-        root_final = root_final.child(
-            row()
-                .w_full()
-                .h(22.0)
-                .center()
-                .child(text(metrics.clone()).font(type_::LABEL).color(t.text_secondary.alpha(0.75))),
-        );
-    }
-    root_final
+    root.into()
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -4504,16 +3357,39 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .into(),
         );
     }
+    if let Some((msg, _)) = &s.toast_msg {
+        let bottom = if s.archive_toast.is_some() { 62.0 } else { 16.0 };
+        let pill = row()
+            .key("status-toast")
+            .h(34.0)
+            .px(14.0)
+            .radius(10.0)
+            .center_y()
+            .fill(d.toast_bg)
+            .border(0.5, d.border_l2)
+            .shadow(8.0, 20.0, hexrgb(0x000000, if s.dark { 0.35 } else { 0.14 }))
+            .child(text(msg.clone()).font(type_xs13(400.0)).color(d.toast_label));
+        layers.push(
+            row()
+                .w_full()
+                .pin(Some(0.0), Some(bottom), Some(0.0), None)
+                .center()
+                .child(pill)
+                .into(),
+        );
+    }
     let modal_open = s.settings_open
         || s.delete_workspace.is_some()
         || s.perm_risk_pending.is_some()
-        || s.preview.is_some();
+        || s.preview.is_some()
+        || s.feedback_dialog_open
+        || s.image_lightbox.is_some();
     let base = col()
         .w_full()
         .h_full()
         .fill(d.base)
-        // 拖拽附件（官方同形 UX）：文件拖入窗口任意处即入 pending_files——
-        // 与 📎 picker 同 attach_pending 路径（20MB 防卫+host admission 兜底）。
+        // 拖拽附件（官方同形 UX）：文件拖入窗口任意处即入 pending_uploads——
+        // 与 + picker 同 attach_pending 路径（20MB 防卫+host admission 兜底）。
         // 根容器挂载：innermost-first 语义下无更深接受者，全部落点归此。
         .on_drop_files(|s: &mut State, paths, _tx| {
             for path in paths {
@@ -4529,8 +3405,22 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 return false;
             }
             if matches!(ev.key, rune::Key::Escape) {
-                if s.account_menu_open {
-                    s.account_menu_open = false;
+                if s.account_menu_open
+                    || s.view_options_open
+                    || s.session_menu_open.is_some()
+                    || s.workspace_menu_open.is_some()
+                    || s.model_open
+                    || s.perm_menu_open
+                    || s.preset_menu_open
+                    || s.hero_workspace_open
+                    || s.hero_preset_open
+                    || s.subagent_popover_open
+                    || s.jobs_popover_open
+                    || s.open_in_app_open
+                    || s.header_more_open
+                    || s.stats_popover.is_some()
+                {
+                    close_all_popovers(s);
                     return true;
                 }
                 if s.workspace_search_open {
@@ -4538,6 +3428,25 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     s.search_edit = TextEdit::default();
                     s.search_results = None;
                     s.search_debounce_due = None;
+                    return true;
+                }
+                if s.queue_editing.is_some() {
+                    s.queue_editing = None;
+                    return true;
+                }
+                if s.goal_editing {
+                    s.goal_editing = false;
+                    return true;
+                }
+                if s.current_session_running() && let Some(sid) = s.selected.clone() {
+                    if s.esc_stop_armed_at.is_some_and(|t0| s.last_clock - t0 <= 1.5) {
+                        s.esc_stop_armed_at = None;
+                        s.toast_msg = None;
+                        s.send(Cmd::CancelSession { session_id: sid });
+                    } else {
+                        s.esc_stop_armed_at = Some(s.last_clock);
+                        s.toast_msg = Some(("再按一次 Esc 停止生成".into(), s.last_clock + 1.5));
+                    }
                     return true;
                 }
                 return false;
@@ -4927,12 +3836,14 @@ fn workspace_delete_dialog(s: &State, layers: &mut Vec<El>) {
 
 fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
     let t = tok::theme(s.dark);
+    let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
     let Some(line) = &s.perm_risk_pending else {
         Dialog::new("perm-risk-dialog", "启用完全权限？").open(false).build(&kit, layers);
         return;
     };
     let line_c = line.clone();
+    let ack = s.perm_risk_ack;
     let body = col()
         .w_full()
         .gap(10.0)
@@ -4944,6 +3855,12 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
                 .wrap(),
         )
         .child(
+            rune_kit::Checkbox::new(ack)
+                .label("我已了解风险，并愿意继续")
+                .on_toggle(|s: &mut State| s.perm_risk_ack = !s.perm_risk_ack)
+                .build(&kit),
+        )
+        .child(
             row()
                 .gap(8.0)
                 .child(
@@ -4951,17 +3868,25 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
                         .key("perm-risk-confirm")
                         .role("button")
                         .label("确认启用完全权限")
-                        .focusable(true)
-                        .h(26.0)
-                        .px(10.0)
-                        .radius(5.0)
+                        .focusable(ack)
+                        .h(28.0)
+                        .px(12.0)
+                        .radius(6.0)
                         .center_y()
-                        .fill(tok::accent(2, s.dark).alpha(0.6))
-                        .child(text("确认启用").font(type_::LABEL).color(t.text))
+                        .fill(if ack { tok::accent(2, s.dark).alpha(0.75) } else { t.control_off.alpha(0.35) })
+                        .child(
+                            text("确认启用")
+                                .font(type_::LABEL)
+                                .color(if ack { Color::WHITE } else { d.tertiary }),
+                        )
                         .on_press(move |s: &mut State| {
+                            if !s.perm_risk_ack {
+                                return;
+                            }
                             if let Some(sid) = s.selected.clone() {
                                 s.send(Cmd::RunCommand { session_id: sid, line: line_c.clone() });
                             }
+                            s.perm_risk_ack = false;
                             s.perm_risk_pending = None;
                         }),
                 )
@@ -4971,13 +3896,16 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
                         .role("button")
                         .label("取消权限切换")
                         .focusable(true)
-                        .h(26.0)
-                        .px(10.0)
-                        .radius(5.0)
+                        .h(28.0)
+                        .px(12.0)
+                        .radius(6.0)
                         .center_y()
                         .fill(t.control_off.alpha(0.5))
                         .child(text("取消").font(type_::LABEL).color(t.text))
-                        .on_press(|s: &mut State| s.perm_risk_pending = None),
+                        .on_press(|s: &mut State| {
+                            s.perm_risk_ack = false;
+                            s.perm_risk_pending = None;
+                        }),
                 ),
         );
     Dialog::new("perm-risk-dialog", "启用完全权限？")
@@ -4985,7 +3913,209 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
         .fit()
         .width(420.0)
         .close_label("关闭风险确认")
-        .on_close(|s: &mut State| s.perm_risk_pending = None)
+        .on_close(|s: &mut State| {
+            s.perm_risk_ack = false;
+            s.perm_risk_pending = None;
+        })
+        .child(body)
+        .build(&kit, layers);
+}
+
+fn feedback_dialog(s: &State, layers: &mut Vec<El>) {
+    let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
+    if !s.feedback_dialog_open {
+        Dialog::new("feedback-dialog", "提交反馈").open(false).build(&kit, layers);
+        return;
+    }
+    let mut cats = row().w_full().gap(6.0).wrap().center_y();
+    for (val, label) in [
+        ("task-result", "任务效果"),
+        ("tool-call", "工具调用"),
+        ("ui", "界面交互"),
+        ("other", "其他"),
+    ] {
+        let on = s.feedback_category == val;
+        let val_s = val.to_string();
+        cats = cats.child(
+            row()
+                .key(format!("feedback-cat-{val}"))
+                .role("button")
+                .label(format!("反馈分类 {label}"))
+                .focusable(true)
+                .h(26.0)
+                .px(10.0)
+                .radius(13.0)
+                .center_y()
+                .fill(if on { d.blue.alpha(0.16) } else { d.hover })
+                .border(0.8, if on { d.blue } else { d.border_l2 })
+                .child(
+                    text(label)
+                        .font(type_xxs12(if on { 500.0 } else { 400.0 }))
+                        .color(if on { d.blue } else { d.secondary }),
+                )
+                .on_press(move |s: &mut State| {
+                    s.feedback_category = val_s.clone();
+                }),
+        );
+    }
+
+    let input_box = col()
+        .w_full()
+        .px(10.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(d.input)
+        .border(0.8, d.border_l2)
+        .child(
+            text_input(&s.feedback_edit, type_xs13(400.0))
+                .key("feedback-input")
+                .label("反馈内容")
+                .w_full()
+                .min_h(88.0)
+                .color(d.text)
+                .placeholder("描述你遇到的问题或建议…", d.caption)
+                .on_edit(|s: &mut State| &mut s.feedback_edit),
+        );
+
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .child(spacer())
+        .child(
+            row()
+                .key("feedback-cancel")
+                .role("button")
+                .label("取消反馈")
+                .focusable(true)
+                .h(30.0)
+                .px(12.0)
+                .radius(8.0)
+                .center_y()
+                .hover_fill(d.hover)
+                .border(0.8, d.border_l2)
+                .child(text("取消").font(type_xs13(500.0)).color(d.text))
+                .on_press(|s: &mut State| {
+                    s.feedback_dialog_open = false;
+                }),
+        )
+        .child(
+            row()
+                .key("feedback-submit")
+                .role("button")
+                .label("提交反馈")
+                .focusable(true)
+                .h(30.0)
+                .px(14.0)
+                .radius(8.0)
+                .center_y()
+                .fill(d.blue)
+                .child(text("提交").font(type_xs13(500.0)).color(d.inverted_fg))
+                .on_press(|s: &mut State| {
+                    let trimmed = s.feedback_edit.text.trim().to_string();
+                    let text_opt = if trimmed.is_empty() { None } else { Some(trimmed) };
+                    let cat_opt = if s.feedback_category.is_empty() {
+                        None
+                    } else {
+                        Some(s.feedback_category.clone())
+                    };
+                    if let Some(session_id) = s.selected.clone() {
+                        s.send(Cmd::SessionFeedback {
+                            session_id,
+                            category: cat_opt,
+                            text: text_opt,
+                        });
+                    }
+                    s.feedback_edit = TextEdit::default();
+                    s.feedback_dialog_open = false;
+                }),
+        );
+
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(text("帮助我们改进 DeepSeek Harness。").font(type_xs13(400.0)).color(d.secondary))
+        .child(cats)
+        .child(input_box)
+        .child(actions);
+
+    Dialog::new("feedback-dialog", "提交反馈")
+        .open(true)
+        .fit()
+        .width(440.0)
+        .close_label("关闭反馈")
+        .on_close(|s: &mut State| s.feedback_dialog_open = false)
+        .child(body)
+        .build(&kit, layers);
+}
+
+fn image_lightbox_dialog(s: &State, layers: &mut Vec<El>) {
+    let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
+    let Some(idx) = s.image_lightbox else {
+        Dialog::new("image-lightbox-dialog", "图片预览").open(false).build(&kit, layers);
+        return;
+    };
+    let Some(pi) = s.pending_images.get(idx) else {
+        Dialog::new("image-lightbox-dialog", "图片预览").open(false).build(&kit, layers);
+        return;
+    };
+    let (w, h) = if pi.size.0 == 0 || pi.size.1 == 0 {
+        (240.0, 240.0)
+    } else {
+        let fw = pi.size.0 as f32;
+        let fh = pi.size.1 as f32;
+        let scale = (640.0 / fw).min(440.0 / fh).min(1.0);
+        ((fw * scale).max(64.0), (fh * scale).max(64.0))
+    };
+    let mut frame = el().size(w, h).radius(8.0).clip_rounded(8.0).fill(d.hover);
+    if pi.pixels.size() != (0, 0) {
+        frame = frame.pixels(&pi.pixels);
+    }
+    let meta = format!(
+        "{}×{} · {:.1} KB",
+        pi.size.0,
+        pi.size.1,
+        pi.png.len() as f64 / 1024.0
+    );
+    let body = col()
+        .w_full()
+        .gap(10.0)
+        .child(row().w_full().center().child(frame))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(meta).font(type_xxs12(400.0)).color(d.tertiary))
+                .child(spacer())
+                .child(
+                    row()
+                        .key("lightbox-remove-image")
+                        .role("button")
+                        .label("移除图片")
+                        .focusable(true)
+                        .h(28.0)
+                        .px(12.0)
+                        .radius(8.0)
+                        .center_y()
+                        .hover_fill(d.hover_danger)
+                        .border(0.8, d.border_l2)
+                        .child(text("移除图片").font(type_xs13(500.0)).color(d.error))
+                        .on_press(move |s: &mut State| {
+                            if idx < s.pending_images.len() {
+                                s.pending_images.remove(idx);
+                            }
+                            s.image_lightbox = None;
+                        }),
+                ),
+        );
+    Dialog::new("image-lightbox-dialog", "图片预览")
+        .open(true)
+        .fit()
+        .width(680.0)
+        .close_label("关闭图片预览")
+        .on_close(|s: &mut State| s.image_lightbox = None)
         .child(body)
         .build(&kit, layers);
 }
@@ -5062,7 +4192,7 @@ fn preview_dialog(s: &State, layers: &mut Vec<El>) {
 
 /// modelCatalog 搜索的 ordered-subsequence 命中位置（上游 rankByName 的简化等价面）。
 /// 返回（是否前缀命中，首字符命中位置）：排序时前缀优先、越早命中越前、目录序兜底。
-fn model_query_rank(name: &str, query: &str) -> Option<(u8, usize)> {
+pub(crate) fn model_query_rank(name: &str, query: &str) -> Option<(u8, usize)> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return Some((0, 0));
@@ -5090,7 +4220,7 @@ fn model_query_rank(name: &str, query: &str) -> Option<(u8, usize)> {
 }
 
 /// 官方 root pane 的导航 cell：label 左、当前值右、chevron-right。
-fn model_nav_cell(key: String, label: &str, value: &str, dark: bool) -> El {
+pub(crate) fn model_nav_cell(key: String, label: &str, value: &str, dark: bool) -> El {
     let d = dsw(dark);
     row()
         .key(key)
@@ -5111,7 +4241,7 @@ fn model_nav_cell(key: String, label: &str, value: &str, dark: bool) -> El {
 }
 
 /// 官方 model/effort option row：13px 文本 + 右端 14px check。
-fn model_option_row(key: String, label: &str, checked: bool, dark: bool) -> El {
+pub(crate) fn model_option_row(key: String, label: &str, checked: bool, dark: bool) -> El {
     let d = dsw(dark);
     row()
         .key(key)
@@ -5135,276 +4265,6 @@ fn model_option_row(key: String, label: &str, checked: bool, dark: bool) -> El {
                 .center()
                 .child(icon(&icons::CHECK, 14.0).color(d.text).opacity(if checked { 1.0 } else { 0.0 })),
         )
-}
-
-fn model_select(s: &State, layers: &mut Vec<El>) -> El {
-    let Some(cat) = &s.catalog else {
-        return el().w(0.0).h(0.0).into();
-    };
-    let current_spec = s.timeline.model_spec.as_deref().or(cat.default_spec.as_deref()).unwrap_or("");
-    let mut current_idx: Option<(usize, usize)> = None;
-    for (gi, g) in cat.groups.iter().enumerate() {
-        for (mi, m) in g.models.iter().enumerate() {
-            if current_spec == format!("{}/{}", g.id, m.id) {
-                current_idx = Some((gi, mi));
-            }
-        }
-    }
-    let current = current_idx.map(|(gi, mi)| (&cat.groups[gi], &cat.groups[gi].models[mi]));
-    let model_label = current
-        .map(|(g, m)| if m.name.is_empty() { format!("{}/{}", g.id, m.id) } else { m.name.clone() })
-        .unwrap_or_else(|| "选择模型".to_string());
-    let effective_effort = current.and_then(|(_, m)| s.timeline.model_effort.clone().or_else(|| m.default_effort.clone()));
-    let effort_label = current.and_then(|(_, m)| {
-        if m.efforts.is_empty() && m.default_effort.is_none() {
-            None
-        } else {
-            Some(match effective_effort.as_deref() {
-                None => "Default".to_string(),
-                Some(id) => m.efforts.iter().find(|(eid, _)| eid == id).map(|(_, name)| name.clone()).unwrap_or_else(|| id.to_string()),
-            })
-        }
-    });
-    let has_current = current.is_some();
-    let has_session = s.selected.is_some();
-
-    // 官方 trigger：h28、透明、8/4 padding、13px/20；模型名 secondary，
-    // effort caption，右端 chevron。视觉上是两个 span，不是拼接胶囊。
-    let mut trigger_label = format!("选择模型，当前 {model_label}");
-    if let Some(eff) = &effort_label {
-        trigger_label = format!("{trigger_label}，推理等级 {eff}");
-    }
-    let mut trigger = row()
-        .key("model-select-visual")
-        .h(28.0)
-        .pl(8.0)
-        .pr(4.0)
-        .gap(4.0)
-        .radius(6.0)
-        .center_y()
-        .fill(if s.model_open { dsw(s.dark).hover } else { Color::TRANSPARENT })
-        .child(
-            text(model_label.clone())
-                .font(type_xs13(400.0))
-                .color(if has_session { dsw(s.dark).secondary } else { dsw(s.dark).caption })
-                .truncate(),
-        );
-    if let Some(eff) = &effort_label {
-        trigger = trigger.child(text(eff.clone()).font(type_xs13(400.0)).color(dsw(s.dark).caption).truncate());
-    }
-    trigger = trigger.child(icon(&icons::CHEVRON_DOWN, 12.0).color(dsw(s.dark).tertiary));
-    let trigger = trigger;
-
-    let d = dsw(s.dark);
-    let mut body = col().w_full().min_w(0.0);
-    match s.model_menu_pane {
-        ModelMenuPane::Root => {
-            body = body.child(
-                model_nav_cell("model-root-model".into(), "模型", &model_label, s.dark).on_press_tx(move |s: &mut State, tx: &mut Tx| {
-                    s.model_menu_pane = ModelMenuPane::Model;
-                    s.model_search_edit = TextEdit::default();
-                    tx.focus("model-menu-search", false);
-                }),
-            );
-            if let Some(eff) = &effort_label {
-                body = body.child(
-                    model_nav_cell("model-root-effort".into(), "推理等级", eff, s.dark).on_press(|s: &mut State| {
-                        s.model_menu_pane = ModelMenuPane::Effort;
-                    }),
-                );
-            }
-        }
-        ModelMenuPane::Model => {
-            let total_models: usize = cat.groups.iter().map(|g| g.models.len()).sum();
-            let show_search = total_models > 4;
-            let query = s.model_search_edit.text.trim().to_string();
-            if show_search {
-                let mut search_row = row()
-                    .key("model-search-row")
-                    .w_full()
-                    .h(28.0)
-                    .mt(2.0)
-                    .mb(3.0)
-                    .center_y()
-                    .child(
-                        text_input(&s.model_search_edit, type_xxs12(400.0))
-                            .key("model-menu-search")
-                            .label("搜索模型")
-                            .single_line()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .color(d.text)
-                            .placeholder("搜索模型…", d.caption)
-                            .on_edit(|s: &mut State| &mut s.model_search_edit),
-                    );
-                if !query.is_empty() {
-                    search_row = search_row.child(
-                        row()
-                            .key("model-search-clear")
-                            .role("button")
-                            .label("清除模型搜索")
-                            .focusable(true)
-                            .w(24.0)
-                            .h(24.0)
-                            .radius(12.0)
-                            .center()
-                            .child(icon(&icons::CLOSE, 12.0).color(d.tertiary))
-                            .on_press_tx(|s: &mut State, tx: &mut Tx| {
-                                s.model_search_edit = TextEdit::default();
-                                tx.focus("model-menu-search", false);
-                            }),
-                    );
-                }
-                body = body.child(search_row);
-            }
-
-            // Provider 顺序：deepseek-account、deepseek-official 优先，其余保留目录相对序。
-            let mut group_order: Vec<usize> = (0..cat.groups.len()).collect();
-            group_order.sort_by_key(|&gi| {
-                let id = cat.groups[gi].id.as_str();
-                if id == "deepseek-account" { 0 } else if id == "deepseek-official" { 1 } else { 2 }
-            });
-            let mut groups_el = col().w_full().min_w(0.0);
-            let mut visible_count = 0usize;
-            for gi in group_order {
-                let g = &cat.groups[gi];
-                let mut ranked: Vec<(usize, (u8, usize, usize))> = Vec::new();
-                for (mi, m) in g.models.iter().enumerate() {
-                    let name = if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() };
-                    if let Some((prefix_rank, first_pos)) = model_query_rank(name, &query) {
-                        ranked.push((mi, (prefix_rank, first_pos, mi)));
-                    }
-                }
-                if query.is_empty() {
-                    ranked.sort_by_key(|(mi, _)| *mi);
-                } else {
-                    ranked.sort_by_key(|(_, key)| *key);
-                }
-                if ranked.is_empty() {
-                    continue;
-                }
-                if visible_count > 0 {
-                    groups_el = groups_el.child(el().h(3.0).w_full().a11y_hidden());
-                }
-                let group_title = if g.id == "deepseek-account" { "账号" } else { g.name.as_str() };
-                groups_el = groups_el.child(
-                    row()
-                        .key(format!("model-group-{gi}"))
-                        .w_full()
-                        .px(7.0)
-                        .pt(4.0)
-                        .pb(2.0)
-                        .child(text(group_title.to_string()).font(rune::tok::TextStyle { size: 11.0, weight: 500.0, line_height: 16.0, ..type_::LABEL }).color(d.tertiary)),
-                );
-                for (mi, _) in ranked {
-                    let m = &g.models[mi];
-                    visible_count += 1;
-                    let name = if m.name.is_empty() { m.id.clone() } else { m.name.clone() };
-                    let selected = current_idx == Some((gi, mi));
-                    let provider = g.id.clone();
-                    let model = m.id.clone();
-                    let default_effort = m.default_effort.clone();
-                    let row_el = model_option_row(format!("model-option-{gi}-{mi}"), &name, selected, s.dark).on_press(move |s: &mut State| {
-                        if !selected && let Some(session_id) = s.selected.clone() {
-                            s.send(Cmd::SelectModel { session_id, provider: provider.clone(), model: model.clone(), effort: default_effort.clone() });
-                        }
-                        s.model_open = false;
-                        s.model_menu_pane = ModelMenuPane::Root;
-                        s.model_search_edit = TextEdit::default();
-                    });
-                    groups_el = groups_el.child(row_el);
-                }
-            }
-            if visible_count == 0 {
-                groups_el = groups_el.child(
-                    row().key("model-empty").w_full().px(8.0).py(8.0).child(
-                        text(if total_models == 0 { "没有可用的模型。" } else { "没有匹配的模型。" })
-                            .font(type_xxs12(400.0))
-                            .color(d.tertiary),
-                    ),
-                );
-            }
-            body = body.child(rune_kit::popover::fit_scroll(groups_el));
-        }
-        ModelMenuPane::Effort => {
-            if current.is_none() {
-                body = body.child(row().px(8.0).py(8.0).child(text("当前模型未提供推理等级。").font(type_xxs12(400.0)).color(d.tertiary)));
-            }
-            if let Some((g, m)) = current {
-                let mut rows = col().w_full().min_w(0.0);
-                let mut count = 0usize;
-                // Provider Default 只在 host 没有 defaultEffort 时出现；出现时 effort=None。
-                if m.default_effort.is_none() {
-                    count += 1;
-                    let checked = effective_effort.is_none();
-                    let provider = g.id.clone();
-                    let model = m.id.clone();
-                    rows = rows.child(model_option_row("effort-provider-default".into(), "Default", checked, s.dark).on_press(move |s: &mut State| {
-                        if !checked && let Some(session_id) = s.selected.clone() {
-                            s.send(Cmd::SelectModel { session_id, provider: provider.clone(), model: model.clone(), effort: None });
-                        }
-                        s.model_open = false;
-                        s.model_menu_pane = ModelMenuPane::Root;
-                    }));
-                }
-                for (ei, (eid, ename)) in m.efforts.iter().enumerate() {
-                    count += 1;
-                    let checked = effective_effort.as_deref() == Some(eid.as_str());
-                    let provider = g.id.clone();
-                    let model = m.id.clone();
-                    let effort = eid.clone();
-                    rows = rows.child(model_option_row(format!("effort-option-{ei}"), ename, checked, s.dark).on_press(move |s: &mut State| {
-                        if !checked && let Some(session_id) = s.selected.clone() {
-                            s.send(Cmd::SelectModel { session_id, provider: provider.clone(), model: model.clone(), effort: Some(effort.clone()) });
-                        }
-                        s.model_open = false;
-                        s.model_menu_pane = ModelMenuPane::Root;
-                    }));
-                }
-                if count == 0 {
-                    rows = rows.child(row().px(8.0).py(8.0).child(text("当前模型未提供推理等级。").font(type_xxs12(400.0)).color(d.tertiary)));
-                }
-                body = body.child(rows);
-            }
-        }
-    }
-
-    Popover::new("model-select")
-        .label("模型与推理等级")
-        .trigger(trigger)
-        .open(s.model_open)
-        .placement(Placement::TopEnd)
-        .gutter(8.0)
-        .padding(4.0)
-        .child(body)
-        .on_close(|s: &mut State| {
-            s.model_open = false;
-            s.model_menu_pane = ModelMenuPane::Root;
-            s.model_search_edit = TextEdit::default();
-        })
-        .build(&dsw_kit(s.dark), layers)
-        .role("button")
-        .label(trigger_label)
-        .focusable(has_session)
-        .focus_ring_radius(6.0)
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-            if !has_session {
-                return;
-            }
-            if s.model_open {
-                s.model_open = false;
-                s.model_menu_pane = ModelMenuPane::Root;
-                s.model_search_edit = TextEdit::default();
-                return;
-            }
-            s.model_open = true;
-            s.model_search_edit = TextEdit::default();
-            s.model_menu_pane = if has_current { ModelMenuPane::Root } else { ModelMenuPane::Model };
-            if s.model_menu_pane == ModelMenuPane::Model {
-                tx.focus("model-menu-search", false);
-            }
-        })
-        .into()
 }
 
 /// 回放 smoke 捕获的真实帧（%TEMP%/dsh-shell-capture.jsonl 里 follow 流的 item），
@@ -5519,7 +4379,7 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
         session_id: "01JZX4A1demo0001".into(),
         call_id: Some("call-demo-2".into()),
         display: "允许本次操作使用 danger-full-access 权限：需要提升权限执行 shell 命令 Get-Date".into(),
-        answered: None,
+        answered: Some(true),
         answer_error: None,
     });
     // 工作指示保持在 Tool 相位：assistant 已交付 tool-call，审批未决、工具未执行——
@@ -5573,8 +4433,18 @@ pub fn get(port: u16, path: &str) -> std::io::Result<String> {
             {"path": "src/pool.rs", "description": "池化核心：余热复用 + 并发上限"},
         ],
     })));
-    s.pending_files.push(("main.rs".into(), vec![0u8; 42_000].into()));
-    s.pending_files.push(("design.pdf".into(), vec![0u8; 1_280_000].into()));
+    s.pending_uploads.push(PendingUpload {
+        local_id: 1,
+        name: "main.rs".into(),
+        bytes: vec![0u8; 42_000].into(),
+        status: UploadStatus::Ready("demo-receipt-1".into()),
+    });
+    s.pending_uploads.push(PendingUpload {
+        local_id: 2,
+        name: "design.pdf".into(),
+        bytes: vec![0u8; 1_280_000].into(),
+        status: UploadStatus::Ready("demo-receipt-2".into()),
+    });
     // 任务输出展开视觉实证：bash-1 展开 + 多行输出尾（lossy 省略头注）。
     s.job_expanded = Some("bash-1".into());
     s.job_output = "test auth login ... ok
@@ -5645,6 +4515,97 @@ test wire mux ... ok
     let mut edit = TextEdit::default();
     edit.insert("布线整理与文档收尾");
     s.rename_edit = edit;
+
+    // Wave 2 投影视觉实证：GoalBar / Plan / SubagentCatalog / ContextPressure+Breakdown / SessionStats。
+    s.goal_armed = true;
+    s.timeline.fold(&json!({
+        "type": "projection",
+        "key": "goal",
+        "value": {
+            "goal": {
+                "id": "g-demo",
+                "revision": 1,
+                "objective": "重构 wire 客户端为 keep-alive 连接池并补齐回归测试",
+                "phase": "running",
+                "maxGoalRounds": 10
+            },
+            "roundsStarted": 2,
+            "activation": "armed"
+        }
+    }));
+    s.timeline.fold(&json!({
+        "type": "projection",
+        "key": "plan",
+        "value": { "active": true }
+    }));
+    s.timeline.fold(&json!({
+        "type": "projection",
+        "key": "subagentCatalog",
+        "value": [
+            { "id": "01JZX4A1demo0sub", "mode": "continuable", "label": "探索代码库结构", "createdAt": 350 }
+        ]
+    }));
+    s.timeline.fold(&json!({
+        "type": "projection",
+        "key": "contextPressure",
+        "value": { "projectedTokens": 38400, "contextWindow": 128000 }
+    }));
+    s.timeline.fold(&json!({
+        "type": "projection",
+        "key": "contextBreakdown",
+        "value": { "systemTokens": 6200, "toolsTokens": 8400, "messageTokens": 23800 }
+    }));
+    s.timeline.fold(&json!({
+        "type": "projection",
+        "key": "tokenUsage",
+        "value": {
+            "uncachedInputTokens": 24000,
+            "outputTokens": 3800,
+            "cacheReadTokens": 12000,
+            "cacheWriteTokens": 2400
+        }
+    }));
+    s.timeline.fold(&json!({
+        "type": "projection",
+        "key": "sessionStats",
+        "value": {
+            "turns": 2,
+            "steps": 5,
+            "llmMs": 4200,
+            "toolMs": 1150,
+            "ttftMs": 920,
+            "ttftSteps": 2,
+            "decodeMs": 3100,
+            "decodeTokens": 186
+        }
+    }));
+    s.open_in_apps = vec![
+        net::OpenInAppInfo { id: "explorer".into(), icon_png: None },
+        net::OpenInAppInfo { id: "vscode".into(), icon_png: None },
+        net::OpenInAppInfo { id: "cursor".into(), icon_png: None },
+    ];
+    s.open_in_app_choice = "explorer".into();
+    s.catalog = Some(net::CatalogInfo {
+        default_spec: Some("stepfun/step-5".into()),
+        groups: vec![
+            net::CatalogGroup {
+                id: "stepfun".into(),
+                name: "StepFun".into(),
+                models: vec![
+                    net::CatalogModel { id: "step-5".into(), name: "Step 5".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "step-5-preview".into(), name: "Step 5 Preview".into(), efforts: vec![], default_effort: None },
+                ],
+            },
+            net::CatalogGroup {
+                id: "deepseek-official".into(),
+                name: "DeepSeek 官方".into(),
+                models: vec![
+                    net::CatalogModel { id: "deepseek-chat".into(), name: "DeepSeek Chat".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "deepseek-reasoner".into(), name: "DeepSeek Reasoner".into(), efforts: vec![], default_effort: None },
+                ],
+            },
+        ],
+    });
 }
 
 /// markdown 场景：fold 合成事件走真实 reducer 路径，覆盖 round-3 的 markdown 渲染要素——
@@ -5817,12 +4778,61 @@ fn modelsel_scene(s: &mut State) {
     }));
 }
 
+fn hero_scene(s: &mut State) {
+    s.conn = Conn::Ready(57760);
+    s.selected = None;
+    s.workspaces_ready = true;
+    s.workspaces = vec![
+        net::WorkspaceInfo {
+            id: "ws-demo-1".into(),
+            path: "C:/projects/dsh-desktop".into(),
+            title: "DSH-Desktop".into(),
+            session_ids: vec![],
+        },
+        net::WorkspaceInfo {
+            id: "ws-demo-2".into(),
+            path: "C:/projects/rune-ui".into(),
+            title: "rune-ui".into(),
+            session_ids: vec![],
+        },
+    ];
+    let mut cwd = TextEdit::default();
+    cwd.insert("C:/projects/dsh-desktop");
+    s.new_session_cwd = cwd;
+    s.agent_presets = vec![
+        ("standard".into(), "Standard mode".into(), "日常编码与问答".into(), true),
+        ("planner".into(), "Plan mode".into(), "只读分析与方案规划".into(), false),
+    ];
+    s.agent_presets_fetched = true;
+    s.catalog = Some(net::CatalogInfo {
+        default_spec: Some("stepfun/step-5".into()),
+        groups: vec![
+            net::CatalogGroup {
+                id: "stepfun".into(),
+                name: "StepFun".into(),
+                models: vec![
+                    net::CatalogModel { id: "step-5".into(), name: "Step 5".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "step-5-preview".into(), name: "Step 5 Preview".into(), efforts: vec![], default_effort: None },
+                ],
+            },
+            net::CatalogGroup {
+                id: "deepseek-official".into(),
+                name: "DeepSeek 官方".into(),
+                models: vec![
+                    net::CatalogModel { id: "deepseek-chat".into(), name: "DeepSeek Chat".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "deepseek-reasoner".into(), name: "DeepSeek Reasoner".into(), efforts: vec![], default_effort: None },
+                ],
+            },
+        ],
+    });
+}
+
 fn main() {
     env_logger_init();
 let spec = AppSpec::<State> {
         setup: Some(setup),
         poll: Some(poll),
-        scenes: &[("demo", demo_scene), ("replay", replay_scene), ("markdown", markdown_scene), ("modelsel", modelsel_scene)],
+        scenes: &[("demo", demo_scene), ("hero", hero_scene), ("replay", replay_scene), ("markdown", markdown_scene), ("modelsel", modelsel_scene)],
         ..AppSpec::new("dsh — DeepSeek Harness", (1100.0, 760.0), State::new, view)
     };
     let app = App::new(spec);

@@ -36,7 +36,7 @@
 //!   hasMore 自然为 true 时再分页）。
 
 use dsh_host::{HostProcess, SpawnExtras, SpawnOptions};
-use dsh_wire::{Mux, StreamKind, authenticate, rpc};
+use dsh_wire::{Mux, StreamKind, authenticate, http as wire_http, rpc};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -122,6 +122,52 @@ pub struct CatalogInfo {
     pub groups: Vec<CatalogGroup>,
 }
 
+/// permissionPresets/catalog 选项与目录。
+#[derive(Debug, Clone)]
+pub struct PermissionOption {
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PermissionCatalog {
+    pub options: Vec<PermissionOption>,
+    #[allow(dead_code)]
+    pub default_options: Vec<PermissionOption>,
+    #[allow(dead_code)]
+    pub default_preset: String,
+}
+
+/// /open-in-app/apps + /open-in-app/icon/<id> 缓存项。
+#[derive(Debug, Clone)]
+pub struct OpenInAppInfo {
+    pub id: String,
+    pub icon_png: Option<Vec<u8>>,
+}
+
+/// sessionReferenceResolver/candidates 候选。
+#[derive(Debug, Clone)]
+pub struct SessionRefCandidate {
+    #[allow(dead_code)]
+    pub mention: String,
+    pub session_id: String,
+    pub label: String,
+    pub display_title: Option<String>,
+    #[allow(dead_code)]
+    pub cwd: Option<String>,
+    pub same_workspace: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum GoalActionKind {
+    Get,
+    Edit { id: String, revision: u64, objective: String },
+    Pause { id: String, revision: u64 },
+    Resume { id: String, revision: u64 },
+    Clear { id: String, revision: u64 },
+}
+
 /// UI → net 命令。
 #[derive(Debug)]
 pub enum Cmd {
@@ -172,8 +218,25 @@ pub enum Cmd {
     /// follow 会话时间线。parent_id 非空 = subagent 子会话——address 换
     /// kind:"subagent" 寻址（实证：kind:"session" 直 follow 子会话报错）。
     Follow { id: String, parent_id: Option<String> },
-    /// images/files 都是 base64（UI 侧编码好——net 只做拼形）；files=(name, data) 走 receipt 上传。
-    Prompt { session_id: String, text: String, images: Vec<String>, files: Vec<(String, String)> },
+    /// images/files 都是 base64（UI 侧编码好——net 只做拼形）；
+    /// file_receipts 是 eager upload 已取得的 receiptId；mode ∈ "queue" | "steer"。
+    Prompt {
+        session_id: String,
+        text: String,
+        images: Vec<String>,
+        files: Vec<(String, String)>,
+        file_receipts: Vec<String>,
+        mode: String,
+    },
+    InitializeDefaultWorkspace,
+    FetchOpenInApps,
+    OpenInApp { app_id: String, path: String },
+    UploadFileBinary { session_id: String, local_id: u64, name: String, bytes: Vec<u8> },
+    SessionRefCandidates { session_id: String, query: String },
+    SteerQueued { session_id: String, item_id: String },
+    GoalAction { session_id: String, kind: GoalActionKind },
+    SessionFeedback { session_id: String, category: Option<String>, text: Option<String> },
+    ExportSession { session_id: String, dest_path: String },
     /// 人本取消后台任务（job.kill RPC）——终局由 roster 流回推。
     KillJob { session_id: String, job_id: String },
     /// @ 文件提及候选查询——响应回显 query 供 UI 丢弃过期帧。
@@ -299,6 +362,16 @@ pub enum NetEvent {
     /// 我们的 $events/result 应答的 RPC 结果。
     WaterfallAnswered { event_id: String, result: Result<(), String> },
     PromptResult { session_id: String, result: Result<Value, String> },
+    DefaultWorkspaceInitialized { workspace: Option<WorkspaceInfo>, error: Option<String> },
+    PermissionCatalog(PermissionCatalog),
+    OpenInApps(Vec<OpenInAppInfo>),
+    OpenInAppResult { app_id: String, result: Result<(), String> },
+    FileUploadDone { session_id: String, local_id: u64, result: Result<String, String> },
+    SessionRefCandidates { query: String, candidates: Vec<SessionRefCandidate> },
+    GoalActivation { session_id: String, active: bool },
+    GoalActionResult { session_id: String, result: Result<(), String> },
+    SessionFeedbackResult { result: Result<(), String> },
+    SessionExportResult { result: Result<String, String> },
     /// session/page 成功：records 与增量帧同形（`{type:"event",event}`）。
     /// through_seq 回显请求时的 cut——重同步会重设 cut，UI 借此丢弃过期页。
     PageLoaded { session_id: String, records: Vec<Value>, has_more: bool, through_seq: i64 },
@@ -530,11 +603,22 @@ fn create_session(port: u16, cookie: &str, cwd: Option<&str>) -> Result<String, 
         .ok_or_else(|| format!("session/create: no sessionId in {}", preview(&v, 300)))
 }
 
-fn send_prompt(port: u16, cookie: &str, session_id: &str, text: &str, images: &[String], files: &[(String, String)]) -> Result<Value, String> {
-    // content 块数组（typert schema 实证）：image 块 `{type,mediaType,data,name?}` 在前，
-    // text 块殿后——空文本带图合法（官方客户端同行为）。
-    // file 块走 receipt 制：先 fileUploads/upload 换 receiptId 再引用（无 inline 文件块——schema 实证）。
+fn send_prompt(
+    port: u16,
+    cookie: &str,
+    session_id: &str,
+    text: &str,
+    images: &[String],
+    files: &[(String, String)],
+    file_receipts: &[String],
+    mode: &str,
+) -> Result<Value, String> {
+    // content 块数组（typert schema 实证）：image 块 `{type,mediaType,data,name?}`，
+    // file 块走 receipt 制（含 eager upload 预取与兜底按需上传），text 块殿后。
     let mut content: Vec<Value> = Vec::new();
+    for receipt in file_receipts {
+        content.push(json!({"type":"file","receiptId": receipt}));
+    }
     for (name, b64) in files {
         let receipt = upload_file(port, cookie, session_id, name, b64)?;
         content.push(json!({"type":"file","receiptId": receipt}));
@@ -545,10 +629,11 @@ fn send_prompt(port: u16, cookie: &str, session_id: &str, text: &str, images: &[
     if !text.is_empty() {
         content.push(json!({"type":"text","text": text}));
     }
+    let send_mode = if mode == "steer" { "steer" } else { "queue" };
     let payload = json!({"args":{"request":{
         "requestId": uuid::Uuid::new_v4().to_string(),
         "sessionId": session_id,
-        "mode": "queue",
+        "mode": send_mode,
         "content": content,
     }}});
     rpc(port, cookie, "session/prompt", payload).map_err(|e| format!("session/prompt: {e}"))
@@ -876,6 +961,239 @@ fn delete_workspace(port: u16, cookie: &str, workspace_id: &str) -> Result<(), S
     Ok(())
 }
 
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn b64_encode_bytes(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn parse_perm_options(arr: Option<&Value>) -> Vec<PermissionOption> {
+    arr.and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|o| {
+                    Some(PermissionOption {
+                        value: o.get("value").and_then(Value::as_str)?.to_string(),
+                        name: o.get("name").and_then(Value::as_str)?.to_string(),
+                        description: o.get("description").and_then(Value::as_str).map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn fetch_permission_catalog(port: u16, cookie: &str) -> Result<PermissionCatalog, String> {
+    let v = rpc(port, cookie, "permissionPresets/catalog", json!({"args":{}}))
+        .map_err(|e| format!("permissionPresets/catalog: {e}"))?;
+    Ok(PermissionCatalog {
+        options: parse_perm_options(v.get("options")),
+        default_options: parse_perm_options(v.get("defaultOptions")),
+        default_preset: v.get("defaultPreset").and_then(Value::as_str).unwrap_or("").to_string(),
+    })
+}
+
+fn initialize_default_workspace(port: u16, cookie: &str) -> Result<Option<WorkspaceInfo>, String> {
+    let v = rpc(port, cookie, "workspace/initializeDefault", json!({"args":{}}))
+        .map_err(|e| format!("workspace/initializeDefault: {e}"))?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    Ok(v.get("workspace").and_then(parse_workspace).or_else(|| parse_workspace(&v)))
+}
+
+fn fetch_open_in_apps(port: u16, cookie: &str) -> Vec<OpenInAppInfo> {
+    let Ok(resp) = wire_http::get(port, "/open-in-app/apps", Some(cookie)) else {
+        return Vec::new();
+    };
+    if resp.status != 200 {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&resp.body) else {
+        return Vec::new();
+    };
+    let ids: Vec<String> = v
+        .get("apps")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    ids.into_iter()
+        .map(|id| {
+            let icon_png = wire_http::get(port, &format!("/open-in-app/icon/{}", url_encode(&id)), Some(cookie))
+                .ok()
+                .filter(|r| r.status == 200 && !r.body.is_empty())
+                .map(|r| r.body);
+            OpenInAppInfo { id, icon_png }
+        })
+        .collect()
+}
+
+fn open_in_app(port: u16, cookie: &str, app_id: &str, path: &str) -> Result<(), String> {
+    let body = serde_json::to_vec(&json!({"app": app_id, "path": path})).map_err(|e| e.to_string())?;
+    let resp = wire_http::post_json(port, "/open-in-app/open", cookie, &body)
+        .map_err(|e| format!("open-in-app: {e}"))?;
+    if resp.status == 200 || resp.status == 204 {
+        Ok(())
+    } else {
+        Err(format!("open failed HTTP {}: {}", resp.status, resp.text_lossy()))
+    }
+}
+
+fn upload_file_binary(port: u16, cookie: &str, session_id: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
+    let path = format!(
+        "/api/session/uploadFileBinary?sessionId={}&name={}",
+        url_encode(session_id),
+        url_encode(name),
+    );
+    let resp = wire_http::post_bytes(port, &path, cookie, "application/octet-stream", bytes)
+        .map_err(|e| format!("uploadFileBinary: {e}"))?;
+    if resp.status == 404 {
+        return upload_file(port, cookie, session_id, name, &b64_encode_bytes(bytes));
+    }
+    let v: Value = serde_json::from_slice(&resp.body).map_err(|e| format!("upload parse: {e}"))?;
+    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+        let msg = v.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("upload failed");
+        return Err(msg.to_string());
+    }
+    v.get("value")
+        .and_then(|val| val.get("receiptId"))
+        .or_else(|| v.get("receiptId"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("uploadFileBinary: missing receiptId in {}", preview(&v, 180)))
+}
+
+fn list_session_refs(port: u16, cookie: &str, session_id: &str, query: &str) -> Vec<SessionRefCandidate> {
+    let Ok(v) = rpc(port, cookie, "sessionReferenceResolver/candidates", json!({"args":{"agentId": session_id, "query": query}})) else {
+        return Vec::new();
+    };
+    v.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    Some(SessionRefCandidate {
+                        mention: c.get("mention").and_then(Value::as_str)?.to_string(),
+                        session_id: c.get("sessionId").and_then(Value::as_str)?.to_string(),
+                        label: c.get("label").and_then(Value::as_str)?.to_string(),
+                        display_title: c.get("displayTitle").and_then(Value::as_str).map(str::to_string),
+                        cwd: c.get("cwd").and_then(Value::as_str).map(str::to_string),
+                        same_workspace: c.get("sameWorkspace").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn steer_queued(port: u16, cookie: &str, session_id: &str, item_id: &str) -> Result<(), String> {
+    let payload = json!({"args":{"request":{"sessionId": session_id, "itemId": item_id, "action": {"kind": "steer"}}}});
+    rpc(port, cookie, "session/updateQueue", payload)
+        .map(|_| ())
+        .map_err(|e| format!("session/updateQueue steer: {e}"))
+}
+
+fn run_goal_action(port: u16, cookie: &str, session_id: &str, kind: &GoalActionKind) -> Result<Option<bool>, String> {
+    match kind {
+        GoalActionKind::Get => {
+            let v = rpc(port, cookie, "goals/get", json!({"args":{"agentId": session_id}}))
+                .map_err(|e| format!("goals/get: {e}"))?;
+            if v.is_null() {
+                return Ok(None);
+            }
+            let armed = v.get("activation").and_then(Value::as_str) == Some("armed");
+            Ok(Some(armed))
+        }
+        GoalActionKind::Edit { id, revision, objective } => {
+            rpc(
+                port,
+                cookie,
+                "goals/edit",
+                json!({"args":{"agentId": session_id, "ref":{"id": id, "revision": revision}, "request":{"objective": objective}}}),
+            )
+            .map_err(|e| format!("goals/edit: {e}"))?;
+            Ok(None)
+        }
+        GoalActionKind::Pause { id, revision } => {
+            rpc(
+                port,
+                cookie,
+                "goals/pause",
+                json!({"args":{"agentId": session_id, "ref":{"id": id, "revision": revision}}}),
+            )
+            .map_err(|e| format!("goals/pause: {e}"))?;
+            Ok(Some(false))
+        }
+        GoalActionKind::Resume { id, revision } => {
+            rpc(
+                port,
+                cookie,
+                "goals/resume",
+                json!({"args":{"agentId": session_id, "ref":{"id": id, "revision": revision}}}),
+            )
+            .map_err(|e| format!("goals/resume: {e}"))?;
+            Ok(Some(true))
+        }
+        GoalActionKind::Clear { id, revision } => {
+            rpc(
+                port,
+                cookie,
+                "goals/clear",
+                json!({"args":{"agentId": session_id, "ref":{"id": id, "revision": revision}}}),
+            )
+            .map_err(|e| format!("goals/clear: {e}"))?;
+            Ok(None)
+        }
+    }
+}
+
+fn record_session_feedback(port: u16, cookie: &str, session_id: &str, category: Option<&str>, text: Option<&str>) -> Result<(), String> {
+    let mut req = json!({"sessionId": session_id});
+    if let Some(c) = category.filter(|s| !s.is_empty()) {
+        req["category"] = json!(c);
+    }
+    if let Some(t) = text.filter(|s| !s.trim().is_empty()) {
+        req["text"] = json!(t.trim());
+    }
+    let v = rpc(port, cookie, "sessionFeedback/record", json!({"args":{"request": req}}))
+        .map_err(|e| format!("sessionFeedback/record: {e}"))?;
+    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+        let code = v.get("error").and_then(|e| e.get("code")).and_then(Value::as_str).unwrap_or("unknown");
+        return Err(code.to_string());
+    }
+    Ok(())
+}
+
+fn export_session_zip(port: u16, cookie: &str, session_id: &str, dest_path: &str) -> Result<String, String> {
+    let path = format!("/api/session.export?sessionId={}&includeDescendants=true", url_encode(session_id));
+    let resp = wire_http::get(port, &path, Some(cookie)).map_err(|e| format!("session.export: {e}"))?;
+    if resp.status != 200 {
+        return Err(format!("export HTTP {}: {}", resp.status, resp.text_lossy()));
+    }
+    std::fs::write(dest_path, &resp.body).map_err(|e| format!("write {dest_path}: {e}"))?;
+    Ok(dest_path.to_string())
+}
+
 /// session/modelCatalog：零参数端点（payload `{args:{}}`，wire-facts 实证）。
 /// 防御解析：default/groups 缺席容忍，models 畸形项跳过。
 /// 账号投影双查：profile（名字/联系）+balance（充值余额）——wire 实证
@@ -1113,22 +1431,6 @@ pub fn run(
     let workspace_sid = mux.open_stream("workspace/follow", json!({"args":{}}));
     eprintln!("[dsh-shell] lifecycle: mux-ready $events={events_sid} workspace={workspace_sid}");
     send(&ui, &waker, NetEvent::MuxReady);
-    match query_catalog(port, &cookie) {
-        Ok(c) => {
-            eprintln!("[dsh-shell] catalog: {} groups, default {:?}", c.groups.len(), c.default_spec);
-            send(&ui, &waker, NetEvent::ModelCatalog(c));
-        }
-        Err(e) => eprintln!("[dsh-shell] catalog: query FAILED: {e}"),
-    }
-    match query_account(port, &cookie) {
-        Ok((name, contact, balance)) => {
-            eprintln!("[dsh-shell] account: {name} balance ¥{balance}");
-            send(&ui, &waker, NetEvent::AccountProfile { name, contact, balance });
-        }
-        Err(e) => eprintln!("[dsh-shell] account: query FAILED: {e}"),
-    }
-    let mut mux_conn = MuxConn::Live(Live { mux, events_sid, workspace_sid, follow_sid: None, jobs_sid: None, job_follow_sid: None });
-
     match list_sessions(port, &cookie) {
         Ok(list) => {
             eprintln!("[dsh-shell] lifecycle: sessions-listed count={}", list.len());
@@ -1139,6 +1441,36 @@ pub fn run(
             send(&ui, &waker, NetEvent::Error(e));
         }
     }
+    {
+        let cookie_bg = cookie.clone();
+        let ui_bg = ui.clone();
+        let waker_bg = waker.clone();
+        std::thread::spawn(move || {
+            match query_catalog(port, &cookie_bg) {
+                Ok(c) => {
+                    eprintln!("[dsh-shell] catalog: {} groups, default {:?}", c.groups.len(), c.default_spec);
+                    send(&ui_bg, &waker_bg, NetEvent::ModelCatalog(c));
+                }
+                Err(e) => eprintln!("[dsh-shell] catalog: query FAILED: {e}"),
+            }
+            match query_account(port, &cookie_bg) {
+                Ok((name, contact, balance)) => {
+                    eprintln!("[dsh-shell] account: {name} balance ¥{balance}");
+                    send(&ui_bg, &waker_bg, NetEvent::AccountProfile { name, contact, balance });
+                }
+                Err(e) => eprintln!("[dsh-shell] account: query FAILED: {e}"),
+            }
+            match fetch_permission_catalog(port, &cookie_bg) {
+                Ok(cat) => send(&ui_bg, &waker_bg, NetEvent::PermissionCatalog(cat)),
+                Err(e) => eprintln!("[dsh-shell] permissionPresets/catalog FAILED: {e}"),
+            }
+            let apps = fetch_open_in_apps(port, &cookie_bg);
+            if !apps.is_empty() {
+                send(&ui_bg, &waker_bg, NetEvent::OpenInApps(apps));
+            }
+        });
+    }
+    let mut mux_conn = MuxConn::Live(Live { mux, events_sid, workspace_sid, follow_sid: None, jobs_sid: None, job_follow_sid: None });
 
     // 期望状态：要 follow 的会话。跨连接存活——mux 死亡时流句柄作废，重连后按期望重开。
     let mut follow_session: Option<String> = None;
@@ -1266,7 +1598,7 @@ pub fn run(
                 } else {
                     Vec::new()
                 };
-                match send_prompt(port, &cookie, &id, &smoke_prompt, &smoke_images, &smoke_files) {
+                match send_prompt(port, &cookie, &id, &smoke_prompt, &smoke_images, &smoke_files, &[], "queue") {
                     Ok(v) => {
                         eprintln!("[dsh-shell] smoke: prompt accepted: {}", preview(&v, 200));
                         smoke_scan = true;
@@ -1327,7 +1659,7 @@ pub fn run(
             smoke_queue_at = None;
             let sess = follow_session.clone().unwrap_or_default();
             eprintln!("[dsh-shell] smoke: queue-inject firing for {sess}");
-            match send_prompt(port, &cookie, &sess, "quokkaqueued 排队验证：回复收到即可", &[], &[]) {
+            match send_prompt(port, &cookie, &sess, "quokkaqueued 排队验证：回复收到即可", &[], &[], &[], "queue") {
                 Ok(_) => eprintln!("[dsh-shell] smoke: queue-inject accepted"),
                 Err(e) => eprintln!("[dsh-shell] smoke: queue-inject FAILED: {e}"),
             }
@@ -1527,12 +1859,53 @@ pub fn run(
                     }
                     continue;
                 }
-                Cmd::Prompt { session_id, text, images, files } => {
-                    let result = send_prompt(port, &cookie, &session_id, &text, &images, &files);
+                Cmd::Prompt { session_id, text, images, files, file_receipts, mode } => {
+                    let result = send_prompt(port, &cookie, &session_id, &text, &images, &files, &file_receipts, &mode);
                     if let Err(e) = &result {
                         eprintln!("[dsh-shell] net: prompt error: {e}");
                     }
                     send(&ui, &waker, NetEvent::PromptResult { session_id, result });
+                }
+                Cmd::InitializeDefaultWorkspace => {
+                    match initialize_default_workspace(port, &cookie) {
+                        Ok(workspace) => send(&ui, &waker, NetEvent::DefaultWorkspaceInitialized { workspace, error: None }),
+                        Err(e) => send(&ui, &waker, NetEvent::DefaultWorkspaceInitialized { workspace: None, error: Some(e) }),
+                    }
+                }
+                Cmd::FetchOpenInApps => {
+                    let apps = fetch_open_in_apps(port, &cookie);
+                    send(&ui, &waker, NetEvent::OpenInApps(apps));
+                }
+                Cmd::OpenInApp { app_id, path } => {
+                    let result = open_in_app(port, &cookie, &app_id, &path);
+                    send(&ui, &waker, NetEvent::OpenInAppResult { app_id, result });
+                }
+                Cmd::UploadFileBinary { session_id, local_id, name, bytes } => {
+                    let result = upload_file_binary(port, &cookie, &session_id, &name, &bytes);
+                    send(&ui, &waker, NetEvent::FileUploadDone { session_id, local_id, result });
+                }
+                Cmd::SessionRefCandidates { session_id, query } => {
+                    let candidates = list_session_refs(port, &cookie, &session_id, &query);
+                    send(&ui, &waker, NetEvent::SessionRefCandidates { query, candidates });
+                }
+                Cmd::SteerQueued { session_id, item_id } => {
+                    let result = steer_queued(port, &cookie, &session_id, &item_id);
+                    send(&ui, &waker, NetEvent::QueueUpdated { session_id, result });
+                }
+                Cmd::GoalAction { session_id, kind } => {
+                    match run_goal_action(port, &cookie, &session_id, &kind) {
+                        Ok(Some(active)) => send(&ui, &waker, NetEvent::GoalActivation { session_id, active }),
+                        Ok(None) => send(&ui, &waker, NetEvent::GoalActionResult { session_id, result: Ok(()) }),
+                        Err(e) => send(&ui, &waker, NetEvent::GoalActionResult { session_id, result: Err(e) }),
+                    }
+                }
+                Cmd::SessionFeedback { session_id, category, text } => {
+                    let result = record_session_feedback(port, &cookie, &session_id, category.as_deref(), text.as_deref());
+                    send(&ui, &waker, NetEvent::SessionFeedbackResult { result });
+                }
+                Cmd::ExportSession { session_id, dest_path } => {
+                    let result = export_session_zip(port, &cookie, &session_id, &dest_path);
+                    send(&ui, &waker, NetEvent::SessionExportResult { result });
                 }
                 Cmd::AnswerWaterfall { event_id, value } => {
                     if client_id.is_empty() {
@@ -1987,6 +2360,26 @@ pub fn run(
                                                 if !id.is_empty() && at > 0 {
                                                     send(&ui, &waker, NetEvent::SessionActivity { session_id: id, at });
                                                 }
+                                            }
+                                        }
+                                        "permission-presets/catalog-changed" => {
+                                            match fetch_permission_catalog(port, &cookie) {
+                                                Ok(cat) => send(&ui, &waker, NetEvent::PermissionCatalog(cat)),
+                                                Err(e) => eprintln!("[dsh-shell] permissionPresets/catalog refetch FAILED: {e}"),
+                                            }
+                                        }
+                                        "goal/activation-changed" => {
+                                            let sid = args
+                                                .and_then(|a| a.first())
+                                                .and_then(|v| v.get("sessionId").or_else(|| v.as_str().map(|_| v)))
+                                                .and_then(Value::as_str)
+                                                .or_else(|| follow_session.as_deref())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            if !sid.is_empty()
+                                                && let Ok(Some(active)) = run_goal_action(port, &cookie, &sid, &GoalActionKind::Get)
+                                            {
+                                                send(&ui, &waker, NetEvent::GoalActivation { session_id: sid, active });
                                             }
                                         }
                                         // 其他家族：噪声或未知——计数进 Global 不逐帧打扰。

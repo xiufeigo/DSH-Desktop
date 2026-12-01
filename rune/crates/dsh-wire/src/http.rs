@@ -18,14 +18,18 @@ impl Response {
 }
 
 pub fn get(port: u16, path: &str, cookie: Option<&str>) -> Result<Response> {
-    request(port, "GET", path, cookie, None)
+    request(port, "GET", path, cookie, None, None)
 }
 
 pub fn post_json(port: u16, path: &str, cookie: &str, body: &[u8]) -> Result<Response> {
-    request(port, "POST", path, Some(cookie), Some(body))
+    request(port, "POST", path, Some(cookie), Some("application/json"), Some(body))
 }
 
-fn request(port: u16, method: &str, path: &str, cookie: Option<&str>, body: Option<&[u8]>) -> Result<Response> {
+pub fn post_bytes(port: u16, path: &str, cookie: &str, content_type: &str, body: &[u8]) -> Result<Response> {
+    request(port, "POST", path, Some(cookie), Some(content_type), Some(body))
+}
+
+fn request(port: u16, method: &str, path: &str, cookie: Option<&str>, content_type: Option<&str>, body: Option<&[u8]>) -> Result<Response> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
@@ -33,7 +37,8 @@ fn request(port: u16, method: &str, path: &str, cookie: Option<&str>, body: Opti
         head.push_str(&format!("Cookie: {c}\r\n"));
     }
     if let Some(b) = body {
-        head.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
+        let ct = content_type.unwrap_or("application/octet-stream");
+        head.push_str(&format!("Content-Type: {ct}\r\nContent-Length: {}\r\n", b.len()));
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;

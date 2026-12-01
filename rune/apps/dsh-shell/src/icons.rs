@@ -118,3 +118,82 @@ pub static CHECK_CIRCLE_FILL: Icon = Icon::svg("dsh-check-circle-fill", r#"<svg 
 pub static CLOSE_CIRCLE_FILL: Icon = Icon::svg("dsh-close-circle-fill", r#"<svg viewBox="0 0 16 16"><path d="M15 8A7 7 0 1 1 1 8A7 7 0 1 1 15 8ZM6.409 10.652L5.348 9.591L6.939 8L5.348 6.409L6.409 5.348L8 6.939L9.591 5.348L10.652 6.409L9.061 8L10.652 9.591L9.591 10.652L8 9.061Z" fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"/></svg>"#);
 pub static PLAY: Icon = Icon::svg("dsh-play", r#"<svg viewBox="0 0 16 16"><path d="M8 14.5C11.5899 14.5 14.5 11.5899 14.5 8C14.5 4.41015 11.5899 1.5 8 1.5C4.41015 1.5 1.5 4.41015 1.5 8C1.5 11.5899 4.41015 14.5 8 14.5Z" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.3329 7.91346C10.3996 7.95195 10.3996 8.04818 10.3329 8.08667L6.78304 10.1362C6.71638 10.1747 6.63304 10.1266 6.63304 10.0496L6.63304 5.95055C6.63304 5.87357 6.71638 5.82546 6.78304 5.86395L10.3329 7.91346Z" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
 pub static PAUSE: Icon = Icon::svg("dsh-pause", r#"<svg viewBox="0 0 16 16"><path d="M8 14.5C11.5899 14.5 14.5 11.5899 14.5 8C14.5 4.41015 11.5899 1.5 8 1.5C4.41015 1.5 1.5 4.41015 1.5 8C1.5 11.5899 4.41015 14.5 8 14.5Z" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.5 5V11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.5 5V11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
+pub static PANEL_RIGHT: Icon = Icon::svg("dsh-panel-right", r#"<svg viewBox="0 0 16 16"><path d="M13.5 1.5H2.5C1.94772 1.5 1.5 1.94772 1.5 2.5V13.5C1.5 14.0523 1.94772 14.5 2.5 14.5H13.5C14.0523 14.5 14.5 14.0523 14.5 13.5V2.5C14.5 1.94772 14.0523 1.5 13.5 1.5Z" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.5 1.5V14.5" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
+
+/// PNG 字节缓存为 rune::Pixels（如 /open-in-app/icon/<id> 图标）。
+pub fn cached_png_icon(key: &str, png: &[u8]) -> Option<rune::Pixels> {
+    static CACHE: OnceLock<Mutex<HashMap<String, rune::Pixels>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(p) = cache.lock().unwrap().get(key) {
+        return Some(p.clone());
+    }
+    let img = rune::image::png_rgba8(png).ok()?;
+    let p = rune::Pixels::new();
+    p.set(img.width(), img.height(), img.into_raw());
+    cache.lock().unwrap().insert(key.to_string(), p.clone());
+    Some(p)
+}
+
+/// /open-in-app 支持应用的官方中文展示名称（dsh-client-ui-open-in-app 词典全集）。
+pub fn open_in_app_label(id: &str) -> &str {
+    match id {
+        "finder" => "访达",
+        "explorer" => "文件资源管理器",
+        "filemanager" => "文件管理器",
+        "cursor" => "Cursor",
+        "vscode" => "VS Code",
+        "vscodeinsiders" => "VS Code Insiders",
+        "windsurf" => "Windsurf",
+        "zed" => "Zed",
+        "sublimetext" => "Sublime Text",
+        "xcode" => "Xcode",
+        "androidstudio" => "Android Studio",
+        "intellij" => "IntelliJ IDEA",
+        "pycharm" => "PyCharm",
+        "webstorm" => "WebStorm",
+        "phpstorm" => "PhpStorm",
+        "goland" => "GoLand",
+        "rider" => "Rider",
+        "rustrover" => "RustRover",
+        "fork" => "Fork",
+        "sourcetree" => "Sourcetree",
+        "github" => "GitHub Desktop",
+        "tower" => "Tower",
+        "gitkraken" => "GitKraken",
+        "smartgit" => "SmartGit",
+        "sublimemerge" => "Sublime Merge",
+        "ghostty" => "Ghostty",
+        "warp" => "Warp",
+        "iterm" => "iTerm2",
+        "kitty" => "Kitty",
+        "terminal" => "终端",
+        "windowsterminal" => "Windows 终端",
+        "gitbash" => "Git Bash",
+        "gnometerminal" => "GNOME Terminal",
+        "konsole" => "Konsole",
+        other => other,
+    }
+}
+
+/// 动态渲染 ContextMeter 14×14 环形进度 SVG 并按 (percent, dark) 缓存 Pixels。
+pub fn context_ring(percent: u8, dark: bool) -> rune::Pixels {
+    static CACHE: OnceLock<Mutex<HashMap<(u8, bool), rune::Pixels>>> = OnceLock::new();
+    let pct = percent.min(100);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(p) = cache.lock().unwrap().get(&(pct, dark)) {
+        return p.clone();
+    }
+    let track = if dark { "#353638" } else { "#d9dde5" };
+    let fill = if dark { "#adb2b8" } else { "#61666b" };
+    let circ = std::f32::consts::TAU * 5.5;
+    let dash = circ * (pct as f32) / 100.0;
+    let svg = format!(
+        r#"<svg viewBox="0 0 14 14" width="14" height="14" xmlns="http://www.w3.org/2000/svg"><circle cx="7" cy="7" r="5.5" fill="none" stroke="{track}" stroke-width="1.8"/><circle cx="7" cy="7" r="5.5" fill="none" stroke="{fill}" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="{dash:.2} {circ:.2}" transform="rotate(-90 7 7)"/></svg>"#
+    );
+    let p = rune::Pixels::new();
+    if let Ok((w, h, rgba)) = rune::image::svg_rgba(svg.as_bytes(), 28) {
+        p.set(w, h, rgba);
+    }
+    cache.lock().unwrap().insert((pct, dark), p.clone());
+    p
+}

@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-mod http;
+pub mod http;
 pub mod client;
 pub mod gen_proto;
 pub mod mux;
