@@ -247,6 +247,22 @@ pub enum Cmd {
     FetchChangesSummary { session_id: String, seq: u64 },
     FetchChangesDiff { session_id: String, seq: u64, index: usize },
     OpenChangedFile { session_id: String, seq: u64, index: usize },
+    WorkspaceFilesList { session_id: String, path: String },
+    WorkspaceFilesRead { session_id: String, path: String, offset: Option<u64>, limit: Option<u64>, append: bool },
+    WorkspaceFilesReadBytes { session_id: String, path: String },
+    WorkspaceFilesStat { session_id: String, path: String },
+    WorkspaceFilesWatch { session_id: String, path: String },
+    WorkspaceFilesUnwatch { path: String },
+    TerminalLoadEnv { session_id: String },
+    TerminalCreate { session_id: String, id: String, cols: u16, rows: u16, shell_path: Option<String> },
+    TerminalAttach { session_id: String, id: String, attachment_id: String },
+    TerminalWrite { session_id: String, id: String, attachment_id: String, data: String },
+    #[allow(dead_code)]
+    TerminalResize { session_id: String, id: String, attachment_id: String, cols: u16, rows: u16 },
+    TerminalRename { session_id: String, id: String, title: String },
+    TerminalClose { session_id: String, id: String },
+    FetchSubagentSnapshot { session_id: String, parent_id: String },
+    CloseSubagentStream { subagent_id: String },
     /// 人本取消后台任务（job.kill RPC）——终局由 roster 流回推。
     KillJob { session_id: String, job_id: String },
     /// @ 文件提及候选查询——响应回显 query 供 UI 丢弃过期帧。
@@ -384,6 +400,18 @@ pub enum NetEvent {
     SessionExportResult { result: Result<String, String> },
     ChangesSummaryLoaded { session_id: String, seq: u64, result: Result<ChangesSummary, String> },
     ChangesDiffLoaded { session_id: String, seq: u64, index: usize, result: Result<ChangesDiff, String> },
+    WorkspaceFilesListed { session_id: String, path: String, result: Result<WorkspaceDirListing, String> },
+    WorkspaceFilesRead { session_id: String, path: String, append: bool, result: Result<WorkspaceFileText, String> },
+    WorkspaceFilesBytesRead { session_id: String, path: String, result: Result<WorkspaceFileBytes, String> },
+    WorkspaceFilesStated { session_id: String, path: String, result: Result<WorkspaceFileStat, String> },
+    WorkspaceFileChanged { path: String, absolute_path: String, version: Option<String>, absent: bool },
+    TerminalEnvLoaded { session_id: String, env: Result<TerminalEnv, String>, shells: Vec<TerminalShell>, terminals: Vec<TerminalInfo> },
+    TerminalCreated { session_id: String, id: String, result: Result<TerminalInfo, String> },
+    TerminalFrame { id: String, frame: TerminalFrameKind },
+    TerminalWriteError { id: String, error: String },
+    TerminalClosed { id: String, result: Result<(), String> },
+    SubagentFollowItem { subagent_id: String, value: Value },
+    SubagentFollowError { subagent_id: String, error: String },
     /// session/page 成功：records 与增量帧同形（`{type:"event",event}`）。
     /// through_seq 回显请求时的 cut——重同步会重设 cut，UI 借此丢弃过期页。
     PageLoaded { session_id: String, records: Vec<Value>, has_more: bool, through_seq: i64 },
@@ -413,6 +441,14 @@ struct Live {
     jobs_sid: Option<String>,
     /// job/follow 输出观察流：v1 单任务——随展开开关，与 roster 流独立生命周期。
     job_follow_sid: Option<String>,
+    /// workspaceFiles/changes 监听流（stream_id -> path）。
+    file_watch_sids: std::collections::HashMap<String, String>,
+    /// terminal/follow 流（stream_id -> terminal_id）。
+    terminal_follow_sids: std::collections::HashMap<String, String>,
+    /// terminal/retain 保活流（terminal_id -> stream_id）。
+    terminal_retain_sids: std::collections::HashMap<String, String>,
+    /// 右侧栏 subagent 预览 session/follow 流（stream_id -> child_id）。
+    subagent_follow_sids: std::collections::HashMap<String, String>,
 }
 
 enum MuxConn {
@@ -430,6 +466,15 @@ fn backoff(attempt: u32) -> Duration {
 fn open_follow(live: &mut Live, session_id: &str, parent_id: Option<&str>) {
     if let Some(old) = live.follow_sid.take() {
         live.mux.cancel_stream(&old);
+    }
+    for (sid, _) in live.file_watch_sids.drain() {
+        live.mux.cancel_stream(&sid);
+    }
+    for (sid, _) in live.terminal_follow_sids.drain() {
+        live.mux.cancel_stream(&sid);
+    }
+    for (sid, _) in live.subagent_follow_sids.drain() {
+        live.mux.cancel_stream(&sid);
     }
     live.follow_sid = Some(live.mux.open_stream("session/follow", follow_request_payload(session_id, parent_id)));
     if let Some(old) = live.jobs_sid.take() {
@@ -1319,6 +1364,391 @@ fn open_changed_file(port: u16, cookie: &str, session_id: &str, seq: u64, index:
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub struct WorkspaceDirEntry {
+    pub name: String,
+    pub kind: String,
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceDirListing {
+    pub path: String,
+    pub entries: Vec<WorkspaceDirEntry>,
+    pub truncated: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct WorkspaceFileText {
+    pub offset: u64,
+    pub text: String,
+    pub lines: u64,
+    pub eof: bool,
+    pub absolute_path: String,
+    pub version: String,
+    pub bytes: Option<u64>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct WorkspaceFileBytes {
+    pub offset: u64,
+    pub data: Vec<u8>,
+    pub eof: bool,
+    pub absolute_path: String,
+    pub version: String,
+    pub bytes: Option<u64>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct WorkspaceFileStat {
+    pub absolute_path: String,
+    pub version: String,
+    pub bytes: Option<u64>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct TerminalShell {
+    pub path: String,
+    pub args: Vec<String>,
+    pub name: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct TerminalEnv {
+    pub cwd: String,
+    pub max_input_bytes: usize,
+    pub max_cols: u16,
+    pub max_rows: u16,
+    pub scrollback: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct TerminalInfo {
+    pub id: String,
+    pub title: String,
+    pub shell: TerminalShell,
+    pub cwd: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub state: String,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+    pub controller_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TerminalFrameKind {
+    Snapshot {
+        #[allow(dead_code)]
+        sequence: u64,
+        screen: String,
+        info: TerminalInfo,
+    },
+    Output {
+        #[allow(dead_code)]
+        sequence: u64,
+        data: String,
+    },
+    State {
+        info: TerminalInfo,
+    },
+    Closed(Option<String>),
+}
+
+fn workspace_files_list(port: u16, cookie: &str, session_id: &str, path: &str) -> Result<WorkspaceDirListing, String> {
+    let payload = json!({"args": {"workspaceFileScopeId": session_id, "path": path}});
+    let v = rpc(port, cookie, "workspaceFiles/list", payload).map_err(|e| format!("workspaceFiles/list: {e}"))?;
+    let resolved = v.get("path").and_then(Value::as_str).unwrap_or(path).to_string();
+    let truncated = v.get("truncated").and_then(Value::as_bool) == Some(true);
+    let entries = v
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| {
+                    let name = e.get("name").and_then(Value::as_str)?.to_string();
+                    let kind = e.get("type").and_then(Value::as_str).unwrap_or("other").to_string();
+                    let size = e.get("size").and_then(Value::as_u64);
+                    Some(WorkspaceDirEntry { name, kind, size })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(WorkspaceDirListing { path: resolved, entries, truncated })
+}
+
+fn workspace_files_read(
+    port: u16,
+    cookie: &str,
+    session_id: &str,
+    path: &str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> Result<WorkspaceFileText, String> {
+    let mut range = serde_json::Map::new();
+    if let Some(o) = offset {
+        range.insert("offset".into(), json!(o));
+    }
+    if let Some(l) = limit {
+        range.insert("limit".into(), json!(l));
+    }
+    let payload = json!({
+        "args": {
+            "workspaceFileScopeId": session_id,
+            "path": path,
+            "range": Value::Object(range),
+        }
+    });
+    let v = rpc(port, cookie, "workspaceFiles/read", payload).map_err(|e| format!("workspaceFiles/read: {e}"))?;
+    Ok(WorkspaceFileText {
+        offset: v.get("offset").and_then(Value::as_u64).unwrap_or(0),
+        text: v.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+        lines: v.get("lines").and_then(Value::as_u64).unwrap_or(0),
+        eof: v.get("eof").and_then(Value::as_bool).unwrap_or(true),
+        absolute_path: v.get("absolutePath").and_then(Value::as_str).unwrap_or("").to_string(),
+        version: v.get("version").and_then(Value::as_str).unwrap_or("").to_string(),
+        bytes: v.get("bytes").and_then(Value::as_u64),
+    })
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < start + needle.len() {
+        return None;
+    }
+    haystack[start..].windows(needle.len()).position(|w| w == needle).map(|i| start + i)
+}
+
+fn extract_boundary(content_type: &str) -> Option<String> {
+    for seg in content_type.split(';') {
+        let s = seg.trim();
+        if s.len() >= 9 && s[..9].eq_ignore_ascii_case("boundary=") {
+            let val = s[9..].trim().trim_matches('"');
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_part_name(headers: &str) -> Option<String> {
+    for line in headers.lines() {
+        let low = line.to_ascii_lowercase();
+        if let Some(pos) = low.find("name=") {
+            let rest = &line[pos + 5..];
+            if let Some(stripped) = rest.strip_prefix('"') {
+                if let Some(end) = stripped.find('"') {
+                    return Some(stripped[..end].to_string());
+                }
+            } else {
+                let end = rest.find(';').unwrap_or(rest.len());
+                return Some(rest[..end].trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_multipart_binary_rpc(content_type: &str, body: &[u8]) -> Result<(Value, Vec<u8>), String> {
+    let boundary = extract_boundary(content_type)
+        .ok_or_else(|| format!("missing multipart boundary in {content_type:?}"))?;
+    let delim = format!("--{boundary}").into_bytes();
+    let mut parts: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    let mut pos = find_bytes(body, &delim, 0).ok_or_else(|| "multipart boundary not found".to_string())?;
+    while pos + delim.len() <= body.len() {
+        let after = pos + delim.len();
+        if body[after..].starts_with(b"--") {
+            break;
+        }
+        let body_start = if body[after..].starts_with(b"\r\n") {
+            after + 2
+        } else if body[after..].starts_with(b"\n") {
+            after + 1
+        } else {
+            after
+        };
+        let Some(next) = find_bytes(body, &delim, body_start) else {
+            break;
+        };
+        let mut part_end = next;
+        if part_end >= 2 && &body[part_end - 2..part_end] == b"\r\n" {
+            part_end -= 2;
+        } else if part_end >= 1 && body[part_end - 1] == b'\n' {
+            part_end -= 1;
+        }
+        let part_slice = &body[body_start..part_end];
+        let (hdr_end, sep_len) = if let Some(p) = find_bytes(part_slice, b"\r\n\r\n", 0) {
+            (p, 4)
+        } else if let Some(p) = find_bytes(part_slice, b"\n\n", 0) {
+            (p, 2)
+        } else {
+            pos = next;
+            continue;
+        };
+        let hdr_str = String::from_utf8_lossy(&part_slice[..hdr_end]);
+        let content = &part_slice[hdr_end + sep_len..];
+        if let Some(name) = extract_part_name(&hdr_str) {
+            parts.insert(name, content.to_vec());
+        }
+        pos = next;
+    }
+    let meta_bytes = parts.get("metadata").ok_or_else(|| "multipart missing metadata part".to_string())?;
+    let meta: Value = serde_json::from_slice(meta_bytes).map_err(|e| format!("metadata json: {e}"))?;
+    let result = meta.get("result").unwrap_or(&meta);
+    if result.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code = result.get("error").and_then(|e| e.get("code")).and_then(Value::as_str).unwrap_or("rpc");
+        let msg = result.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("error");
+        return Err(format!("{code}: {msg}"));
+    }
+    let part_name = meta
+        .get("attachments")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|a| a.get("part"))
+        .and_then(Value::as_str)
+        .unwrap_or("bytes-0");
+    let data = parts.remove(part_name).unwrap_or_default();
+    let val = result.get("value").cloned().unwrap_or(Value::Null);
+    Ok((val, data))
+}
+
+fn workspace_files_read_bytes(port: u16, cookie: &str, session_id: &str, path: &str) -> Result<WorkspaceFileBytes, String> {
+    let envelope = json!({
+        "type": "client-request",
+        "rpcId": uuid::Uuid::new_v4().to_string(),
+        "method": "workspaceFiles/readBytes",
+        "payload": {
+            "args": {
+                "workspaceFileScopeId": session_id,
+                "path": path,
+                "options": {},
+            }
+        }
+    });
+    let body = serde_json::to_vec(&envelope).map_err(|e| format!("readBytes encode: {e}"))?;
+    let resp = wire_http::post_json(port, "/api/workspaceFiles/readBytes", cookie, &body)
+        .map_err(|e| format!("workspaceFiles/readBytes: {e}"))?;
+    if resp.status != 200 {
+        return Err(format!("readBytes HTTP {}: {}", resp.status, resp.text_lossy()));
+    }
+    let ct = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    if ct.to_ascii_lowercase().contains("multipart/form-data") {
+        let (v, data) = parse_multipart_binary_rpc(ct, &resp.body)?;
+        return Ok(WorkspaceFileBytes {
+            offset: v.get("offset").and_then(Value::as_u64).unwrap_or(0),
+            data,
+            eof: v.get("eof").and_then(Value::as_bool).unwrap_or(true),
+            absolute_path: v.get("absolutePath").and_then(Value::as_str).unwrap_or("").to_string(),
+            version: v.get("version").and_then(Value::as_str).unwrap_or("").to_string(),
+            bytes: v.get("bytes").and_then(Value::as_u64),
+        });
+    }
+    let v: Value = serde_json::from_slice(&resp.body).map_err(|e| format!("readBytes json: {e}"))?;
+    let res = v.get("result").unwrap_or(&v);
+    if res.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code = res.get("error").and_then(|e| e.get("code")).and_then(Value::as_str).unwrap_or("rpc");
+        let msg = res.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("failed");
+        return Err(format!("{code}: {msg}"));
+    }
+    Err("readBytes: expected multipart binary response".to_string())
+}
+
+fn workspace_files_stat(port: u16, cookie: &str, session_id: &str, path: &str) -> Result<WorkspaceFileStat, String> {
+    let payload = json!({"args": {"workspaceFileScopeId": session_id, "path": path}});
+    let v = rpc(port, cookie, "workspaceFiles/stat", payload).map_err(|e| format!("workspaceFiles/stat: {e}"))?;
+    Ok(WorkspaceFileStat {
+        absolute_path: v.get("absolutePath").and_then(Value::as_str).unwrap_or("").to_string(),
+        version: v.get("version").and_then(Value::as_str).unwrap_or("").to_string(),
+        bytes: v.get("bytes").and_then(Value::as_u64),
+    })
+}
+
+fn parse_terminal_shell(v: &Value) -> TerminalShell {
+    TerminalShell {
+        path: v.get("path").and_then(Value::as_str).unwrap_or("").to_string(),
+        args: v
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default(),
+        name: v.get("name").and_then(Value::as_str).unwrap_or("Shell").to_string(),
+    }
+}
+
+fn parse_terminal_info(v: &Value) -> Option<TerminalInfo> {
+    let id = v.get("id").and_then(Value::as_str)?.to_string();
+    Some(TerminalInfo {
+        id,
+        title: v.get("title").and_then(Value::as_str).unwrap_or("终端").to_string(),
+        shell: v.get("shell").map(parse_terminal_shell).unwrap_or(TerminalShell {
+            path: String::new(),
+            args: Vec::new(),
+            name: "Shell".to_string(),
+        }),
+        cwd: v.get("cwd").and_then(Value::as_str).unwrap_or("").to_string(),
+        cols: v.get("cols").and_then(Value::as_u64).unwrap_or(80) as u16,
+        rows: v.get("rows").and_then(Value::as_u64).unwrap_or(24) as u16,
+        state: v.get("state").and_then(Value::as_str).unwrap_or("running").to_string(),
+        exit_code: v.get("exitCode").and_then(Value::as_i64).map(|x| x as i32),
+        error: v.get("error").and_then(Value::as_str).map(str::to_string),
+        controller_id: v.get("controllerId").and_then(Value::as_str).map(str::to_string),
+    })
+}
+
+fn terminal_load_env(
+    port: u16,
+    cookie: &str,
+    session_id: &str,
+) -> (Result<TerminalEnv, String>, Vec<TerminalShell>, Vec<TerminalInfo>) {
+    let env = rpc(port, cookie, "terminal/environment", json!({"args": {"agentId": session_id}}))
+        .map_err(|e| format!("terminal/environment: {e}"))
+        .map(|v| TerminalEnv {
+            cwd: v.get("cwd").and_then(Value::as_str).unwrap_or("").to_string(),
+            max_input_bytes: v.get("maxInputBytes").and_then(Value::as_u64).unwrap_or(4096) as usize,
+            max_cols: v.get("maxCols").and_then(Value::as_u64).unwrap_or(240) as u16,
+            max_rows: v.get("maxRows").and_then(Value::as_u64).unwrap_or(120) as u16,
+            scrollback: v.get("scrollback").and_then(Value::as_u64).unwrap_or(2000) as usize,
+        });
+    let shells = rpc(port, cookie, "terminal/shells", json!({"args": {"agentId": session_id}}))
+        .ok()
+        .and_then(|v| v.as_array().map(|arr| arr.iter().map(parse_terminal_shell).collect()))
+        .unwrap_or_default();
+    let terminals = rpc(port, cookie, "terminal/list", json!({"args": {"sessionId": session_id}}))
+        .ok()
+        .and_then(|v| v.as_array().map(|arr| arr.iter().filter_map(parse_terminal_info).collect()))
+        .unwrap_or_default();
+    (env, shells, terminals)
+}
+
+fn terminal_create(
+    port: u16,
+    cookie: &str,
+    session_id: &str,
+    id: &str,
+    cols: u16,
+    rows: u16,
+    shell_path: Option<&str>,
+) -> Result<TerminalInfo, String> {
+    let mut req = json!({"id": id, "cols": cols, "rows": rows});
+    if let Some(sp) = shell_path.filter(|s| !s.is_empty()) {
+        req["shellPath"] = json!(sp);
+    }
+    let v = rpc(port, cookie, "terminal/create", json!({"args": {"agentId": session_id, "request": req}}))
+        .map_err(|e| format!("terminal/create: {e}"))?;
+    parse_terminal_info(&v).ok_or_else(|| "terminal/create: invalid WebTerminalInfo".to_string())
+}
+
 fn export_session_zip(port: u16, cookie: &str, session_id: &str, dest_path: &str) -> Result<String, String> {
     let path = format!("/api/session.export?sessionId={}&includeDescendants=true", url_encode(session_id));
     let resp = wire_http::get(port, &path, Some(cookie)).map_err(|e| format!("session.export: {e}"))?;
@@ -1605,7 +2035,18 @@ pub fn run(
             }
         });
     }
-    let mut mux_conn = MuxConn::Live(Live { mux, events_sid, workspace_sid, follow_sid: None, jobs_sid: None, job_follow_sid: None });
+    let mut mux_conn = MuxConn::Live(Live {
+        mux,
+        events_sid,
+        workspace_sid,
+        follow_sid: None,
+        jobs_sid: None,
+        job_follow_sid: None,
+        file_watch_sids: std::collections::HashMap::new(),
+        terminal_follow_sids: std::collections::HashMap::new(),
+        terminal_retain_sids: std::collections::HashMap::new(),
+        subagent_follow_sids: std::collections::HashMap::new(),
+    });
 
     // 期望状态：要 follow 的会话。跨连接存活——mux 死亡时流句柄作废，重连后按期望重开。
     let mut follow_session: Option<String> = None;
@@ -1877,7 +2318,18 @@ pub fn run(
                     eprintln!("[dsh-shell] reconnect: mux reconnected (after {attempt} failed attempts)");
                     let events_sid = mux.open_stream("$events", dsh_wire::mux::events_payload());
                     let workspace_sid = mux.open_stream("workspace/follow", json!({"args":{}}));
-                    let mut live = Live { mux, events_sid, workspace_sid, follow_sid: None, jobs_sid: None, job_follow_sid: None };
+                    let mut live = Live {
+                        mux,
+                        events_sid,
+                        workspace_sid,
+                        follow_sid: None,
+                        jobs_sid: None,
+                        job_follow_sid: None,
+                        file_watch_sids: std::collections::HashMap::new(),
+                        terminal_follow_sids: std::collections::HashMap::new(),
+                        terminal_retain_sids: std::collections::HashMap::new(),
+                        subagent_follow_sids: std::collections::HashMap::new(),
+                    };
                     if let Some(sess) = follow_session.clone() {
                         open_follow(&mut live, &sess, follow_parent.as_deref());
                         eprintln!("[dsh-shell] reconnect: re-following {sess}（snapshot 权威重同步）");
@@ -2053,6 +2505,161 @@ pub fn run(
                 Cmd::OpenChangedFile { session_id, seq, index } => {
                     if let Err(e) = open_changed_file(port, &cookie, &session_id, seq, index) {
                         send(&ui, &waker, NetEvent::Error(e));
+                    }
+                }
+                Cmd::WorkspaceFilesList { session_id, path } => {
+                    let result = workspace_files_list(port, &cookie, &session_id, &path);
+                    send(&ui, &waker, NetEvent::WorkspaceFilesListed { session_id, path, result });
+                }
+                Cmd::WorkspaceFilesRead { session_id, path, offset, limit, append } => {
+                    let result = workspace_files_read(port, &cookie, &session_id, &path, offset, limit);
+                    send(&ui, &waker, NetEvent::WorkspaceFilesRead { session_id, path, append, result });
+                }
+                Cmd::WorkspaceFilesReadBytes { session_id, path } => {
+                    let result = workspace_files_read_bytes(port, &cookie, &session_id, &path);
+                    send(&ui, &waker, NetEvent::WorkspaceFilesBytesRead { session_id, path, result });
+                }
+                Cmd::WorkspaceFilesStat { session_id, path } => {
+                    let result = workspace_files_stat(port, &cookie, &session_id, &path);
+                    send(&ui, &waker, NetEvent::WorkspaceFilesStated { session_id, path, result });
+                }
+                Cmd::WorkspaceFilesWatch { session_id, path } => {
+                    if let MuxConn::Live(live) = &mut mux_conn {
+                        live.file_watch_sids.retain(|sid, watched| {
+                            if watched == &path {
+                                live.mux.cancel_stream(sid);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        let sid = live.mux.open_stream(
+                            "workspaceFiles/changes",
+                            json!({"args": {"workspaceFileScopeId": session_id, "path": path}}),
+                        );
+                        live.file_watch_sids.insert(sid, path);
+                    }
+                }
+                Cmd::WorkspaceFilesUnwatch { path } => {
+                    if let MuxConn::Live(live) = &mut mux_conn {
+                        live.file_watch_sids.retain(|sid, watched| {
+                            if watched == &path {
+                                live.mux.cancel_stream(sid);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                }
+                Cmd::TerminalLoadEnv { session_id } => {
+                    let (env, shells, terminals) = terminal_load_env(port, &cookie, &session_id);
+                    send(&ui, &waker, NetEvent::TerminalEnvLoaded { session_id, env, shells, terminals });
+                }
+                Cmd::TerminalCreate { session_id, id, cols, rows, shell_path } => {
+                    let result = terminal_create(port, &cookie, &session_id, &id, cols, rows, shell_path.as_deref());
+                    send(&ui, &waker, NetEvent::TerminalCreated { session_id, id, result });
+                }
+                Cmd::TerminalAttach { session_id, id, attachment_id } => {
+                    if let MuxConn::Live(live) = &mut mux_conn {
+                        live.terminal_follow_sids.retain(|sid, tid| {
+                            if tid == &id {
+                                live.mux.cancel_stream(sid);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        let follow_sid = live.mux.open_stream(
+                            "terminal/follow",
+                            json!({"args": {"agentId": session_id, "id": id, "attachmentId": attachment_id}}),
+                        );
+                        live.terminal_follow_sids.insert(follow_sid, id.clone());
+                        if !live.terminal_retain_sids.contains_key(&id) {
+                            let retain_sid = live.mux.open_stream(
+                                "terminal/retain",
+                                json!({"args": {"sessionId": session_id, "id": id}}),
+                            );
+                            live.terminal_retain_sids.insert(id, retain_sid);
+                        }
+                    }
+                }
+                Cmd::TerminalWrite { session_id, id, attachment_id, data } => {
+                    if let Err(e) = rpc(
+                        port,
+                        &cookie,
+                        "terminal/write",
+                        json!({"args": {"agentId": session_id, "id": id, "attachmentId": attachment_id, "data": data}}),
+                    ) {
+                        send(&ui, &waker, NetEvent::TerminalWriteError { id, error: format!("{e}") });
+                    }
+                }
+                Cmd::TerminalResize { session_id, id, attachment_id, cols, rows } => {
+                    if let Err(e) = rpc(
+                        port,
+                        &cookie,
+                        "terminal/resize",
+                        json!({"args": {"agentId": session_id, "id": id, "attachmentId": attachment_id, "cols": cols, "rows": rows}}),
+                    ) {
+                        eprintln!("[dsh-shell] terminal/resize FAILED: {e}");
+                    }
+                }
+                Cmd::TerminalRename { session_id, id, title } => {
+                    if let Err(e) = rpc(
+                        port,
+                        &cookie,
+                        "terminal/rename",
+                        json!({"args": {"agentId": session_id, "id": id, "title": title}}),
+                    ) {
+                        eprintln!("[dsh-shell] terminal/rename FAILED: {e}");
+                    }
+                }
+                Cmd::TerminalClose { session_id, id } => {
+                    if let MuxConn::Live(live) = &mut mux_conn {
+                        live.terminal_follow_sids.retain(|sid, tid| {
+                            if tid == &id {
+                                live.mux.cancel_stream(sid);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if let Some(rsid) = live.terminal_retain_sids.remove(&id) {
+                            live.mux.cancel_stream(&rsid);
+                        }
+                    }
+                    let result = rpc(port, &cookie, "terminal/close", json!({"args": {"agentId": session_id, "id": id}}))
+                        .map(|_| ())
+                        .map_err(|e| format!("terminal/close: {e}"));
+                    send(&ui, &waker, NetEvent::TerminalClosed { id, result });
+                }
+                Cmd::FetchSubagentSnapshot { session_id, parent_id } => {
+                    if let MuxConn::Live(live) = &mut mux_conn {
+                        live.subagent_follow_sids.retain(|sid, child| {
+                            if child == &session_id {
+                                live.mux.cancel_stream(sid);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        let sid = live.mux.open_stream(
+                            "session/follow",
+                            json!({"args": {"request": {"address": {"kind": "subagent", "parentSessionId": parent_id, "childSessionId": session_id, "mode": "unknown"}}}}),
+                        );
+                        live.subagent_follow_sids.insert(sid, session_id);
+                    }
+                }
+                Cmd::CloseSubagentStream { subagent_id } => {
+                    if let MuxConn::Live(live) = &mut mux_conn {
+                        live.subagent_follow_sids.retain(|sid, child| {
+                            if child == &subagent_id {
+                                live.mux.cancel_stream(sid);
+                                false
+                            } else {
+                                true
+                            }
+                        });
                     }
                 }
                 Cmd::AnswerWaterfall { event_id, value } => {
@@ -2716,6 +3323,76 @@ pub fn run(
                                     })
                                 }
                             }
+                        } else if let Some(watch_path) = live.file_watch_sids.get(&ev.stream_id).cloned() {
+                            if ev.kind == StreamKind::Item
+                                && inner.get("kind").and_then(Value::as_str) == Some("change")
+                            {
+                                let ch = inner.get("change").unwrap_or(&Value::Null);
+                                let abs = ch.get("absolutePath").and_then(Value::as_str).unwrap_or("").to_string();
+                                let ver = ch.get("version").and_then(Value::as_str).map(str::to_string);
+                                let absent = ch.get("absent").and_then(Value::as_bool) == Some(true);
+                                send(&ui, &waker, NetEvent::WorkspaceFileChanged {
+                                    path: watch_path,
+                                    absolute_path: abs,
+                                    version: ver,
+                                    absent,
+                                });
+                            }
+                        } else if let Some(term_id) = live.terminal_follow_sids.get(&ev.stream_id).cloned() {
+                            match ev.kind {
+                                StreamKind::Item => match inner.get("type").and_then(Value::as_str) {
+                                    Some("snapshot") => {
+                                        if let Some(info) = inner.get("info").and_then(parse_terminal_info) {
+                                            send(&ui, &waker, NetEvent::TerminalFrame {
+                                                id: term_id,
+                                                frame: TerminalFrameKind::Snapshot {
+                                                    sequence: inner.get("sequence").and_then(Value::as_u64).unwrap_or(0),
+                                                    screen: inner.get("screen").and_then(Value::as_str).unwrap_or("").to_string(),
+                                                    info,
+                                                },
+                                            });
+                                        }
+                                    }
+                                    Some("output") => {
+                                        send(&ui, &waker, NetEvent::TerminalFrame {
+                                            id: term_id,
+                                            frame: TerminalFrameKind::Output {
+                                                sequence: inner.get("sequence").and_then(Value::as_u64).unwrap_or(0),
+                                                data: inner.get("data").and_then(Value::as_str).unwrap_or("").to_string(),
+                                            },
+                                        });
+                                    }
+                                    Some("state") => {
+                                        if let Some(info) = inner.get("info").and_then(parse_terminal_info) {
+                                            send(&ui, &waker, NetEvent::TerminalFrame {
+                                                id: term_id,
+                                                frame: TerminalFrameKind::State { info },
+                                            });
+                                        }
+                                    }
+                                    _ => {}
+                                },
+                                StreamKind::End => send(&ui, &waker, NetEvent::TerminalFrame {
+                                    id: term_id,
+                                    frame: TerminalFrameKind::Closed(None),
+                                }),
+                                StreamKind::Error => send(&ui, &waker, NetEvent::TerminalFrame {
+                                    id: term_id,
+                                    frame: TerminalFrameKind::Closed(Some(preview(&inner, 240))),
+                                }),
+                            }
+                        } else if let Some(sub_id) = live.subagent_follow_sids.get(&ev.stream_id).cloned() {
+                            match ev.kind {
+                                StreamKind::Item => send(&ui, &waker, NetEvent::SubagentFollowItem {
+                                    subagent_id: sub_id,
+                                    value: inner,
+                                }),
+                                StreamKind::Error => send(&ui, &waker, NetEvent::SubagentFollowError {
+                                    subagent_id: sub_id,
+                                    error: preview(&inner, 240),
+                                }),
+                                StreamKind::End => {}
+                            }
                         }
                         // 不再跟踪的旧 follow 流的尾帧：丢掉。
                     }
@@ -2776,5 +3453,20 @@ mod tests {
         assert_eq!(j.len(), 1);
         assert_eq!(j[0].status, "running");
         assert!(j[0].label.is_empty());
+    }
+
+    #[test]
+    fn parse_multipart_binary_rpc_extracts_metadata_and_bytes() {
+        let boundary = "----dshBoundaryTest";
+        let meta = r#"{"type":"server-response","rpcId":"r1","result":{"ok":true,"value":{"offset":0,"data":null,"eof":true,"absolutePath":"/tmp/a.png","version":"v1","bytes":4}},"attachments":[{"path":["data"],"codec":"bytes","part":"bytes-0"}]}"#;
+        let mut body = Vec::new();
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{meta}\r\n").as_bytes());
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"bytes-0\"\r\n\r\n").as_bytes());
+        body.extend_from_slice(&[0x89, b'P', b'N', b'G']);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let (val, bytes) = parse_multipart_binary_rpc("multipart/form-data; boundary=----dshBoundaryTest", &body).unwrap();
+        assert_eq!(val["absolutePath"], "/tmp/a.png");
+        assert_eq!(val["version"], "v1");
+        assert_eq!(bytes, vec![0x89, b'P', b'N', b'G']);
     }
 }

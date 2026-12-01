@@ -8,7 +8,7 @@ use crate::theme::{dsw, dsw_kit, hexrgb, type_s14, type_xs13, type_xxs12};
 use crate::{
     ModelMenuPane, QuestionCard, State, StatsPopover, UploadStatus, Waterfall, active_at_token,
     attach_image, attach_pending, close_all_popovers, fmt_tokens, format_mention,
-    format_session_ref_mention, history_key, load_preview, model_nav_cell, model_option_row,
+    format_session_ref_mention, history_key, model_nav_cell, model_option_row,
     model_query_rank,
 };
 use rune::tok;
@@ -222,6 +222,7 @@ fn plan_review_panel(s: &State, card: &QuestionCard, layers: &mut Vec<El>) -> Op
     let qid_approve = review_q.id.clone();
     let approve_label = intent.approve.clone();
     let full_plan = detail.to_string();
+    let plan_title = summary_title.clone();
 
     let mut card_box = col()
         .key(format!("plan-review-{}", card.event_id))
@@ -255,7 +256,7 @@ fn plan_review_panel(s: &State, card: &QuestionCard, layers: &mut Vec<El>) -> Op
                         .hover_fill(d.hover)
                         .child(text("查看全文").font(type_xxs12(400.0)).color(d.blue))
                         .on_press(move |s: &mut State| {
-                            s.preview = Some(("计划 · Markdown".to_string(), Ok(full_plan.clone()), false));
+                            s.open_plan_tab(plan_title.clone(), full_plan.clone());
                         }),
                 ),
         )
@@ -1218,7 +1219,6 @@ fn deliverables_strip(s: &State) -> Option<El> {
         return None;
     }
     let d = dsw(s.dark);
-    let cwd = s.current_cwd();
     let mut strip = row()
         .w_full()
         .max_w(748.0)
@@ -1231,7 +1231,6 @@ fn deliverables_strip(s: &State) -> Option<El> {
         let base = path.replace('\\', "/");
         let base = base.rsplit('/').next().unwrap_or(&base).to_string();
         let path_c = path.clone();
-        let cwd_c = cwd.clone();
         strip = strip.child(
             row()
                 .key(format!("dlvr-{i}"))
@@ -1248,7 +1247,7 @@ fn deliverables_strip(s: &State) -> Option<El> {
                 .help(if desc.is_empty() { path.clone() } else { format!("{path}\n{desc}") })
                 .child(text(base).font(type_xxs12(400.0)).color(d.text))
                 .on_press(move |s: &mut State| {
-                    s.preview = Some(load_preview(&path_c, &cwd_c));
+                    s.open_file_in_right_sidebar(&path_c);
                 }),
         );
     }
@@ -1584,7 +1583,7 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
     let steps = s.timeline.step_count.max(s.timeline.turn_step_counts().1 as u64);
     let turns = s.timeline.turn_count.max(s.timeline.turn_step_counts().0 as u64);
 
-    let mut left = row().gap(8.0).center_y();
+    let mut left = row().gap(8.0).center_y().flex_wrap().min_w(0.0);
     if steps > 0 {
         let mut summary = format!("{turns} 轮 · {steps} 步");
         if s.timeline.decode_ms > 0 && s.timeline.decode_tokens > 0 {
@@ -1801,9 +1800,11 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
     row()
         .w_full()
         .max_w(748.0)
-        .h(24.0)
+        .min_h(24.0)
         .px(6.0)
         .pt(4.0)
+        .gap(6.0)
+        .flex_wrap()
         .center_y()
         .child(left)
         .child(spacer())

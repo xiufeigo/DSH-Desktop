@@ -489,7 +489,14 @@ fn jobs_popover_action(s: &State, layers: &mut Vec<El>) -> El {
         return el().w(0.0).h(0.0).into();
     }
 
-    let badge_text = if !live_jobs.is_empty() {
+    let right_open = s.right_sidebar_expanded();
+    let badge_text = if right_open {
+        if !live_jobs.is_empty() {
+            format!("{} 任务", live_jobs.len())
+        } else {
+            format!("{visible_total} 任务")
+        }
+    } else if !live_jobs.is_empty() {
         format!("{} 个后台任务运行中", live_jobs.len())
     } else {
         format!("{visible_total} 个后台任务")
@@ -762,6 +769,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
     let cur_tab = s.view_tab();
+    let right_open = s.right_sidebar_expanded();
 
     let title = if !s.timeline.title.is_empty() {
         s.timeline.title.clone()
@@ -793,13 +801,11 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
             );
         }
     }
-    left = left.child(
-        text(title)
-            .font(type_s14(500.0))
-            .color(d.text)
-            .truncate()
-            .min_w(0.0),
-    );
+    let mut title_el = text(title).font(type_s14(500.0)).color(d.text).truncate().min_w(0.0);
+    if right_open {
+        title_el = title_el.max_w(108.0);
+    }
+    left = left.child(title_el);
 
     // 子智能体数量徽标：优先用 timeline.subagents，补充 s.sessions 里的直属子会话
     if let Some(sid) = &s.selected {
@@ -841,7 +847,15 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                 .fill(if s.subagent_popover_open { d.hover } else { d.module_platform })
                 .hover_fill(d.hover)
                 .child(el().w(6.0).h(6.0).radius(3.0).fill(if any_running { d.blue } else { d.caption }))
-                .child(text(format!("{count} 个子智能体")).font(type_xxs12(500.0)).color(d.secondary))
+                .child(
+                    text(if right_open {
+                        format!("子体 {count}")
+                    } else {
+                        format!("{count} 个子智能体")
+                    })
+                    .font(type_xxs12(500.0))
+                    .color(d.secondary),
+                )
                 .child(icon(&icons::CHEVRON_DOWN, 11.0).color(d.tertiary));
 
             let mut sub_menu = col().w(260.0).py(4.0).gap(2.0);
@@ -851,26 +865,56 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                     "continuable" => "可继续",
                     _ => "子会话",
                 };
+                let cid_jump = cid.clone();
+                let cid_side = cid.clone();
+                let clbl_side = clbl.clone();
+                let mode_side = mode.clone();
                 sub_menu = sub_menu.child(
                     row()
-                        .key(format!("sub-jump-{cid}"))
-                        .role("button")
-                        .label(format!("切换到子智能体 {clbl}"))
-                        .focusable(true)
                         .w_full()
                         .h(30.0)
-                        .px(10.0)
-                        .gap(6.0)
-                        .radius(6.0)
+                        .px(4.0)
+                        .gap(4.0)
                         .center_y()
-                        .hover_fill(d.floating_hover)
-                        .child(el().w(6.0).h(6.0).radius(3.0).fill(if running { d.blue } else { d.idle }))
-                        .child(text(clbl).font(type_xs13(400.0)).color(d.text).truncate().grow(1.0).min_w(0.0))
-                        .child(text(mode_tag).font(type_xxs12(400.0)).color(d.caption))
-                        .on_press(move |s: &mut State| {
-                            s.subagent_popover_open = false;
-                            s.select_session(cid.clone());
-                        }),
+                        .child(
+                            row()
+                                .key(format!("sub-jump-{cid}"))
+                                .role("button")
+                                .label(format!("切换到子智能体 {clbl}"))
+                                .focusable(true)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .h(28.0)
+                                .px(6.0)
+                                .gap(6.0)
+                                .radius(6.0)
+                                .center_y()
+                                .hover_fill(d.floating_hover)
+                                .child(el().w(6.0).h(6.0).radius(3.0).fill(if running { d.blue } else { d.idle }))
+                                .child(text(clbl).font(type_xs13(400.0)).color(d.text).truncate().grow(1.0).min_w(0.0))
+                                .child(text(mode_tag).font(type_xxs12(400.0)).color(d.caption))
+                                .on_press(move |s: &mut State| {
+                                    s.subagent_popover_open = false;
+                                    s.select_session(cid_jump.clone());
+                                }),
+                        )
+                        .child(
+                            row()
+                                .key(format!("sub-side-{cid}"))
+                                .role("button")
+                                .label("在侧边栏打开")
+                                .focusable(true)
+                                .w(24.0)
+                                .h(24.0)
+                                .radius(5.0)
+                                .center()
+                                .hover_fill(d.floating_hover)
+                                .child(icon(&icons::PANEL_RIGHT, 13.0).color(d.secondary))
+                                .on_press(move |s: &mut State| {
+                                    s.subagent_popover_open = false;
+                                    s.open_subagent_tab(cid_side.clone(), clbl_side.clone(), mode_side.clone());
+                                }),
+                        ),
                 );
             }
             left = left.child(
@@ -922,33 +966,33 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
     let cwd_main = cwd.clone();
     let app_main = default_app_id.clone();
 
+    let mut open_app_main = row()
+        .key("open-in-explorer")
+        .role("button")
+        .label(format!("用 {default_app_label} 打开"))
+        .focusable(!cwd.is_empty())
+        .h(24.0)
+        .pl(7.0)
+        .pr(if right_open { 7.0 } else { 6.0 })
+        .gap(5.0)
+        .center_y()
+        .hover_fill(d.hover)
+        .child(match &default_app_icon {
+            Some(px) => el().w(13.0).h(13.0).pixels(px).into(),
+            None => icon(&icons::FOLDER_CLOSE, 13.0).color(d.secondary).into(),
+        });
+    if !right_open {
+        open_app_main = open_app_main.child(text(default_app_label).font(type_xxs12(400.0)).color(d.text));
+    }
     let open_in_app_split = row()
         .key("open-in-app-split")
         .h(24.0)
         .center_y()
         .radius(6.0)
         .border(0.5, d.border_l4)
-        .child(
-            row()
-                .key("open-in-explorer")
-                .role("button")
-                .label(format!("用 {default_app_label} 打开"))
-                .focusable(!cwd.is_empty())
-                .h(24.0)
-                .pl(7.0)
-                .pr(6.0)
-                .gap(5.0)
-                .center_y()
-                .hover_fill(d.hover)
-                .child(match &default_app_icon {
-                    Some(px) => el().w(13.0).h(13.0).pixels(px).into(),
-                    None => icon(&icons::FOLDER_CLOSE, 13.0).color(d.secondary).into(),
-                })
-                .child(text(default_app_label).font(type_xxs12(400.0)).color(d.text))
-                .on_press(move |s: &mut State| {
-                    launch_open_in_app(s, &app_main, &cwd_main);
-                }),
-        )
+        .child(open_app_main.on_press(move |s: &mut State| {
+            launch_open_in_app(s, &app_main, &cwd_main);
+        }))
         .child(el().w(0.5).h(14.0).fill(d.border_l4))
         .child({
             let chev_trigger = row()
@@ -1163,16 +1207,16 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
     let right_sidebar_btn = row()
         .key("header-right-sidebar")
         .role("button")
-        .label(if s.right_sidebar_open { "收起右侧栏" } else { "打开右侧栏" })
+        .label(if right_open { "收起右侧栏" } else { "打开右侧栏" })
         .focusable(true)
         .w(26.0)
         .h(26.0)
         .radius(6.0)
         .center()
         .hover_fill(d.hover)
-        .fill(if s.right_sidebar_open { d.hover } else { Color::TRANSPARENT })
-        .child(icon(&icons::PANEL_RIGHT, 15.0).color(if s.right_sidebar_open { d.text } else { d.secondary }))
-        .on_press(|s: &mut State| s.right_sidebar_open = !s.right_sidebar_open);
+        .fill(if right_open { d.hover } else { Color::TRANSPARENT })
+        .child(icon(&icons::PANEL_RIGHT, 15.0).color(if right_open { d.text } else { d.secondary }))
+        .on_press(|s: &mut State| s.toggle_right_sidebar());
 
     let status_el = if matches!(s.conn, Conn::Ready(_)) {
         el().w(0.0).h(0.0).into()
@@ -1183,8 +1227,8 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
     let top_row = row()
         .w_full()
         .h(46.0)
-        .px(18.0)
-        .gap(8.0)
+        .px(if right_open { 12.0 } else { 18.0 })
+        .gap(if right_open { 6.0 } else { 8.0 })
         .center_y()
         .child(left)
         .child(status_el)

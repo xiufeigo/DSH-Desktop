@@ -330,3 +330,7 @@ pub fn scaled_text(base_size: f32, weight: f32, lh: f32, font_scale: f32) -> Tex
         ..type_::BODY
     }
 }
+
+pub fn mono_style(size: f32, lh: f32) -> TextStyle {
+    TextStyle::new(size, 400.0).mono().lh(lh)
+}

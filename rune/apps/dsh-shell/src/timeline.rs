@@ -3,7 +3,7 @@
 
 use crate::net::{ChangesDiff, Cmd};
 use crate::theme::{dsw, dsw_kit, hexrgb, type_s14, type_t11, type_xs13, type_xxs12};
-use crate::{State, abs_time, close_all_popovers, fmt_tokens, icons, load_preview, open_in_browser, tools, waterfall_for};
+use crate::{State, abs_time, close_all_popovers, fmt_tokens, icons, open_in_browser, tools, waterfall_for};
 use dsh_session::reduce::{ApprovalInfo, Row, RowKind, TurnBoundaryInfo};
 use rune::tok::{self, TextStyle};
 use rune::{Color, El, ScrollSpec, TextEdit, col, el, icon, row, spacer, text, text_input};
@@ -839,34 +839,62 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
     };
 
     let hdr = row()
-        .key(format!("changes-card-hdr-{seq}"))
-        .role("button")
-        .label(header_title.clone())
-        .focusable(true)
         .w_full()
         .h(34.0)
-        .px(12.0)
-        .gap(8.0)
+        .px(6.0)
+        .gap(4.0)
         .center_y()
-        .hover_fill(d.hover)
-        .child(icon(&icons::EDIT, 13.5).color(d.blue))
-        .child(text(header_title).font(type_xxs12(500.0)).color(d.text))
-        .child(text(format!("回合 {turn}")).font(type_t11(400.0)).color(d.caption))
-        .child(spacer())
-        .child(icon(if expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 12.0).color(d.tertiary))
-        .on_press(move |s: &mut State| {
-            if s.expanded_change_cards.remove(&seq) {
-                return;
-            }
-            s.expanded_change_cards.insert(seq);
-            if !s.changes_summaries.contains_key(&seq)
-                && !s.changes_loading.contains(&seq)
-                && let Some(sid) = s.selected.clone()
-            {
-                s.changes_loading.insert(seq);
-                s.send(Cmd::FetchChangesSummary { session_id: sid, seq });
-            }
-        });
+        .child(
+            row()
+                .key(format!("changes-card-hdr-{seq}"))
+                .role("button")
+                .label(header_title.clone())
+                .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(28.0)
+                .px(6.0)
+                .gap(8.0)
+                .radius(6.0)
+                .center_y()
+                .hover_fill(d.hover)
+                .child(icon(&icons::EDIT, 13.5).color(d.blue))
+                .child(text(header_title).font(type_xxs12(500.0)).color(d.text))
+                .child(text(format!("回合 {turn}")).font(type_t11(400.0)).color(d.caption))
+                .child(spacer())
+                .child(icon(if expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 12.0).color(d.tertiary))
+                .on_press(move |s: &mut State| {
+                    if s.expanded_change_cards.remove(&seq) {
+                        return;
+                    }
+                    s.expanded_change_cards.insert(seq);
+                    if !s.changes_summaries.contains_key(&seq)
+                        && !s.changes_loading.contains(&seq)
+                        && let Some(sid) = s.selected.clone()
+                    {
+                        s.changes_loading.insert(seq);
+                        s.send(Cmd::FetchChangesSummary { session_id: sid, seq });
+                    }
+                }),
+        )
+        .child(
+            row()
+                .key(format!("changes-card-side-{seq}"))
+                .role("button")
+                .label("在侧边栏查看")
+                .focusable(true)
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .radius(6.0)
+                .center_y()
+                .hover_fill(d.hover)
+                .child(icon(&icons::PANEL_RIGHT, 12.0).color(d.secondary))
+                .child(text("在侧边栏查看").font(type_t11(500.0)).color(d.secondary))
+                .on_press(move |s: &mut State| {
+                    s.open_changes_review_tab(seq, turn, 0);
+                }),
+        );
 
     let mut card = col()
         .key(format!("changes-card-{seq}"))
@@ -1008,13 +1036,7 @@ fn deliverables_grid(s: &State) -> El {
             )
             .child(icon(&icons::RIGHT_UP, 12.0).color(d.tertiary))
             .on_press(move |s: &mut State| {
-                let cwd = s
-                    .sessions
-                    .iter()
-                    .find(|x| Some(&x.id) == s.selected.as_ref())
-                    .map(|x| x.cwd.clone())
-                    .unwrap_or_default();
-                s.preview = Some(load_preview(&p_click, &cwd));
+                s.open_file_in_right_sidebar(&p_click);
             })
             .into()
     };

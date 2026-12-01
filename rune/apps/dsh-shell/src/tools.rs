@@ -1,9 +1,8 @@
 //! 50+ 工具调用特化卡片与 PTC 嵌套子调用渲染器（对标 dsh-client-ui-tools / dsh-client-ui-timeline）。
 
-use crate::theme::{dsw, type_t11, type_xxs12};
-use crate::{State, icons, load_preview};
+use crate::theme::{dsw, mono_style, type_t11, type_xxs12};
+use crate::{State, icons};
 use dsh_session::reduce::{Row, ToolRowInfo, ToolStage};
-use rune::tok::TextStyle;
 use rune::{Color, El, ScrollSpec, col, el, icon, row, spacer, text};
 use serde_json::Value;
 
@@ -15,10 +14,6 @@ fn fnv1a_sub_key(call_id: &str, depth: usize) -> u64 {
     }
     h ^= depth as u64;
     h | (1u64 << 63)
-}
-
-fn mono_style(size: f32, lh: f32) -> TextStyle {
-    TextStyle::new(size, 400.0).mono().lh(lh)
 }
 
 fn format_dur_ms(start_ms: u64, end_ms: u64) -> Option<String> {
@@ -374,13 +369,7 @@ fn open_file_preview_chip(s: &State, key: String, path: String) -> El {
         .child(icon(&icons::FULLSCREEN, 11.0).color(d.secondary))
         .child(text("查看全文").font(type_t11(500.0)).color(d.secondary))
         .on_press(move |s: &mut State| {
-            let cwd = s
-                .sessions
-                .iter()
-                .find(|x| Some(&x.id) == s.selected.as_ref())
-                .map(|x| x.cwd.clone())
-                .unwrap_or_default();
-            s.preview = Some(load_preview(&path, &cwd));
+            s.open_file_in_right_sidebar(&path);
         })
         .into()
 }
