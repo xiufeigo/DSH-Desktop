@@ -6,4 +6,9 @@
 
 pub mod reduce;
 
-pub use reduce::{ApprovalInfo, Row, RowKind, Timeline, ToolRowInfo, floor_char_boundary};
+pub use reduce::{
+    ApprovalInfo, ChangedFilesRef, CompactionInfo, ContextBreakdown, GoalState, RetryInfo, Row,
+    RowKind, SubagentEntry, Timeline, ToolRowInfo, ToolStage, TrajKind, TrajectoryEntry,
+    TurnBoundaryInfo, TurnOutlineItem, UserAttachment, WorkflowMember, WorkflowRunInfo,
+    floor_char_boundary,
+};

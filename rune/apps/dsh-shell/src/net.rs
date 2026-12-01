@@ -186,7 +186,14 @@ pub enum Cmd {
     CreateSessionInWorkspace { workspace_id: String },
     /// messageFeedback/put：评价 assistant 消息。rating: "positive"|"negative"；
     /// version 是乐观并发键——首评 None（wire ifVersion=null），改评带现版本。
-    FeedbackPut { session_id: String, message_id: String, rating: String, version: Option<String> },
+    FeedbackPut {
+        session_id: String,
+        message_id: String,
+        rating: String,
+        version: Option<String>,
+        category: Option<String>,
+        note: Option<String>,
+    },
     /// messageFeedback/delete：撤销评价（同评分再点=toggle off 的官方语义）。
     FeedbackDelete { session_id: String, message_id: String, version: String },
     /// messageFeedback/list：会话打开时拉既有评价（刷新归属态）。
@@ -237,6 +244,9 @@ pub enum Cmd {
     GoalAction { session_id: String, kind: GoalActionKind },
     SessionFeedback { session_id: String, category: Option<String>, text: Option<String> },
     ExportSession { session_id: String, dest_path: String },
+    FetchChangesSummary { session_id: String, seq: u64 },
+    FetchChangesDiff { session_id: String, seq: u64, index: usize },
+    OpenChangedFile { session_id: String, seq: u64, index: usize },
     /// 人本取消后台任务（job.kill RPC）——终局由 roster 流回推。
     KillJob { session_id: String, job_id: String },
     /// @ 文件提及候选查询——响应回显 query 供 UI 丢弃过期帧。
@@ -372,6 +382,8 @@ pub enum NetEvent {
     GoalActionResult { session_id: String, result: Result<(), String> },
     SessionFeedbackResult { result: Result<(), String> },
     SessionExportResult { result: Result<String, String> },
+    ChangesSummaryLoaded { session_id: String, seq: u64, result: Result<ChangesSummary, String> },
+    ChangesDiffLoaded { session_id: String, seq: u64, index: usize, result: Result<ChangesDiff, String> },
     /// session/page 成功：records 与增量帧同形（`{type:"event",event}`）。
     /// through_seq 回显请求时的 cut——重同步会重设 cut，UI 借此丢弃过期页。
     PageLoaded { session_id: String, records: Vec<Value>, has_more: bool, through_seq: i64 },
@@ -1184,6 +1196,129 @@ fn record_session_feedback(port: u16, cookie: &str, session_id: &str, category: 
     Ok(())
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct ChangedFileEntry {
+    pub path: String,
+    pub display: String,
+    pub added: u64,
+    pub deleted: u64,
+    pub binary: bool,
+    pub oversized: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct ChangesSummary {
+    pub seq: u64,
+    pub turn: u64,
+    pub files: Vec<ChangedFileEntry>,
+    pub total: u64,
+    pub added: u64,
+    pub deleted: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChangesDiffHunk {
+    pub old_start: u64,
+    pub old_lines: u64,
+    pub new_start: u64,
+    pub new_lines: u64,
+    pub lines: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct ChangesDiff {
+    pub seq: u64,
+    pub index: usize,
+    pub kind: String,
+    pub path: String,
+    pub display: String,
+    pub before: bool,
+    pub after: bool,
+    pub coarse: bool,
+    pub hunks: Vec<ChangesDiffHunk>,
+}
+
+fn fetch_changes_summary(port: u16, cookie: &str, session_id: &str, seq: u64) -> Result<ChangesSummary, String> {
+    let path = format!("/api/changes.summary?sessionId={}&seq={seq}", url_encode(session_id));
+    let resp = wire_http::get(port, &path, Some(cookie)).map_err(|e| format!("changes.summary: {e}"))?;
+    if resp.status != 200 {
+        return Err(format!("changes.summary HTTP {}: {}", resp.status, resp.text_lossy()));
+    }
+    let v: Value = serde_json::from_slice(&resp.body).map_err(|e| format!("changes.summary json: {e}"))?;
+    let turn = v.get("turn").and_then(Value::as_u64).unwrap_or(0);
+    let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let added = v.get("added").and_then(Value::as_u64).unwrap_or(0);
+    let deleted = v.get("deleted").and_then(Value::as_u64).unwrap_or(0);
+    let files = v
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| {
+                    let path = f.get("path").and_then(Value::as_str)?.to_string();
+                    let display = f.get("display").and_then(Value::as_str).unwrap_or(&path).to_string();
+                    Some(ChangedFileEntry {
+                        path,
+                        display,
+                        added: f.get("added").and_then(Value::as_u64).unwrap_or(0),
+                        deleted: f.get("deleted").and_then(Value::as_u64).unwrap_or(0),
+                        binary: f.get("binary").and_then(Value::as_bool) == Some(true),
+                        oversized: f.get("oversized").and_then(Value::as_bool) == Some(true),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ChangesSummary { seq, turn, files, total, added, deleted })
+}
+
+fn fetch_changes_diff(port: u16, cookie: &str, session_id: &str, seq: u64, index: usize) -> Result<ChangesDiff, String> {
+    let path = format!("/api/changes.diff?sessionId={}&seq={seq}&index={index}", url_encode(session_id));
+    let resp = wire_http::get(port, &path, Some(cookie)).map_err(|e| format!("changes.diff: {e}"))?;
+    if resp.status != 200 {
+        return Err(format!("changes.diff HTTP {}: {}", resp.status, resp.text_lossy()));
+    }
+    let v: Value = serde_json::from_slice(&resp.body).map_err(|e| format!("changes.diff json: {e}"))?;
+    let kind = v.get("kind").and_then(Value::as_str).unwrap_or("text").to_string();
+    let path = v.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+    let display = v.get("display").and_then(Value::as_str).unwrap_or(&path).to_string();
+    let before = v.get("before").and_then(Value::as_bool) == Some(true);
+    let after = v.get("after").and_then(Value::as_bool) == Some(true);
+    let coarse = v.get("coarse").and_then(Value::as_bool) == Some(true);
+    let hunks = v
+        .get("hunks")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|h| ChangesDiffHunk {
+                    old_start: h.get("oldStart").and_then(Value::as_u64).unwrap_or(0),
+                    old_lines: h.get("oldLines").and_then(Value::as_u64).unwrap_or(0),
+                    new_start: h.get("newStart").and_then(Value::as_u64).unwrap_or(0),
+                    new_lines: h.get("newLines").and_then(Value::as_u64).unwrap_or(0),
+                    lines: h
+                        .get("lines")
+                        .and_then(Value::as_array)
+                        .map(|ls| ls.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ChangesDiff { seq, index, kind, path, display, before, after, coarse, hunks })
+}
+
+fn open_changed_file(port: u16, cookie: &str, session_id: &str, seq: u64, index: usize) -> Result<(), String> {
+    let path = format!("/api/changes.open?sessionId={}&seq={seq}&index={index}", url_encode(session_id));
+    let resp = wire_http::post_json(port, &path, cookie, b"{}").map_err(|e| format!("changes.open: {e}"))?;
+    if resp.status >= 400 {
+        return Err(format!("changes.open HTTP {}: {}", resp.status, resp.text_lossy()));
+    }
+    Ok(())
+}
+
 fn export_session_zip(port: u16, cookie: &str, session_id: &str, dest_path: &str) -> Result<String, String> {
     let path = format!("/api/session.export?sessionId={}&includeDescendants=true", url_encode(session_id));
     let resp = wire_http::get(port, &path, Some(cookie)).map_err(|e| format!("session.export: {e}"))?;
@@ -1907,6 +2042,19 @@ pub fn run(
                     let result = export_session_zip(port, &cookie, &session_id, &dest_path);
                     send(&ui, &waker, NetEvent::SessionExportResult { result });
                 }
+                Cmd::FetchChangesSummary { session_id, seq } => {
+                    let result = fetch_changes_summary(port, &cookie, &session_id, seq);
+                    send(&ui, &waker, NetEvent::ChangesSummaryLoaded { session_id, seq, result });
+                }
+                Cmd::FetchChangesDiff { session_id, seq, index } => {
+                    let result = fetch_changes_diff(port, &cookie, &session_id, seq, index);
+                    send(&ui, &waker, NetEvent::ChangesDiffLoaded { session_id, seq, index, result });
+                }
+                Cmd::OpenChangedFile { session_id, seq, index } => {
+                    if let Err(e) = open_changed_file(port, &cookie, &session_id, seq, index) {
+                        send(&ui, &waker, NetEvent::Error(e));
+                    }
+                }
                 Cmd::AnswerWaterfall { event_id, value } => {
                     if client_id.is_empty() {
                         eprintln!("[dsh-shell] waterfall: no clientId yet（events ready 未到/重连中），拒答");
@@ -2012,9 +2160,15 @@ pub fn run(
                     }
                 }
             }
-            Cmd::FeedbackPut { session_id, message_id, rating, version } => {
+            Cmd::FeedbackPut { session_id, message_id, rating, version, category, note } => {
                 let ver = version.map(Value::from).unwrap_or(Value::Null);
-                let req = json!({"sessionId": session_id, "messageId": message_id, "rating": rating, "ifVersion": ver});
+                let mut req = json!({"sessionId": session_id, "messageId": message_id, "rating": rating, "ifVersion": ver});
+                if let Some(cat) = category.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    req["category"] = json!(cat);
+                }
+                if let Some(nt) = note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    req["note"] = json!(nt);
+                }
                 let r = rpc(port, &cookie, "messageFeedback/put", json!({"args": {"request": req}})).map_err(|e| e.to_string());
                 let done = match r {
                     Ok(v) => {

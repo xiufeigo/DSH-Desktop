@@ -34,6 +34,131 @@ pub enum RowKind {
     Boundary,
     Log,
     Approval,
+    Trigger,
+    Retry,
+    Compaction,
+    WorkflowRun,
+    ChangedFiles,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOutlineItem {
+    pub turn: u64,
+    pub seq: u64,
+    pub prompt: String,
+    pub response: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserAttachment {
+    pub kind: String,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStage {
+    Preparing,
+    Running,
+    Done,
+    Error,
+    Denied,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryInfo {
+    pub attempt: u64,
+    pub max_attempts: Option<u64>,
+    pub delay_ms: u64,
+    pub error: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionInfo {
+    pub id: String,
+    pub active: bool,
+    pub shadowed_items: u64,
+    pub shadowed_tokens: u64,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowMember {
+    pub seq: u64,
+    pub label: String,
+    pub phase: Option<String>,
+    pub child_id: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowRunInfo {
+    pub run_id: String,
+    pub name: String,
+    pub status: String,
+    pub members: Vec<WorkflowMember>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangedFilesRef {
+    pub turn: u64,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnBoundaryInfo {
+    pub turn: u64,
+    pub duration_ms: u64,
+    pub reason_kind: String,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning_tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrajKind {
+    Request,
+    System,
+    User,
+    Context,
+    Compacted,
+    Assistant,
+    Tool,
+    Subtool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrajectoryEntry {
+    pub id: u64,
+    pub seq: u64,
+    pub turn: Option<u64>,
+    pub request_num: Option<u64>,
+    pub kind: TrajKind,
+    pub start_ms: u64,
+    pub ttft_ms: Option<u64>,
+    pub end_ms: u64,
+    pub is_error: bool,
+    pub label: String,
+    pub preview: String,
+    pub inline_result: String,
+    pub raw_json: String,
+    pub args_json: String,
+    pub result_text: String,
+    pub call_id: Option<String>,
+    pub parent_call_id: Option<String>,
+    pub model: String,
+    pub provider: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning_text: String,
 }
 
 /// 审批卡片行的结构化负载。outcome 语义（host 源码 dsh-user-approval）：
@@ -55,10 +180,17 @@ pub struct ApprovalInfo {
 #[derive(Debug, Clone)]
 pub struct ToolRowInfo {
     pub call_id: String,
+    pub name: String,
     /// tool-call arguments 原文（JSON 字符串，截断大写注）。
     pub args_full: String,
     /// (result 全文, is_error)；None = 结果未达。
     pub result_full: Option<(String, bool)>,
+    pub stage: ToolStage,
+    pub sub_calls: Vec<ToolRowInfo>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub prev_todos: Option<Vec<(String, String)>>,
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,11 +216,42 @@ pub struct Row {
     /// 本行所属 step 的输入 token 数（官方 meta 行「用量 12.2K tok」数据源）——
     /// assistant/message 的 data.usage.inputTokens 直取，同 step 重发随替换更新。
     pub usage_input: Option<u64>,
+    pub turn: Option<u64>,
+    pub step: Option<u64>,
+    pub source_kind: String,
+    pub attachments: Vec<UserAttachment>,
+    pub stopped: bool,
+    pub retry: Option<RetryInfo>,
+    pub compaction: Option<CompactionInfo>,
+    pub workflow: Option<WorkflowRunInfo>,
+    pub changed_files: Option<ChangedFilesRef>,
+    pub boundary: Option<TurnBoundaryInfo>,
 }
 
 impl Row {
     pub fn new(kind: RowKind, text: impl Into<String>) -> Row {
-        Row { id: 0, kind, text: text.into(), approval: None, tool: None, message_id: None, seq: None, time: None, usage_input: None, turn_dur: None }
+        Row {
+            id: 0,
+            kind,
+            text: text.into(),
+            approval: None,
+            tool: None,
+            message_id: None,
+            seq: None,
+            time: None,
+            turn_dur: None,
+            usage_input: None,
+            turn: None,
+            step: None,
+            source_kind: String::new(),
+            attachments: Vec::new(),
+            stopped: false,
+            retry: None,
+            compaction: None,
+            workflow: None,
+            changed_files: None,
+            boundary: None,
+        }
     }
 }
 
@@ -147,14 +310,28 @@ pub struct Timeline {
     seen_tool_calls: std::collections::BTreeSet<String>,
     /// callId → 工具行 id：tool/result 到达时原位合并结果。
     tool_rows: std::collections::BTreeMap<String, u64>,
-    /// callId → (结果摘要, is_error)：结果先存表，行重建（同 step 替换）时带出，
+    /// callId → (结果摘要, is_error, full_text)：结果先存表，行重建（同 step 替换）时带出，
     /// 这样合并不因 assistant 重发丢失。
     tool_results: std::collections::BTreeMap<String, (String, bool, String)>,
+    ptc_subcalls: std::collections::BTreeMap<String, Vec<ToolRowInfo>>,
+    tool_timings: std::collections::BTreeMap<String, (u64, u64, Option<String>)>,
+    todo_prev_snapshots: std::collections::BTreeMap<String, Vec<(String, String)>>,
+    workflow_rows: std::collections::BTreeMap<String, u64>,
     /// token 用量：(turn,step) → (uncached_input, output, cache_read, cache_write)。
     /// host token-meter 同构——usage 按 step 替换式累计（同 step 重发覆盖，
     /// 跨 step 求和）；assistant/message 的 data.usage 直取（usageOf 实证路径）。
     usage_steps: std::collections::BTreeMap<(u64, u64), (u64, u64, u64, u64)>,
     reasoning_steps: std::collections::BTreeMap<(u64, u64), u64>,
+    pub projected_token_usage: Option<(u64, u64, u64, u64, u64)>,
+    pub turn_outline: Vec<TurnOutlineItem>,
+    pub turn_start_ms: Option<u64>,
+    pub compaction_active: Option<String>,
+    pub trajectory: Vec<TrajectoryEntry>,
+    active_turn: Option<u64>,
+    request_counter: u64,
+    step_start_times: std::collections::BTreeMap<(u64, u64), u64>,
+    traj_step_ids: std::collections::BTreeMap<(u64, u64), u64>,
+    traj_tool_ids: std::collections::BTreeMap<String, u64>,
     /// 当前模型的上下文窗口：request/context 事件的 data.contextWindow 或 contextPressure 投影。
     pub context_window: u64,
     /// contextPressure 投影给出的当前占用 tokens（surfaceTokens / pressureTokens）。
@@ -339,23 +516,14 @@ impl Timeline {
     /// 缓存命中率：cache_read / 输入侧全量（host cache-hit 口径——
     /// 命中部分是免重新计费的读取）。无输入返回 0。
     pub fn cache_hit_rate(&self) -> f64 {
-        let mut hit = 0u64;
-        let mut total = 0u64;
-        for &(i, _, cr, cw) in self.usage_steps.values() {
-            hit += cr;
-            total += i + cr + cw;
-        }
-        if total == 0 { 0.0 } else { hit as f64 / total as f64 }
+        let (ui, _, cr, cw, _) = self.token_usage_detailed();
+        let total = ui + cr + cw;
+        if total == 0 { 0.0 } else { cr as f64 / total as f64 }
     }
 
     pub fn token_usage(&self) -> (u64, u64) {
-        let mut inp = 0u64;
-        let mut out = 0u64;
-        for &(i, o, cr, cw) in self.usage_steps.values() {
-            inp += i + cr + cw;
-            out += o;
-        }
-        (inp, out)
+        let (ui, out, cr, cw, _) = self.token_usage_detailed();
+        (ui + cr + cw, out)
     }
 
     /// 详细 token 分桶：(uncached_input, output, cache_read, cache_write, reasoning)。
@@ -371,6 +539,11 @@ impl Timeline {
             cw += w;
         }
         let reas: u64 = self.reasoning_steps.values().sum();
+        if let Some((pui, pout, pcr, pcw, preas)) = self.projected_token_usage
+            && pui + pout + pcr + pcw >= ui + out + cr + cw
+        {
+            return (pui, pout, pcr, pcw, preas.max(reas));
+        }
         (ui, out, cr, cw, reas)
     }
 
@@ -393,8 +566,22 @@ impl Timeline {
         self.seen_tool_calls.clear();
         self.tool_rows.clear();
         self.tool_results.clear();
+        self.ptc_subcalls.clear();
+        self.tool_timings.clear();
+        self.todo_prev_snapshots.clear();
+        self.workflow_rows.clear();
         self.usage_steps.clear();
         self.reasoning_steps.clear();
+        self.projected_token_usage = None;
+        self.turn_outline.clear();
+        self.turn_start_ms = None;
+        self.compaction_active = None;
+        self.trajectory.clear();
+        self.active_turn = None;
+        self.request_counter = 0;
+        self.step_start_times.clear();
+        self.traj_step_ids.clear();
+        self.traj_tool_ids.clear();
         self.context_window = 0;
         self.context_used_tokens = 0;
         self.context_breakdown = None;
@@ -544,6 +731,55 @@ impl Timeline {
                         tools_tokens: v.get("toolsTokens").and_then(Value::as_u64).unwrap_or(0),
                         message_tokens: v.get("messageTokens").and_then(Value::as_u64).unwrap_or(0),
                     });
+                }
+            }
+            "tokenUsage" => {
+                if v.is_null() {
+                    self.projected_token_usage = None;
+                } else {
+                    let ui = v
+                        .get("uncachedInputTokens")
+                        .and_then(Value::as_u64)
+                        .or_else(|| v.get("inputTokens").and_then(Value::as_u64))
+                        .unwrap_or(0);
+                    let out = v.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cr = v.get("cacheReadTokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cw = v.get("cacheWriteTokens").and_then(Value::as_u64).unwrap_or(0);
+                    let reas = v.get("reasoningTokens").and_then(Value::as_u64).unwrap_or(0);
+                    self.projected_token_usage = Some((ui, out, cr, cw, reas));
+                }
+            }
+            "turnOutline" => {
+                if let Some(arr) = v
+                    .as_array()
+                    .or_else(|| v.get("turns").and_then(Value::as_array))
+                    .or_else(|| v.get("items").and_then(Value::as_array))
+                {
+                    self.turn_outline = arr
+                        .iter()
+                        .filter_map(|item| {
+                            let turn = item.get("turn").and_then(Value::as_u64)?;
+                            let seq = item.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                            let prompt = item
+                                .get("prompt")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let response = item
+                                .get("response")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            Some(TurnOutlineItem {
+                                turn,
+                                seq,
+                                prompt,
+                                response,
+                            })
+                        })
+                        .collect();
+                } else if v.is_null() {
+                    self.turn_outline.clear();
                 }
             }
             "subagent" => {
@@ -758,20 +994,76 @@ impl Timeline {
         for r in records {
             sub.fold_record(r);
         }
-        // 子行全部重发主时间线的 id（保持全局唯一稳定）。
+        // 子行全部重发主时间线的 id（保持全局唯一稳定），并重映射行引用表。
+        let mut row_id_map = std::collections::BTreeMap::new();
         for row in &mut sub.rows {
-            row.id = self.alloc_id();
+            let old_id = row.id;
+            let new_id = self.alloc_id();
+            row_id_map.insert(old_id, new_id);
+            row.id = new_id;
         }
         let n = sub.rows.len();
-        // 状态归并：工具结果/调用去重表、一次性日志键、审批 outcome 暂存。
+        // 状态归并：工具结果/调用去重表、PTC 子调用、计时、todo 快照、workflow 行、轨迹。
         self.seen_tool_calls.extend(sub.seen_tool_calls.iter().cloned());
         self.seen_once.extend(sub.seen_once.iter().cloned());
         for (k, v) in sub.tool_results {
             self.tool_results.entry(k).or_insert(v);
         }
+        for (k, old_rid) in sub.tool_rows {
+            if let Some(&new_rid) = row_id_map.get(&old_rid) {
+                self.tool_rows.entry(k).or_insert(new_rid);
+            }
+        }
         for (k, v) in sub.decided_outcomes {
             self.decided_outcomes.entry(k).or_insert(v);
         }
+        for (k, v) in sub.ptc_subcalls {
+            self.ptc_subcalls.entry(k).or_insert(v);
+        }
+        for (k, v) in sub.tool_timings {
+            self.tool_timings.entry(k).or_insert(v);
+        }
+        for (k, v) in sub.todo_prev_snapshots {
+            self.todo_prev_snapshots.entry(k).or_insert(v);
+        }
+        for (k, old_rid) in sub.workflow_rows {
+            if let Some(&new_rid) = row_id_map.get(&old_rid) {
+                self.workflow_rows.entry(k).or_insert(new_rid);
+            }
+        }
+        for (k, v) in sub.step_start_times {
+            self.step_start_times.entry(k).or_insert(v);
+        }
+        // 轨迹条目重发 id 并前插，请求序号顺移。
+        let mut traj_id_map = std::collections::BTreeMap::new();
+        for entry in &mut sub.trajectory {
+            let old_id = entry.id;
+            let new_id = self.alloc_id();
+            traj_id_map.insert(old_id, new_id);
+            entry.id = new_id;
+        }
+        for (k, old_tid) in sub.traj_step_ids {
+            if let Some(&new_tid) = traj_id_map.get(&old_tid) {
+                self.traj_step_ids.entry(k).or_insert(new_tid);
+            }
+        }
+        for (k, old_tid) in sub.traj_tool_ids {
+            if let Some(&new_tid) = traj_id_map.get(&old_tid) {
+                self.traj_tool_ids.entry(k).or_insert(new_tid);
+            }
+        }
+        if sub.request_counter > 0 {
+            for entry in &mut self.trajectory {
+                if let Some(ref mut num) = entry.request_num {
+                    *num += sub.request_counter;
+                }
+            }
+            self.request_counter += sub.request_counter;
+        }
+        let mut traj = sub.trajectory;
+        traj.append(&mut self.trajectory);
+        self.trajectory = traj;
+
         // 前插行，open_step 行区间整体上移 n。
         let mut rows = sub.rows;
         rows.append(&mut self.rows);
@@ -793,34 +1085,73 @@ impl Timeline {
             "user/message" => {
                 self.close_step();
                 self.working = None;
-                // source.kind 实证：user（真人，带 rpcId）/ runtime-context / skill-catalog。
-                // 后两种是 host 注入的上下文，不是用户打字——落成一次性日志行。
                 let kind = data
                     .get("source")
                     .and_then(|s| s.get("kind"))
                     .and_then(Value::as_str)
                     .unwrap_or("user");
-                let text = blocks_text(data.get("content"), "text");
-                let mut text = if text.is_empty() { compact(data, 200) } else { text };
-                // 图片附件计数标注：image 块不进 text（blocks_text 只挑文本类），
-                // 用户必须看见自己发出去的图——时间线是唯一回显面。
-                let n_images = data
+                let content_val = data
                     .get("content")
-                    .and_then(Value::as_array)
-                    .map(|arr| arr.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("image")).count())
-                    .unwrap_or(0);
-                if n_images > 0 {
-                    text = format!("{text}
-[{} 张图片]", n_images);
-                }
-                if kind == "user" {
-                    self.push(RowKind::User, text);
-                    if time > 0 {
-                        if let Some(last) = self.rows.last_mut() {
-                            last.time = Some(time);
+                    .or_else(|| data.get("message").and_then(|m| m.get("content")));
+                let text = blocks_text(content_val, "text");
+                let mut attachments: Vec<UserAttachment> = Vec::new();
+                let mut n_images = 0usize;
+                if let Some(Value::Array(blocks)) = content_val {
+                    for b in blocks {
+                        let bty = b.get("type").and_then(Value::as_str).unwrap_or("");
+                        match bty {
+                            "image" => {
+                                n_images += 1;
+                                attachments.push(UserAttachment {
+                                    kind: "image".to_string(),
+                                    name: b
+                                        .get("name")
+                                        .or_else(|| b.get("filename"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("image")
+                                        .to_string(),
+                                    size: b.get("size").and_then(Value::as_u64).unwrap_or(0),
+                                    mime: b
+                                        .get("mediaType")
+                                        .or_else(|| b.get("mimeType"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("image/png")
+                                        .to_string(),
+                                });
+                            }
+                            "file" | "attachment" | "document" => {
+                                attachments.push(UserAttachment {
+                                    kind: "file".to_string(),
+                                    name: b
+                                        .get("name")
+                                        .or_else(|| b.get("filename"))
+                                        .or_else(|| b.get("path"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("attachment")
+                                        .to_string(),
+                                    size: b.get("size").and_then(Value::as_u64).unwrap_or(0),
+                                    mime: b
+                                        .get("mediaType")
+                                        .or_else(|| b.get("mimeType"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                });
+                            }
+                            _ => {}
                         }
                     }
-                } else if kind == "goal" {
+                }
+                let raw_text = text.clone();
+                let mut text = if text.is_empty() && n_images == 0 && attachments.is_empty() {
+                    compact(data, 200)
+                } else {
+                    text
+                };
+                if n_images > 0 {
+                    text = format!("{text}\n[{} 张图片]", n_images);
+                }
+                if kind == "goal" {
                     if let Some(round) = data
                         .get("source")
                         .and_then(|s| s.get("round"))
@@ -830,34 +1161,215 @@ impl Timeline {
                         g.rounds_started = round;
                     }
                 }
-                // host 注入上下文（runtime-context/skill-catalog/time-context）：
-                // 官方 GUI 从不渲染——视觉噪声；capture 帧留档即开发排查面。
+                let turn = self
+                    .active_turn
+                    .or_else(|| data.get("turn").and_then(Value::as_u64));
+                let is_user_bubble = matches!(kind, "user" | "user-question-reply");
+                let is_trigger = matches!(
+                    kind,
+                    "goal" | "schedule" | "webhook" | "github" | "subagent" | "job" | "plugin" | "team"
+                );
+                if is_user_bubble || is_trigger {
+                    let row_kind = if is_user_bubble { RowKind::User } else { RowKind::Trigger };
+                    self.push(row_kind, text.clone());
+                    if let Some(last) = self.rows.last_mut() {
+                        last.time = if time > 0 { Some(time) } else { None };
+                        last.seq = if seq > 0 { Some(seq) } else { None };
+                        last.turn = turn;
+                        last.source_kind = kind.to_string();
+                        last.attachments = attachments;
+                    }
+                    let traj_id = self.alloc_id();
+                    let label = if kind == "user-question-reply" {
+                        "Question Reply".to_string()
+                    } else if is_trigger {
+                        format!("Trigger ({kind})")
+                    } else {
+                        "User".to_string()
+                    };
+                    self.trajectory.push(TrajectoryEntry {
+                        id: traj_id,
+                        seq,
+                        turn,
+                        request_num: None,
+                        kind: if is_user_bubble { TrajKind::User } else { TrajKind::Context },
+                        start_ms: time,
+                        ttft_ms: None,
+                        end_ms: time,
+                        is_error: false,
+                        label,
+                        preview: compact(&Value::String(text), 120),
+                        inline_result: String::new(),
+                        raw_json: cap_full(&serde_json::to_string_pretty(data).unwrap_or_default()),
+                        args_json: String::new(),
+                        result_text: String::new(),
+                        call_id: None,
+                        parent_call_id: None,
+                        model: String::new(),
+                        provider: String::new(),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_read: 0,
+                        cache_write: 0,
+                        reasoning_text: String::new(),
+                    });
+                } else {
+                    let traj_id = self.alloc_id();
+                    self.trajectory.push(TrajectoryEntry {
+                        id: traj_id,
+                        seq,
+                        turn,
+                        request_num: None,
+                        kind: TrajKind::Context,
+                        start_ms: time,
+                        ttft_ms: None,
+                        end_ms: time,
+                        is_error: false,
+                        label: kind.to_string(),
+                        preview: compact(&Value::String(raw_text.clone()), 120),
+                        inline_result: String::new(),
+                        raw_json: cap_full(&if raw_text.is_empty() {
+                            serde_json::to_string_pretty(data).unwrap_or_default()
+                        } else {
+                            raw_text
+                        }),
+                        args_json: String::new(),
+                        result_text: String::new(),
+                        call_id: None,
+                        parent_call_id: None,
+                        model: String::new(),
+                        provider: String::new(),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_read: 0,
+                        cache_write: 0,
+                        reasoning_text: String::new(),
+                    });
+                }
             }
             "system/message" => {
                 self.close_step();
                 let msg = data.get("message").cloned().unwrap_or(Value::Null);
-                let _text = blocks_text(msg.get("content"), "text");
-                // 系统提示词：官方 GUI 从不渲染——capture 帧留档即排查面。
+                let text = blocks_text(msg.get("content").or_else(|| data.get("content")), "text");
+                let traj_id = self.alloc_id();
+                self.trajectory.push(TrajectoryEntry {
+                    id: traj_id,
+                    seq,
+                    turn: self.active_turn,
+                    request_num: None,
+                    kind: TrajKind::System,
+                    start_ms: time,
+                    ttft_ms: None,
+                    end_ms: time,
+                    is_error: false,
+                    label: "System Prompt".to_string(),
+                    preview: compact(&Value::String(text.clone()), 120),
+                    inline_result: String::new(),
+                    raw_json: cap_full(&if text.is_empty() {
+                        serde_json::to_string_pretty(data).unwrap_or_default()
+                    } else {
+                        text
+                    }),
+                    args_json: String::new(),
+                    result_text: String::new(),
+                    call_id: None,
+                    parent_call_id: None,
+                    model: String::new(),
+                    provider: String::new(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    reasoning_text: String::new(),
+                });
+            }
+            "request/header" => {
+                self.request_counter += 1;
+                let num = self.request_counter;
+                let model = data
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let provider = data
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let traj_id = self.alloc_id();
+                self.trajectory.push(TrajectoryEntry {
+                    id: traj_id,
+                    seq,
+                    turn: self.active_turn,
+                    request_num: Some(num),
+                    kind: TrajKind::Request,
+                    start_ms: time,
+                    ttft_ms: None,
+                    end_ms: time,
+                    is_error: false,
+                    label: format!("Request #{num}"),
+                    preview: if !provider.is_empty() && !model.is_empty() {
+                        format!("{provider}/{model}")
+                    } else {
+                        model.clone()
+                    },
+                    inline_result: String::new(),
+                    raw_json: cap_full(&serde_json::to_string_pretty(data).unwrap_or_default()),
+                    args_json: String::new(),
+                    result_text: String::new(),
+                    call_id: None,
+                    parent_call_id: None,
+                    model,
+                    provider,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    reasoning_text: String::new(),
+                });
             }
             "assistant/message" => self.fold_assistant(data, seq, time),
+            "assistant/live-chunk" => {}
             "tool/call" => {
                 self.close_step();
                 let call_id = data.get("callId").and_then(Value::as_str).unwrap_or("");
                 let name = data.get("name").and_then(Value::as_str).unwrap_or("?");
+                let turn = data.get("turn").and_then(Value::as_u64).or(self.active_turn);
+                let step = data.get("step").and_then(Value::as_u64);
                 self.working = Some(Working::Tool {
-                    turn: data.get("turn").and_then(Value::as_u64).unwrap_or(0),
-                    step: data.get("step").and_then(Value::as_u64).unwrap_or(0),
+                    turn: turn.unwrap_or(0),
+                    step: step.unwrap_or(0),
                     name: name.to_string(),
                 });
-                // 与 assistant/message 的 tool-call 块同 id 重复（实证）：已渲染则跳过。
+                if time > 0 && !call_id.is_empty() {
+                    let entry = self.tool_timings.entry(call_id.to_string()).or_insert((time, 0, None));
+                    if entry.0 == 0 {
+                        entry.0 = time;
+                    }
+                }
                 if !call_id.is_empty() && self.seen_tool_calls.contains(call_id) {
+                    if time > 0 {
+                        if let Some(row_id) = self.tool_rows.get(call_id).copied()
+                            && let Some(row) = self.rows.iter_mut().find(|r| r.id == row_id)
+                            && let Some(ti) = row.tool.as_mut()
+                            && ti.start_ms == 0
+                        {
+                            ti.start_ms = time;
+                            if ti.stage == ToolStage::Preparing {
+                                ti.stage = ToolStage::Running;
+                            }
+                        }
+                        if let Some(&tid) = self.traj_tool_ids.get(call_id)
+                            && let Some(te) = self.trajectory.iter_mut().find(|t| t.id == tid)
+                            && te.start_ms == 0
+                        {
+                            te.start_ms = time;
+                        }
+                    }
                     return;
                 }
-                let args = data
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                self.push_tool_row(call_id, name, args);
+                let args = data.get("arguments").and_then(Value::as_str).unwrap_or("");
+                self.push_tool_row(call_id, name, args, turn, step, seq, time);
             }
             "tool/result" => {
                 self.close_step();
@@ -865,42 +1377,346 @@ impl Timeline {
                 let is_error = msg.get("isError").and_then(Value::as_bool) == Some(true);
                 let text = blocks_text(msg.get("content"), "text");
                 let brief = compact(&Value::String(text.clone()), 160);
-                // 实证：关联 id 在 message.toolCallId（source.callId 同值）。
+                let error_code = msg
+                    .get("errorCode")
+                    .or_else(|| msg.get("error").and_then(|e| e.get("code")))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let call_id = msg
                     .get("toolCallId")
                     .and_then(Value::as_str)
                     .or_else(|| msg.get("source").and_then(|s| s.get("callId")).and_then(Value::as_str))
                     .unwrap_or("")
                     .to_string();
+                let is_denied = error_code.as_deref() == Some("approval-rejected")
+                    || error_code.as_deref() == Some("permission-denied")
+                    || text.contains("User rejected");
+                let new_stage = if is_denied {
+                    ToolStage::Denied
+                } else if is_error {
+                    ToolStage::Error
+                } else {
+                    ToolStage::Done
+                };
                 if !call_id.is_empty() {
                     let full = cap_full(&text);
                     self.tool_results.insert(call_id.clone(), (brief.clone(), is_error, full.clone()));
-                    // 已有渲染行则原位合并（行文本重算，id 不变——view 不重挂）。
+                    let entry = self.tool_timings.entry(call_id.clone()).or_insert((0, time, error_code.clone()));
+                    if time > 0 {
+                        entry.1 = time;
+                    }
+                    if error_code.is_some() {
+                        entry.2 = error_code.clone();
+                    }
+                    if let Some(&tid) = self.traj_tool_ids.get(&call_id)
+                        && let Some(te) = self.trajectory.iter_mut().find(|t| t.id == tid)
+                    {
+                        if time > 0 {
+                            te.end_ms = time;
+                        }
+                        te.is_error = is_error;
+                        te.inline_result = brief.clone();
+                        te.result_text = full.clone();
+                    }
                     if let Some(row_id) = self.tool_rows.get(&call_id).copied() {
                         if let Some(row) = self.rows.iter_mut().find(|r| r.id == row_id) {
                             row.text = Self::tool_row_text(&row.text, &brief, is_error);
                             row.kind = if is_error { RowKind::Error } else { RowKind::Tool };
                             if let Some(ti) = row.tool.as_mut() {
                                 ti.result_full = Some((full, is_error));
+                                if ti.stage != ToolStage::Denied {
+                                    ti.stage = new_stage;
+                                }
+                                if time > 0 {
+                                    ti.end_ms = time;
+                                }
+                                if error_code.is_some() {
+                                    ti.error_code = error_code;
+                                }
                             }
                         }
                         return;
                     }
                 }
-                // 无对应调用行（如调用行在上层窗口之外）：独立结果行兜底。
                 if is_error {
                     self.push(RowKind::Error, format!("工具错误: {brief}"));
                 } else {
                     self.push(RowKind::Tool, format!("← {brief}"));
                 }
+                if let Some(last) = self.rows.last_mut() {
+                    last.turn = self.active_turn;
+                    last.seq = if seq > 0 { Some(seq) } else { None };
+                    last.time = if time > 0 { Some(time) } else { None };
+                }
+            }
+            "tool/ptc-dispatch-start" | "tool/ptc-dispatch" => {
+                let is_end = ety == "tool/ptc-dispatch";
+                let parent_id = data
+                    .get("parentCallId")
+                    .or_else(|| data.get("parent_call_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let sub_id = data
+                    .get("subCallId")
+                    .or_else(|| data.get("callId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = data
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("subtool")
+                    .to_string();
+                let args = data
+                    .get("arguments")
+                    .map(|a| if a.is_string() { a.as_str().unwrap_or("").to_string() } else { a.to_string() })
+                    .unwrap_or_default();
+                let is_error = is_end
+                    && (data.get("isError").and_then(Value::as_bool) == Some(true)
+                        || data.get("error").is_some());
+                let res_text = if is_end {
+                    let s = data
+                        .get("content")
+                        .map(|c| {
+                            if c.is_string() {
+                                c.as_str().unwrap_or("").to_string()
+                            } else {
+                                blocks_text(Some(c), "text")
+                            }
+                        })
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            data.get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                    Some(cap_full(&s))
+                } else {
+                    None
+                };
+                if !parent_id.is_empty() {
+                    let subs = self.ptc_subcalls.entry(parent_id.clone()).or_default();
+                    if let Some(existing) = subs.iter_mut().find(|s| !sub_id.is_empty() && s.call_id == sub_id) {
+                        if is_end {
+                            existing.stage = if is_error { ToolStage::Error } else { ToolStage::Done };
+                            existing.result_full = res_text.clone().map(|t| (t, is_error));
+                            if time > 0 {
+                                existing.end_ms = time;
+                            }
+                        }
+                    } else {
+                        subs.push(ToolRowInfo {
+                            call_id: sub_id.clone(),
+                            name: name.clone(),
+                            args_full: cap_full(&args),
+                            result_full: res_text.clone().map(|t| (t, is_error)),
+                            stage: if is_end {
+                                if is_error { ToolStage::Error } else { ToolStage::Done }
+                            } else {
+                                ToolStage::Running
+                            },
+                            sub_calls: Vec::new(),
+                            start_ms: time,
+                            end_ms: if is_end { time } else { 0 },
+                            prev_todos: None,
+                            error_code: None,
+                        });
+                    }
+                    let updated_subs = subs.clone();
+                    if let Some(row_id) = self.tool_rows.get(&parent_id).copied()
+                        && let Some(row) = self.rows.iter_mut().find(|r| r.id == row_id)
+                        && let Some(ti) = row.tool.as_mut()
+                    {
+                        ti.sub_calls = updated_subs;
+                    }
+                }
+                if !sub_id.is_empty() {
+                    if let Some(&tid) = self.traj_tool_ids.get(&sub_id) {
+                        if let Some(te) = self.trajectory.iter_mut().find(|t| t.id == tid) {
+                            if time > 0 {
+                                te.end_ms = time;
+                            }
+                            te.is_error = is_error;
+                            if let Some(rt) = res_text {
+                                te.inline_result = compact(&Value::String(rt.clone()), 120);
+                                te.result_text = rt;
+                            }
+                        }
+                    } else {
+                        let tid = self.alloc_id();
+                        let res_full = res_text.unwrap_or_default();
+                        self.trajectory.push(TrajectoryEntry {
+                            id: tid,
+                            seq,
+                            turn: self.active_turn,
+                            request_num: None,
+                            kind: TrajKind::Subtool,
+                            start_ms: time,
+                            ttft_ms: None,
+                            end_ms: if is_end { time } else { 0 },
+                            is_error,
+                            label: name,
+                            preview: args_brief(&args),
+                            inline_result: compact(&Value::String(res_full.clone()), 120),
+                            raw_json: cap_full(&serde_json::to_string_pretty(data).unwrap_or_default()),
+                            args_json: cap_full(&args),
+                            result_text: res_full,
+                            call_id: Some(sub_id.clone()),
+                            parent_call_id: if parent_id.is_empty() { None } else { Some(parent_id) },
+                            model: String::new(),
+                            provider: String::new(),
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cache_read: 0,
+                            cache_write: 0,
+                            reasoning_text: String::new(),
+                        });
+                        self.traj_tool_ids.insert(sub_id, tid);
+                    }
+                }
+            }
+            "tool-workflow/run-start" | "tool-workflow/agent-start" | "tool-workflow/agent-end" | "tool-workflow/run-end" => {
+                let run_id = data.get("runId").and_then(Value::as_str).unwrap_or("").to_string();
+                match ety {
+                    "tool-workflow/run-start" => {
+                        let name = data
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("工作流")
+                            .to_string();
+                        self.push(RowKind::WorkflowRun, format!("工作流 {name}"));
+                        if let Some(last) = self.rows.last_mut() {
+                            last.turn = self.active_turn;
+                            last.seq = Some(seq);
+                            last.time = if time > 0 { Some(time) } else { None };
+                            last.workflow = Some(WorkflowRunInfo {
+                                run_id: run_id.clone(),
+                                name,
+                                status: "running".to_string(),
+                                members: Vec::new(),
+                            });
+                            if !run_id.is_empty() {
+                                self.workflow_rows.insert(run_id, last.id);
+                            }
+                        }
+                    }
+                    "tool-workflow/agent-start" => {
+                        let mseq = data.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                        let label = data
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .unwrap_or("成员")
+                            .to_string();
+                        let phase = data.get("phase").and_then(Value::as_str).map(str::to_string);
+                        let child_id = data
+                            .get("childId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some(&rid) = self.workflow_rows.get(&run_id)
+                            && let Some(row) = self.rows.iter_mut().find(|r| r.id == rid)
+                            && let Some(wf) = row.workflow.as_mut()
+                        {
+                            if let Some(m) = wf.members.iter_mut().find(|m| m.seq == mseq) {
+                                m.label = label;
+                                m.phase = phase;
+                                if !child_id.is_empty() {
+                                    m.child_id = child_id;
+                                }
+                                m.status = "running".to_string();
+                            } else {
+                                wf.members.push(WorkflowMember {
+                                    seq: mseq,
+                                    label,
+                                    phase,
+                                    child_id,
+                                    status: "running".to_string(),
+                                });
+                            }
+                        }
+                    }
+                    "tool-workflow/agent-end" => {
+                        let mseq = data.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                        let outcome = data
+                            .get("outcome")
+                            .and_then(Value::as_str)
+                            .unwrap_or("completed")
+                            .to_string();
+                        if let Some(&rid) = self.workflow_rows.get(&run_id)
+                            && let Some(row) = self.rows.iter_mut().find(|r| r.id == rid)
+                            && let Some(wf) = row.workflow.as_mut()
+                            && let Some(m) = wf.members.iter_mut().find(|m| m.seq == mseq)
+                        {
+                            m.status = outcome;
+                        }
+                    }
+                    "tool-workflow/run-end" => {
+                        let stop = data
+                            .get("stopReason")
+                            .or_else(|| data.get("status"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("completed")
+                            .to_string();
+                        if let Some(&rid) = self.workflow_rows.get(&run_id)
+                            && let Some(row) = self.rows.iter_mut().find(|r| r.id == rid)
+                            && let Some(wf) = row.workflow.as_mut()
+                        {
+                            wf.status = stop;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "llm/retry" | "model/retry" => {
+                let attempt = data
+                    .get("retry")
+                    .or_else(|| data.get("attempt"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+                let max_attempts = data.get("maxRetries").and_then(Value::as_u64);
+                let delay_ms = data.get("delayMs").and_then(Value::as_u64).unwrap_or(0);
+                let error = data
+                    .get("failure")
+                    .and_then(|f| f.get("message"))
+                    .or_else(|| data.get("error").and_then(|e| e.get("message")))
+                    .or_else(|| data.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("请求重试中")
+                    .to_string();
+                let state = data
+                    .get("state")
+                    .or_else(|| data.get("mode"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("waiting")
+                    .to_string();
+                let turn = data.get("turn").and_then(Value::as_u64).or(self.active_turn);
+                let step = data.get("step").and_then(Value::as_u64);
+                self.push(RowKind::Retry, format!("模型重试 #{attempt}: {error}"));
+                if let Some(last) = self.rows.last_mut() {
+                    last.turn = turn;
+                    last.step = step;
+                    last.seq = Some(seq);
+                    last.time = if time > 0 { Some(time) } else { None };
+                    last.retry = Some(RetryInfo {
+                        attempt,
+                        max_attempts,
+                        delay_ms,
+                        error,
+                        state,
+                    });
+                }
             }
             "turn/start" => {
                 self.close_step();
                 let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
+                self.active_turn = Some(turn);
                 if time > 0 {
                     self.turn_starts.insert(turn, time);
+                    self.turn_start_ms = Some(time);
                 }
-                // 开始标记不落行——官方无此物；完成徽章（turn/end）独载时长。
             }
             "turn/end" => {
                 self.close_step();
@@ -918,57 +1734,108 @@ impl Timeline {
                 if let Some(ms) = dur {
                     self.total_duration_ms += ms;
                 }
+                let mut turn_in = 0u64;
+                let mut turn_out = 0u64;
+                let mut turn_cr = 0u64;
+                let mut turn_cw = 0u64;
+                for ((t, _), (i, o, cr, cw)) in &self.usage_steps {
+                    if *t == turn {
+                        turn_in += *i;
+                        turn_out += *o;
+                        turn_cr += *cr;
+                        turn_cw += *cw;
+                    }
+                }
+                let turn_reas: u64 = self
+                    .reasoning_steps
+                    .iter()
+                    .filter(|((t, _), _)| *t == turn)
+                    .map(|(_, v)| *v)
+                    .sum();
                 let reason = data
                     .get("reason")
                     .and_then(|r| r.get("kind"))
                     .and_then(Value::as_str)
                     .unwrap_or("?");
-                // 实证：reason.kind == "error" 时带 reason.error.{message,code}；
-                // "aborted" 时嵌套 reason.reason.kind = "user"（用户取消，cancel-probe 捕获）。
+                let err_obj = data.get("reason").and_then(|r| r.get("error"));
+                let error_code = err_obj
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let error_message = err_obj
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let boundary_info = TurnBoundaryInfo {
+                    turn,
+                    duration_ms: dur.unwrap_or(0),
+                    reason_kind: reason.to_string(),
+                    error_code,
+                    error_message: error_message.clone(),
+                    input_tokens: turn_in,
+                    output_tokens: turn_out,
+                    cache_read: turn_cr,
+                    cache_write: turn_cw,
+                    reasoning_tokens: turn_reas,
+                };
                 if reason == "error" {
-                    let msg = data
-                        .get("reason")
-                        .and_then(|r| r.get("error"))
-                        .and_then(|e| e.get("message"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("未知错误");
+                    let msg = error_message.as_deref().unwrap_or("未知错误");
                     self.push(RowKind::Error, format!("turn {turn} 失败: {msg}"));
+                    if let Some(row) = self.rows.last_mut() {
+                        row.time = if time > 0 { Some(time) } else { None };
+                        row.seq = if seq > 0 { Some(seq) } else { None };
+                        row.turn = Some(turn);
+                        row.turn_dur = dur;
+                        row.boundary = Some(boundary_info);
+                    }
                 } else if reason == "aborted" {
+                    for r in self.rows.iter_mut().rev() {
+                        if matches!(r.kind, RowKind::Boundary | RowKind::User | RowKind::Trigger) {
+                            break;
+                        }
+                        if r.kind == RowKind::Assistant && r.turn.is_none_or(|t| t == turn) {
+                            r.stopped = true;
+                            break;
+                        }
+                    }
                     self.push(RowKind::Boundary, format!("turn {turn} 已中止"));
                     if let Some(row) = self.rows.last_mut() {
                         row.time = if time > 0 { Some(time) } else { None };
+                        row.seq = if seq > 0 { Some(seq) } else { None };
+                        row.turn = Some(turn);
+                        row.turn_dur = dur;
+                        row.boundary = Some(boundary_info);
                     }
                 } else {
-                    // 时长后缀（官方「Completed in 3s」等价面）——start 缺失
-                    //（跨页快照）则不显；<1s  granularity 抹平为 1s 防抖。
                     if let Some(ms) = dur {
-                        let out_total: u64 = self
-                            .usage_steps
-                            .iter()
-                            .filter(|((t, _), _)| *t == turn)
-                            .map(|(_, v)| v.1)
-                            .sum();
                         let secs = ms as f64 / 1000.0;
-                        if out_total > 0 && secs > 0.5 {
-                            self.last_rate = Some(out_total as f64 / secs);
+                        if turn_out > 0 && secs > 0.5 {
+                            self.last_rate = Some(turn_out as f64 / secs);
                         }
                     }
-                    let suffix = dur.map(|ms| {
-                        let secs = ms / 1000;
-                        if secs >= 60 {
-                            format!("，用时 {} 分 {} 秒", secs / 60, secs % 60)
-                        } else {
-                            format!("，用时 {} 秒", secs.max(1))
-                        }
-                    }).unwrap_or_default();
-                    // 官方形态：「已完成，用时 3 秒」——turn/原因细节不出现。
+                    let suffix = dur
+                        .map(|ms| {
+                            let secs = ms / 1000;
+                            if secs >= 60 {
+                                format!("，用时 {} 分 {} 秒", secs / 60, secs % 60)
+                            } else {
+                                format!("，用时 {} 秒", secs.max(1))
+                            }
+                        })
+                        .unwrap_or_default();
                     let head = if reason == "completed" { "已完成" } else { "已结束" };
                     self.push(RowKind::Boundary, format!("{head}{suffix}"));
                     if let Some(row) = self.rows.last_mut() {
                         row.time = if time > 0 { Some(time) } else { None };
+                        row.seq = if seq > 0 { Some(seq) } else { None };
+                        row.turn = Some(turn);
                         row.turn_dur = dur;
+                        row.boundary = Some(boundary_info);
                     }
                 }
+                self.active_turn = None;
+                self.turn_start_ms = None;
+                self.compaction_active = None;
             }
             "approval/asked" => {
                 self.close_step();
@@ -976,27 +1843,22 @@ impl Timeline {
                 let tool_name = data.get("toolName").and_then(Value::as_str).unwrap_or("?").to_string();
                 let call_id = data.get("callId").and_then(Value::as_str).map(str::to_string);
                 let reason = data.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
-                // decided 可能先折叠（跨页边界）：取回暂存 outcome。
                 let outcome = self.decided_outcomes.remove(&id);
                 let row_id = self.alloc_id();
                 let info = ApprovalInfo { approval_id: id, tool_name, call_id, reason, outcome };
-                self.rows.push(Row {
-                    id: row_id,
-                    kind: RowKind::Approval,
-                    text: String::new(),
-                    approval: Some(Box::new(info)),
-                    tool: None,
-                    message_id: None,
-                    seq: None,
-                    time: None,
-                    turn_dur: None,
-                    usage_input: None,
-                });
+                let mut row = Row::new(RowKind::Approval, String::new());
+                row.id = row_id;
+                row.approval = Some(Box::new(info));
+                row.turn = self.active_turn;
+                row.seq = if seq > 0 { Some(seq) } else { None };
+                row.time = if time > 0 { Some(time) } else { None };
+                self.rows.push(row);
             }
             "approval/decided" => {
                 self.close_step();
                 let id = data.get("id").and_then(Value::as_str).unwrap_or("");
                 let outcome = data.get("outcome").and_then(Value::as_str).unwrap_or("?").to_string();
+                let mut decided_call_id: Option<String> = None;
                 let mut resolved = false;
                 for row in &mut self.rows {
                     if row.kind == RowKind::Approval
@@ -1004,27 +1866,24 @@ impl Timeline {
                         && info.approval_id == id
                     {
                         info.outcome = Some(outcome.clone());
+                        decided_call_id = info.call_id.clone();
                         resolved = true;
                         break;
                     }
                 }
                 if !resolved {
-                    // asked 还没折叠（跨页或竞态）：暂存，asked 到达时取回。
-                    self.decided_outcomes.insert(id.to_string(), outcome);
+                    self.decided_outcomes.insert(id.to_string(), outcome.clone());
+                }
+                if matches!(outcome.as_str(), "rejected" | "cancelled")
+                    && let Some(cid) = decided_call_id
+                    && let Some(row_id) = self.tool_rows.get(&cid).copied()
+                    && let Some(trow) = self.rows.iter_mut().find(|r| r.id == row_id)
+                    && let Some(ti) = trow.tool.as_mut()
+                {
+                    ti.stage = ToolStage::Denied;
                 }
             }
             "assistant/attempt" => {
-                // 形状实证 + host 源码核对（dsh-agent-loop/lib/index.js ~1101、
-                // dsh-agent-preset-registry SessionEventMap 类型声明）：
-                // - data = {turn, step, stream: AssistantStreamRecord[]}——**没有 message 键**。
-                // - 只在失败路径落账：流异常、finish.kind == error|aborted 时；
-                //   成功路径永远是 assistant/message（interrupted:true 的部分内容也走
-                //   assistant/message）——"成功形状未知"实为不存在。
-                // - 实证变体一（2026-11-29 cancel-probe 捕获）：prompt 后 1.5s 取消——
-                //   内容未到时中止，`{turn:1,step:1,stream:[]}` 空流；伴随
-                //   turn/end reason={kind:"aborted",reason:{kind:"user"}}（双层嵌套）。
-                // - 实证变体二（wire-facts provider 失败 run）：stream 含 finish/error chunk，
-                //   chunk.type 至少含 "finish"（reason.failure.{message,code}）。
                 if let Some(Value::Array(chunks)) = data.get("stream") {
                     for c in chunks {
                         let chunk = c.get("chunk").cloned().unwrap_or(Value::Null);
@@ -1040,6 +1899,10 @@ impl Timeline {
                                         .and_then(Value::as_str)
                                         .unwrap_or("?");
                                     self.push(RowKind::Error, format!("LLM 请求失败: {msg}"));
+                                    if let Some(last) = self.rows.last_mut() {
+                                        last.turn = self.active_turn;
+                                        last.time = if time > 0 { Some(time) } else { None };
+                                    }
                                 }
                             }
                             other => {
@@ -1058,13 +1921,24 @@ impl Timeline {
                 }
             }
             "step/start" => {
-                let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
+                let turn = data.get("turn").and_then(Value::as_u64).or(self.active_turn).unwrap_or(0);
                 let step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
                 self.working = Some(Working::Generating { turn, step });
+                if time > 0 {
+                    self.step_start_times.insert((turn, step), time);
+                }
             }
             "step/end" => {
                 self.working = None;
                 self.step_count += 1;
+                let turn = data.get("turn").and_then(Value::as_u64).or(self.active_turn).unwrap_or(0);
+                let step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
+                if time > 0
+                    && let Some(&tid) = self.traj_step_ids.get(&(turn, step))
+                    && let Some(te) = self.trajectory.iter_mut().find(|t| t.id == tid)
+                {
+                    te.end_ms = time;
+                }
             }
             "session/title" => {
                 if let Some(t) = data.get("title").and_then(Value::as_str).or_else(|| data.as_str()) {
@@ -1072,21 +1946,33 @@ impl Timeline {
                 }
             }
             "session/title-llm-request" => {}
-            // request/context：上下文窗口是结构化数据（标题栏占用百分比的数据源），
-            // 落成 JSON 日志行是噪声——拔出 catch-all 专用折叠。
             "request/context" => {
                 if let Some(cw) = data.get("contextWindow").and_then(Value::as_u64) {
                     self.context_window = cw;
                 }
             }
-            // 机械会话配置事件：静默折叠。round-2 时代它们落日志行做协议透明度，
-            // 但它们是每会话恒定的静态事实（权限/沙箱/审批策略/请求头），捕获文件
-            // 才是调试真相源——时间线里 7-8 行灰字噪声挤占对话主体。
-            // 注意必须显式静默而非删臂——删了会落进 other 兜底重新成日志行。
-            "request/header" | "session-log-deepseek/delivery-accepted" | "session/end-seed"
-            | "workspace/changes" | "snapshot" => {}
-            // 权限/审批策略：会话开端的静态事实静默建基线，mid-session 变更是
-            // 斜杠命令（/permission）的生效反馈——值变化才落行。
+            "workspace/changes" => {
+                let c_turn = data.get("turn").and_then(Value::as_u64).or(self.active_turn).unwrap_or(0);
+                let explicit_count = data
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .or_else(|| data.get("total").and_then(Value::as_u64).map(|n| n as usize));
+                if explicit_count != Some(0) && (c_turn > 0 || seq > 0) {
+                    let label = match explicit_count {
+                        Some(n) => format!("文件变更（{n} 个文件）"),
+                        None => "文件变更".to_string(),
+                    };
+                    self.push(RowKind::ChangedFiles, label);
+                    if let Some(last) = self.rows.last_mut() {
+                        last.turn = Some(c_turn);
+                        last.seq = Some(seq);
+                        last.time = if time > 0 { Some(time) } else { None };
+                        last.changed_files = Some(ChangedFilesRef { turn: c_turn, seq });
+                    }
+                }
+            }
+            "session-log-deepseek/delivery-accepted" | "session/end-seed" | "snapshot" => {}
             "permission/preset" => {
                 let v = data.get("preset").and_then(Value::as_str).unwrap_or("");
                 if self.last_permission_preset.as_deref() != Some(v) && self.last_permission_preset.is_some() {
@@ -1102,7 +1988,6 @@ impl Timeline {
                 self.last_approval_policy = if v.is_empty() { None } else { Some(v.to_string()) };
             }
             "sandbox/mode" => {}
-            // agent preset 切换生效反馈（agentPresets/select 的回声）——同 permission 基线语义。
             "agent-preset/selected" => {
                 let v = data.get("agentPreset").and_then(Value::as_str).unwrap_or("");
                 if !v.is_empty() {
@@ -1112,11 +1997,18 @@ impl Timeline {
                     self.agent_preset = Some(v.to_string());
                 }
             }
-            // compaction 机械边界静默——summary 才是信息量载体（shadowedTokenCount + 摘要文本）。
-            "compaction/start" | "compaction/end" => {}
-                        "deliverables/presented" => {
-                // files:[{path,description?}]——path 去重后写覆盖（同文件多次交付
-                // 取最新）；schema 实证于 dsh-tool-present（tools/result 非错误才落）。
+            "compaction/start" => {
+                let id = data
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("compacting")
+                    .to_string();
+                self.compaction_active = Some(id);
+            }
+            "compaction/end" => {
+                self.compaction_active = None;
+            }
+            "deliverables/presented" => {
                 if let Some(files) = data.get("files").and_then(Value::as_array) {
                     for f in files {
                         let path = f.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -1131,24 +2023,90 @@ impl Timeline {
                     }
                 }
             }
-"compaction/summary" => {
-                // 上下文压缩是重要会话时刻：N tokens 被折叠为摘要——用户需要知道
-                // 上文不再是原文。schema 实证：shadowedTokenCount/summary(ContentBlock[])。
+            "compaction/summary" => {
+                self.compaction_active = None;
+                let id = data
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let tokens = data.get("shadowedTokenCount").and_then(Value::as_u64).unwrap_or(0);
+                let items = data
+                    .get("shadowedItemCount")
+                    .or_else(|| data.get("count"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 let summary_text = blocks_text(data.get("summary"), "text");
                 let first_line = summary_text.lines().next().unwrap_or("");
                 let brief = compact(&Value::String(first_line.to_string()), 100);
-                if brief.is_empty() {
-                    self.push(RowKind::Log, format!("上下文压缩：{tokens} tokens 已折叠为摘要"));
+                let display = if brief.is_empty() {
+                    format!("上下文压缩：{tokens} tokens 已折叠为摘要")
                 } else {
-                    self.push(RowKind::Log, format!("上下文压缩：{tokens} tokens 折叠——{brief}"));
+                    format!("上下文压缩：{tokens} tokens 折叠——{brief}")
+                };
+                self.push(RowKind::Compaction, display);
+                if let Some(last) = self.rows.last_mut() {
+                    last.turn = self.active_turn;
+                    last.seq = Some(seq);
+                    last.time = if time > 0 { Some(time) } else { None };
+                    last.compaction = Some(CompactionInfo {
+                        id,
+                        active: false,
+                        shadowed_items: items,
+                        shadowed_tokens: tokens,
+                        summary: cap_full(&summary_text),
+                    });
                 }
+                let tid = self.alloc_id();
+                self.trajectory.push(TrajectoryEntry {
+                    id: tid,
+                    seq,
+                    turn: self.active_turn,
+                    request_num: None,
+                    kind: TrajKind::Compacted,
+                    start_ms: time,
+                    ttft_ms: None,
+                    end_ms: time,
+                    is_error: false,
+                    label: format!("Compacted ({tokens} tokens)"),
+                    preview: brief,
+                    inline_result: String::new(),
+                    raw_json: cap_full(&if summary_text.is_empty() {
+                        serde_json::to_string_pretty(data).unwrap_or_default()
+                    } else {
+                        summary_text
+                    }),
+                    args_json: String::new(),
+                    result_text: String::new(),
+                    call_id: None,
+                    parent_call_id: None,
+                    model: String::new(),
+                    provider: String::new(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    reasoning_text: String::new(),
+                });
             }
             "todo/write" => {
-                // 全量重写语义：data.todos 是当前完整清单（非增量补丁）——整体替换。
-                // 不落行：todos 是状态而非事件，UI 常驻条渲染（与 inbox 同哲学）。
                 if let Some(tv) = data.get("todos") {
-                    self.todos = parse_todos(tv);
+                    let prev = self.todos.clone();
+                    let next = parse_todos(tv);
+                    self.todos = next;
+                    for row in self.rows.iter_mut().rev() {
+                        if let Some(ti) = row.tool.as_mut()
+                            && ti.name == "todo_write"
+                        {
+                            if ti.prev_todos.is_none() {
+                                ti.prev_todos = Some(prev.clone());
+                            }
+                            if !ti.call_id.is_empty() {
+                                self.todo_prev_snapshots.entry(ti.call_id.clone()).or_insert(prev);
+                            }
+                            break;
+                        }
+                    }
                 }
             }
             "goal/change" => {
@@ -1183,7 +2141,6 @@ impl Timeline {
                 }
             }
             "command/run" => {
-                // 登记名称供 done 配对；执行行本身静默——done 是唯一反馈行。
                 if let (Some(id), Some(name)) = (
                     data.get("commandId").and_then(Value::as_str),
                     data.get("name").and_then(Value::as_str),
@@ -1196,6 +2153,12 @@ impl Timeline {
                 let name = self.pending_commands.remove(id).unwrap_or_else(|| "?".to_string());
                 let kind = data.get("kind").and_then(Value::as_str).unwrap_or("");
                 let text = data.get("text").and_then(Value::as_str).unwrap_or("");
+                if name == "compact"
+                    && kind != "error"
+                    && self.rows.last().is_some_and(|r| r.kind == RowKind::Compaction)
+                {
+                    return;
+                }
                 if kind == "error" {
                     self.push(RowKind::Error, format!("/{name} 失败: {text}"));
                 } else if text.is_empty() {
@@ -1205,10 +2168,6 @@ impl Timeline {
                 }
             }
             "agent/inbox/spliced" => {
-                // 队列可见性的数据源：splice 三段式重放（host 投影同构——
-                // data = {target, start, removedCount?, inserted[]}，
-                // 等价 JS toSpliced(start, removedCount, ...inserted)）。
-                // 界外钳制而非 panic：显示逻辑对漂移宽容，capture 才是调试真相源。
                 let target = data.get("target").and_then(Value::as_str).unwrap_or("");
                 let boxv = match target {
                     "next-turn" => &mut self.inbox_next_turn,
@@ -1227,14 +2186,12 @@ impl Timeline {
                 boxv.splice(start..end, inserted);
             }
             "model/selection" => {
-                // data = {provider, model, reasoningEffort?}（host projection apply 同款读取）。
                 let spec = data.get("provider").and_then(Value::as_str).and_then(|p| {
                     data.get("model").and_then(Value::as_str).map(|m| format!("{p}/{m}"))
                 });
                 if let Some(spec) = spec {
-                    self.model_spec = Some(spec.clone());
+                    self.model_spec = Some(spec);
                     self.model_effort = data.get("reasoningEffort").and_then(Value::as_str).map(str::to_string);
-                    let _ = spec;
                 }
             }
             other => {
@@ -1255,9 +2212,7 @@ impl Timeline {
     }
 
     /// 工具调用行文本：调用行 + 可选结果行（合并展示）。
-    /// `existing` 是行里已有文本（含工具名/参数），结果追加为第二行。
     fn tool_row_text(call_line: &str, result_brief: &str, is_error: bool) -> String {
-        // 重算幂等：调用行可能已含旧结果——取第一行（调用行）重拼。
         let head = call_line.lines().next().unwrap_or(call_line);
         if result_brief.is_empty() {
             head.to_string()
@@ -1267,49 +2222,117 @@ impl Timeline {
         }
     }
 
-    /// 渲染一行工具调用并登记全生命周期表（去重 + 结果合并 + 稳定 id）。
-    fn push_tool_row(&mut self, call_id: &str, name: &str, args: &str) -> u64 {
-        if !call_id.is_empty() {
-            self.seen_tool_calls.insert(call_id.to_string());
-        }
+    fn build_tool_info(&self, call_id: &str, name: &str, args: &str, fallback_start: u64) -> (String, bool, ToolRowInfo) {
         let call_line = format!("→ {name}  {}", args_brief(args));
-        // 结果可能先到（跨 step 重发存活于 tool_results）：直接带出合并态。
         let (text, is_error, prior) = match self.tool_results.get(call_id) {
             Some((brief, err, full)) => (Self::tool_row_text(&call_line, brief, *err), *err, Some((full.clone(), *err))),
             None => (call_line, false, None),
         };
-        let tool = ToolRowInfo {
+        let (t_start, t_end, err_code) = self
+            .tool_timings
+            .get(call_id)
+            .cloned()
+            .unwrap_or((fallback_start, 0, None));
+        let start_ms = if t_start > 0 { t_start } else { fallback_start };
+        let stage = if let Some((_, err)) = &prior {
+            if *err {
+                if matches!(err_code.as_deref(), Some("approval-rejected") | Some("permission-denied")) {
+                    ToolStage::Denied
+                } else {
+                    ToolStage::Error
+                }
+            } else {
+                ToolStage::Done
+            }
+        } else {
+            ToolStage::Running
+        };
+        let info = ToolRowInfo {
             call_id: call_id.to_string(),
+            name: name.to_string(),
             args_full: cap_full(args),
             result_full: prior,
+            stage,
+            sub_calls: self.ptc_subcalls.get(call_id).cloned().unwrap_or_default(),
+            start_ms,
+            end_ms: t_end,
+            prev_todos: self.todo_prev_snapshots.get(call_id).cloned(),
+            error_code: err_code,
         };
+        (text, is_error, info)
+    }
+
+    /// 渲染一行工具调用并登记全生命周期表（去重 + 结果合并 + 稳定 id）。
+    #[allow(clippy::too_many_arguments)]
+    fn push_tool_row(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        args: &str,
+        turn: Option<u64>,
+        step: Option<u64>,
+        seq: u64,
+        time: u64,
+    ) -> u64 {
+        if !call_id.is_empty() {
+            self.seen_tool_calls.insert(call_id.to_string());
+        }
+        let (text, is_error, info) = self.build_tool_info(call_id, name, args, time);
         let id = self.alloc_id();
-        self.rows.push(Row {
-            id,
-            kind: if is_error { RowKind::Error } else { RowKind::Tool },
-            text,
-            approval: None,
-            tool: Some(tool),
-            message_id: None,
-            seq: None,
-            time: None,
-            turn_dur: None,
-            usage_input: None,
-        });
+        let mut row = Row::new(if is_error { RowKind::Error } else { RowKind::Tool }, text);
+        row.id = id;
+        row.tool = Some(info.clone());
+        row.turn = turn;
+        row.step = step;
+        row.seq = if seq > 0 { Some(seq) } else { None };
+        row.time = if time > 0 { Some(time) } else { None };
+        self.rows.push(row);
         if !call_id.is_empty() {
             self.tool_rows.insert(call_id.to_string(), id);
+            if !self.traj_tool_ids.contains_key(call_id) {
+                let tid = self.alloc_id();
+                let res_full = info.result_full.as_ref().map(|(f, _)| f.clone()).unwrap_or_default();
+                self.trajectory.push(TrajectoryEntry {
+                    id: tid,
+                    seq,
+                    turn,
+                    request_num: None,
+                    kind: TrajKind::Tool,
+                    start_ms: info.start_ms,
+                    ttft_ms: None,
+                    end_ms: info.end_ms,
+                    is_error,
+                    label: name.to_string(),
+                    preview: args_brief(args),
+                    inline_result: compact(&Value::String(res_full.clone()), 120),
+                    raw_json: info.args_full.clone(),
+                    args_json: info.args_full,
+                    result_text: res_full,
+                    call_id: Some(call_id.to_string()),
+                    parent_call_id: None,
+                    model: String::new(),
+                    provider: String::new(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    reasoning_text: String::new(),
+                });
+                self.traj_tool_ids.insert(call_id.to_string(), tid);
+            }
         }
         id
     }
 
     /// assistant/message：同一 (turn,step) 重发整段替换；新 step 追加。
-    /// content 分块：reasoning → Reasoning 行，text → Assistant 行，tool-call → Tool 行。
     fn fold_assistant(&mut self, data: &Value, seq: u64, time: u64) {
         let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
         let step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
-        // token 用量：data.usage 直取（host usageOf 实证首选路径）——按 (turn,step)
-        // 替换式登记，同 step 流式重发覆盖而非累加（usage 本就是请求级累计值）。
         let mut usage_input: Option<u64> = None;
+        let mut step_in = 0u64;
+        let mut step_out = 0u64;
+        let mut step_cr = 0u64;
+        let mut step_cw = 0u64;
         if let Some(u) = data.get("usage") {
             let inp = u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
             let out = u.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
@@ -1317,6 +2340,10 @@ impl Timeline {
             let cw = u.get("cacheWriteTokens").and_then(Value::as_u64).unwrap_or(0);
             let reas = u.get("reasoningTokens").and_then(Value::as_u64).unwrap_or(0);
             self.usage_steps.insert((turn, step), (inp, out, cr, cw));
+            step_in = inp;
+            step_out = out;
+            step_cr = cr;
+            step_cw = cw;
             if reas > 0 {
                 self.reasoning_steps.insert((turn, step), reas);
             }
@@ -1325,8 +2352,6 @@ impl Timeline {
             }
         }
         let content = data.get("message").and_then(|m| m.get("content"));
-        // messageFeedback 评价键：message.id 是 wire 实证稳定 uuid——同 step 流式
-        // 重发 id 不变（块内容变、身份不变），替换路径下行的评价归属不漂。
         let msg_id = data
             .get("message")
             .and_then(|m| m.get("id"))
@@ -1334,13 +2359,13 @@ impl Timeline {
             .unwrap_or("")
             .to_string();
 
-        // 组装这一 step 的渲染行：按 content 块的原始顺序（实证 [text, tool-call]）。
-        // 行 id 先置 0，替换/追加时统一分配（替换路径按位复用旧 id 保稳定）。
         let mut out: Vec<Row> = Vec::new();
-        // (out 内位置, callId)：行落位后补登 tool_rows，tool/result 才能原位合并。
         let mut tool_regs: Vec<(usize, String)> = Vec::new();
         let mut has_tool_calls = false;
         let mut first_tool_name = String::new();
+        let mut combined_text = String::new();
+        let mut combined_reasoning = String::new();
+        let mut tool_traj_items: Vec<(String, String, String, ToolRowInfo, bool)> = Vec::new();
         if let Some(Value::Array(blocks)) = content {
             for b in blocks {
                 let ty = b.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1349,12 +2374,18 @@ impl Timeline {
                         if let Some(t) = b.get("text").and_then(Value::as_str)
                             && !t.is_empty()
                         {
+                            if !combined_text.is_empty() {
+                                combined_text.push('\n');
+                            }
+                            combined_text.push_str(t);
                             let mut r = Row::new(RowKind::Assistant, t);
                             if !msg_id.is_empty() {
                                 r.message_id = Some(msg_id.clone());
                             }
                             r.usage_input = usage_input;
                             r.seq = Some(seq);
+                            r.turn = Some(turn);
+                            r.step = Some(step);
                             if time > 0 {
                                 r.time = Some(time);
                             }
@@ -1365,7 +2396,18 @@ impl Timeline {
                         if let Some(t) = b.get("text").and_then(Value::as_str)
                             && !t.is_empty()
                         {
-                            out.push(Row::new(RowKind::Reasoning, t));
+                            if !combined_reasoning.is_empty() {
+                                combined_reasoning.push('\n');
+                            }
+                            combined_reasoning.push_str(t);
+                            let mut r = Row::new(RowKind::Reasoning, t);
+                            r.seq = Some(seq);
+                            r.turn = Some(turn);
+                            r.step = Some(step);
+                            if time > 0 {
+                                r.time = Some(time);
+                            }
+                            out.push(r);
                         }
                     }
                     "tool-call" | "tool_call" => {
@@ -1387,31 +2429,134 @@ impl Timeline {
                         if !id_key.is_empty() {
                             self.seen_tool_calls.insert(id_key.to_string());
                         }
-                        let call_line = format!("→ {name}  {}", args_brief(&args));
-                        let (text, is_error, prior) = match self.tool_results.get(id_key) {
-                            Some((brief, err, full)) => (Self::tool_row_text(&call_line, brief, *err), *err, Some((full.clone(), *err))),
-                            None => (call_line, false, None),
-                        };
+                        let (text, is_error, info) = self.build_tool_info(id_key, name, &args, 0);
                         let mut row = Row::new(if is_error { RowKind::Error } else { RowKind::Tool }, text);
-                        row.tool = Some(ToolRowInfo {
-                            call_id: id_key.to_string(),
-                            args_full: cap_full(&args),
-                            result_full: prior,
-                        });
+                        row.tool = Some(info.clone());
+                        row.seq = Some(seq);
+                        row.turn = Some(turn);
+                        row.step = Some(step);
+                        if time > 0 {
+                            row.time = Some(time);
+                        }
                         out.push(row);
                         if !id_key.is_empty() {
                             tool_regs.push((out.len() - 1, id_key.to_string()));
+                            tool_traj_items.push((id_key.to_string(), name.to_string(), args, info, is_error));
                         }
                     }
                     _ => {}
                 }
             }
         }
+        let step_start = self.step_start_times.get(&(turn, step)).copied().unwrap_or(0);
+        let assistant_preview = if !combined_text.is_empty() {
+            compact(&Value::String(combined_text.clone()), 120)
+        } else if !combined_reasoning.is_empty() {
+            compact(&Value::String(combined_reasoning.clone()), 120)
+        } else if !first_tool_name.is_empty() {
+            format!("[调用 {first_tool_name}]")
+        } else {
+            String::new()
+        };
+        if let Some(&tid) = self.traj_step_ids.get(&(turn, step)) {
+            if let Some(te) = self.trajectory.iter_mut().find(|t| t.id == tid) {
+                if te.ttft_ms.is_none() && time > 0 && te.start_ms > 0 {
+                    te.ttft_ms = Some(time.saturating_sub(te.start_ms));
+                }
+                if time > 0 {
+                    te.end_ms = time;
+                }
+                te.preview = assistant_preview;
+                te.raw_json = cap_full(&combined_text);
+                te.reasoning_text = cap_full(&combined_reasoning);
+                te.input_tokens = step_in;
+                te.output_tokens = step_out;
+                te.cache_read = step_cr;
+                te.cache_write = step_cw;
+            }
+        } else {
+            let tid = self.alloc_id();
+            let s0 = if step_start > 0 { step_start } else { time };
+            let ttft = if time > 0 && step_start > 0 {
+                Some(time.saturating_sub(step_start))
+            } else {
+                None
+            };
+            self.trajectory.push(TrajectoryEntry {
+                id: tid,
+                seq,
+                turn: Some(turn),
+                request_num: None,
+                kind: TrajKind::Assistant,
+                start_ms: s0,
+                ttft_ms: ttft,
+                end_ms: time,
+                is_error: false,
+                label: format!("Assistant (step {step})"),
+                preview: assistant_preview,
+                inline_result: String::new(),
+                raw_json: cap_full(&combined_text),
+                args_json: String::new(),
+                result_text: String::new(),
+                call_id: None,
+                parent_call_id: None,
+                model: String::new(),
+                provider: String::new(),
+                input_tokens: step_in,
+                output_tokens: step_out,
+                cache_read: step_cr,
+                cache_write: step_cw,
+                reasoning_text: cap_full(&combined_reasoning),
+            });
+            self.traj_step_ids.insert((turn, step), tid);
+        }
+        for (cid, name, args, info, is_error) in tool_traj_items {
+            if let Some(&tid) = self.traj_tool_ids.get(&cid) {
+                if let Some(te) = self.trajectory.iter_mut().find(|t| t.id == tid) {
+                    te.args_json = info.args_full;
+                    te.is_error = is_error;
+                    if let Some((rt, _)) = info.result_full {
+                        te.inline_result = compact(&Value::String(rt.clone()), 120);
+                        te.result_text = rt;
+                    }
+                }
+            } else {
+                let tid = self.alloc_id();
+                let res_full = info.result_full.as_ref().map(|(f, _)| f.clone()).unwrap_or_default();
+                self.trajectory.push(TrajectoryEntry {
+                    id: tid,
+                    seq,
+                    turn: Some(turn),
+                    request_num: None,
+                    kind: TrajKind::Tool,
+                    start_ms: info.start_ms,
+                    ttft_ms: None,
+                    end_ms: info.end_ms,
+                    is_error,
+                    label: name,
+                    preview: args_brief(&args),
+                    inline_result: compact(&Value::String(res_full.clone()), 120),
+                    raw_json: info.args_full.clone(),
+                    args_json: info.args_full,
+                    result_text: res_full,
+                    call_id: Some(cid.clone()),
+                    parent_call_id: None,
+                    model: String::new(),
+                    provider: String::new(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    reasoning_text: String::new(),
+                });
+                self.traj_tool_ids.insert(cid, tid);
+            }
+        }
+
         if out.is_empty() {
             return;
         }
 
-        // 工作相位：assistant 消息到达，生成结束；有工具调用则转入执行相位。
         if let Some(w) = &self.working {
             let (wt, ws) = match w {
                 Working::Generating { turn: t, step: s } => (*t, *s),
@@ -1428,8 +2573,6 @@ impl Timeline {
 
         let start = match self.open_step {
             Some((t, s, start, end)) if t == turn && s == step => {
-                // 同 step 重发：整段替换 [start,end)，行 id 按位复用旧的（位数对齐），
-                // 超出的新行分配新 id——key 稳定，元素不重挂。
                 let old_len = end - start;
                 let old_ids: Vec<u64> = self.rows[start..end].iter().map(|r| r.id).collect();
                 for (i, row) in out.iter_mut().enumerate() {
@@ -1450,8 +2593,6 @@ impl Timeline {
                 start
             }
         };
-        // 落位后补登 tool_rows：callId → 行 id，tool/result 到达时原位合并。
-        // 替换路径行 id 按位复用，指向自然跟随；追加路径指向新 id。
         for (idx, call_id) in tool_regs {
             if let Some(row) = self.rows.get(start + idx) {
                 self.tool_rows.insert(call_id, row.id);
@@ -2370,6 +3511,161 @@ mod tests {
             "value": { "active": true }
         }));
         assert!(tl.plan_active);
+    }
+
+    fn event_at(ety: &str, time: u64, data: Value) -> Value {
+        json!({ "type": "event", "event": { "seq": 1, "time": time, "type": ety, "data": data } })
+    }
+
+    #[test]
+    fn wave3_ptc_subcalls_workflow_retry_compaction_and_changes() {
+        let mut tl = Timeline::default();
+        tl.fold(&event_at("turn/start", 1000, json!({ "turn": 1 })));
+        tl.fold(&event_at("request/header", 1005, json!({ "model": "step-5", "provider": "stepfun" })));
+        tl.fold(&event_at("step/start", 1010, json!({ "turn": 1, "step": 1 })));
+        tl.fold(&event_at("assistant/message", 1150, json!({
+            "turn": 1,
+            "step": 1,
+            "usage": { "inputTokens": 200, "outputTokens": 40, "cacheReadTokens": 50 },
+            "message": {
+                "id": "m-1",
+                "content": [
+                    { "type": "reasoning", "text": "thinking" },
+                    { "type": "tool-call", "id": "call-ptc", "name": "run_code", "arguments": "{\"code\":\"print(1)\"}" }
+                ]
+            }
+        })));
+        tl.fold(&event_at("tool/ptc-dispatch-start", 1200, json!({
+            "parentCallId": "call-ptc",
+            "subCallId": "sub-1",
+            "name": "read",
+            "arguments": { "path": "a.rs" }
+        })));
+        tl.fold(&event_at("tool/ptc-dispatch", 1260, json!({
+            "parentCallId": "call-ptc",
+            "subCallId": "sub-1",
+            "name": "read",
+            "arguments": { "path": "a.rs" },
+            "content": "fn main() {}"
+        })));
+        tl.fold(&event_at("tool/result", 1300, json!({
+            "message": { "toolCallId": "call-ptc", "isError": false, "content": [{ "type": "text", "text": "done" }] }
+        })));
+        let tool_row = tl.rows.iter().find(|r| r.tool.as_ref().is_some_and(|t| t.call_id == "call-ptc")).unwrap();
+        let ti = tool_row.tool.as_ref().unwrap();
+        assert_eq!(ti.stage, ToolStage::Done);
+        assert_eq!(ti.sub_calls.len(), 1);
+        assert_eq!(ti.sub_calls[0].name, "read");
+        assert_eq!(ti.sub_calls[0].stage, ToolStage::Done);
+        assert_eq!(ti.sub_calls[0].end_ms, 1260);
+        assert!(tl.trajectory.iter().any(|t| t.kind == TrajKind::Request && t.request_num == Some(1)));
+        assert!(tl.trajectory.iter().any(|t| t.kind == TrajKind::Assistant && t.ttft_ms == Some(140)));
+        assert!(tl.trajectory.iter().any(|t| t.kind == TrajKind::Subtool && t.parent_call_id.as_deref() == Some("call-ptc")));
+
+        // Workflow lifecycle
+        tl.fold(&event_at("tool-workflow/run-start", 1350, json!({ "runId": "wf-1", "name": "Swarm" })));
+        tl.fold(&event_at("tool-workflow/agent-start", 1360, json!({ "runId": "wf-1", "seq": 1, "label": "Worker A", "phase": "review", "childId": "c1" })));
+        tl.fold(&event_at("tool-workflow/agent-end", 1420, json!({ "runId": "wf-1", "seq": 1, "outcome": "completed" })));
+        tl.fold(&event_at("tool-workflow/run-end", 1450, json!({ "runId": "wf-1", "stopReason": "done" })));
+        let wf_row = tl.rows.iter().find(|r| r.kind == RowKind::WorkflowRun).unwrap();
+        let wf = wf_row.workflow.as_ref().unwrap();
+        assert_eq!(wf.status, "done");
+        assert_eq!(wf.members.len(), 1);
+        assert_eq!(wf.members[0].status, "completed");
+
+        // Retry & Compaction & ChangedFiles
+        tl.fold(&event_at("llm/retry", 1460, json!({
+            "turn": 1, "step": 2, "retry": 2, "maxRetries": 5, "delayMs": 1500, "mode": "backoff",
+            "failure": { "message": "429 rate limit" }
+        })));
+        assert!(tl.rows.iter().any(|r| r.kind == RowKind::Retry && r.retry.as_ref().unwrap().attempt == 2));
+
+        let rows_before_compact = tl.rows.len();
+        tl.fold(&event_at("compaction/start", 1470, json!({ "id": "cmp-1" })));
+        assert_eq!(tl.compaction_active.as_deref(), Some("cmp-1"));
+        assert_eq!(tl.rows.len(), rows_before_compact);
+        tl.fold(&event_at("compaction/summary", 1480, json!({
+            "id": "cmp-1", "shadowedTokenCount": 4200, "shadowedItemCount": 12,
+            "summary": [{ "type": "text", "text": "summarized" }]
+        })));
+        assert!(tl.compaction_active.is_none());
+        let cmp_row = tl.rows.last().unwrap();
+        assert_eq!(cmp_row.kind, RowKind::Compaction);
+        assert_eq!(cmp_row.compaction.as_ref().unwrap().shadowed_items, 12);
+
+        // /compact command/done directly after Compaction row is deduplicated
+        let cid = "cmd-c";
+        tl.fold(&event_at("command/run", 1485, json!({ "commandId": cid, "name": "compact" })));
+        tl.fold(&event_at("command/done", 1486, json!({ "commandId": cid, "kind": "ok", "text": "done" })));
+        assert_eq!(tl.rows.last().unwrap().kind, RowKind::Compaction);
+
+        tl.fold(&event_at("workspace/changes", 1490, json!({ "turn": 1, "files": ["a.rs", "b.rs"] })));
+        assert_eq!(tl.rows.last().unwrap().kind, RowKind::ChangedFiles);
+        assert_eq!(tl.rows.last().unwrap().changed_files.unwrap().turn, 1);
+
+        tl.fold(&event_at("turn/end", 1500, json!({ "turn": 1, "reason": { "kind": "aborted" } })));
+        let aborted_boundary = tl.rows.last().unwrap();
+        assert_eq!(aborted_boundary.kind, RowKind::Boundary);
+        assert_eq!(aborted_boundary.boundary.as_ref().unwrap().reason_kind, "aborted");
+        assert!(aborted_boundary.boundary.as_ref().unwrap().input_tokens >= 200);
+    }
+
+    #[test]
+    fn wave3_trigger_todos_prepend_and_projections() {
+        let mut tl = Timeline::default();
+        tl.fold(&event_at("user/message", 2000, json!({
+            "source": { "kind": "schedule" },
+            "content": [
+                { "type": "file", "name": "report.pdf", "size": 1024, "mediaType": "application/pdf" },
+                { "type": "text", "text": "Run nightly audit" }
+            ]
+        })));
+        let trig = tl.rows.iter().find(|r| r.kind == RowKind::Trigger).unwrap();
+        assert_eq!(trig.source_kind, "schedule");
+        assert_eq!(trig.attachments.len(), 1);
+        assert_eq!(trig.attachments[0].name, "report.pdf");
+
+        // todo_write snapshots previous list
+        tl.fold(&event_at("todo/write", 2050, json!({ "todos": [{ "content": "step 1", "status": "pending" }] })));
+        tl.fold(&event_at("tool/call", 2100, json!({ "callId": "tw-1", "name": "todo_write", "arguments": "{}" })));
+        tl.fold(&event_at("todo/write", 2120, json!({ "todos": [{ "content": "step 1", "status": "completed" }] })));
+        let tw_row = tl.rows.iter().find(|r| r.tool.as_ref().is_some_and(|t| t.call_id == "tw-1")).unwrap();
+        assert_eq!(
+            tw_row.tool.as_ref().unwrap().prev_todos.as_deref(),
+            Some(&[("step 1".to_string(), "pending".to_string())][..])
+        );
+
+        // Newer request #1 before prepend
+        tl.fold(&event_at("request/header", 2200, json!({ "model": "step-5", "provider": "stepfun" })));
+        assert_eq!(tl.trajectory.iter().filter(|t| t.kind == TrajKind::Request).count(), 1);
+
+        // Prepend older page containing 1 earlier request
+        tl.prepend_page(&[serde_json::json!({
+            "type": "event",
+            "event": {
+                "seq": 1,
+                "time": 100,
+                "type": "request/header",
+                "data": { "model": "step-5", "provider": "stepfun" }
+            }
+        })], false);
+        let reqs: Vec<u64> = tl.trajectory.iter().filter(|t| t.kind == TrajKind::Request).filter_map(|t| t.request_num).collect();
+        assert_eq!(reqs, vec![1, 2]);
+
+        // Projections: tokenUsage & turnOutline
+        tl.fold(&serde_json::json!({
+            "type": "projection",
+            "key": "tokenUsage",
+            "value": { "uncachedInputTokens": 123, "outputTokens": 45, "cacheReadTokens": 67, "cacheWriteTokens": 8, "reasoningTokens": 9 }
+        }));
+        assert_eq!(tl.token_usage_detailed(), (123, 45, 67, 8, 9));
+        tl.fold(&serde_json::json!({
+            "type": "projection",
+            "key": "turnOutline",
+            "value": { "items": [{ "turn": 1, "seq": 10, "prompt": "hi", "response": "hello" }] }
+        }));
+        assert_eq!(tl.turn_outline.len(), 1);
+        assert_eq!(tl.turn_outline[0].prompt, "hi");
     }
 
 }

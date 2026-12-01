@@ -16,6 +16,9 @@ mod icons;
 mod net;
 mod sidebar;
 mod theme;
+mod timeline;
+mod tools;
+mod trajectory;
 
 use crate::theme::{dsw, dsw_kit, hexrgb, type_s14, type_xs13, type_xxs12};
 use net::{Cmd, CommandOutcome, NetEvent, SessionInfo};
@@ -27,7 +30,7 @@ use rune::{
     App, AppSpec, Color, Cursor, Cx, Drag, El, Phase, ScrollSpec, TextEdit, Tx, Waker, col, el,
     icon, row, spacer, text, text_input,
 };
-use rune_kit::{Dialog, Markdown, MarkdownStyle};
+use rune_kit::{Dialog, Markdown};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -47,16 +50,16 @@ pub(crate) enum Conn {
 /// 交互回答需要 eventId + clientId（后者留在 net 层）；卡片展示数据全在这里。
 #[derive(Debug, Clone)]
 pub(crate) struct Waterfall {
-    event_id: String,
+    pub(crate) event_id: String,
     /// waterfall 帧的 agentId——实证等于 session id。
     pub(crate) session_id: String,
-    call_id: Option<String>,
+    pub(crate) call_id: Option<String>,
     /// 卡片正文：displayReason.zh → displayReason.en → reason（实证三键链）。
-    display: String,
+    pub(crate) display: String,
     /// 我们已发送的回答：Some(true)=批准 / Some(false)=拒绝；None=未答。
     pub(crate) answered: Option<bool>,
     /// 应答 RPC 失败时的原因（按钮恢复可用，卡片提示）。
-    answer_error: Option<String>,
+    pub(crate) answer_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -222,13 +225,13 @@ pub(crate) struct State {
     /// smoke 自动应答：approve=true / deny=false（DSH_SHELL_SMOKE_ANSWER）。
     smoke_answer: Option<bool>,
     /// 工作指示动画节拍（poll 按 clock 推进）。
-    tick: u64,
+    pub(crate) tick: u64,
     /// 时间线滚动位置（on_scroll_offset 只能写 live/Cell，poll 读它驱动分页）。
-    scroll_off: Rc<Cell<f32>>,
+    pub(crate) scroll_off: Rc<Cell<f32>>,
     /// 内容滚动上限：0 表示内容未溢出——此时不自动分页（避免无意义全量加载）。
-    scroll_max: Rc<Cell<f32>>,
+    pub(crate) scroll_max: Rc<Cell<f32>>,
     /// 分页状态机：loading 防重入，anchor 用于 prepend 后保持视口，exhausted 防空页死循环。
-    page_loading: bool,
+    pub(crate) page_loading: bool,
     page_anchor: Option<u64>,
     page_exhausted: bool,
     /// smoke 自动翻页剩余次数（DSH_SHELL_SMOKE_PAGE=<n>）：snapshot hasMore 时自动
@@ -246,10 +249,10 @@ pub(crate) struct State {
     /// 行内二段确认的待归档会话 id（一点 ✕ armed，二点确认执行）。
     pub(crate) archive_armed: Option<String>,
     /// 展开的工具行 id 集（row.id 键控——重同步换行 id 自然失效收起，语义正确）。
-    expanded_tools: std::collections::BTreeSet<u64>,
+    pub(crate) expanded_tools: std::collections::BTreeSet<u64>,
     /// messageFeedback 归属态：messageId → (rating, version)——uuid 全局唯一，
     /// 跨会话不串（无需按会话分桶）；version 是乐观并发键（改评/撤销必带）。
-    feedback: std::collections::HashMap<String, (String, String)>,
+    pub(crate) feedback: std::collections::HashMap<String, (String, String)>,
     /// 重命名中的 workspace id（组头行内编辑态）——与会话重命名复用
     /// rename_edit 文本模型（二者互斥：同一时刻只开一个编辑态）。
     pub(crate) renaming_ws: Option<String>,
@@ -356,18 +359,36 @@ pub(crate) struct State {
     pub(crate) trigger_highlight: usize,
     /// 按会话记忆的 tab：Conversation | Trajectory。
     pub(crate) session_tabs: std::collections::HashMap<String, ViewTab>,
-    /// 轨迹账本折叠的回合集合（boundary 行 id）——官方组头折叠等价面。
-    collapsed_turns: std::collections::HashSet<u64>,
-    /// 轨迹账本展开全文的行集合——官方单元格展开等价面。
-    expanded_traj_rows: std::collections::HashSet<u64>,
+    /// 轨迹视图折叠的回合键集合。
+    pub(crate) collapsed_turns: std::collections::HashSet<u64>,
     /// 自动化任务页（官方 nav 目的地）：true 时主区换为 jobs 全页视图。
     pub(crate) view_jobs: bool,
     /// 插件页（官方 nav 目的地）：true 时主区换为插件全页视图。
     pub(crate) view_plugins: bool,
-    /// chat 视图折叠的回合集合（boundary 行 id）。
-    collapsed_chat_turns: std::collections::HashSet<u64>,
-    /// 展开全文的推理行集合——官方 thinking 展开等价面。
-    expanded_reasoning: std::collections::HashSet<u64>,
+    /// chat 视图折叠的回合集合。
+    pub(crate) collapsed_chat_turns: std::collections::HashSet<u64>,
+    /// chat 视图手动展开的已完结过程抽屉。
+    pub(crate) expanded_chat_turns: std::collections::HashSet<u64>,
+    pub(crate) wrapped_code_blocks: std::collections::BTreeSet<(u64, usize)>,
+    pub(crate) copied_feedback: Option<(String, f64)>,
+    pub(crate) turn_usage_popover: Option<u64>,
+    pub(crate) turn_nav_open: bool,
+    pub(crate) msg_feedback_target: Option<String>,
+    pub(crate) msg_feedback_category: String,
+    pub(crate) msg_feedback_edit: TextEdit,
+    pub(crate) changes_summaries: std::collections::HashMap<u64, Result<net::ChangesSummary, String>>,
+    pub(crate) changes_loading: std::collections::BTreeSet<u64>,
+    pub(crate) changes_diffs: std::collections::HashMap<(u64, usize), Result<net::ChangesDiff, String>>,
+    pub(crate) expanded_change_cards: std::collections::BTreeSet<u64>,
+    pub(crate) expanded_change_files: std::collections::BTreeSet<(u64, usize)>,
+    pub(crate) traj_mode_sequence: bool,
+    pub(crate) traj_zoom: f32,
+    pub(crate) traj_search_edit: TextEdit,
+    pub(crate) traj_selected: Option<u64>,
+    pub(crate) traj_inspector_w: f32,
+    pub(crate) traj_inspector_drag_start_w: f32,
+    pub(crate) traj_inspector_tab: usize,
+    pub(crate) traj_calls_collapsed: bool,
     /// 账号投影（侧栏底部用户卡片）——启动时 account/getProfile+getBalance 双查。
     pub(crate) account_name: String,
     pub(crate) account_contact: String,
@@ -384,6 +405,7 @@ pub(crate) struct State {
     pub(crate) toast_msg: Option<(String, f64)>,
     /// 系统主题：启动时注册表检测（true=dark）。
     pub(crate) dark: bool,
+    pub(crate) math: rune_kit::math::Client,
     /// 待发送图片附件（composer 粘贴捕获）——发送后清空。
     pub(crate) pending_images: Vec<PendingImage>,
     pub(crate) image_lightbox: Option<usize>,
@@ -568,11 +590,30 @@ impl State {
             trigger_highlight: 0,
             session_tabs: std::collections::HashMap::new(),
             collapsed_turns: std::collections::HashSet::new(),
-            expanded_traj_rows: std::collections::HashSet::new(),
             view_jobs: false,
             view_plugins: false,
             collapsed_chat_turns: std::collections::HashSet::new(),
-            expanded_reasoning: std::collections::HashSet::new(),
+            expanded_chat_turns: std::collections::HashSet::new(),
+            wrapped_code_blocks: std::collections::BTreeSet::new(),
+            copied_feedback: None,
+            turn_usage_popover: None,
+            turn_nav_open: false,
+            msg_feedback_target: None,
+            msg_feedback_category: String::new(),
+            msg_feedback_edit: TextEdit::default(),
+            changes_summaries: std::collections::HashMap::new(),
+            changes_loading: std::collections::BTreeSet::new(),
+            changes_diffs: std::collections::HashMap::new(),
+            expanded_change_cards: std::collections::BTreeSet::new(),
+            expanded_change_files: std::collections::BTreeSet::new(),
+            traj_mode_sequence: false,
+            traj_zoom: 1.0,
+            traj_search_edit: TextEdit::default(),
+            traj_selected: None,
+            traj_inspector_w: 380.0,
+            traj_inspector_drag_start_w: 380.0,
+            traj_inspector_tab: 0,
+            traj_calls_collapsed: false,
             account_name: String::new(),
             account_contact: String::new(),
             account_balance: String::new(),
@@ -583,6 +624,7 @@ impl State {
             archive_toast: None,
             toast_msg: None,
             dark: system_dark(),
+            math: rune_kit::math::Client::default(),
             pending_images: Vec::new(),
             image_lightbox: None,
             pending_uploads: Vec::new(),
@@ -665,7 +707,7 @@ impl State {
 
     /// messageFeedback toggle：未评→put；已评同档→delete；已评异档→put 带版本改评。
     /// 乐观并发键来自 feedback 表的 version（put 成功回写、list 恢复）。
-    fn toggle_feedback(&mut self, message_id: String, rating: &str) {
+    pub(crate) fn toggle_feedback(&mut self, message_id: String, rating: &str) {
         let sid = match self.selected.clone() {
             Some(s) => s,
             None => return,
@@ -675,11 +717,39 @@ impl State {
                 self.send(Cmd::FeedbackDelete { session_id: sid, message_id, version: ver.clone() });
             }
             Some((_, ver)) => {
-                self.send(Cmd::FeedbackPut { session_id: sid, message_id, rating: rating.to_string(), version: Some(ver.clone()) });
+                self.send(Cmd::FeedbackPut {
+                    session_id: sid,
+                    message_id,
+                    rating: rating.to_string(),
+                    version: Some(ver.clone()),
+                    category: None,
+                    note: None,
+                });
             }
             None => {
-                self.send(Cmd::FeedbackPut { session_id: sid, message_id, rating: rating.to_string(), version: None });
+                self.send(Cmd::FeedbackPut {
+                    session_id: sid,
+                    message_id,
+                    rating: rating.to_string(),
+                    version: None,
+                    category: None,
+                    note: None,
+                });
             }
+        }
+    }
+
+    pub(crate) fn inspect_call_in_trajectory(&mut self, call_id: &str) {
+        self.set_view_tab(ViewTab::Trajectory);
+        self.traj_search_edit = TextEdit::default();
+        self.traj_inspector_tab = 0;
+        if let Some(entry) = self
+            .timeline
+            .trajectory
+            .iter()
+            .find(|t| t.call_id.as_deref() == Some(call_id))
+        {
+            self.traj_selected = Some(entry.id);
         }
     }
 
@@ -717,6 +787,20 @@ impl State {
         self.job_expanded = None;
         self.goal_editing = false;
         self.goal_armed = false;
+        self.expanded_chat_turns.clear();
+        self.collapsed_chat_turns.clear();
+        self.collapsed_turns.clear();
+        self.wrapped_code_blocks.clear();
+        self.turn_usage_popover = None;
+        self.turn_nav_open = false;
+        self.msg_feedback_target = None;
+        self.changes_summaries.clear();
+        self.changes_loading.clear();
+        self.changes_diffs.clear();
+        self.expanded_change_cards.clear();
+        self.expanded_change_files.clear();
+        self.traj_selected = None;
+        self.traj_search_edit = TextEdit::default();
 
         self.selected = Some(id.clone());
         expand_current_group_once(self);
@@ -1006,12 +1090,14 @@ pub(crate) fn close_all_popovers(s: &mut State) {
     s.open_in_app_open = false;
     s.header_more_open = false;
     s.stats_popover = None;
+    s.turn_usage_popover = None;
+    s.turn_nav_open = false;
 }
 
 /// waterfall ↔ 审批卡片关联：优先 callId 精确匹配（审批问到的工具调用），
 /// 降级为会话内唯一未答 waterfall（覆盖无 callId 的审批类型——但只匹配待决卡，
 /// 已决卡不能借别的 waterfall 的文案/句柄）。
-fn waterfall_for<'a>(s: &'a State, info: &ApprovalInfo) -> Option<&'a Waterfall> {
+pub(crate) fn waterfall_for<'a>(s: &'a State, info: &ApprovalInfo) -> Option<&'a Waterfall> {
     let session = s.selected.as_deref().unwrap_or("");
     for w in &s.waterfalls {
         if w.session_id != session {
@@ -1088,6 +1174,7 @@ fn parse_questions(v: &serde_json::Value) -> Option<QuestionCard> {
 }
 
 fn setup(s: &mut State, waker: Waker) {
+    s.math.set_waker(waker.clone());
     if rune::is_headless() {
         eprintln!("[dsh-shell] headless: net thread skipped");
         return;
@@ -1127,7 +1214,7 @@ fn parse_waterfall(v: &serde_json::Value) -> Option<Waterfall> {
 
 fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     s.last_clock = clock;
-    let mut changed = false;
+    let mut changed = s.math.changed();
     while let Ok(ev) = s.ui_rx.try_recv() {
         changed = true;
         match ev {
@@ -1396,6 +1483,17 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 match result {
                     Ok(path) => s.toast_msg = Some((format!("已导出日志至 {path}"), clock + 5.0)),
                     Err(e) => s.toast_msg = Some((format!("导出失败: {e}"), clock + 5.0)),
+                }
+            }
+            NetEvent::ChangesSummaryLoaded { session_id, seq, result } => {
+                if s.selected.as_deref() == Some(session_id.as_str()) {
+                    s.changes_loading.remove(&seq);
+                    s.changes_summaries.insert(seq, result);
+                }
+            }
+            NetEvent::ChangesDiffLoaded { session_id, seq, index, result } => {
+                if s.selected.as_deref() == Some(session_id.as_str()) {
+                    s.changes_diffs.insert((seq, index), result);
                 }
             }
             NetEvent::PageLoaded { session_id, records, has_more, through_seq } => {
@@ -1809,6 +1907,16 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    if let Some((_, exp)) = &s.copied_feedback {
+        let exp = *exp;
+        if clock >= exp {
+            s.copied_feedback = None;
+            changed = true;
+        } else {
+            tx.wake_after(Duration::from_millis(((exp - clock) * 1000.0).ceil().clamp(100.0, 1000.0) as u64));
+        }
+    }
+
     changed
 }
 
@@ -1958,6 +2066,26 @@ pub(crate) fn format_mention(path: &str, is_dir: bool) -> String {
 /// 读失败/非 Windows 默认 dark（原硬编码行为，保守回归）。启动时读一次：
 /// 会话中翻转主题是稀有事件，重启即跟随——live 监听不值那点复杂度。
 fn system_dark() -> bool {
+    let mut args = std::env::args();
+    while let Some(arg) = args.next() {
+        if let Some(val) = arg.strip_prefix("--theme=") {
+            if val.eq_ignore_ascii_case("dark") {
+                return true;
+            }
+            if val.eq_ignore_ascii_case("light") {
+                return false;
+            }
+        } else if arg == "--theme" {
+            if let Some(val) = args.next() {
+                if val.eq_ignore_ascii_case("dark") {
+                    return true;
+                }
+                if val.eq_ignore_ascii_case("light") {
+                    return false;
+                }
+            }
+        }
+    }
     if let Ok(v) = std::env::var("DSH_SHELL_THEME") {
         if v.eq_ignore_ascii_case("dark") {
             return true;
@@ -2051,20 +2179,6 @@ fn ext_lang(path: &str) -> &'static str {
         "css" => "css", "cpp" | "cc" | "h" | "hpp" => "cpp", "c" => "c", "go" => "go",
         "java" => "java", "sql" => "sql", "xml" => "xml", _ => "",
     }
-}
-
-/// 工具参数里的文件路径提取：file_path 优先（read/write/edit 专用键）；
-/// path 兜底（grep/glob 的目录路径点击会优雅落错误文案——自解释降级）。
-fn extract_file_path(args_json: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(args_json).ok()?;
-    for key in ["file_path", "path"] {
-        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-            if !s.is_empty() {
-                return Some(s.to_string());
-            }
-        }
-    }
-    None
 }
 
 pub(crate) fn open_in_browser(url: &str) {
@@ -2262,7 +2376,7 @@ pub(crate) fn format_session_ref_mention(session_id: &str, label: &str) -> Strin
 
 /// 相对时间（官方侧栏行形态：12min/2d——中文化）：epoch millis → 刚刚/N 分钟前…
 /// 消息行绝对时刻（官方 `14:27` 形态）——epoch ms 经本地时区偏移转 HH:MM。
-fn abs_time(epoch_ms: u64) -> String {
+pub(crate) fn abs_time(epoch_ms: u64) -> String {
     if epoch_ms == 0 {
         return String::new();
     }
@@ -2321,756 +2435,9 @@ pub(crate) fn fmt_tokens(n: u64) -> String {
     }
 }
 
-/// 审批卡片：strip（状态色）+ 原因正文 + 交互按钮。
-/// 状态机：pending + waterfall 在 → 可答；answered → 已发送等待决议；
-/// outcome 到 → 决议态定色。无 waterfall 的 pending（历史/竞态）：只读提示。
-fn approval_card(s: &State, r: &reduce::Row, info: &ApprovalInfo) -> El {
-    let t = tok::theme(s.dark);
-    let warn = tok::accent(3, s.dark);
-    let ok = tok::accent(4, s.dark);
-    let err = tok::accent(2, s.dark);
-    let wf = waterfall_for(s, info);
-
-    let (strip, strip_color) = match &info.outcome {
-        None => ("等待审批".to_string(), warn),
-        Some(o) => match o.as_str() {
-            "allowed-once" => ("已批准 · 允许一次".to_string(), ok),
-            "rejected" => ("已拒绝".to_string(), err),
-            "cancelled" => ("已取消".to_string(), t.text_secondary),
-            "unavailable" => ("审批通道不可用（未批准）".to_string(), err),
-            other => (format!("审批结果 {other}"), t.text_secondary),
-        },
-    };
-
-    // 正文：waterfall 的 displayReason（zh 优先）优于会话事件的 reason。
-    let body = wf.map(|w| w.display.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| {
-        if info.reason.is_empty() { format!("工具 {} 请求越权执行", info.tool_name) } else { info.reason.clone() }
-    });
-
-    let mut card = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .radius(8.0)
-        .fill(t.card)
-        .child(
-            row()
-                .w_full()
-                .px(10.0)
-                .py(5.0)
-                .gap(6.0)
-                .center_y()
-                .fill(strip_color.alpha(0.22))
-                .child(text(format!("⚠ {strip} · {}", info.tool_name)).font(type_::LABEL).color(strip_color)),
-        )
-        .child(
-            text(body)
-                .font(type_::BODY.lh(19.0))
-                .color(t.text)
-                .selectable(true)
-                .w_full()
-                .wrap()
-                .px(10.0)
-                .py(6.0),
-        );
-
-    // 按钮区：仅 pending 渲染；答过显状态，未答且有 waterfall 才可点。
-    if info.outcome.is_none() {
-        let mut actions = row().w_full().px(10.0).py(6.0).gap(8.0).center_y();
-        match wf {
-            Some(w) if w.answered.is_some() => {
-                actions = actions.child(
-                    text(if w.answered == Some(true) { "已发送批准，等待生效…" } else { "已发送拒绝，等待生效…" })
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                );
-            }
-            Some(w) => {
-                if let Some(e) = &w.answer_error {
-                    actions = actions.child(
-                        text(format!("应答失败: {e}")).font(type_::LABEL).color(err),
-                    );
-                }
-                let eid_deny = w.event_id.clone();
-                let eid_allow = w.event_id.clone();
-                actions = actions
-                    .child(
-                        row()
-                            .key(format!("deny-{}", w.event_id))
-                            .role("button")
-                            .label("拒绝")
-                            .focusable(true)
-                            .h(26.0)
-                            .px(12.0)
-                            .radius(6.0)
-                            .center_y()
-                            .fill(err.alpha(0.75))
-                            .child(text("拒绝").font(type_::LABEL).color(Color::WHITE))
-                            .on_press(move |s: &mut State| s.answer_waterfall(&eid_deny, false)),
-                    )
-                    .child(
-                        row()
-                            .key(format!("approve-{}", w.event_id))
-                            .role("button")
-                            .label("允许一次")
-                            .focusable(true)
-                            .h(26.0)
-                            .px(12.0)
-                            .radius(6.0)
-                            .center_y()
-                            .fill(ok.alpha(0.85))
-                            .child(text("允许一次").font(type_::LABEL).color(Color::WHITE))
-                            .on_press(move |s: &mut State| s.answer_waterfall(&eid_allow, true)),
-                    );
-            }
-            None => {
-                actions = actions.child(
-                    text("（此客户端未持有该审批的应答句柄——可能已被其他客户端回答或句柄未到达）")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                );
-            }
-        }
-        card = card.child(actions);
-    }
-
-    row()
-        .key(format!("tl-{}", r.id))
-        .w_full()
-        .py(3.0)
-        .gap(8.0)
-        .child(text("审批").font(type_::LABEL).color(warn).w(28.0))
-        .child(card)
-}
-
-/// markdown 渲染样式：neutral 派生自同一套 tok::theme(true)（shell 硬编码 dark），
-/// 颜色/字体与 shell 其余部分同源。纯数据构造，thread_local 缓存一份避免逐行重建。
-fn md_style(dark: bool) -> MarkdownStyle {
-    // dark 启动时定型（system_dark 一次性检测），每次构造代价可忽略——调用点在 memo 内。
-    MarkdownStyle::neutral(dark)
-}
-
-/// 助手文本行的 markdown 渲染。行级 memo：版本 = (文本, streaming)——
-/// 定稿行内容不变时跨提交零重建（rune-kit 内部还有 parse_cached/语法高亮缓存二级兜底，
-/// markdown 自己的 render  memo 只覆盖非 streaming 行，行级 memo 对两者一致生效）；
-/// streaming 行（open step 内，仍被同 step 重发替换）在工具执行/指示动画节拍期间
-/// 内容不变同样命中，不会被 3fps tick 拖着重建。
-/// 链接点击走 on_link——http/https 白名单外不开（LLM 输出是不可信输入，
-/// javascript:/file: 等 scheme 必须拦截）；handler 无捕获，memo 纯数据子树性质不变。
-/// memo 会把根元素 key 命名为 md-{row.id}——正好满足 markdown 文档「多个同屏时
-/// 给每个 Markdown 根自己的 key」的要求，无需再手动 key。
-fn assistant_md(r: &reduce::Row, streaming: bool, dark: bool) -> El {
-    rune::memo::memo(
-        format!("md-{}", r.id),
-        (&r.text, streaming),
-        || {
-            let style = md_style(dark);
-            Markdown::new(r.text.as_str())
-                .streaming(streaming)
-                .selectable(true)
-                .wrap_anywhere(true)
-                // 代码块复制：code_frame 包装每个 fence 卡片——头部行右侧小按钮
-                // 经 Tx::copy 落剪贴板（rune 实证写入 API）。index 是文档内稳定
-                // 位置键（流式只 append 后块）；lang 小字是官方同构的信息呈示。
-                .code_frame(move |card, c| {
-                    let th = tok::theme(dark);
-                    let src_owned = c.source.to_string();
-                    let header = row()
-                        .w_full()
-                        .px(8.0)
-                        .py(2.0)
-                        .center_y()
-                        .child(
-                            text(c.language.unwrap_or("").to_string())
-                                .font(type_::LABEL)
-                                .color(th.text_secondary.alpha(0.6)),
-                        )
-                        .child(spacer())
-                        .child(
-                            row()
-                                .key(format!("copy-code-{}", c.index))
-                                .role("button")
-                                .label("复制代码")
-                                .focusable(true)
-                                .h(18.0)
-                                .px(6.0)
-                                .radius(3.0)
-                                .center_y()
-                                .fill(th.control_off.alpha(0.5))
-                                .child(text("复制").font(type_::LABEL).color(th.text_secondary))
-                                .on_press_tx(move |_s: &mut State, tx| {
-                                    tx.copy(src_owned.clone());
-                                }),
-                        );
-                    col().key(format!("code-{}", c.index)).w_full().child(header).child(card)
-                })
-                .on_link(|_s: &mut State, url: &str| {
-                    if url.starts_with("http://") || url.starts_with("https://") {
-                        open_in_browser(url);
-                    } else {
-                        eprintln!("[dsh-shell] 拦截非 http(s) 链接: {}", &url[..url.len().min(80)]);
-                    }
-                })
-                .render(&style)
-                .min_w(0.0)
-        },
-    )
-}
-
-fn timeline_row(s: &State, r: &reduce::Row, streaming: bool) -> El {
-    let t = tok::theme(s.dark);
-    let accent = tok::accent(0, s.dark);
-    // 审批卡片是完全自定义行，提前分叉。
-    if r.kind == RowKind::Approval
-        && let Some(info) = r.approval.as_ref()
-    {
-        return approval_card(s, r, info);
-    }
-    // 官方形态裁决：user=右对齐蓝灰气泡（无角色签）；assistant=白底直排零填充；
-    // 工具/错误/日志无签小字。label 仅作 a11y 名（视觉不渲染）。
-    let (_label, color, fill) = match r.kind {
-        RowKind::User => ("你", t.text, if s.dark { accent.alpha(0.13) } else { t.hover }),
-        RowKind::Assistant => ("dsh", t.text, Color::TRANSPARENT),
-        RowKind::Reasoning => ("思考", t.text_secondary, Color::TRANSPARENT),
-        RowKind::Tool => ("工具", tok::accent(4, s.dark), Color::TRANSPARENT),
-        RowKind::Error => ("错误", tok::accent(2, s.dark), Color::TRANSPARENT),
-        RowKind::Boundary => ("", t.text_secondary.alpha(0.8), Color::TRANSPARENT),
-        RowKind::Log => ("·", t.text_secondary.alpha(0.75), Color::TRANSPARENT),
-        RowKind::Approval => unreachable!(),
-    };
-    if r.kind == RowKind::Boundary {
-        // 官方完成徽章：居中灰小字，无分隔线（画布呼吸感）。
-        // 官方完成徽章：左对齐灰小字+展开箭头（点击展开 turn 明细为后续余地）。
-        let bid = r.id;
-        let collapsed = s.collapsed_chat_turns.contains(&bid);
-        let arrow = if collapsed { "▸" } else { "⌄" };
-        return row()
-            .key(format!("tl-{}", r.id))
-            .role("button")
-            .label(format!("{}——点击展开或收起本回合工作明细", r.text))
-            .focusable(true)
-            .w_full()
-            .py(6.0)
-            .px(4.0)
-            .child(text(format!("{} {}", r.text, arrow)).font(type_::LABEL).color(t.text_secondary.alpha(0.65)))
-            .on_press(move |s: &mut State| {
-                if !s.collapsed_chat_turns.remove(&bid) {
-                    s.collapsed_chat_turns.insert(bid);
-                }
-            });
-    }
-    let font = match r.kind {
-        RowKind::Log | RowKind::Reasoning | RowKind::Tool => type_::LABEL.lh(17.0),
-        _ => type_::BODY.lh(20.0),
-    };
-    // 助手行走 markdown 渲染（streaming 标记来自 open step 区间，见 main_area）；
-    // 其余行保持纯文本。markdown 行不做 reasoning 式截断——长文由 memo+parse 缓存扛。
-    let content = if r.kind == RowKind::Assistant {
-        assistant_md(r, streaming, s.dark)
-    } else {
-        // 思维链默认截断（点击行展开全文——官方 thinking 展开等价面）。
-        let expanded = r.kind == RowKind::Reasoning && s.expanded_reasoning.contains(&r.id);
-        let body = if r.kind == RowKind::Reasoning && r.text.len() > 500 && !expanded {
-            format!("{}…（思考链共 {} 字符——点击展开）", reduce::floor_char_boundary(&r.text, 500), r.text.len())
-        } else {
-            r.text.clone()
-        };
-        text(body).font(font).color(color).selectable(true).w_full().wrap()
-    };
-    // 工具行展开：点击摘要行 toggle——展开块给出 args/result 全文（32KB 上限，
-    // reducer 截断注记）。等宽字体感由 LABEL 小字号+第二色 approximating
-    //（rune 字体栈前尚无 mono token——round-4 范围不引新 token）。
-    let expanded = s.expanded_tools.contains(&r.id);
-    let is_user = r.kind == RowKind::User;
-    let mut body_col = col()
-        .radius(if is_user { 14.0 } else { 8.0 })
-        .px(if is_user { 12.0 } else { 10.0 })
-        .py(if is_user { 7.0 } else { 6.0 })
-        .fill(fill)
-        .child(content);
-    if r.kind == RowKind::Reasoning && r.text.len() > 500 {
-        let rid = r.id;
-        body_col = body_col
-            .key(format!("reasoning-{rid}"))
-            .role("button")
-            .label("思考链——点击展开或收起全文")
-            .focusable(true)
-            .on_press(move |s: &mut State| {
-                if !s.expanded_reasoning.remove(&rid) {
-                    s.expanded_reasoning.insert(rid);
-                }
-            });
-    }
-    if !is_user {
-        body_col = body_col.grow(1.0).min_w(0.0);
-    }
-    // 消息级 Copy（官方 UX：user/assistant 行都有）——复制原文进剪贴板，
-    // 与代码块复制同 Tx::copy 道。助手行与 feedback 同排；user 行独立小行。
-    let copy_btn = |id: u64, body: String| {
-        row()
-            .key(format!("copy-msg-{id}"))
-            .role("button")
-            .label("复制消息")
-            .focusable(true)
-            .h(18.0)
-            .px(5.0)
-            .radius(3.0)
-            .center_y()
-            .child(text("📋").font(type_::LABEL).color(t.text_secondary.alpha(0.8)))
-            .on_press_tx(move |_s: &mut State, tx| {
-                tx.copy(body.clone());
-            })
-    };
-    // 官方用户行 meta 在泡外右下（复制+时刻横排）——气泡本体只装内容。
-    let mut user_meta: Option<rune::El> = None;
-    if r.kind == RowKind::User {
-        let mut urow = row().w_full().pt(2.0).gap(6.0).center_y().child(spacer());
-        if let Some(ms) = r.time {
-            let abs = abs_time(ms);
-            if !abs.is_empty() {
-                urow = urow.child(text(abs).font(type_::LABEL).color(t.text_secondary.alpha(0.55)));
-            }
-        }
-        urow = urow.child(copy_btn(r.id, r.text.clone()));
-        user_meta = Some(urow.into());
-    }
-    // messageFeedback thumbs：assistant 行且带 message.id 时渲染——
-    // 小按钮常驻（hover 显隐在 rune 无成熟机制，常驻低成本可发现）。
-    if r.kind == RowKind::Assistant
-        && let Some(mid) = &r.message_id
-    {
-        let cur = s.feedback.get(mid).map(|(rating, _)| rating.as_str());
-        let mut fb = row().gap(4.0).pt(4.0).child(copy_btn(r.id, r.text.clone()));
-        // 分支钮（官方「Branch into a new conversation」等价面）：session/fork
-        // atSeq=本行事件 seq——在该消息处切开派生新会话；wire schema 实证可选参。
-        if let (Some(seq), Some(sel)) = (r.seq, s.selected.clone()) {
-            fb = fb.child(
-                row()
-                    .key(format!("branch-{}", r.id))
-                    .role("button")
-                    .label("分支为新会话")
-                    .focusable(true)
-                    .h(18.0)
-                    .px(5.0)
-                    .radius(3.0)
-                    .center_y()
-                    .child(text("🌿").font(type_::LABEL).color(t.text_secondary.alpha(0.8)))
-                    .on_press(move |s: &mut State| {
-                        s.send(Cmd::ForkSession { session_id: sel.clone(), at_seq: Some(seq) });
-                    }),
-            );
-        }
-        for (glyph, rating, tip) in [("👍", "positive", "好评"), ("👎", "negative", "差评")] {
-            let on = cur == Some(rating);
-            let mid_c = mid.clone();
-            fb = fb.child(
-                row()
-                    .key(format!("fb-{rating}-{}", r.id))
-                    .role("button")
-                    .label(format!("{tip}此条回复"))
-                    .focusable(true)
-                    .h(20.0)
-                    .px(6.0)
-                    .radius(4.0)
-                    .center_y()
-                    .fill(if on { accent.alpha(0.5) } else { Color::TRANSPARENT })
-                    .child(
-                        text(glyph)
-                            .font(type_::LABEL)
-                            .color(if on { t.text } else { t.text_secondary.alpha(0.55) }),
-                    )
-                    .on_press(move |s: &mut State| s.toggle_feedback(mid_c.clone(), rating)),
-            );
-        }
-        // per-message 用量（官方 meta 行「用量 12.2K tok」）——inputTokens 紧凑式。
-        if let Some(inp) = r.usage_input {
-            fb = fb.child(
-                text(format!("用量 {} tok", fmt_tokens(inp)))
-                    .font(type_::LABEL)
-                    .color(t.text_secondary.alpha(0.55)),
-            );
-        }
-        if let Some(ms) = r.time {
-            let abs = abs_time(ms);
-            if !abs.is_empty() {
-                fb = fb.child(text(abs).font(type_::LABEL).color(t.text_secondary.alpha(0.55)));
-            }
-        }
-        body_col = body_col.child(fb);
-    }
-    if expanded
-        && let Some(ti) = &r.tool
-    {
-        let mono = type_::LABEL.lh(16.0);
-        let mut detail = col().w_full().gap(4.0).py(4.0);
-        // callId 小字标注：与 capture/日志排查关联的键。
-        if !ti.call_id.is_empty() {
-            detail = detail.child(
-                text(format!("callId: {}", ti.call_id)).font(mono).color(t.text_secondary.alpha(0.6)).selectable(true),
-            );
-        }
-        if let Some(fp) = extract_file_path(&ti.args_full) {
-            // 官方工具卡文件引用可点（openReference）——内联预览等价面。
-            let cwd = s
-                .sessions
-                .iter()
-                .find(|x| Some(&x.id) == s.selected.as_ref())
-                .map(|x| x.cwd.clone())
-                .unwrap_or_default();
-            let base = fp.rsplit(['/', '\\']).next().unwrap_or(&fp).to_string();
-            detail = detail.child(
-                row()
-                    .key(format!("toolfp-{}", r.id))
-                    .role("button")
-                    .label(format!("预览文件 {base}"))
-                    .focusable(true)
-                    .h(20.0)
-                    .px(6.0)
-                    .gap(4.0)
-                    .radius(4.0)
-                    .center_y()
-                    .fill(t.control_off.alpha(0.4))
-                    .help(fp.clone())
-                    .child(text(format!("📄 {base}")).font(type_::LABEL).color(t.text))
-                    .on_press(move |s: &mut State| {
-                        s.preview = Some(load_preview(&fp, &cwd));
-                    }),
-            );
-        }
-        if !ti.args_full.trim().is_empty() && ti.args_full != "{}" {
-            detail = detail.child(
-                text(format!("args: {}", ti.args_full))
-                    .font(mono)
-                    .color(t.text_secondary)
-                    .selectable(true)
-                    .w_full()
-                    .wrap(),
-            );
-        }
-        match &ti.result_full {
-            Some((full, is_err)) => {
-                detail = detail.child(
-                    text(full.clone())
-                        .font(mono)
-                        .color(if *is_err { tok::accent(2, s.dark) } else { t.text })
-                        .selectable(true)
-                        .w_full()
-                        .wrap(),
-                );
-            }
-            None => {
-                detail = detail.child(text("（结果未达）").font(mono).color(t.text_secondary));
-            }
-        }
-        body_col = body_col.child(
-            col()
-                .w_full()
-                .pt(6.0)
-                .child(el().h(1.0).w_full().fill(t.separator))
-                .child(detail),
-        );
-    }
-
-    // 角色签列废弃（官方无此物——气泡方位即语义）。a11y 名随行走。
-    let mut rowel = if is_user {
-        // 用户气泡：右对齐，max_w 帽宽——spacer 推右；meta 行泡外下方同帽宽。
-        let mut bubble_wrap = col().child(el().max_w(620.0).child(body_col));
-        if let Some(meta) = user_meta {
-            bubble_wrap = bubble_wrap.child(el().max_w(620.0).child(meta));
-        }
-        row()
-            .key(format!("tl-{}", r.id))
-            .w_full()
-            .py(3.0)
-            .child(spacer())
-            .child(bubble_wrap)
-    } else {
-        row()
-            .key(format!("tl-{}", r.id))
-            .w_full()
-            .py(3.0)
-            .child(body_col)
-    };
-    // 仅工具行（有展开负载的）可点 toggle；其余行无交互不装按钮语义。
-    if r.tool.is_some() {
-        let rid = r.id;
-        rowel = rowel
-            .role("button")
-            .label(if expanded { "收起工具详情" } else { "展开工具详情" })
-            .focusable(true)
-            .on_press(move |s: &mut State| {
-                if !s.expanded_tools.remove(&rid) {
-                    s.expanded_tools.insert(rid);
-                }
-            });
-    }
-    rowel
-}
-
-/// 工作指示行（尾部）：相位文案 + 三拍走点动画（tick 由 poll 按 clock 推进）。
-fn working_row(s: &State) -> El {
-    let t = tok::theme(s.dark);
-    let label = s.timeline.working.as_ref().map(|w| w.label()).unwrap_or_else(|| "正在工作".to_string());
-    let dots = match s.tick % 4 {
-        0 => "   ",
-        1 => "·  ",
-        2 => "·· ",
-        _ => "···",
-    };
-    row()
-        .key("working")
-        .w_full()
-        .py(3.0)
-        .gap(8.0)
-        .child(text("·").font(type_::LABEL).color(t.text_secondary).w(28.0))
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .radius(8.0)
-                .px(10.0)
-                .py(6.0)
-                .fill(t.control_off.alpha(0.3))
-                .child(
-                    text(format!("{label}{dots}"))
-                        .font(type_::LABEL.lh(17.0))
-                        .color(t.text_secondary),
-                ),
-        )
-}
-
 fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     let t = tok::theme(s.dark);
     let d = dsw(s.dark);
-    let mut rows_el = col().w_full().px(12.0).py(10.0).gap(4.0);
-
-    // 顶部「加载更早」行：hasMore 时常驻（手动兜底），加载中禁用态。
-    if s.timeline.has_more {
-        let label = if s.page_loading { "加载更早消息中…" } else { "↑ 加载更早消息" };
-        let mut r = row()
-            .key("load-older")
-            .role("button")
-            .label(label)
-            .focusable(true)
-            .w_full()
-            .h(28.0)
-            .radius(6.0)
-            .center()
-            .fill(t.control_off.alpha(0.5))
-            .child(text(label).font(type_::LABEL).color(t.text_secondary));
-        if !s.page_loading {
-            r = r.on_press(|s: &mut State| s.load_older());
-        }
-        rows_el = rows_el.child(r);
-    }
-
-    // open step 区间内的行仍在流式增长（同 step 重发整段替换）——markdown 开
-    // streaming 渲染，未闭合的强调/代码/表格尾巴按「即将成为的样子」画。
-    let open = s.timeline.open_rows();
-    // 折叠隐藏集：边界收尾语义——回合成员是其前的连续行；
-    // 折叠时只隐 Tool/Reasoning 工作行（消息保持可见，官方 collapse chain 语义）。
-    let mut chat_hidden: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    {
-        let mut bucket: Vec<(u64, RowKind)> = Vec::new();
-        for r in &s.timeline.rows {
-            if r.kind == RowKind::Boundary {
-                if s.collapsed_chat_turns.contains(&r.id) {
-                    for (id, kind) in &bucket {
-                        if matches!(kind, RowKind::Tool | RowKind::Reasoning) {
-                            chat_hidden.insert(*id);
-                        }
-                    }
-                }
-                bucket.clear();
-            } else {
-                bucket.push((r.id, r.kind));
-            }
-        }
-    }
-    for (i, r) in s.timeline.rows.iter().enumerate() {
-        if chat_hidden.contains(&r.id) {
-            continue;
-        }
-        let streaming = open.is_some_and(|(start, end)| i >= start && i < end);
-        rows_el = rows_el.child(timeline_row(s, r, streaming));
-    }
-    // 工作指示行：tail 派生行（不占 reducer 行——它不是历史的一部分）。
-    if s.timeline.working.is_some() {
-        rows_el = rows_el.child(working_row(s));
-    }
-    if s.timeline.rows.is_empty() {
-        rows_el = rows_el.child(
-            row()
-                .w_full()
-                .pt(80.0)
-                .center()
-                .child(
-                    text("本会话尚无消息")
-                        .font(type_xs13(400.0))
-                        .color(d.tertiary),
-                ),
-        );
-    }
-
-    // 轨迹账本 v1（官方 TrajectoryTable 的紧凑等价面）：行集派生自
-    // timeline rows——seq+绝对时间+种类签+单行摘要；工具行带工具名。
-    // 与对话视图同源同序，零额外 wire 成本。
-    let mut traj_rows = col().w_full().px(14.0).py(6.0).gap(2.0);
-    // 隐藏集：折叠回合的成员行——边界行收尾语义，成员是其之前的连续非边界行。
-    let mut hidden: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    {
-        let mut bucket: Vec<u64> = Vec::new();
-        for r in &s.timeline.rows {
-            if r.kind == RowKind::Boundary {
-                if s.collapsed_turns.contains(&r.id) {
-                    hidden.extend(bucket.iter().copied());
-                }
-                bucket.clear();
-            } else {
-                bucket.push(r.id);
-            }
-        }
-    }
-    for r in &s.timeline.rows {
-        if hidden.contains(&r.id) {
-            continue;
-        }
-        let (kind_label, kind_color) = match r.kind {
-            RowKind::User => ("用户", tok::accent(0, s.dark)),
-            RowKind::Assistant => ("助手", t.text_secondary),
-            RowKind::Tool => ("工具", tok::accent(1, s.dark)),
-            RowKind::Error => ("错误", tok::accent(2, s.dark)),
-            RowKind::Reasoning => ("推理", t.text_secondary.alpha(0.6)),
-            RowKind::Boundary => ("边界", t.text_secondary.alpha(0.5)),
-            RowKind::Approval => ("审批", tok::accent(1, s.dark)),
-            RowKind::Log => ("日志", t.text_secondary.alpha(0.5)),
-        };
-        let when = r.time.map(abs_time).unwrap_or_default();
-        let seq_label = r.seq.map(|q| format!("#{q}")).unwrap_or_default();
-        let mut summary = r.text.lines().next().unwrap_or("").trim().to_string();
-        if summary.len() > 160 {
-            summary = summary.chars().take(160).collect::<String>() + "…";
-        }
-        if r.kind == RowKind::Boundary {
-            // 回合组头（v2 层级第一步）：边界行不再平铺——粗体摘要+顶距+底线，
-            // 成员行视觉拱卫其下（官方 TrajectoryTurnHeader 的紧凑等价面）。
-            let bid = r.id;
-            let collapsed = s.collapsed_turns.contains(&bid);
-            let arrow = if collapsed { "▸" } else { "▾" };
-            traj_rows = traj_rows.child(
-                col()
-                    .w_full()
-                    .pt(8.0)
-                    .child(
-                        row()
-                            .key(format!("traj-turn-{bid}"))
-                            .role("button")
-                            .label(format!("{arrow} {summary}"))
-                            .focusable(true)
-                            .w_full()
-                            .h(24.0)
-                            .gap(8.0)
-                            .center_y()
-                            .child(text(arrow).font(type_::LABEL).color(t.text_secondary).w(14.0))
-                            .child(text(when).font(type_::LABEL).color(t.text_secondary.alpha(0.6)).w(64.0))
-                            .child(text(summary.clone()).font(type_::LABEL).color(t.text).truncate().grow(1.0).min_w(0.0))
-                            .on_press(move |s: &mut State| {
-                                if !s.collapsed_turns.remove(&bid) {
-                                    s.collapsed_turns.insert(bid);
-                                }
-                            }),
-                    )
-                    .child(el().w_full().h(1.0).fill(t.separator)),
-            );
-            continue;
-        }
-        let rid = r.id;
-        let expanded = s.expanded_traj_rows.contains(&rid);
-        let body_text = if expanded { r.text.clone() } else { summary };
-        let mut member = row()
-            .key(format!("traj-row-{rid}"))
-            .role("button")
-            .label("轨迹行——点击展开或收起全文")
-            .focusable(true)
-            .w_full()
-            .pl(12.0)
-            .gap(8.0)
-            .center_y()
-            .child(text(seq_label).font(type_::LABEL).color(t.text_secondary.alpha(0.5)).w(52.0))
-            .child(text(when).font(type_::LABEL).color(t.text_secondary.alpha(0.6)).w(64.0))
-            .child(
-                row()
-                    .px(5.0)
-                    .py(1.0)
-                    .radius(3.0)
-                    .fill(kind_color.alpha(0.14))
-                    .child(text(kind_label).font(type_::LABEL).color(kind_color)),
-            );
-        member = if expanded {
-            member.child(text(body_text).font(type_::LABEL).color(t.text).w_full().wrap().selectable(true))
-        } else {
-            member.h(22.0).child(text(body_text).font(type_::LABEL).color(t.text).truncate().grow(1.0).min_w(0.0))
-        };
-        traj_rows = traj_rows.child(member.on_press(move |s: &mut State| {
-            if !s.expanded_traj_rows.remove(&rid) {
-                s.expanded_traj_rows.insert(rid);
-            }
-        }));
-    }
-    // 时间线投影（TrajectoryTimeline 紧凑等价面）：回合时长横条——
-    // 段序=边界序，段宽∝时长，悬停标签=回合序+毫秒。
-    // 段=边界行自带 turn_dur（reducer 实证时长）——单回合也成段。
-    let segs: Vec<(u64, u64, bool)> = s.timeline.rows.iter()
-        .filter(|r| r.kind == RowKind::Boundary)
-        .filter_map(|r| r.turn_dur.map(|d| (r.id, d, false)))
-        .collect();
-    if !segs.is_empty() {
-        let total: u64 = segs.iter().map(|s| s.1).sum::<u64>().max(1);
-        let mut bar = row().w_full().h(14.0).pb(8.0).gap(1.0);
-        for (i, (bid, dur, err)) in segs.iter().enumerate() {
-            let flex = (*dur).max(1) as f32 / total as f32;
-            let bid = *bid;
-            bar = bar.child(
-                row()
-                    .key(format!("traj-span-{bid}"))
-                    .role("button")
-                    .label(format!("回合 {}——用时 {}ms", i + 1, dur))
-                    .focusable(true)
-                    .grow(flex * 100.0)
-                    .min_w(6.0)
-                    .h(10.0)
-                    .radius(2.0)
-                    .fill(if *err { tok::accent(2, s.dark) } else { tok::accent(0, s.dark).alpha(0.55) })
-                    .on_press(move |s: &mut State| {
-                        if !s.collapsed_turns.remove(&bid) {
-                            s.collapsed_turns.insert(bid);
-                        }
-                    }),
-            );
-        }
-        traj_rows = traj_rows.child(bar);
-    }
-
-    if s.timeline.rows.is_empty() {
-        traj_rows = traj_rows.child(
-            text(if s.selected.is_none() { "选择会话查看执行轨迹" } else { "本会话尚无执行记录" })
-                .font(type_::BODY)
-                .color(t.text_secondary)
-                .py(8.0),
-        );
-    }
-    let traj_off = Rc::clone(&s.scroll_off);
-    let traj_max = Rc::clone(&s.scroll_max);
-    let trajectory = col()
-        .key("trajectory-scroll")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .on_scroll_offset(move |pos: rune::ScrollPos| {
-            traj_off.set(pos.offset[1]);
-            traj_max.set(pos.max[1]);
-        })
-        .child(traj_rows);
 
     // 自动化任务页 v1（官方 nav 目的地全页）：roster 行表——
     // label+kind+status 色签+progress/detail；空态引导。返回钮退出。
@@ -3216,20 +2583,6 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         .scroll(ScrollSpec { stick_bottom: false })
         .child(plugins_body);
 
-    let off = Rc::clone(&s.scroll_off);
-    let max = Rc::clone(&s.scroll_max);
-    let timeline = col()
-        .key("timeline-scroll")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: true })
-        .on_scroll_offset(move |pos: rune::ScrollPos| {
-            off.set(pos.offset[1]);
-            max.set(pos.max[1]);
-        })
-        .child(rows_el);
-
     if s.settings_open {
         settings_panel(s, layers);
     }
@@ -3237,6 +2590,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     workspace_delete_dialog(s, layers);
     perm_risk_dialog(s, layers);
     feedback_dialog(s, layers);
+    timeline::message_feedback_dialog(s, layers);
     image_lightbox_dialog(s, layers);
 
     if s.is_hero_mode() {
@@ -3254,9 +2608,9 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     } else if s.view_plugins {
         plugins_page.into()
     } else if s.view_tab() == ViewTab::Trajectory {
-        trajectory.into()
+        trajectory::trajectory_view(s, layers)
     } else {
-        timeline.into()
+        timeline::conversation_view(s, layers)
     };
 
     let mut root = col()
@@ -3383,6 +2737,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         || s.perm_risk_pending.is_some()
         || s.preview.is_some()
         || s.feedback_dialog_open
+        || s.msg_feedback_target.is_some()
         || s.image_lightbox.is_some();
     let base = col()
         .w_full()
@@ -3419,6 +2774,8 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     || s.open_in_app_open
                     || s.header_more_open
                     || s.stats_popover.is_some()
+                    || s.turn_usage_popover.is_some()
+                    || s.turn_nav_open
                 {
                     close_all_popovers(s);
                     return true;
@@ -3928,7 +3285,7 @@ fn feedback_dialog(s: &State, layers: &mut Vec<El>) {
         Dialog::new("feedback-dialog", "提交反馈").open(false).build(&kit, layers);
         return;
     }
-    let mut cats = row().w_full().gap(6.0).wrap().center_y();
+    let mut cats = row().w_full().gap(6.0).flex_wrap().center_y();
     for (val, label) in [
         ("task-result", "任务效果"),
         ("tool-call", "工具调用"),
@@ -4133,7 +3490,7 @@ fn preview_dialog(s: &State, layers: &mut Vec<El>) {
             let fence = format!("```{lang}
 {body_text}
 ```");
-            let style = md_style(s.dark);
+            let style = timeline::md_style(s.dark);
             let rendered = Markdown::new(fence.as_str())
                 .selectable(true)
                 .wrap_anywhere(true)
@@ -4319,20 +3676,37 @@ fn demo_scene(s: &mut State) {
         "type": "snapshot", "header": {"version": 4}, "cursor": 4, "hasMore": true,
         "projections": {"values": {"title": "重构 wire 客户端"}},
         "records": [
-            {"type":"event","event":{"type":"turn/start","seq":0,"time":0,"data":{"turn":1}}},
+            {"type":"event","event":{"type":"turn/start","seq":0,"time":1000,"data":{"turn":1}}},
             {"type":"event","event":{"type":"user/message","seq":1,"time":0,"data":{
                 "content":[{"type":"text","text":"帮我把这个 RPC 客户端改成复用连接"}],
                 "source":{"kind":"user","rpcId":"r1"},"role":"user"}}},
         ],
     }));
-    s.timeline.fold(&ev("assistant/message", json!({
+    s.timeline.fold(&ev("request/header", json!({"model": "step-5", "provider": "stepfun"})));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"step/start","seq":2,"time":1010,"data":{"turn":1,"step":1}}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"assistant/message","seq":3,"time":1180,"data":{
         "turn": 1, "step": 1,
-        "message": {"role": "assistant", "id": "demo-msg-1", "content": [
+        "usage": {"inputTokens": 920, "outputTokens": 110, "cacheReadTokens": 400, "reasoningTokens": 32},
+        "message": {"role": "assistant", "id": "demo-msg-step1", "content": [
             {"type": "reasoning", "text": "用户想要复用连接。先看看 http.rs 里现在怎么写的……"},
-            {"type": "text", "text": "好的。当前 `rpc` 每次新建 TCP 连接，开销在 loopback 上大约 1-2ms。\n\n建议改成 keep-alive 复用："},
             {"type": "tool-call", "id": "call-demo-1", "name": "read", "arguments": "{\"file_path\":\"src/http.rs\"}"},
-        ]},
-    })));
+            {"type": "tool-call", "id": "call-demo-ptc", "name": "run_code", "arguments": "{\"language\":\"python\",\"code\":\"grep('TcpStream', 'src/')\"}"}
+        ]}
+    }}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"tool/ptc-dispatch-start","seq":4,"time":1220,"data":{
+        "parentCallId": "call-demo-ptc", "subCallId": "sub-grep-1", "name": "grep",
+        "arguments": {"pattern": "TcpStream", "path": "src/"}
+    }}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"tool/ptc-dispatch","seq":5,"time":1280,"data":{
+        "parentCallId": "call-demo-ptc", "subCallId": "sub-grep-1", "name": "grep",
+        "arguments": {"pattern": "TcpStream", "path": "src/"},
+        "content": "src/http.rs:12: TcpStream::connect"
+    }}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"tool/result","seq":6,"time":1310,"data":{
+        "turn": 1, "step": 1,
+        "message": {"role": "tool", "toolCallId": "call-demo-ptc",
+            "content": [{"type": "text", "text": "Found 1 match in src/http.rs"}], "isError": false}
+    }}}));
     // 已决审批（历史）：展示决议态。
     s.timeline.fold(&ev("approval/asked", json!({
         "id": "appr-demo-old", "toolName": "pwsh", "callId": "call-demo-old",
@@ -4340,23 +3714,28 @@ fn demo_scene(s: &mut State) {
     })));
     s.timeline.fold(&ev("approval/decided", json!({"id": "appr-demo-old", "outcome": "allowed-once"})));
     // 工具结果并入调用行（实证主路径）。
-    s.timeline.fold(&ev("tool/result", json!({
+    s.timeline.fold(&json!({"type":"event","event":{"type":"tool/result","seq":7,"time":1350,"data":{
         "turn": 1, "step": 1,
         "message": {"role": "tool", "toolCallId": "call-demo-1",
-            "content": [{"type": "text", "text": "use std::net::TcpStream;
-use std::io::{Read, Write};
-
-/// 每次调用新建连接的朴素实现。
-pub fn get(port: u16, path: &str) -> std::io::Result<String> {
-    let mut stream = TcpStream::connect((\"127.0.0.1\", port))?;
-    let req = format!(\"GET {} HTTP/1.0\r\n\r\n\", path);
-    stream.write_all(req.as_bytes())?;
-    let mut buf = String::new();
-    stream.read_to_string(&mut buf)?;
-    Ok(buf)
-}"}], "isError": false},
-    })));
-    s.timeline.fold(&ev("step/end", json!({"turn": 1, "step": 1})));
+            "content": [{"type": "text", "text": "use std::net::TcpStream;\nuse std::io::{Read, Write};\n\n/// 每次调用新建连接的朴素实现。\npub fn get(port: u16, path: &str) -> std::io::Result<String> {\n    let mut stream = TcpStream::connect((\"127.0.0.1\", port))?;\n    let req = format!(\"GET {} HTTP/1.0\\r\\n\\r\\n\", path);\n    stream.write_all(req.as_bytes())?;\n    let mut buf = String::new();\n    stream.read_to_string(&mut buf)?;\n    Ok(buf)\n}"}], "isError": false},
+    }}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"step/end","seq":8,"time":1400,"data":{"turn":1,"step":1}}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"step/start","seq":9,"time":1420,"data":{"turn":1,"step":2}}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"assistant/message","seq":10,"time":1580,"data":{
+        "turn": 1, "step": 2,
+        "usage": {"inputTokens": 1240, "outputTokens": 260, "cacheReadTokens": 840, "reasoningTokens": 45},
+        "message": {"role": "assistant", "id": "demo-msg-1", "content": [
+            {"type": "text", "text": "已完成 `http.rs` 连接复用改造分析：单次握手延迟约 $\\Delta t = 1.4\\text{ ms}$，总吞吐按公式估算：\n\n$$T_{\\text{total}} = T_{\\text{TTFT}} + \\frac{N}{v}$$\n\n```mermaid\nflowchart LR\n    Req[\"RPC 请求\"] --> Pool{\"连接池命中?\"}\n    Pool -->|是| Reuse[\"复用长连接\"]\n    Pool -->|否| Dial[\"新建 TcpStream\"]\n```\n\n```rust\npub fn acquire(pool: &mut Pool) -> Conn {\n    pool.pop().unwrap_or_else(Conn::connect)\n}\n```"}
+        ]}
+    }}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"step/end","seq":11,"time":1820,"data":{"turn":1,"step":2}}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"tool-workflow/run-start","seq":12,"time":1840,"data":{"runId":"wf-demo","name":"代码核验工作流"}}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"tool-workflow/agent-start","seq":13,"time":1850,"data":{"runId":"wf-demo","seq":1,"label":"检查连接池并发安全","phase":"audit","childId":"child-1"}}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"tool-workflow/agent-end","seq":14,"time":1960,"data":{"runId":"wf-demo","seq":1,"outcome":"completed"}}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"tool-workflow/run-end","seq":15,"time":1980,"data":{"runId":"wf-demo","stopReason":"completed"}}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"llm/retry","seq":16,"time":2000,"data":{"turn":1,"step":2,"retry":1,"maxRetries":3,"delayMs":800,"mode":"backoff","failure":{"message":"transient timeout"}}}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"workspace/changes","seq":17,"time":2040,"data":{"turn":1,"files":["src/http.rs","src/pool.rs"]}}}));
+    s.timeline.fold(&json!({"type":"event","event":{"type":"turn/end","seq":18,"time":2200,"data":{"turn":1,"reason":{"kind":"completed"}}}}));
     // 待决审批（live 交互）：seed 对应 waterfall 句柄，按钮可点。
     s.timeline.fold(&ev("turn/start", json!({"turn": 2})));
     s.timeline.fold(&ev("user/message", json!({
@@ -4606,6 +3985,71 @@ test wire mux ... ok
             },
         ],
     });
+    s.changes_summaries.insert(
+        17,
+        Ok(net::ChangesSummary {
+            seq: 17,
+            turn: 1,
+            total: 2,
+            added: 18,
+            deleted: 4,
+            files: vec![
+                net::ChangedFileEntry {
+                    path: "src/http.rs".into(),
+                    display: "src/http.rs".into(),
+                    added: 12,
+                    deleted: 4,
+                    binary: false,
+                    oversized: false,
+                },
+                net::ChangedFileEntry {
+                    path: "src/pool.rs".into(),
+                    display: "src/pool.rs".into(),
+                    added: 6,
+                    deleted: 0,
+                    binary: false,
+                    oversized: false,
+                },
+            ],
+        }),
+    );
+    s.changes_diffs.insert(
+        (17, 0),
+        Ok(net::ChangesDiff {
+            seq: 17,
+            index: 0,
+            kind: "text".into(),
+            path: "src/http.rs".into(),
+            display: "src/http.rs".into(),
+            before: true,
+            after: true,
+            coarse: false,
+            hunks: vec![net::ChangesDiffHunk {
+                old_start: 1,
+                old_lines: 4,
+                new_start: 1,
+                new_lines: 6,
+                lines: vec![
+                    " pub fn get(pool: &mut Pool, path: &str) -> Result<String> {".into(),
+                    "-    let mut stream = TcpStream::connect((\"127.0.0.1\", port))?;".into(),
+                    "+    let mut stream = pool.acquire()?;".into(),
+                    " }".into(),
+                ],
+            }],
+        }),
+    );
+}
+
+fn trajectory_scene(s: &mut State) {
+    demo_scene(s);
+    s.set_view_tab(ViewTab::Trajectory);
+    s.traj_selected = s
+        .timeline
+        .trajectory
+        .iter()
+        .find(|t| t.kind == reduce::TrajKind::Tool)
+        .or_else(|| s.timeline.trajectory.first())
+        .map(|t| t.id);
 }
 
 /// markdown 场景：fold 合成事件走真实 reducer 路径，覆盖 round-3 的 markdown 渲染要素——
@@ -4641,7 +4085,7 @@ fn markdown_scene(s: &mut State) {
         "type": "snapshot", "header": {"version": 4}, "cursor": 4, "hasMore": false,
         "projections": {"values": {"title": "keep-alive 改造方案"}},
         "records": [
-            {"type":"event","event":{"type":"turn/start","seq":0,"time":0,"data":{"turn":1}}},
+            {"type":"event","event":{"type":"turn/start","seq":0,"time":1000,"data":{"turn":1}}},
             {"type":"event","event":{"type":"user/message","seq":1,"time":0,"data":{
                 "content":[{"type":"text","text":"把海洋那篇展开写成长文"}],
                 "source":{"kind":"user","rpcId":"r1"},"role":"user"}}},
@@ -4718,7 +4162,18 @@ impl Pool {
 }
 ```
 
-连接池的瓶颈在**空闲回收**策略：太深则占用 fd，太浅则失去复用意义。推荐配合 `tokio::time::interval` 做惰性回收，**正在展开"#;
+```mermaid
+flowchart LR
+    A[请求连接] --> B{空闲池}
+    B -->|命中| C[直接复用]
+    B -->|为空| D[新建 Dial]
+```
+
+$$
+T_{\text{eff}} = \frac{C}{t_{\text{rtt}} + t_{\text{work}}}
+$$
+
+其中复用率 $\eta = 1 - \frac{1}{k}$ 随池深收敛，推荐配合 `tokio::time::interval` 做惰性回收，**正在展开"#;
     s.timeline.fold(&ev("assistant/message", json!({
         "turn": 3, "step": 1,
         "message": {"role": "assistant", "content": [
@@ -4832,7 +4287,7 @@ fn main() {
 let spec = AppSpec::<State> {
         setup: Some(setup),
         poll: Some(poll),
-        scenes: &[("demo", demo_scene), ("hero", hero_scene), ("replay", replay_scene), ("markdown", markdown_scene), ("modelsel", modelsel_scene)],
+        scenes: &[("demo", demo_scene), ("hero", hero_scene), ("replay", replay_scene), ("markdown", markdown_scene), ("modelsel", modelsel_scene), ("trajectory", trajectory_scene)],
         ..AppSpec::new("dsh — DeepSeek Harness", (1100.0, 760.0), State::new, view)
     };
     let app = App::new(spec);
