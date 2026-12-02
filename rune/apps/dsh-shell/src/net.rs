@@ -257,7 +257,6 @@ pub enum Cmd {
     TerminalCreate { session_id: String, id: String, cols: u16, rows: u16, shell_path: Option<String> },
     TerminalAttach { session_id: String, id: String, attachment_id: String },
     TerminalWrite { session_id: String, id: String, attachment_id: String, data: String },
-    #[allow(dead_code)]
     TerminalResize { session_id: String, id: String, attachment_id: String, cols: u16, rows: u16 },
     TerminalRename { session_id: String, id: String, title: String },
     TerminalClose { session_id: String, id: String },
@@ -323,6 +322,10 @@ pub enum Cmd {
     DeleteSchedule { session_id: String, id: String },
     DirPickerList { path: Option<String> },
     DirPickerCreate { path: String, name: String },
+    RestartHost,
+    ReadAgentPreset { preset_id: String },
+    FetchLlmProviders,
+    ReadSessionAttachment { session_id: String, attachment_id: String },
     Shutdown,
 }
 
@@ -487,6 +490,9 @@ pub enum NetEvent {
     ScheduleChanged,
     DirPickerListed(Result<DirPickerListing, String>),
     DirPickerCreated(Result<String, String>),
+    AgentPresetDetail { preset_id: String, result: Result<String, String> },
+    LlmProvidersLoaded(Result<Vec<(String, String)>, String>),
+    SessionAttachmentLoaded { session_id: String, attachment_id: String, result: Result<(String, Vec<u8>), String> },
     Error(String),
     /// mux 死亡（终止事件或 channel 断开），net 进入自动重连——UI 转降级态，
     /// 待决 waterfall 句柄随连接作废应清除。reason 是诊断串（close code/io error）。
@@ -1016,6 +1022,74 @@ fn list_agent_presets(port: u16, cookie: &str) -> Result<Vec<(String, String, St
         }
     }
     Ok(out)
+}
+
+fn read_agent_preset(port: u16, cookie: &str, preset_id: &str) -> Result<String, String> {
+    let v = rpc(port, cookie, "agentPresets/read", json!({"args": {"agentPreset": preset_id}}))
+        .map_err(|e| format!("agentPresets/read: {e}"))?;
+    if let Some(err) = v.get("error").filter(|x| !x.is_null()) {
+        let msg = err.get("message").and_then(Value::as_str).unwrap_or("读取预设失败");
+        return Err(msg.to_string());
+    }
+    let inner = v.get("value").filter(|x| x.is_object()).unwrap_or(&v);
+    let content = inner
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| serde_json::to_string_pretty(inner).ok())
+        .unwrap_or_default();
+    Ok(content)
+}
+
+fn list_llm_providers(port: u16, cookie: &str) -> Result<Vec<(String, String)>, String> {
+    let v = rpc(port, cookie, "llm/listProviders", json!({"args": {}}))
+        .map_err(|e| format!("llm/listProviders: {e}"))?;
+    if let Some(err) = v.get("error").filter(|x| !x.is_null()) {
+        let msg = err.get("message").and_then(Value::as_str).unwrap_or("读取提供商列表失败");
+        return Err(msg.to_string());
+    }
+    let arr = v
+        .as_array()
+        .or_else(|| v.get("value").and_then(Value::as_array))
+        .or_else(|| v.get("providers").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for it in arr {
+        let Some(id) = it.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let name = it.get("name").and_then(Value::as_str).unwrap_or(id).to_string();
+        out.push((id.to_string(), name));
+    }
+    Ok(out)
+}
+
+fn read_session_attachment(port: u16, cookie: &str, session_id: &str, attachment_id: &str) -> Result<(String, Vec<u8>), String> {
+    use base64::Engine as _;
+    let payload = json!({"args": {"request": {"sessionId": session_id, "attachmentId": attachment_id}}});
+    let v = rpc(port, cookie, "session/attachment", payload)
+        .map_err(|e| format!("session/attachment: {e}"))?;
+    if let Some(err) = v.get("error").filter(|x| !x.is_null()) {
+        let msg = err.get("message").and_then(Value::as_str).unwrap_or("读取附件失败");
+        return Err(msg.to_string());
+    }
+    let inner = v.get("value").filter(|x| x.is_object()).unwrap_or(&v);
+    let media_type = inner
+        .get("attachment")
+        .and_then(|a| a.get("mediaType").or_else(|| a.get("mimeType")))
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let raw = inner
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "session/attachment: missing data field".to_string())?;
+    let b64 = raw.split_once(";base64,").map(|(_, d)| d).unwrap_or(raw).trim();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("session/attachment decode: {e}"))?;
+    Ok((media_type, bytes))
 }
 
 fn list_skills(port: u16, cookie: &str, session_id: &str) -> Result<Vec<(String, String)>, String> {
@@ -3000,6 +3074,7 @@ pub fn run(
     let mut follow_parent: Option<String> = None;
     // $events ready 帧的 clientId——waterfall 应答的必填键。按连接有效：重连后清空等新 ready。
     let mut client_id = String::new();
+    let mut force_respawn = false;
     // smoke 的 turn/end 扫描只在「我们的 prompt 已被接受」后激活——follow-mode 与
     // smoke 同时设定时，历史会话快照里的旧 turn/end 不能误判成本次结果。
     let mut smoke_scan = false;
@@ -3216,8 +3291,9 @@ pub fn run(
             // 重生链路：reap 尸体 → 重 spawn（新 port/token）→ 重认证 → 更新
             // port/cookie ——之后 mux 重连走同一条路径，会话数据由 host 落盘保住。
             let host_dead = host.lock().ok().map(|mut g| g.as_mut().is_some_and(|h| !h.is_alive())).unwrap_or(false);
-            if host_dead {
-                eprintln!("[dsh-shell] host: process dead — respawning");
+            if host_dead || force_respawn {
+                force_respawn = false;
+                eprintln!("[dsh-shell] host: respawning (dead={host_dead})");
                 send(&ui, &waker, NetEvent::HostRestarting);
                 kill_shared_host(&host); // reap 尸体（幂等原语）
                 match spawn_host() {
@@ -4111,6 +4187,23 @@ pub fn run(
                 Cmd::DirPickerCreate { path, name } => {
                     let res = dir_picker_create_rpc_or_local(port, &cookie, &path, &name);
                     send(&ui, &waker, NetEvent::DirPickerCreated(res));
+                }
+                Cmd::RestartHost => {
+                    eprintln!("[dsh-shell] host: user requested restart");
+                    force_respawn = true;
+                    mux_conn = MuxConn::Dead { attempt: 0, next_attempt: Instant::now() };
+                }
+                Cmd::ReadAgentPreset { preset_id } => {
+                    let result = read_agent_preset(port, &cookie, &preset_id);
+                    send(&ui, &waker, NetEvent::AgentPresetDetail { preset_id, result });
+                }
+                Cmd::FetchLlmProviders => {
+                    let result = list_llm_providers(port, &cookie);
+                    send(&ui, &waker, NetEvent::LlmProvidersLoaded(result));
+                }
+                Cmd::ReadSessionAttachment { session_id, attachment_id } => {
+                    let result = read_session_attachment(port, &cookie, &session_id, &attachment_id);
+                    send(&ui, &waker, NetEvent::SessionAttachmentLoaded { session_id, attachment_id, result });
                 }
             }
         }

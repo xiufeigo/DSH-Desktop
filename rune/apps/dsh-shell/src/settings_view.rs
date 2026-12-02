@@ -52,6 +52,12 @@ pub(crate) struct SettingsUiState {
     pub(crate) perm_danger_confirm: bool,
     pub(crate) preset_expanded: Option<String>,
     pub(crate) preset_guide_open: Option<String>,
+    pub(crate) preset_details: HashMap<String, Result<String, String>>,
+    pub(crate) preset_loading: HashSet<String>,
+    pub(crate) llm_providers: Vec<(String, String)>,
+    pub(crate) custom_models: Vec<(TextEdit, TextEdit, TextEdit)>,
+    pub(crate) edit_models: Vec<(TextEdit, TextEdit, TextEdit)>,
+    pub(crate) edit_models_provider: Option<String>,
     pub(crate) status_notice: Option<String>,
     pub(crate) account_state: Option<AccountStateDto>,
     pub(crate) open_menu: Option<String>,
@@ -76,6 +82,7 @@ impl SettingsUiState {
 pub(crate) struct ShortcutsUiState {
     pub(crate) open: bool,
     pub(crate) search_edit: TextEdit,
+    pub(crate) recording_id: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -203,6 +210,7 @@ impl State {
         self.settings_ui.loading = self.settings_ui.snapshot.is_none();
         self.send(Cmd::FetchSettings);
         self.send(Cmd::ListConfigurableProviders);
+        self.send(Cmd::FetchLlmProviders);
         self.send(Cmd::FetchAccountState);
         self.send(Cmd::FetchPluginsAll);
     }
@@ -314,7 +322,7 @@ impl State {
             .unwrap_or_else(|| "deepseek".to_string());
         self.settings_ui.selected_provider = sel.clone();
 
-        let base_url = self
+        let (base_url, seed_models) = self
             .settings_ui
             .configurable_providers
             .iter()
@@ -326,14 +334,45 @@ impl State {
                 for seg in &p.settings_path {
                     cur = cur.get(seg)?;
                 }
-                cur.get("baseURL")
+                let url = cur
+                    .get("baseURL")
                     .or_else(|| cur.get("baseUrl"))
                     .and_then(Value::as_str)
-                    .map(str::to_string)
+                    .unwrap_or("")
+                    .to_string();
+                let models = cur
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| {
+                                let id = m.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                                let name = m.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                                let cw = m
+                                    .get("contextWindow")
+                                    .and_then(Value::as_u64)
+                                    .map(format_capacity_tokens)
+                                    .unwrap_or_default();
+                                if id.is_empty() && name.is_empty() && cw.is_empty() {
+                                    None
+                                } else {
+                                    Some((
+                                        text_edit_from(id),
+                                        text_edit_from(name),
+                                        text_edit_from(&cw),
+                                    ))
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                Some((url, models))
             })
             .unwrap_or_default();
         self.settings_ui.base_url_edit = text_edit_from(&base_url);
         self.settings_ui.api_key_edit = TextEdit::default();
+        self.settings_ui.edit_models = seed_models;
+        self.settings_ui.edit_models_provider = Some(sel);
         self.settings_ui.discovered_models.clear();
         self.settings_ui.discover_err = None;
     }
@@ -351,6 +390,155 @@ impl State {
             expected_revision: rev,
         });
     }
+}
+
+pub(crate) fn format_capacity_tokens(n: u64) -> String {
+    if n >= 1_000_000 && n % 1_000_000 == 0 {
+        format!("{}M", n / 1_000_000)
+    } else if n >= 1_000 && n % 1_000 == 0 {
+        format!("{}K", n / 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
+pub(crate) fn parse_capacity_tokens(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(num) = lower.strip_suffix('m') {
+        num.trim().parse::<u64>().ok().filter(|v| *v > 0).and_then(|v| v.checked_mul(1_000_000))
+    } else if let Some(num) = lower.strip_suffix('k') {
+        num.trim().parse::<u64>().ok().filter(|v| *v > 0).and_then(|v| v.checked_mul(1_000))
+    } else {
+        lower.parse::<u64>().ok().filter(|v| *v > 0)
+    }
+}
+
+pub(crate) fn serialize_custom_models(rows: &[(TextEdit, TextEdit, TextEdit)]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (id_ed, name_ed, cw_ed) in rows {
+        let id = id_ed.text.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".into(), Value::String(id.to_string()));
+        let name = name_ed.text.trim();
+        if !name.is_empty() {
+            obj.insert("name".into(), Value::String(name.to_string()));
+        }
+        if let Some(cw) = parse_capacity_tokens(&cw_ed.text) {
+            obj.insert("contextWindow".into(), json!(cw));
+        }
+        out.push(Value::Object(obj));
+    }
+    out
+}
+
+fn models_editor_block(
+    prefix: &str,
+    models: &[(TextEdit, TextEdit, TextEdit)],
+    d: Dsw,
+    is_edit: bool,
+) -> El {
+    let mut box_col = col().w_full().gap(6.0);
+    box_col = box_col.child(
+        row()
+            .w_full()
+            .center_y()
+            .child(text("自定义模型列表").font(type_xxs12(500.0)).color(d.secondary))
+            .child(spacer())
+            .child(
+                chip_btn(format!("{prefix}-add"), "+ 添加模型".into(), false, d).on_press(move |s: &mut State| {
+                    let blank = (TextEdit::default(), TextEdit::default(), TextEdit::default());
+                    if is_edit {
+                        s.settings_ui.edit_models.push(blank);
+                    } else {
+                        s.settings_ui.custom_models.push(blank);
+                    }
+                }),
+            ),
+    );
+    if models.is_empty() {
+        box_col = box_col.child(
+            text("暂未配置自定义模型，可点击「+ 添加模型」新增或使用远端发现。")
+                .font(type_t11(400.0))
+                .color(d.caption),
+        );
+        return box_col.into();
+    }
+    for (idx, (id_ed, name_ed, cw_ed)) in models.iter().enumerate() {
+        let cell = |key_s: String, ed: &TextEdit, ph: &'static str, w_grow: f32, fixed_w: Option<f32>, field: u8| {
+            let mut wrap = row()
+                .h(30.0)
+                .px(8.0)
+                .radius(10.0)
+                .center_y()
+                .fill(d.layer_1)
+                .border(0.5, d.border_l4);
+            wrap = if let Some(fw) = fixed_w { wrap.w(fw) } else { wrap.grow(w_grow).min_w(0.0) };
+            wrap.child(
+                text_input(ed, type_xxs12(400.0))
+                    .key(key_s)
+                    .label(ph)
+                    .color(d.text)
+                    .placeholder(ph, d.caption)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_edit(move |s: &mut State| {
+                        let vec = if is_edit {
+                            &mut s.settings_ui.edit_models
+                        } else {
+                            &mut s.settings_ui.custom_models
+                        };
+                        while vec.len() <= idx {
+                            vec.push((TextEdit::default(), TextEdit::default(), TextEdit::default()));
+                        }
+                        match field {
+                            0 => &mut vec[idx].0,
+                            1 => &mut vec[idx].1,
+                            _ => &mut vec[idx].2,
+                        }
+                    }),
+            )
+        };
+        box_col = box_col.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(cell(format!("{prefix}-id-{idx}"), id_ed, "模型 ID", 1.2, None, 0))
+                .child(cell(format!("{prefix}-name-{idx}"), name_ed, "显示名（可选）", 1.0, None, 1))
+                .child(cell(format!("{prefix}-cw-{idx}"), cw_ed, "上下文 256K", 0.0, Some(92.0), 2))
+                .child(
+                    row()
+                        .key(format!("{prefix}-del-{idx}"))
+                        .role("button")
+                        .label("删除模型")
+                        .focusable(true)
+                        .w(26.0)
+                        .h(26.0)
+                        .radius(8.0)
+                        .center()
+                        .hover_fill(d.hover_danger)
+                        .child(icon(&icons::CLOSE, 11.0).color(d.error))
+                        .on_press(move |s: &mut State| {
+                            let vec = if is_edit {
+                                &mut s.settings_ui.edit_models
+                            } else {
+                                &mut s.settings_ui.custom_models
+                            };
+                            if idx < vec.len() {
+                                vec.remove(idx);
+                            }
+                        }),
+                ),
+        );
+    }
+    box_col.into()
 }
 
 pub(crate) fn resolve_dark_mode(theme_mode: &str, sys_dark: bool) -> bool {
@@ -1213,6 +1401,20 @@ fn render_general_section(
         d,
     ));
 
+    // 12.5 重启后端服务
+    c = c.child(flat_divider_row(
+        "重启后端服务",
+        Some("重新启动后台 Node Host 进程，保留现有会话与设置。"),
+        btn_md("gen-restart-host".into(), "重启服务", false, d)
+            .on_press(|s: &mut State| {
+                s.send(Cmd::RestartHost);
+                s.toast_msg = Some(("正在重启后端服务…".into(), s.last_clock + 3.0));
+            })
+            .into(),
+        true,
+        d,
+    ));
+
     // 13. 当前版本 (order 100 — 无底边分割线)
     c = c.child(
         row().w_full().py(16.0).child(
@@ -1241,6 +1443,26 @@ fn render_models_section(
             .color(d.tertiary)
             .wrap(),
     );
+    if !s.settings_ui.llm_providers.is_empty() {
+        let names: Vec<&str> = s
+            .settings_ui
+            .llm_providers
+            .iter()
+            .map(|(id, name)| if name.is_empty() { id.as_str() } else { name.as_str() })
+            .take(8)
+            .collect();
+        let suffix = if s.settings_ui.llm_providers.len() > 8 {
+            format!(" 等共 {} 个", s.settings_ui.llm_providers.len())
+        } else {
+            format!("（共 {} 个）", s.settings_ui.llm_providers.len())
+        };
+        c = c.child(
+            text(format!("已发现 LLM 提供商：{}{}", names.join("、"), suffix))
+                .font(type_t11(400.0))
+                .color(d.caption)
+                .wrap(),
+        );
+    }
 
     let prov_list: Vec<(String, String, String, Vec<String>, bool, Option<String>)> =
         if !s.settings_ui.configurable_providers.is_empty() {
@@ -1564,6 +1786,7 @@ fn render_models_section(
                     }
                     ed = ed.child(disc_box);
                 }
+                ed = ed.child(models_editor_block("mdl-edit-m", &s.settings_ui.edit_models, d, true));
             }
 
             ed = ed.child(
@@ -1588,12 +1811,34 @@ fn render_models_section(
                                     let mut full_path = ppath_save.clone();
                                     full_path.push("baseURL".to_string());
                                     let url = s.settings_ui.base_url_edit.text.trim().to_string();
-                                    let ops = if url.is_empty() {
-                                        json!([{"op": "unset", "path": full_path}])
+                                    let mut ops = vec![if url.is_empty() {
+                                        json!({"op": "unset", "path": full_path})
                                     } else {
-                                        json!([{"op": "set", "path": full_path, "value": url}])
-                                    };
-                                    s.mutate_host_setting(&pns_save, ops);
+                                        json!({"op": "set", "path": full_path, "value": url})
+                                    }];
+                                    let had_models = s
+                                        .settings_ui
+                                        .snapshot
+                                        .as_ref()
+                                        .and_then(|sn| sn.namespaces.get(&pns_save))
+                                        .and_then(|n| {
+                                            let mut cur = &n.value;
+                                            for seg in &ppath_save {
+                                                cur = cur.get(seg)?;
+                                            }
+                                            cur.get("models").and_then(Value::as_array)
+                                        })
+                                        .is_some_and(|a| !a.is_empty());
+                                    if !s.settings_ui.edit_models.is_empty() || had_models {
+                                        let mut m_path = ppath_save.clone();
+                                        m_path.push("models".to_string());
+                                        ops.push(json!({
+                                            "op": "set",
+                                            "path": m_path,
+                                            "value": serialize_custom_models(&s.settings_ui.edit_models)
+                                        }));
+                                    }
+                                    s.mutate_host_setting(&pns_save, Value::Array(ops));
                                 }
                             },
                         ),
@@ -1872,6 +2117,7 @@ fn render_models_section(
                                 ),
                         ),
                 )
+                .child(models_editor_block("mdl-custom-m", &s.settings_ui.custom_models, d, false))
                 .child(
                     row()
                         .w_full()
@@ -1897,6 +2143,7 @@ fn render_models_section(
                                     };
                                     let api = s.settings_ui.custom_api.clone();
                                     let env_ref = derive_key_ref(&pid);
+                                    let models = serialize_custom_models(&s.settings_ui.custom_models);
                                     s.mutate_host_setting(
                                         "llm-pi-ai",
                                         json!([{
@@ -1907,7 +2154,7 @@ fn render_models_section(
                                                 "baseUrl": url,
                                                 "api": api,
                                                 "apiKeyEnv": env_ref,
-                                                "models": []
+                                                "models": models
                                             }
                                         }]),
                                     );
@@ -1918,6 +2165,7 @@ fn render_models_section(
                                             value: key,
                                         });
                                     }
+                                    s.settings_ui.custom_models.clear();
                                     s.settings_ui.custom_provider_open = false;
                                     s.settings_ui.editing_provider = Some(pid.clone());
                                     s.settings_ui.selected_provider = pid;
@@ -2507,17 +2755,40 @@ fn render_preset_cards_grid(
                             .hover_fill(d.hover)
                             .child(icon(&icons::EYE, 14.0).color(d.tertiary))
                             .on_press(move |s: &mut State| {
-                                s.settings_ui.preset_expanded = if s.settings_ui.preset_expanded.as_deref() == Some(id_exp.as_str()) {
-                                    None
+                                if s.settings_ui.preset_expanded.as_deref() == Some(id_exp.as_str()) {
+                                    s.settings_ui.preset_expanded = None;
                                 } else {
-                                    Some(id_exp.clone())
-                                };
+                                    s.settings_ui.preset_expanded = Some(id_exp.clone());
+                                    if !s.settings_ui.preset_details.contains_key(&id_exp)
+                                        && !s.settings_ui.preset_loading.contains(&id_exp)
+                                    {
+                                        s.settings_ui.preset_loading.insert(id_exp.clone());
+                                        s.send(Cmd::ReadAgentPreset {
+                                            preset_id: id_exp.clone(),
+                                        });
+                                    }
+                                }
                             }),
                     ),
             );
 
             if expanded {
-                let raw = if raw_desc.is_empty() { "暂无详细配置数据。".to_string() } else { raw_desc.clone() };
+                let raw = if s.settings_ui.preset_loading.contains(id) {
+                    "加载配置中…".to_string()
+                } else {
+                    match s.settings_ui.preset_details.get(id) {
+                        Some(Ok(content)) if !content.trim().is_empty() => content.clone(),
+                        Some(Err(err)) => {
+                            if raw_desc.is_empty() {
+                                format!("读取预设配置失败：{err}")
+                            } else {
+                                format!("读取预设配置失败：{err}\n\n{raw_desc}")
+                            }
+                        }
+                        _ if !raw_desc.is_empty() => raw_desc.clone(),
+                        _ => "暂无详细配置数据。".to_string(),
+                    }
+                };
                 card = card.child(
                     col()
                         .w_full()
@@ -2816,53 +3087,55 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
     let d = dsw(s.dark);
     let q = s.shortcuts_ui.search_edit.text.trim().to_lowercase();
 
-    let groups: [(&str, &[(&str, &[&str])]); 4] = [
+    let groups: [(&str, &[(Option<&str>, &str, &[&str])]); 4] = [
         (
             "",
             &[
-                ("新建会话", &["Ctrl", "N"]),
-                ("搜索会话", &["Ctrl", "K"]),
-                ("切换左侧栏", &["Ctrl", "B"]),
-                ("切换右侧栏", &["Ctrl", "Shift", "B"]),
-                ("在资源管理器打开", &["Ctrl", "Alt", "O"]),
-                ("添加工作区", &["Ctrl", "O"]),
-                ("打开工作区文件", &["Ctrl", "P"]),
-                ("新建终端标签", &["Ctrl", "`"]),
-                ("新建浏览器标签", &["Ctrl", "T"]),
-                ("分栏预览右侧栏", &["Ctrl", "\\"]),
-                ("右侧栏全屏切换", &["Ctrl", "Alt", "Enter"]),
-                ("关闭右侧栏标签", &["Ctrl", "W"]),
-                ("刷新右侧栏标签", &["Ctrl", "R"]),
-                ("打开设置", &["Ctrl", ","]),
-                ("打开快捷键", &["Ctrl", "/"]),
+                (Some("new_session"), "新建会话", &["Ctrl", "N"]),
+                (Some("focus_search"), "搜索会话", &["Ctrl", "K"]),
+                (Some("find_in_chat"), "会话内搜索", &["Ctrl", "F"]),
+                (Some("toggle_sidebar"), "切换左侧栏", &["Ctrl", "B"]),
+                (Some("toggle_right_sidebar"), "切换右侧栏", &["Ctrl", "Shift", "B"]),
+                (Some("focus_guide"), "打开开始面板", &["Ctrl", "Alt", "G"]),
+                (Some("open_explorer"), "在资源管理器打开", &["Ctrl", "Alt", "O"]),
+                (Some("add_workspace"), "添加工作区", &["Ctrl", "O"]),
+                (Some("open_workspace_files"), "打开工作区文件", &["Ctrl", "Alt", "F"]),
+                (Some("new_terminal"), "新建终端标签", &["Ctrl", "`"]),
+                (Some("new_browser"), "新建浏览器标签", &["Ctrl", "T"]),
+                (Some("split_right_pane"), "分栏预览右侧栏", &["Ctrl", "\\"]),
+                (Some("toggle_right_fullscreen"), "右侧栏全屏切换", &["Ctrl", "Alt", "Enter"]),
+                (Some("close_right_tab"), "关闭右侧栏标签", &["Ctrl", "W"]),
+                (Some("refresh_right_tab"), "刷新右侧栏标签", &["Ctrl", "R"]),
+                (Some("toggle_settings"), "打开设置", &["Ctrl", ","]),
+                (Some("open_shortcuts"), "打开快捷键", &["Ctrl", "/"]),
             ],
         ),
         (
             "消息输入",
             &[
-                ("发送消息", &["Enter"]),
-                ("换行", &["Shift", "Enter"]),
-                ("繁忙时另一发送模式", &["Ctrl", "Enter"]),
-                ("停止当前生成（连按）", &["Esc", "Esc"]),
-                ("召回历史输入", &["↑", "↓"]),
+                (None, "发送消息", &["Enter"]),
+                (None, "换行", &["Shift", "Enter"]),
+                (None, "繁忙时另一发送模式", &["Ctrl", "Enter"]),
+                (None, "停止当前生成（连按）", &["Esc", "Esc"]),
+                (None, "召回历史输入", &["↑", "↓"]),
             ],
         ),
         (
             "菜单与弹层",
             &[
-                ("触发命令 / 技能菜单", &["/"]),
-                ("触发文件 / 会话引用", &["@"]),
-                ("菜单项导航", &["↑", "↓"]),
-                ("确认补全", &["Enter"]),
-                ("关闭菜单 / 弹窗", &["Esc"]),
+                (None, "触发命令 / 技能菜单", &["/"]),
+                (None, "触发文件 / 会话引用", &["@"]),
+                (None, "菜单项导航", &["↑", "↓"]),
+                (None, "确认补全", &["Enter"]),
+                (None, "关闭菜单 / 弹窗", &["Esc"]),
             ],
         ),
         (
             "审批区域",
             &[
-                ("批准本次工具执行", &["Y"]),
-                ("拒绝并提出建议", &["N"]),
-                ("切换多问答题卡", &["Tab"]),
+                (None, "批准本次工具执行", &["Enter / Y"]),
+                (None, "拒绝当前请求", &["Esc / N"]),
+                (None, "切换待处理卡片", &["Tab"]),
             ],
         ),
     ];
@@ -2887,7 +3160,10 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
                 .center()
                 .hover_fill(d.hover)
                 .child(icon(&icons::CLOSE, 14.0).color(d.text))
-                .on_press(|s: &mut State| s.shortcuts_ui.open = false),
+                .on_press(|s: &mut State| {
+                    s.shortcuts_ui.recording_id = None;
+                    s.shortcuts_ui.open = false;
+                }),
         );
 
     let search_bar = row()
@@ -2938,15 +3214,19 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
     let mut list = col().w_full().px(16.0).pb(16.0).gap(4.0);
     let mut total_hits = 0usize;
     for (g_title, entries) in groups {
-        let matched: Vec<(&str, &[&str])> = entries
-            .iter()
-            .copied()
-            .filter(|(lbl, keys)| {
-                q.is_empty()
-                    || lbl.to_lowercase().contains(&q)
-                    || keys.iter().any(|k| k.to_lowercase().contains(&q))
-            })
-            .collect();
+        let mut matched: Vec<(Option<&str>, &str, Vec<String>)> = Vec::new();
+        for (act_id, lbl, def_keys) in entries {
+            let keys: Vec<String> = act_id
+                .and_then(|id| s.custom_shortcuts.get(id))
+                .map(|chord| chord.split('+').map(|p| p.trim().to_string()).collect())
+                .unwrap_or_else(|| def_keys.iter().map(|k| (*k).to_string()).collect());
+            if q.is_empty()
+                || lbl.to_lowercase().contains(&q)
+                || keys.iter().any(|k| k.to_lowercase().contains(&q))
+            {
+                matched.push((*act_id, *lbl, keys));
+            }
+        }
         if matched.is_empty() {
             continue;
         }
@@ -2961,19 +3241,55 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
                     .pb(4.0),
             );
         }
-        for (lbl, keys) in matched {
-            let mut caps = row().gap(4.0).center_y();
-            for k in keys {
-                caps = caps.child(
-                    row()
-                        .h(26.0)
-                        .px(10.0)
-                        .radius(10.0)
-                        .center()
-                        .fill(d.module_platform)
-                        .child(text((*k).to_string()).font(mono_style(11.5, 16.0)).color(d.secondary)),
-                );
-            }
+        for (act_id, lbl, keys) in matched {
+            let is_rec = act_id.is_some_and(|id| s.shortcuts_ui.recording_id.as_deref() == Some(id));
+            let caps: El = if is_rec {
+                row()
+                    .h(26.0)
+                    .px(10.0)
+                    .radius(10.0)
+                    .center()
+                    .fill(d.blue.alpha(0.16))
+                    .border(0.8, d.blue)
+                    .child(text("请按下快捷键…").font(type_xxs12(500.0)).color(d.blue))
+                    .into()
+            } else {
+                let mut r_caps = row().gap(4.0).center_y();
+                for k in &keys {
+                    r_caps = r_caps.child(
+                        row()
+                            .h(26.0)
+                            .px(10.0)
+                            .radius(10.0)
+                            .center()
+                            .fill(d.module_platform)
+                            .child(text(k.clone()).font(mono_style(11.5, 16.0)).color(d.secondary)),
+                    );
+                }
+                r_caps.into()
+            };
+            let right_el: El = if let Some(id) = act_id {
+                let id_owned = id.to_string();
+                row()
+                    .key(format!("shortcut-rec-{id}"))
+                    .role("button")
+                    .label(format!("自定义快捷键：{lbl}"))
+                    .focusable(true)
+                    .radius(10.0)
+                    .hover_fill(d.hover)
+                    .child(caps)
+                    .on_press(move |s: &mut State| {
+                        s.shortcuts_ui.recording_id =
+                            if s.shortcuts_ui.recording_id.as_deref() == Some(id_owned.as_str()) {
+                                None
+                            } else {
+                                Some(id_owned.clone())
+                            };
+                    })
+                    .into()
+            } else {
+                caps
+            };
             list = list.child(
                 row()
                     .w_full()
@@ -2985,7 +3301,7 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
                     .hover_fill(d.hover)
                     .child(text(lbl).font(type_xs13(400.0)).color(d.text))
                     .child(spacer())
-                    .child(caps),
+                    .child(right_el),
             );
         }
     }
@@ -3008,14 +3324,26 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
         .child(
             row()
                 .key("shortcuts-reset-hint")
+                .role("button")
+                .label("恢复全部默认")
+                .focusable(true)
                 .h(28.0)
+                .px(8.0)
                 .gap(6.0)
+                .radius(8.0)
                 .center_y()
-                .child(icon(&icons::REFRESH, 12.0).color(d.tertiary))
-                .child(text("恢复全部默认").font(type_xxs12(400.0)).color(d.tertiary)),
+                .hover_fill(d.hover)
+                .child(icon(&icons::REFRESH, 12.0).color(d.secondary))
+                .child(text("恢复全部默认").font(type_xxs12(400.0)).color(d.secondary))
+                .on_press(|s: &mut State| {
+                    s.custom_shortcuts.clear();
+                    s.shortcuts_ui.recording_id = None;
+                    crate::save_settings(s);
+                    crate::show_toast(s, "已恢复全部默认快捷键");
+                }),
         )
         .child(spacer())
-        .child(text("桌面默认键位").font(type_xxs12(400.0)).color(d.caption));
+        .child(text("点击键位可录制自定义快捷键").font(type_xxs12(400.0)).color(d.caption));
 
     let body = col()
         .w_full()

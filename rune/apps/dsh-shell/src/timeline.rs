@@ -291,12 +291,25 @@ fn approval_card(s: &State, r: &Row, info: &ApprovalInfo) -> El {
         .filter(|t| !t.is_empty())
         .unwrap_or(&info.reason);
 
+    let active_idx = s.active_approval_idx;
+    let pending_pos = s
+        .waterfalls
+        .iter()
+        .filter(|x| x.session_id == s.selected.as_deref().unwrap_or("") && x.answered.is_none())
+        .position(|x| wf.is_some_and(|cur| cur.event_id == x.event_id));
+    let is_active_pending = wf.is_some()
+        && info.outcome.is_none()
+        && pending_pos.is_some_and(|p| p == active_idx);
+
     let mut card = col()
         .key(format!("approval-card-{}", r.id))
         .w_full()
         .radius(10.0)
         .fill(bg)
-        .border(0.8, accent.alpha(0.35))
+        .border(
+            if is_active_pending { 1.4 } else { 0.8 },
+            if is_active_pending { d.blue } else { accent.alpha(0.35) },
+        )
         .px(12.0)
         .py(10.0)
         .gap(6.0)
@@ -407,8 +420,45 @@ fn user_bubble(s: &State, r: &Row) -> El {
     }
 
     if !r.attachments.is_empty() {
+        let sid = s.selected.as_deref().unwrap_or("");
         let mut chips = row().gap(6.0).flex_wrap();
-        for att in &r.attachments {
+        for (att_idx, att) in r.attachments.iter().enumerate() {
+            let att_key = att
+                .attachment_id
+                .as_deref()
+                .filter(|aid| !aid.is_empty() && !sid.is_empty())
+                .map(|aid| format!("{sid}:{aid}"));
+            if att.kind == "image"
+                && let Some(ref key) = att_key
+                && let Some((px, (iw, ih), _)) = s.attachment_pixels.get(key)
+            {
+                let fw = (*iw).max(1) as f32;
+                let fh = (*ih).max(1) as f32;
+                let scale = (160.0 / fw).min(120.0 / fh).min(1.0);
+                let tw = (fw * scale).max(36.0);
+                let th = (fh * scale).max(36.0);
+                let k_open = key.clone();
+                let n_open = if att.name.is_empty() {
+                    "图片附件".to_string()
+                } else {
+                    att.name.clone()
+                };
+                chips = chips.child(
+                    row()
+                        .key(format!("user-att-img-{}-{att_idx}", r.id))
+                        .role("button")
+                        .label(format!("预览图片：{n_open}"))
+                        .focusable(true)
+                        .radius(8.0)
+                        .border(0.8, d.border_l2)
+                        .hover_fill(d.hover)
+                        .child(el().size(tw, th).radius(8.0).clip_rounded(8.0).pixels(px))
+                        .on_press(move |s: &mut State| {
+                            s.lightbox_attachment = Some((k_open.clone(), n_open.clone()));
+                        }),
+                );
+                continue;
+            }
             let ic = if att.kind == "image" { &icons::DELIVER_DOC } else { &icons::PAPERCLIP };
             let sz = if att.size > 0 {
                 format!(" ({}KB)", (att.size / 1024).max(1))
@@ -523,7 +573,7 @@ fn trigger_node(s: &State, r: &Row) -> El {
 fn reasoning_row(s: &State, r: &Row) -> El {
     let d = dsw(s.dark);
     let rid = r.id;
-    let expanded = s.expanded_tools.contains(&rid);
+    let expanded = s.is_tool_expanded(rid);
     let chars = r.text.chars().count();
     let preview = r.text.lines().next().unwrap_or("").trim();
 
@@ -549,9 +599,7 @@ fn reasoning_row(s: &State, r: &Row) -> El {
         })
         .child(icon(if expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 11.5).color(d.tertiary))
         .on_press(move |s: &mut State| {
-            if !s.expanded_tools.remove(&rid) {
-                s.expanded_tools.insert(rid);
-            }
+            s.toggle_tool_expanded(rid);
         });
 
     let mut box_el = col().key(format!("reasoning-{rid}")).w_full().child(hdr);
@@ -578,7 +626,7 @@ fn reasoning_row(s: &State, r: &Row) -> El {
 fn compaction_item(s: &State, r: &Row) -> El {
     let d = dsw(s.dark);
     let rid = r.id;
-    let expanded = s.expanded_tools.contains(&rid);
+    let expanded = s.is_tool_expanded(rid);
     let cmp = r.compaction.as_ref();
     let label = if let Some(c) = cmp {
         if c.shadowed_items > 0 {
@@ -605,9 +653,7 @@ fn compaction_item(s: &State, r: &Row) -> El {
         .child(icon(if expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 11.0).color(d.tertiary))
         .child(el().grow(1.0).h(0.8).fill(d.border_l2))
         .on_press(move |s: &mut State| {
-            if !s.expanded_tools.remove(&rid) {
-                s.expanded_tools.insert(rid);
-            }
+            s.toggle_tool_expanded(rid);
         });
 
     let mut out = col().key(format!("compact-{rid}")).w_full().py(4.0).gap(4.0).child(hdr);
@@ -807,6 +853,7 @@ fn render_diff_view(s: &State, diff: &ChangesDiff) -> El {
                 .child(text(blabel).font(type_t11(500.0)).color(bcol)),
         );
     }
+    let lang = crate::files_panel::ext_lang(&diff.display);
     for h in &diff.hunks {
         box_el = box_el.child(
             text(format!("@@ -{},{} +{},{} @@", h.old_start, h.old_lines, h.new_start, h.new_lines))
@@ -816,20 +863,39 @@ fn render_diff_view(s: &State, diff: &ChangesDiff) -> El {
                 .py(2.0),
         );
         for ln in h.lines.iter().take(120) {
-            let (bg, fg) = if ln.starts_with('+') {
-                (d.success_bg.alpha(0.65), d.success)
-            } else if ln.starts_with('-') {
-                (d.error_bg, d.error)
+            let (body_txt, kind) = if let Some(rest) = ln.strip_prefix('+') {
+                (rest, 1i8)
+            } else if let Some(rest) = ln.strip_prefix('-') {
+                (rest, -1i8)
+            } else if let Some(rest) = ln.strip_prefix(' ') {
+                (rest, 0i8)
             } else {
-                (Color::TRANSPARENT, d.secondary)
+                (ln.as_str(), 0i8)
             };
+            let (bg, fg, bar_c, prefix) = if kind > 0 {
+                (d.success_bg.alpha(0.65), d.text, d.success, "+")
+            } else if kind < 0 {
+                (d.error_bg, d.text, d.error, "-")
+            } else {
+                (Color::TRANSPARENT, d.secondary, Color::TRANSPARENT, " ")
+            };
+            let spans = crate::files_panel::highlight_single_line(lang, body_txt, s.dark);
+            let txt = if body_txt.is_empty() { " ".to_string() } else { body_txt.to_string() };
             box_el = box_el.child(
                 row()
                     .w_full()
-                    .px(10.0)
-                    .py(1.0)
                     .fill(bg)
-                    .child(text(ln.clone()).font(mono).color(fg).wrap().selectable(true)),
+                    .child(el().w(2.0).min_h(18.0).fill(bar_c))
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .px(8.0)
+                            .py(1.0)
+                            .gap(6.0)
+                            .child(text(prefix).font(mono).color(if kind == 0 { d.caption } else { bar_c }))
+                            .child(text(txt).font(mono).color(fg).spans(spans).wrap().selectable(true).grow(1.0).min_w(0.0)),
+                    ),
             );
         }
     }
@@ -1177,7 +1243,9 @@ fn turn_footer(
 
     bar = bar.child(spacer());
 
-    if let Some(bi) = boundary {
+    if let Some(bi) = boundary
+        && s.performance_usage != "compact"
+    {
         let total_in = bi.input_tokens + bi.cache_read + bi.cache_write;
         let tok_summary = if total_in + bi.output_tokens > 0 {
             format!("{} tok", fmt_tokens(total_in + bi.output_tokens))
@@ -1194,12 +1262,14 @@ fn turn_footer(
         } else {
             String::new()
         };
-        let chip_label = match (boundary_text, dur_s.is_empty(), tok_summary.is_empty()) {
-            (Some(bt), _, true) if !bt.is_empty() => bt.to_string(),
-            (_, false, false) => format!("{dur_s} · {tok_summary}"),
-            (_, false, true) => dur_s.clone(),
-            (_, true, false) => tok_summary.clone(),
-            _ => "本轮统计".to_string(),
+        let chip_label = if !tok_summary.is_empty() {
+            tok_summary.clone()
+        } else if let Some(bt) = boundary_text
+            && !bt.is_empty()
+        {
+            bt.to_string()
+        } else {
+            "本轮统计".to_string()
         };
         let open = s.turn_usage_popover == Some(turn_key);
         let hit_pct = if total_in > 0 {
@@ -1353,7 +1423,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
 
     let segments = group_turns(&s.timeline.rows);
     let total_turns = segments.len();
-    let mut nav_items: Vec<(u64, String)> = Vec::new();
+    let mut nav_items: Vec<(Option<u64>, Option<u64>, u64, String)> = Vec::new();
 
     for (seg_idx, seg) in segments.iter().enumerate() {
         let is_last_seg = seg_idx + 1 == total_turns;
@@ -1372,10 +1442,10 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             .copied()
             .find(|&idx| s.timeline.rows[idx].kind == RowKind::Assistant);
 
-        // 对标上游 transcriptView（compact/standard/verbose）与 turnProcessAlwaysOpen：
-        // verbose 全展开；compact 已完结且非失败自动折叠；standard（默认）仅在已完结、非中止/失败且存在最终正文回答时自动折叠。
+        // 对标上游 transcriptView（compact/standard/detailed/verbose）与 turnProcessAlwaysOpen：
+        // detailed/verbose 展开过程抽屉；compact 已完结且非失败自动折叠；standard（默认）仅在已完结、非中止/失败且存在最终正文回答时自动折叠。
         let auto_fold = match s.transcript_view.as_str() {
-            "verbose" => false,
+            "detailed" | "verbose" => false,
             "compact" => completed && !matches!(reason_kind, Some("error")),
             _ => completed
                 && closing_asst_idx.is_some()
@@ -1384,12 +1454,23 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
 
         // 提取第一句用户输入标题供 TurnNavigator 使用。
         let disp_turn = seg.turn_num.unwrap_or((seg_idx + 1) as u64);
+        let first_seq = seg
+            .indices
+            .iter()
+            .filter_map(|&idx| s.timeline.rows[idx].seq)
+            .min()
+            .or_else(|| seg.boundary_row.and_then(|(_, br)| br.seq));
         if let Some(uidx) = seg.indices.iter().copied().find(|&idx| matches!(s.timeline.rows[idx].kind, RowKind::User | RowKind::Trigger)) {
             let preview = s.timeline.rows[uidx].text.lines().next().unwrap_or("").trim();
             let short: String = preview.chars().take(28).collect();
-            nav_items.push((turn_key, if short.is_empty() { format!("第 {disp_turn} 轮") } else { short }));
+            nav_items.push((
+                seg.turn_num,
+                first_seq,
+                turn_key,
+                if short.is_empty() { format!("第 {disp_turn} 轮") } else { short },
+            ));
         } else {
-            nav_items.push((turn_key, format!("第 {disp_turn} 轮")));
+            nav_items.push((seg.turn_num, first_seq, turn_key, format!("第 {disp_turn} 轮")));
         }
 
         let mut process_indices: Vec<usize> = Vec::new();
@@ -1438,7 +1519,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                             .child(text("已停止").font(type_t11(500.0)).color(d.tertiary)),
                     );
                 }
-                turn_col = turn_col.child(msg_col);
+                turn_col = turn_col.child(wrap_tl_row(s, r.id, msg_col.into()));
                 continue;
             }
 
@@ -1451,21 +1532,23 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             }
 
             match r.kind {
-                RowKind::User => turn_col = turn_col.child(user_bubble(s, r)),
-                RowKind::Trigger => turn_col = turn_col.child(trigger_node(s, r)),
+                RowKind::User => turn_col = turn_col.child(wrap_tl_row(s, r.id, user_bubble(s, r))),
+                RowKind::Trigger => turn_col = turn_col.child(wrap_tl_row(s, r.id, trigger_node(s, r))),
                 RowKind::Approval => {
                     if let Some(info) = &r.approval {
-                        turn_col = turn_col.child(approval_card(s, r, info));
+                        turn_col = turn_col.child(wrap_tl_row(s, r.id, approval_card(s, r, info)));
                     }
                 }
-                RowKind::Compaction => turn_col = turn_col.child(compaction_item(s, r)),
+                RowKind::Compaction => turn_col = turn_col.child(wrap_tl_row(s, r.id, compaction_item(s, r))),
                 RowKind::ChangedFiles => {
                     if let Some(cf) = r.changed_files {
                         turn_col = turn_col.child(changed_files_card(s, cf.seq, cf.turn, &r.text));
                     }
                 }
                 RowKind::Error => {
-                    turn_col = turn_col.child(
+                    turn_col = turn_col.child(wrap_tl_row(
+                        s,
+                        r.id,
                         row()
                             .key(format!("err-row-{}", r.id))
                             .w_full()
@@ -1476,8 +1559,9 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                             .fill(d.error_bg)
                             .border(0.8, d.error.alpha(0.32))
                             .child(icon(&icons::CLOSE_CIRCLE_FILL, 14.0).color(d.error))
-                            .child(text(r.text.clone()).font(type_xxs12(400.0)).color(d.error).wrap().selectable(true).grow(1.0).min_w(0.0)),
-                    );
+                            .child(text(r.text.clone()).font(type_xxs12(400.0)).color(d.error).wrap().selectable(true).grow(1.0).min_w(0.0))
+                            .into(),
+                    ));
                 }
                 RowKind::Log => {
                     turn_col = turn_col.child(
@@ -1664,8 +1748,43 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
         );
     }
 
-    // TurnNavigator（多轮对话右侧快速定位条）
-    if nav_items.len() >= 2 {
+    // TurnNavigator（多轮对话右上角快速定位条，由 turn_outline 与已加载段落共同驱动）
+    let mut outline_entries: Vec<(u64, u64, String, Option<u64>)> = Vec::new();
+    if !s.timeline.turn_outline.is_empty() {
+        for o in &s.timeline.turn_outline {
+            let first_line = o.prompt.lines().next().unwrap_or("").trim();
+            let short: String = first_line.chars().take(28).collect();
+            let label = if short.is_empty() {
+                format!("第 {} 轮", o.turn)
+            } else {
+                short
+            };
+            let loaded_key = nav_items
+                .iter()
+                .find(|(tn, seq, _, _)| *tn == Some(o.turn) || *seq == Some(o.seq))
+                .map(|(_, _, tk, _)| *tk)
+                .or_else(|| {
+                    s.timeline
+                        .rows
+                        .iter()
+                        .find(|r| r.turn == Some(o.turn) || r.seq == Some(o.seq))
+                        .map(|r| r.id)
+                });
+            outline_entries.push((o.turn, o.seq, label, loaded_key));
+        }
+    } else {
+        for (idx, (tn, seq, tk, summary)) in nav_items.iter().enumerate() {
+            outline_entries.push((
+                tn.unwrap_or((idx + 1) as u64),
+                seq.unwrap_or(0),
+                summary.clone(),
+                Some(*tk),
+            ));
+        }
+    }
+
+    let has_turn_nav = outline_entries.len() >= 2;
+    if has_turn_nav {
         let open_nav = s.turn_nav_open;
         let nav_trigger = row()
             .key("turn-nav-pill")
@@ -1682,15 +1801,15 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             .border(0.8, d.border_l2)
             .shadow(4.0, 12.0, hexrgb(0x000000, if s.dark { 0.30 } else { 0.10 }))
             .child(icon(&icons::FLAT_LIST, 11.5).color(d.secondary))
-            .child(text(format!("{} 轮", nav_items.len())).font(type_t11(500.0)).color(d.secondary))
+            .child(text(format!("{} 轮", outline_entries.len())).font(type_t11(500.0)).color(d.secondary))
             .on_press(|s: &mut State| {
                 s.turn_nav_open = !s.turn_nav_open;
             });
 
-        let mut nav_wrap = col().pin(None, Some(14.0), Some(20.0), None).items_end().gap(6.0).child(nav_trigger);
+        let mut nav_wrap = col().pin(None, Some(10.0), Some(14.0), None).items_end().gap(6.0).child(nav_trigger);
         if open_nav {
             let mut list = col()
-                .w(210.0)
+                .w(216.0)
                 .max_h(260.0)
                 .px(6.0)
                 .py(6.0)
@@ -1700,35 +1819,168 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 .border(0.8, d.border_l2)
                 .shadow(8.0, 18.0, hexrgb(0x000000, if s.dark { 0.35 } else { 0.14 }))
                 .scroll(ScrollSpec { stick_bottom: false });
-            for (idx, (tkey, summary)) in nav_items.into_iter().enumerate() {
-                list = list.child(
-                    row()
-                        .key(format!("turn-nav-jump-{tkey}"))
-                        .role("button")
-                        .label(format!("跳转到第 {} 轮", idx + 1))
-                        .focusable(true)
-                        .w_full()
-                        .h(26.0)
-                        .px(8.0)
-                        .gap(6.0)
-                        .radius(6.0)
-                        .center_y()
-                        .hover_fill(d.hover)
-                        .child(text(format!("#{}", idx + 1)).font(type_t11(600.0)).color(d.blue))
-                        .child(text(summary).font(type_t11(400.0)).color(d.text).truncate().grow(1.0).min_w(0.0))
-                        .on_press_tx(move |s: &mut State, tx| {
+            for (idx, (tturn, tseq, summary, loaded_key)) in outline_entries.into_iter().enumerate() {
+                let mut item_row = row()
+                    .key(format!("turn-nav-jump-{tturn}-{idx}"))
+                    .role("button")
+                    .label(format!("跳转到第 {tturn} 轮"))
+                    .focusable(true)
+                    .w_full()
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .radius(6.0)
+                    .center_y()
+                    .hover_fill(d.hover)
+                    .child(text(format!("#{tturn}")).font(type_t11(600.0)).color(d.blue))
+                    .child(text(summary).font(type_t11(400.0)).color(d.text).truncate().grow(1.0).min_w(0.0));
+                if let Some(tkey) = loaded_key {
+                    let is_seg = nav_items.iter().any(|(_, _, k, _)| *k == tkey);
+                    let target_id = if is_seg {
+                        format!("turn-sec-{tkey}")
+                    } else {
+                        format!("tl-{tkey}")
+                    };
+                    item_row = item_row.on_press_tx(move |s: &mut State, tx| {
+                        s.turn_nav_open = false;
+                        tx.scroll_into_view(target_id.clone());
+                    });
+                } else {
+                    item_row = item_row
+                        .child(text("更早").font(type_t11(400.0)).color(d.caption))
+                        .on_press(move |s: &mut State| {
                             s.turn_nav_open = false;
-                            tx.scroll_into_view(format!("turn-sec-{tkey}"));
-                        }),
-                );
+                            s.load_older_through(tturn, tseq);
+                        });
+                }
+                list = list.child(item_row);
             }
             nav_wrap = nav_wrap.child(list);
         }
         container = container.child(nav_wrap);
     }
 
+    if s.chat_find_open {
+        let top_pin = if has_turn_nav { 44.0 } else { 10.0 };
+        let total = s.chat_find_matches.len();
+        let cur_num = if total == 0 {
+            0
+        } else {
+            s.chat_find_idx.min(total - 1) + 1
+        };
+        let count_lbl = format!("{cur_num}/{total}");
+        let prev_btn = row()
+            .key("chat-find-prev")
+            .role("button")
+            .label("上一匹配")
+            .focusable(true)
+            .w(22.0)
+            .h(22.0)
+            .radius(5.0)
+            .center()
+            .hover_fill(d.hover)
+            .child(icon(&icons::CHEVRON_UP, 11.0).color(d.secondary))
+            .on_press(|s: &mut State| {
+                let n = s.chat_find_matches.len();
+                if n > 0 {
+                    s.chat_find_idx = if s.chat_find_idx == 0 { n - 1 } else { s.chat_find_idx - 1 };
+                    s.pending_scroll_row = s.chat_find_matches.get(s.chat_find_idx).copied();
+                }
+            });
+        let next_btn = row()
+            .key("chat-find-next")
+            .role("button")
+            .label("下一匹配")
+            .focusable(true)
+            .w(22.0)
+            .h(22.0)
+            .radius(5.0)
+            .center()
+            .hover_fill(d.hover)
+            .child(icon(&icons::CHEVRON_DOWN, 11.0).color(d.secondary))
+            .on_press(|s: &mut State| {
+                let n = s.chat_find_matches.len();
+                if n > 0 {
+                    s.chat_find_idx = (s.chat_find_idx + 1) % n;
+                    s.pending_scroll_row = s.chat_find_matches.get(s.chat_find_idx).copied();
+                }
+            });
+        let close_btn = row()
+            .key("chat-find-close")
+            .role("button")
+            .label("关闭会话内搜索")
+            .focusable(true)
+            .w(22.0)
+            .h(22.0)
+            .radius(5.0)
+            .center()
+            .hover_fill(d.hover)
+            .child(icon(&icons::CLOSE, 11.0).color(d.secondary))
+            .on_press(|s: &mut State| {
+                s.chat_find_open = false;
+                s.chat_find_matches.clear();
+                s.chat_find_last_query.clear();
+            });
+        container = container.child(
+            row()
+                .key("chat-find-bar")
+                .pin(None, Some(top_pin), Some(14.0), None)
+                .h(34.0)
+                .px(8.0)
+                .gap(5.0)
+                .radius(10.0)
+                .center_y()
+                .fill(d.elevated_fill)
+                .border(0.8, d.border_l2)
+                .shadow(4.0, 14.0, hexrgb(0x000000, if s.dark { 0.35 } else { 0.14 }))
+                .child(icon(&icons::SEARCH, 13.0).color(d.tertiary))
+                .child(
+                    text_input(&s.chat_find_edit, type_xxs12(400.0))
+                        .key("chat-find-input")
+                        .label("在当前对话中搜索")
+                        .color(d.text)
+                        .placeholder("搜索对话内容…", d.caption)
+                        .w(164.0)
+                        .on_edit(|s: &mut State| &mut s.chat_find_edit)
+                        .on_submit(|s: &mut State, _| {
+                            let n = s.chat_find_matches.len();
+                            if n > 0 {
+                                s.chat_find_idx = (s.chat_find_idx + 1) % n;
+                                s.pending_scroll_row = s.chat_find_matches.get(s.chat_find_idx).copied();
+                            }
+                        }),
+                )
+                .child(text(count_lbl).font(type_t11(500.0)).color(d.tertiary))
+                .child(prev_btn)
+                .child(next_btn)
+                .child(close_btn),
+        );
+    }
+
     let _ = (t, type_xs13(400.0));
     container.into()
+}
+
+fn wrap_tl_row(s: &State, rid: u64, child: El) -> El {
+    let is_match = s.chat_find_open && s.chat_find_matches.contains(&rid);
+    if !is_match {
+        return col().key(format!("tl-{rid}")).w_full().child(child).into();
+    }
+    let d = dsw(s.dark);
+    let is_active = s.chat_find_matches.get(s.chat_find_idx).copied() == Some(rid);
+    col()
+        .key(format!("tl-{rid}"))
+        .w_full()
+        .radius(10.0)
+        .px(3.0)
+        .py(3.0)
+        .fill(d.blue.alpha(if is_active { 0.10 } else { 0.05 }))
+        .border(
+            if is_active { 1.2 } else { 0.8 },
+            d.blue.alpha(if is_active { 0.55 } else { 0.25 }),
+        )
+        .child(child)
+        .into()
 }
 
 fn render_process_drawer(

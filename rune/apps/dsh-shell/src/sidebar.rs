@@ -751,13 +751,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .lead(icon(&icons::RIGHT_UP, 16.0).color(d.menu_icon))
                         .on_select(|s: &mut State| {
                             s.account_menu_open = false;
-                            if let Some(url) = s.web_url.clone()
-                                && s.compat_enabled
-                            {
-                                crate::open_in_browser(&url);
-                            } else {
-                                s.open_settings("通用设置");
-                            }
+                            s.feedback_dialog_open = true;
                         }),
                 )
                 .item(

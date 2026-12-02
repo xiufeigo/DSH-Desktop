@@ -55,6 +55,7 @@ pub struct UserAttachment {
     pub name: String,
     pub size: u64,
     pub mime: String,
+    pub attachment_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1117,6 +1118,12 @@ impl Timeline {
                                         .and_then(Value::as_str)
                                         .unwrap_or("image/png")
                                         .to_string(),
+                                    attachment_id: b
+                                        .get("attachmentId")
+                                        .or_else(|| b.get("id"))
+                                        .or_else(|| b.get("uri"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string),
                                 });
                             }
                             "file" | "attachment" | "document" => {
@@ -1136,6 +1143,12 @@ impl Timeline {
                                         .and_then(Value::as_str)
                                         .unwrap_or("")
                                         .to_string(),
+                                    attachment_id: b
+                                        .get("attachmentId")
+                                        .or_else(|| b.get("id"))
+                                        .or_else(|| b.get("uri"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string),
                                 });
                             }
                             _ => {}
@@ -1296,6 +1309,13 @@ impl Timeline {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                if self.model_spec.is_none() && !model.is_empty() {
+                    self.model_spec = Some(if !provider.is_empty() {
+                        format!("{provider}/{model}")
+                    } else {
+                        model.clone()
+                    });
+                }
                 let traj_id = self.alloc_id();
                 self.trajectory.push(TrajectoryEntry {
                     id: traj_id,
@@ -3668,4 +3688,26 @@ mod tests {
         assert_eq!(tl.turn_outline[0].prompt, "hi");
     }
 
+    #[test]
+    fn request_header_populates_historical_model_spec_fallback() {
+        let mut tl = Timeline::default();
+        assert_eq!(tl.model_spec, None);
+        tl.fold(&event_at("request/header", 100, json!({
+            "provider": "minimax-cn",
+            "model": "MiniMax-M2.7"
+        })));
+        assert_eq!(tl.model_spec.as_deref(), Some("minimax-cn/MiniMax-M2.7"));
+
+        // 仅当 model_spec 尚为空时由 request/header 补齐；后续显式 model/selection 覆盖之
+        tl.fold(&event_at("model/selection", 200, json!({
+            "provider": "stepfun",
+            "model": "step-5"
+        })));
+        assert_eq!(tl.model_spec.as_deref(), Some("stepfun/step-5"));
+        tl.fold(&event_at("request/header", 300, json!({
+            "provider": "openai",
+            "model": "gpt-6"
+        })));
+        assert_eq!(tl.model_spec.as_deref(), Some("stepfun/step-5"));
+    }
 }

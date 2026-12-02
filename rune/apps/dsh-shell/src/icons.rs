@@ -194,6 +194,11 @@ pub fn open_in_app_label(id: &str) -> &str {
     }
 }
 
+pub static COMPASS: Icon = Icon::svg(
+    "dsh-compass",
+    r#"<svg viewBox="0 0 16 16" fill="none"><path d="M8 14C11.3137 14 14 11.3137 14 8C14 4.68629 11.3137 2 8 2C4.68629 2 2 4.68629 2 8C2 11.3137 4.68629 14 8 14Z" stroke="currentColor"/><path d="M10.6101 5.39014L8.99014 8.99014L5.39014 10.6101L7.01014 7.01014L10.6101 5.39014Z" fill="currentColor"/></svg>"#,
+);
+
 /// 动态渲染 ContextMeter 14×14 环形进度 SVG 并按 (percent, dark) 缓存 Pixels。
 pub fn context_ring(percent: u8, dark: bool) -> rune::Pixels {
     static CACHE: OnceLock<Mutex<HashMap<(u8, bool), rune::Pixels>>> = OnceLock::new();

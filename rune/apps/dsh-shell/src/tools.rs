@@ -668,7 +668,7 @@ fn render_expanded_body(s: &State, key_base: &str, ti: &ToolRowInfo, args: Optio
 pub(crate) fn render_tool_row(s: &State, r: &Row, ti: &ToolRowInfo, depth: usize) -> El {
     let d = dsw(s.dark);
     let expand_key = if depth == 0 { r.id } else { fnv1a_sub_key(&ti.call_id, depth) };
-    let expanded = s.expanded_tools.contains(&expand_key);
+    let expanded = s.is_tool_expanded(expand_key);
     let parsed_args = parse_json_args(&ti.args_full);
     let (sem_icon, action_label, target) = tool_presentation(&ti.name, parsed_args.as_ref(), &ti.args_full);
 
@@ -764,9 +764,7 @@ pub(crate) fn render_tool_row(s: &State, r: &Row, ti: &ToolRowInfo, depth: usize
     hdr = hdr
         .child(icon(if expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 12.0).color(d.tertiary))
         .on_press(move |s: &mut State| {
-            if !s.expanded_tools.remove(&expand_key) {
-                s.expanded_tools.insert(expand_key);
-            }
+            s.toggle_tool_expanded(expand_key);
         });
 
     let mut card = col()

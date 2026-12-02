@@ -15,8 +15,9 @@ license = "MIT"
 [workspace.dependencies]
 # Spike 0.2：pin 与 opencode-rune 相同的已知良好 rev（15041b21）。
 # 升级流程：改 rev → cargo update → 全量验证（见 docs/rune-native-client-plan.md 第 11.3 节）。
-rune = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9", default-features = false, features = ["accessibility", "svg"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9", default-features = false, features = ["accessibility", "svg", "segmenter-dictionaries"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
 
 # Rune 的 vendored patch 全部与其同 rev（vendor 目录在 rune 仓库内部）。
 [patch.crates-io]

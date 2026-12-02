@@ -432,7 +432,7 @@ fn open_app_trigger_view(s: &State) -> (String, String, Option<rune::Pixels>) {
     (cur_id, label, px)
 }
 
-fn launch_open_in_app(s: &mut State, app_id: &str, cwd: &str) {
+pub(crate) fn launch_open_in_app(s: &mut State, app_id: &str, cwd: &str) {
     if cwd.is_empty() {
         return;
     }
@@ -775,7 +775,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
     };
 
     // 1. 左侧：多级 subagent 面包屑 + 当前标题 + 子智能体数量徽标 + 只读 preset 标签
-    let mut left = row().gap(8.0).center_y().grow(1.0).min_w(0.0);
+    let mut left = row().gap(8.0).center_y().grow(1.0).min_w(0.0).clip_rounded(0.0);
     if let Some(sid) = &s.selected {
         for (aid, atitle) in ancestor_chain(s, sid) {
             left = left.child(
@@ -796,10 +796,12 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
             );
         }
     }
-    let mut title_el = text(title).font(type_s14(500.0)).color(d.text).truncate().min_w(0.0);
-    if right_open {
-        title_el = title_el.max_w(108.0);
-    }
+    let title_el = text(title)
+        .font(type_s14(500.0))
+        .color(d.text)
+        .truncate()
+        .shrink()
+        .min_w(0.0);
     left = left.child(title_el);
 
     // 子智能体数量徽标：优先用 timeline.subagents，补充 s.sessions 里的直属子会话
@@ -970,6 +972,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
         .pl(7.0)
         .pr(if right_open { 7.0 } else { 6.0 })
         .gap(5.0)
+        .radius(4.0)
         .center_y()
         .hover_fill(d.hover)
         .child(match &default_app_icon {
@@ -983,7 +986,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
         .key("open-in-app-split")
         .h(24.0)
         .center_y()
-        .radius(6.0)
+        .radius(4.0)
         .border(0.5, d.border_l4)
         .child(open_app_main.on_press(move |s: &mut State| {
             launch_open_in_app(s, &app_main, &cwd_main);
@@ -994,6 +997,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                 .key("open-in-app-more-vis")
                 .w(20.0)
                 .h(24.0)
+                .radius(4.0)
                 .center()
                 .hover_fill(d.hover)
                 .child(icon(&icons::CHEVRON_DOWN, 10.0).color(d.secondary));
@@ -1225,6 +1229,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
         .px(if right_open { 12.0 } else { 18.0 })
         .gap(if right_open { 6.0 } else { 8.0 })
         .center_y()
+        .clip_rounded(0.0)
         .child(left)
         .child(status_el)
         .child(jobs_popover_action(s, layers))

@@ -551,3 +551,27 @@ composer（官方布局全选择器/附件/拖拽/粘贴/历史召回）、侧�
 - Headless `--snap` visual verification (`--theme light|dark --settle --scale 1`): 13/13 scenes inspected spotless (`permrisk`, `modelsel-long`, `settings` light/dark, `settings-plugins`, `settings-models`, `settings-account`, `settings-presets`, `plugins`, `schedules`, `shortcuts`, `dirpicker`, `demo`).
 - `python rune/scripts/uia-verify/run_batch.py`: **BATCH RESULT: 4/4** (`build`, `pin/archive` 8/8, `@session` 2/2, `interact_full` 16/16 + `F1` skipped).
 - Live smoke (`DSH_SHELL_SMOKE=1`, `DSH_SHELL_SMOKE_MODEL="stepfun/step-5"`): exited `SMOKE_RC=0` with `turn/end reason.kind=completed`.
+
+## Wave 6 — Native Terminal, CDP Browser, Icon/ICU4X, Layout & Functional Parity
+
+### Key Engineering & Parity Additions
+- **ICU4X CJK Segmentation & Windows EXE/Taskbar Icon**:
+  - Enabled `"segmenter-dictionaries"` feature on `rune` in `rune/Cargo.toml`, eliminating `ICU4X data error: No segmentation model for complex script: Chinese/Japanese` stderr spam (`ICU4X=0`).
+  - Added `rune/apps/dsh-shell/build.rs` (`winresource` embedding `build/icon.ico` as resource `#1` with `/STACK:8388608`) and `rune::set_app_icon` / `rune::set_app_icon_resource(1)` in `main.rs` (`RT_GROUP_ICON_IDS=[1]`).
+- **Right Sidebar (Opencode-Rune Native Architecture)**:
+  - **Guide Panel (`right_sidebar.rs`, `icons.rs`)**: 1:1 centered `56px` `COMPASS` icon + 3 `380px` rounded pill cards (`工作区文件`, `终端`, `浏览器`) replacing guide tabs in-place (`replaceTab`).
+  - **GPU VT100 Terminal (`terminal_panel.rs`, `terminal_art.rs`)**: `vt100::Parser` (`5000` scrollback, OSC 2/52) rendered onto `rune::grid` with CJK `is_wide()` alignment, box-drawing/Block/Braille/Powerline glyph painting, selection + drag/double/triple click, IME preedit, `Ctrl+F` in-terminal find bar, `+ 新建` shell/attachable running terminal menu, auto `TerminalResize` on layout, removing the fake bottom input bar.
+  - **Embedded Headless Chromium/Edge Browser (`browser_engine.rs`)**: Lazy shared Edge/Chrome `--headless=new` CDP WebSocket engine with `Page.startScreencast` -> `NativeSurface` rendering, mouse/wheel/key/IME forwarding, back/forward history, download/dialog/popup sandboxing, and headless fallback card.
+  - **Files, Code, HTML Live Preview & Diff Viewers (`files_panel.rs`, `right_sidebar.rs`, `timeline.rs`)**: Filename filter bar, extension icons, `rune_kit::syntax` syntax highlighting + cached spans, `Ctrl+F` find-in-file, live HTML preview (`BrowserCmd::SetHtml`), per-file Open-in-App popover, 2px semantic diff edge bars, and split-diff intra-line highlight ranges.
+- **Layout & Functional Parity Fixes**:
+  - Fixed `El::pin(left, top, right, bottom)` coordinates on `TurnNavigator` and `chat-find-bar`; added `.clip_rounded(0.0)`, `.min_w(340.0)` on center column, responsive header chips, stacked queue-edit bar, and proportional flex split panes in `right_sidebar.rs`.
+  - Fixed single-line composer stats footer (`StatsPills` + fixed circular `ContextMeter`), historical `request/header` `model_spec` fallback, sidebar `"意见反馈"` opening `feedback_dialog_open`, `"detailed"` / `"verbose"` `transcript_view` persistence & auto-expand/manual collapse.
+  - Added host RPCs `RestartHost` (`force_respawn`), `agentPresets/read` (`"查看配置"` detail), `llm/listProviders` + custom model (`id`/`name`/`contextWindow`) editor, `subagent-model-selection-settings` multi-select model authorization, `Ctrl+Alt+G` (`FocusGuide`), `Ctrl+Alt+F` (`OpenWorkspaceFiles`), in-session `Ctrl+F` (`FindInChat`), click-to-record custom shortcut overrides + `"恢复全部默认"`, `Enter`/`Esc`/`Y`/`N`/`Tab` approval hotkeys, `session/attachment` lazy image thumbnails + lightbox, and `rune-notify` desktop notifications.
+
+### Wave 6 Verification
+- `cargo test -p dsh-session -p dsh-shell`: **45/45 + 33/33 passed**, **0 compiler warnings**; `cargo build -p dsh-shell` succeeded with **0 compiler warnings**.
+- `RT_GROUP_ICON_IDS=[1]` confirmed in `rune/target/debug/dsh-shell.exe`.
+- Headless `--snap` visual inspection across all 9 scenes (`demo`, `rightbar`, `rightbar-guide`, `rightbar-term`, `rightbar-browser`, `rightbar-narrow`, `rightbar-diff`, `settings`, `shortcuts`): all 9 exited `rc=0`, `TOTAL_ICU4X=0`, visually verified via `read_file`.
+- `python rune/scripts/uia-verify/run_batch.py`: **BATCH RESULT: 4/4** (`build`, `pin/archive roundtrip` 8/8, `@session reference`, `interact_full regression` 16/16).
+- Live smoke (`DSH_SHELL_SMOKE=1`, `DSH_SHELL_SMOKE_MODEL="stepfun/step-5"`): `SMOKE_RC=0`, `ICU4X=0`, `turn/end reason.kind=completed`.
+

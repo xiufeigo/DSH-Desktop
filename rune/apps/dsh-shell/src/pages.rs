@@ -28,6 +28,8 @@ pub(crate) struct PluginsUiState {
     pub(crate) official_f1_edit: TextEdit,
     pub(crate) official_f2_edit: TextEdit,
     pub(crate) official_secret_edit: TextEdit,
+    pub(crate) subagent_model_sel_enabled: bool,
+    pub(crate) subagent_allowed_models: Vec<(String, String)>,
     pub(crate) info_open: bool,
     pub(crate) component_filter_edit: TextEdit,
     pub(crate) uninstall_confirm: Option<String>,
@@ -58,6 +60,8 @@ impl Default for PluginsUiState {
             official_f1_edit: TextEdit::default(),
             official_f2_edit: TextEdit::default(),
             official_secret_edit: TextEdit::default(),
+            subagent_model_sel_enabled: false,
+            subagent_allowed_models: Vec::new(),
             info_open: false,
             component_filter_edit: TextEdit::default(),
             uninstall_confirm: None,
@@ -288,6 +292,28 @@ fn open_official_plugin(s: &mut State, id: &str) {
                 text_edit_from(&val_as_string(v.and_then(|o| o.get("maxDepth"))));
             s.plugins_ui.official_f2_edit =
                 text_edit_from(&val_as_string(v.and_then(|o| o.get("maxActiveSubagents"))));
+            let ms_v = snap
+                .and_then(|sn| {
+                    sn.namespaces
+                        .get("subagent-model-selection-settings")
+                        .or_else(|| sn.namespaces.get("subagent-model-selection"))
+                })
+                .map(|n| &n.value);
+            s.plugins_ui.subagent_model_sel_enabled = ms_v
+                .and_then(|o| o.get("enabled").and_then(Value::as_bool))
+                .unwrap_or(false);
+            s.plugins_ui.subagent_allowed_models = ms_v
+                .and_then(|o| o.get("allowedModels").and_then(Value::as_array))
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|it| {
+                            let prov = it.get("provider").and_then(Value::as_str)?;
+                            let mdl = it.get("model").and_then(Value::as_str)?;
+                            Some((prov.to_string(), mdl.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
         }
         "web-search" => {
             let v = snap
@@ -480,6 +506,173 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
             ));
         }
         "subagent" => {
+            let mut sub_model_sw = toggle_switch(
+                "plug-off-sub-model-toggle",
+                "允许 Agent 为子智能体选择模型",
+                s.plugins_ui.subagent_model_sel_enabled,
+                d,
+            );
+            if writable {
+                sub_model_sw = sub_model_sw.on_press(|s: &mut State| {
+                    s.plugins_ui.subagent_model_sel_enabled =
+                        !s.plugins_ui.subagent_model_sel_enabled;
+                });
+            }
+            let mut sub_model_box = col()
+                .w_full()
+                .pt(14.0)
+                .gap(10.0)
+                .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l2)
+                .child(
+                    text("模型选择")
+                        .font(type_s14(500.0))
+                        .color(d.text),
+                )
+                .child(flat_divider_row(
+                    "允许 Agent 为子智能体选择模型",
+                    Some("开启后，Agent 可以从下方授权模型中，为每个子智能体选择提供方、模型和推理强度。仅影响新会话。"),
+                    sub_model_sw,
+                    false,
+                    d,
+                ));
+
+            if s.plugins_ui.subagent_model_sel_enabled {
+                let mut groups_col = col().w_full().gap(8.0);
+                let mut seen_saved: HashSet<(String, String)> = HashSet::new();
+                if let Some(cat) = &s.catalog {
+                    for grp in &cat.groups {
+                        let g_name = if grp.name.is_empty() {
+                            grp.id.clone()
+                        } else {
+                            grp.name.clone()
+                        };
+                        let mut g_card = col()
+                            .w_full()
+                            .px(12.0)
+                            .py(10.0)
+                            .gap(6.0)
+                            .radius(12.0)
+                            .fill(d.layer_2)
+                            .border(0.5, d.border_l4)
+                            .child(text(g_name).font(type_xxs12(600.0)).color(d.secondary));
+                        for mdl in &grp.models {
+                            let prov_id = grp.id.clone();
+                            let mdl_id = mdl.id.clone();
+                            seen_saved.insert((prov_id.clone(), mdl_id.clone()));
+                            let checked = s
+                                .plugins_ui
+                                .subagent_allowed_models
+                                .iter()
+                                .any(|(p, m)| p == &prov_id && m == &mdl_id);
+                            let label = if mdl.name.is_empty() {
+                                mdl.id.clone()
+                            } else {
+                                mdl.name.clone()
+                            };
+                            let pv = prov_id.clone();
+                            let mv = mdl_id.clone();
+                            g_card = g_card.child(
+                                row()
+                                    .key(format!("sub-mdl-{prov_id}-{mdl_id}"))
+                                    .role("button")
+                                    .label(format!("{prov_id}/{mdl_id}"))
+                                    .focusable(true)
+                                    .w_full()
+                                    .h(28.0)
+                                    .px(6.0)
+                                    .gap(8.0)
+                                    .radius(6.0)
+                                    .center_y()
+                                    .hover_fill(d.hover)
+                                    .child(
+                                        row()
+                                            .w(16.0)
+                                            .h(16.0)
+                                            .radius(4.0)
+                                            .center()
+                                            .fill(if checked { d.brand_primary } else { Color::TRANSPARENT })
+                                            .border(0.8, if checked { d.brand_primary } else { d.border_l3 })
+                                            .child(if checked {
+                                                icon(&icons::CHECK, 11.0).color(d.inverted_fg).into()
+                                            } else {
+                                                el().w(0.0).h(0.0).into()
+                                            }),
+                                    )
+                                    .child(text(label).font(type_xs13(400.0)).color(d.text))
+                                    .child(text(mdl.id.clone()).font(type_t11(400.0)).color(d.tertiary).truncate())
+                                    .on_press(move |s: &mut State| {
+                                        if let Some(pos) = s
+                                            .plugins_ui
+                                            .subagent_allowed_models
+                                            .iter()
+                                            .position(|(p, m)| p == &pv && m == &mv)
+                                        {
+                                            s.plugins_ui.subagent_allowed_models.remove(pos);
+                                        } else {
+                                            s.plugins_ui
+                                                .subagent_allowed_models
+                                                .push((pv.clone(), mv.clone()));
+                                        }
+                                    }),
+                            );
+                        }
+                        groups_col = groups_col.child(g_card);
+                    }
+                }
+                let missing: Vec<(String, String)> = s
+                    .plugins_ui
+                    .subagent_allowed_models
+                    .iter()
+                    .filter(|pair| !seen_saved.contains(*pair))
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    let mut m_card = col()
+                        .w_full()
+                        .px(12.0)
+                        .py(10.0)
+                        .gap(6.0)
+                        .radius(12.0)
+                        .fill(d.layer_2)
+                        .border(0.5, d.border_l4)
+                        .child(text("已保存但当前不可用").font(type_xxs12(600.0)).color(d.warn_label));
+                    for (prov_id, mdl_id) in missing {
+                        let pv = prov_id.clone();
+                        let mv = mdl_id.clone();
+                        m_card = m_card.child(
+                            row()
+                                .key(format!("sub-mdl-missing-{prov_id}-{mdl_id}"))
+                                .role("button")
+                                .label(format!("移除 {prov_id}/{mdl_id}"))
+                                .focusable(true)
+                                .w_full()
+                                .h(28.0)
+                                .px(6.0)
+                                .gap(8.0)
+                                .radius(6.0)
+                                .center_y()
+                                .hover_fill(d.hover)
+                                .child(icon(&icons::CLOSE, 11.0).color(d.error))
+                                .child(text(format!("{prov_id} / {mdl_id}")).font(type_xxs12(400.0)).color(d.secondary))
+                                .on_press(move |s: &mut State| {
+                                    s.plugins_ui
+                                        .subagent_allowed_models
+                                        .retain(|(p, m)| !(p == &pv && m == &mv));
+                                }),
+                        );
+                    }
+                    groups_col = groups_col.child(m_card);
+                }
+                sub_model_box = sub_model_box.child(groups_col);
+            } else {
+                sub_model_box = sub_model_box.child(
+                    text("关闭后，子智能体使用配置的默认模型或继承父 Agent 的模型；已选模型会保留。")
+                        .font(type_xxs12(400.0))
+                        .color(d.tertiary)
+                        .wrap(),
+                );
+            }
+
             fields = fields
                 .child(flat_divider_row(
                     "最大递归深度",
@@ -508,7 +701,8 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                     ),
                     false,
                     d,
-                ));
+                ))
+                .child(sub_model_box);
         }
         _ => {
             let cred_ref = web_search_api_key_ref(s);
@@ -665,6 +859,42 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                                 s.plugins_ui.notice =
                                     Some(Err("请输入不小于 1 的整数。".into()));
                                 return;
+                            }
+                            if s.plugins_ui.subagent_model_sel_enabled
+                                && s.plugins_ui.subagent_allowed_models.is_empty()
+                            {
+                                s.plugins_ui.notice =
+                                    Some(Err("保存前请至少选择一个模型。".into()));
+                                return;
+                            }
+                            let ms_ns = s
+                                .settings_ui
+                                .snapshot
+                                .as_ref()
+                                .and_then(|sn| {
+                                    if sn.namespaces.contains_key("subagent-model-selection-settings") {
+                                        Some(("subagent-model-selection-settings", sn.namespaces.get("subagent-model-selection-settings")?.revision))
+                                    } else if sn.namespaces.contains_key("subagent-model-selection") {
+                                        Some(("subagent-model-selection", sn.namespaces.get("subagent-model-selection")?.revision))
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if let Some((ms_ns_name, ms_rev)) = ms_ns {
+                                let allowed: Vec<Value> = s
+                                    .plugins_ui
+                                    .subagent_allowed_models
+                                    .iter()
+                                    .map(|(p, m)| json!({"provider": p, "model": m}))
+                                    .collect();
+                                s.send(Cmd::MutateSettings {
+                                    ns: ms_ns_name.to_string(),
+                                    ops: json!([
+                                        {"op": "set", "path": ["enabled"], "value": s.plugins_ui.subagent_model_sel_enabled},
+                                        {"op": "set", "path": ["allowedModels"], "value": allowed},
+                                    ]),
+                                    expected_revision: Some(ms_rev),
+                                });
                             }
                         }
                         _ => {

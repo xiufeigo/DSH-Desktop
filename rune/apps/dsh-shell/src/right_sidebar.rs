@@ -2,14 +2,19 @@
 //! Guide / Files / DocumentPreview / ChangesReview / Plan / Subagent / Terminal / Browser）。
 //! 对标 dsh-client-ui-sidebar-right / dockkit / layout / plan / subagent / deliverables / browser。
 
+use crate::browser_engine::{BrowserCmd, cdp_modifiers, map_rune_key_to_cdp};
 use crate::files_panel::{self, DocPreviewState, FilesTreeState};
 use crate::net::{ChangesDiffHunk, Cmd, TerminalEnv, TerminalFrameKind, TerminalInfo, TerminalShell};
 use crate::terminal_panel::{self, TerminalTabState};
-use crate::theme::{dsw, dsw_kit, mono_style, type_s14, type_t11, type_xs13, type_xxs12};
+use crate::theme::{dsw, dsw_kit, hexrgb, mono_style, type_s14, type_t11, type_xs13, type_xxs12};
 use crate::{State, icons, open_in_browser, save_settings, show_toast, timeline};
 use dsh_session::Timeline;
 use dsh_session::reduce::RowKind;
-use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, TextEdit, col, el, icon, row, spacer, text, text_input};
+use rune::{
+    Align, Color, Cursor, Drag, El, Key, KeyEvent, NativeSurface, Phase, PointerButton,
+    PointerEvent, ScrollSpec, SurfaceFit, TextEdit, Tx, WheelEvent, col, el, icon, row, spacer,
+    text, text_input,
+};
 use rune_kit::{Placement, Popover};
 use std::collections::HashMap;
 
@@ -52,12 +57,21 @@ impl std::fmt::Debug for SubagentPreviewState {
 
 #[derive(Debug, Clone)]
 pub(crate) struct BrowserTabState {
+    pub(crate) tab_id: u64,
     pub(crate) url_edit: TextEdit,
     pub(crate) current_url: String,
+    pub(crate) title: String,
     pub(crate) history: Vec<String>,
     pub(crate) history_pos: usize,
+    pub(crate) can_go_back: bool,
+    pub(crate) can_go_forward: bool,
+    pub(crate) loading: bool,
     pub(crate) sandbox_enabled: bool,
     pub(crate) validation_error: Option<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) popup_notice: Option<String>,
+    pub(crate) native_surface: Option<NativeSurface>,
+    pub(crate) viewport_px: (u32, u32),
 }
 
 pub(crate) fn text_edit_from(s: &str) -> TextEdit {
@@ -71,12 +85,21 @@ impl BrowserTabState {
         let current = initial_url.unwrap_or_default();
         let history = if current.is_empty() { Vec::new() } else { vec![current.clone()] };
         Self {
+            tab_id: 0,
             url_edit: text_edit_from(&current),
             current_url: current,
+            title: String::new(),
             history,
             history_pos: 0,
+            can_go_back: false,
+            can_go_forward: false,
+            loading: false,
             sandbox_enabled: true,
             validation_error: None,
+            error: None,
+            popup_notice: None,
+            native_surface: None,
+            viewport_px: (0, 0),
         }
     }
 }
@@ -122,7 +145,9 @@ impl DockTab {
             }
             DockPanelKind::Terminal(t) => t.title.clone(),
             DockPanelKind::Browser(b) => {
-                if b.current_url.is_empty() {
+                if !b.title.trim().is_empty() {
+                    b.title.clone()
+                } else if b.current_url.is_empty() {
                     "浏览器".to_string()
                 } else {
                     b.current_url
@@ -140,7 +165,7 @@ impl DockTab {
 
     pub(crate) fn icon(&self) -> &'static rune::Icon {
         match &self.panel {
-            DockPanelKind::Guide => &icons::SPARKLE,
+            DockPanelKind::Guide => &icons::COMPASS,
             DockPanelKind::Files => &icons::FOLDER_OPEN,
             DockPanelKind::DocumentPreview(_) => &icons::FILE_TEXT,
             DockPanelKind::ChangesReview(_) => &icons::DIFF,
@@ -269,6 +294,36 @@ impl RightDockState {
         pane.tabs.push(DockTab { id, panel });
         pane.active_tab = pane.tabs.len() - 1;
         (pi, pane.active_tab)
+    }
+
+    /// Guide 卡片入口打开专用：遵循上游 `openTab(kind, { replaceTab: true })`，
+    /// 当当前激活标签为 Guide 且目标面板未在其他标签打开时，直接原地替换该 Guide 标签。
+    pub(crate) fn replace_or_open_tab(&mut self, panel: DockPanelKind) -> (usize, usize) {
+        let existing = self.panes.iter().enumerate().find_map(|(pi, pane)| {
+            pane.tabs
+                .iter()
+                .position(|t| match (&t.panel, &panel) {
+                    (DockPanelKind::Files, DockPanelKind::Files) => true,
+                    (DockPanelKind::DocumentPreview(a), DockPanelKind::DocumentPreview(b)) => a.path == b.path,
+                    (DockPanelKind::ChangesReview(a), DockPanelKind::ChangesReview(b)) => a.seq == b.seq,
+                    (DockPanelKind::Plan(a), DockPanelKind::Plan(b)) => a.title == b.title,
+                    (DockPanelKind::Subagent(a), DockPanelKind::Subagent(b)) => a.child_id == b.child_id,
+                    _ => false,
+                })
+                .map(|ti| (pi, ti))
+        });
+        if existing.is_some() {
+            return self.push_or_focus_tab(panel);
+        }
+        let pi = self.ensure_pane();
+        let pane = &mut self.panes[pi];
+        if let Some(active) = pane.tabs.get_mut(pane.active_tab)
+            && matches!(active.panel, DockPanelKind::Guide)
+        {
+            active.panel = panel;
+            return (pi, pane.active_tab);
+        }
+        self.push_or_focus_tab(panel)
     }
 
     pub(crate) fn close_tab(&mut self, pane_idx: usize, tab_idx: usize) -> Option<DockPanelKind> {
@@ -484,6 +539,18 @@ impl RightDockManager {
             }
         }
     }
+
+    pub(crate) fn for_each_browser_mut(&mut self, mut f: impl FnMut(&mut BrowserTabState)) {
+        for st in self.sessions.values_mut() {
+            for pane in &mut st.panes {
+                for tab in &mut pane.tabs {
+                    if let DockPanelKind::Browser(b) = &mut tab.panel {
+                        f(b);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn validate_browser_url(raw: &str, app_origin: Option<&str>) -> Result<String, &'static str> {
@@ -573,7 +640,21 @@ impl State {
         }
     }
 
+    pub(crate) fn open_guide_tab(&mut self) {
+        let Some(sid) = self.selected.clone() else {
+            show_toast(self, "请先选择会话");
+            return;
+        };
+        let st = self.right_dock.get_or_insert(&sid);
+        st.expanded = true;
+        st.push_or_focus_tab(DockPanelKind::Guide);
+    }
+
     pub(crate) fn open_files_tab(&mut self) {
+        self.open_files_tab_ex(false);
+    }
+
+    pub(crate) fn open_files_tab_ex(&mut self, replace_guide: bool) {
         let Some(sid) = self.selected.clone() else {
             show_toast(self, "请先选择会话");
             return;
@@ -586,7 +667,11 @@ impl State {
             .unwrap_or_default();
         let st = self.right_dock.get_or_insert(&sid);
         st.expanded = true;
-        st.push_or_focus_tab(DockPanelKind::Files);
+        if replace_guide {
+            st.replace_or_open_tab(DockPanelKind::Files);
+        } else {
+            st.push_or_focus_tab(DockPanelKind::Files);
+        }
 
         if cwd.is_empty() {
             self.right_dock
@@ -806,6 +891,10 @@ impl State {
     }
 
     pub(crate) fn open_new_terminal_tab(&mut self, shell_path: Option<String>) {
+        self.open_new_terminal_tab_ex(shell_path, false);
+    }
+
+    pub(crate) fn open_new_terminal_tab_ex(&mut self, shell_path: Option<String>, replace_guide: bool) {
         let Some(sid) = self.selected.clone() else {
             show_toast(self, "请先选择会话");
             return;
@@ -821,7 +910,11 @@ impl State {
         let tab = TerminalTabState::new(term_id.clone(), att_id, chosen_shell);
         let st = self.right_dock.get_or_insert(&sid);
         st.expanded = true;
-        st.push_or_focus_tab(DockPanelKind::Terminal(tab));
+        if replace_guide {
+            st.replace_or_open_tab(DockPanelKind::Terminal(tab));
+        } else {
+            st.push_or_focus_tab(DockPanelKind::Terminal(tab));
+        }
         self.send(Cmd::TerminalCreate {
             session_id: sid,
             id: term_id,
@@ -829,6 +922,34 @@ impl State {
             rows: 26,
             shell_path,
         });
+    }
+
+    pub(crate) fn attach_existing_terminal(&mut self, info: TerminalInfo) {
+        let Some(sid) = self.selected.clone() else { return };
+        let existing_pos = self.right_dock.sessions.get(&sid).and_then(|st| {
+            st.panes.iter().enumerate().find_map(|(pi, pane)| {
+                pane.tabs
+                    .iter()
+                    .position(|t| matches!(&t.panel, DockPanelKind::Terminal(tt) if tt.id == info.id))
+                    .map(|ti| (pi, ti))
+            })
+        });
+        if let Some((pi, ti)) = existing_pos {
+            let st = self.right_dock.get_or_insert(&sid);
+            st.expanded = true;
+            st.active_pane = pi;
+            st.panes[pi].active_tab = ti;
+            self.reattach_terminal(pi, ti);
+            return;
+        }
+        let att_id = uuid::Uuid::new_v4().to_string();
+        let mut tab = TerminalTabState::new(info.id.clone(), att_id.clone(), Some(info.shell.clone()));
+        tab.apply_info(&info);
+        let st = self.right_dock.get_or_insert(&sid);
+        st.expanded = true;
+        let tid = info.id.clone();
+        st.push_or_focus_tab(DockPanelKind::Terminal(tab));
+        self.send(Cmd::TerminalAttach { session_id: sid, id: tid, attachment_id: att_id });
     }
 
     pub(crate) fn reattach_terminal(&mut self, pane_idx: usize, tab_idx: usize) {
@@ -853,20 +974,45 @@ impl State {
     }
 
     pub(crate) fn open_browser_tab(&mut self, initial_url: Option<String>) {
+        self.open_browser_tab_ex(initial_url, false);
+    }
+
+    pub(crate) fn open_browser_tab_ex(&mut self, initial_url: Option<String>, replace_guide: bool) {
         let Some(sid) = self.selected.clone() else {
             show_toast(self, "请先选择会话");
             return;
         };
         let mut tab = BrowserTabState::new(initial_url.clone());
+        let mut start_url: Option<String> = None;
         if let Some(u) = initial_url {
             match validate_browser_url(&u, self.right_dock.host_origin.as_deref()) {
-                Ok(valid) => tab.current_url = valid,
+                Ok(valid) => {
+                    tab.current_url = valid.clone();
+                    tab.url_edit = text_edit_from(&valid);
+                    start_url = Some(valid);
+                }
                 Err(msg) => tab.validation_error = Some(msg.to_string()),
+            }
+        }
+        if let Some(valid) = start_url {
+            let tid = self.browser_engine.alloc_tab_id();
+            tab.tab_id = tid;
+            tab.native_surface = self.browser_engine.start_tab(
+                tid,
+                tab.sandbox_enabled,
+                Some(BrowserCmd::Navigate(valid)),
+            );
+            if tab.native_surface.is_some() {
+                tab.loading = true;
             }
         }
         let st = self.right_dock.get_or_insert(&sid);
         st.expanded = true;
-        st.push_or_focus_tab(DockPanelKind::Browser(tab));
+        if replace_guide {
+            st.replace_or_open_tab(DockPanelKind::Browser(tab));
+        } else {
+            st.push_or_focus_tab(DockPanelKind::Browser(tab));
+        }
     }
 
     pub(crate) fn split_right_pane(&mut self) {
@@ -901,8 +1047,16 @@ impl State {
             DockPanelKind::Terminal(t) => {
                 self.send(Cmd::TerminalClose { session_id: sid.to_string(), id: t.id });
             }
+            DockPanelKind::Browser(b) => {
+                if b.tab_id != 0 {
+                    self.browser_engine.close_tab(b.tab_id);
+                }
+            }
             DockPanelKind::DocumentPreview(d) => {
                 self.send(Cmd::WorkspaceFilesUnwatch { path: d.path });
+                if d.html_tab_id != 0 {
+                    self.browser_engine.close_tab(d.html_tab_id);
+                }
             }
             DockPanelKind::Subagent(s) => {
                 self.send(Cmd::CloseSubagentStream { subagent_id: s.child_id });
@@ -922,6 +1076,12 @@ impl State {
             let Some(tab) = pane.current_tab() else { return };
             match &tab.panel {
                 DockPanelKind::Files => Some(1u8),
+                DockPanelKind::Browser(b) => {
+                    if b.tab_id != 0 {
+                        self.browser_engine.send(b.tab_id, BrowserCmd::Reload);
+                    }
+                    None
+                }
                 DockPanelKind::DocumentPreview(d) => {
                     let p = d.path.clone();
                     self.reload_doc_preview(&p);
@@ -987,137 +1147,89 @@ impl State {
 
 fn guide_panel_view(s: &State) -> El {
     let d = dsw(s.dark);
-    let sid = s.selected.clone().unwrap_or_default();
-    let shells = s
-        .right_dock
-        .terminal_env(&sid)
-        .map(|(_, sh, _)| sh.as_slice())
-        .unwrap_or(&[]);
+    let hero_ink = hexrgb(if s.dark { 0x404040 } else { 0xe5e7eb }, 1.0);
 
-    let card = |key_id: &'static str,
-                ic: &'static rune::Icon,
-                title: &'static str,
-                desc: &'static str,
-                shortcut: &'static str| {
+    let capsule = |key_id: &'static str,
+                   ic: &'static rune::Icon,
+                   title: &'static str,
+                   desc: &'static str,
+                   shortcut: &'static str| {
         row()
             .key(key_id)
             .role("button")
             .label(title)
             .focusable(true)
             .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(12.0)
-            .radius(10.0)
+            .max_w(380.0)
+            .min_h(56.0)
+            .px(20.0)
+            .py(14.0)
+            .gap(14.0)
+            .radius(20.0)
             .center_y()
             .fill(d.layer_1)
-            .border(0.8, d.border_l1)
+            .border(0.5, d.border_l3)
             .hover_fill(d.hover)
-            .child(
-                row()
-                    .w(34.0)
-                    .h(34.0)
-                    .radius(8.0)
-                    .center()
-                    .fill(d.blue.alpha(0.12))
-                    .child(icon(ic, 16.0).color(d.blue)),
-            )
+            .child(row().w(26.0).h(26.0).center().child(icon(ic, 24.0).color(d.secondary)))
             .child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
-                    .gap(2.0)
-                    .child(text(title).font(type_xs13(500.0)).color(d.text))
-                    .child(text(desc).font(type_xxs12(400.0)).color(d.secondary)),
+                    .gap(3.0)
+                    .child(text(title).font(type_s14(400.0)).color(d.text).truncate())
+                    .child(text(desc).font(type_t11(400.0)).color(d.tertiary).truncate()),
             )
             .child(
                 row()
-                    .h(22.0)
-                    .px(7.0)
-                    .radius(5.0)
+                    .h(20.0)
+                    .px(6.0)
+                    .radius(4.0)
                     .center()
                     .fill(d.base)
-                    .border(0.8, d.border_l1)
+                    .border(0.5, d.border_l1)
                     .child(text(shortcut).font(mono_style(10.5, 14.0)).color(d.tertiary)),
             )
     };
 
-    let mut content = col()
+    col()
         .w_full()
-        .max_w(460.0)
-        .gap(10.0)
-        .child(text("工作区面板").font(type_s14(600.0)).color(d.text))
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .px(24.0)
+        .gap(14.0)
+        .child(row().mb(16.0).center().child(icon(&icons::COMPASS, 56.0).color(hero_ink)))
         .child(
-            text("在这里并行浏览代码文件、使用交互终端或查看实时网页。")
-                .font(type_xxs12(400.0))
-                .color(d.secondary)
-                .wrap(),
-        )
-        .child(
-            card(
+            capsule(
                 "guide-open-files",
                 &icons::FOLDER_OPEN,
                 "工作区文件",
                 "浏览会话工作区的文件",
                 "Ctrl+P",
             )
-            .on_press(|s: &mut State| s.open_files_tab()),
+            .on_press(|s: &mut State| s.open_files_tab_ex(true)),
         )
         .child(
-            card(
+            capsule(
                 "guide-open-terminal",
                 &icons::TERMINAL,
                 "终端",
                 "在会话工作区运行命令",
                 "Ctrl+`",
             )
-            .on_press(|s: &mut State| s.open_new_terminal_tab(None)),
+            .on_press(|s: &mut State| s.open_new_terminal_tab_ex(None, true)),
         )
         .child(
-            card(
+            capsule(
                 "guide-open-browser",
                 &icons::GLOBE,
                 "浏览器",
                 "浏览网页",
                 "Ctrl+T",
             )
-            .on_press(|s: &mut State| s.open_browser_tab(None)),
-        );
-
-    if !shells.is_empty() {
-        let mut sh_row = row().w_full().gap(6.0).flex_wrap().center_y().mt(4.0);
-        for sh in shells {
-            let path = sh.path.clone();
-            let name = sh.name.clone();
-            sh_row = sh_row.child(
-                row()
-                    .role("button")
-                    .label(format!("打开 {name}"))
-                    .focusable(true)
-                    .h(26.0)
-                    .px(10.0)
-                    .gap(5.0)
-                    .radius(6.0)
-                    .center_y()
-                    .fill(d.layer_1)
-                    .border(0.8, d.border_l1)
-                    .hover_fill(d.hover)
-                    .child(icon(&icons::TERMINAL, 11.5).color(d.tertiary))
-                    .child(text(name).font(type_t11(500.0)).color(d.secondary))
-                    .on_press(move |s: &mut State| s.open_new_terminal_tab(Some(path.clone()))),
-            );
-        }
-        content = content.child(sh_row);
-    }
-
-    col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .px(18.0)
-        .py(22.0)
-        .child(content)
+            .on_press(|s: &mut State| s.open_browser_tab_ex(None, true)),
+        )
+        .child(el().h(28.0))
         .into()
 }
 
@@ -1133,9 +1245,16 @@ fn diff_line_pair(ln: &str) -> (&str, i8) {
     }
 }
 
-fn render_diff_hunk(hunk: &ChangesDiffHunk, split: bool, wrap: bool, dark: bool) -> El {
+fn render_diff_hunk(
+    file_path: &str,
+    hunk: &ChangesDiffHunk,
+    split: bool,
+    wrap: bool,
+    dark: bool,
+) -> El {
     let d = dsw(dark);
     let mono = mono_style(11.5, 17.5);
+    let lang = files_panel::ext_lang(file_path);
     let mut c = col()
         .w_full()
         .radius(6.0)
@@ -1158,11 +1277,23 @@ fn render_diff_hunk(hunk: &ChangesDiffHunk, split: bool, wrap: bool, dark: bool)
                 ),
         );
 
-    let line_text = |txt: &str, color: Color| {
+    let line_text = |txt: &str, color: Color, intra: Option<(std::ops::Range<usize>, Color)>| {
         let content = if txt.is_empty() { " " } else { txt };
+        let mut spans = if txt.is_empty() {
+            Vec::new()
+        } else {
+            files_panel::highlight_single_line(lang, txt, dark)
+        };
+        if let Some((r, bgc)) = intra
+            && r.end > r.start
+            && r.end <= content.len()
+        {
+            spans.push(rune::Span::new(r.start, r.end).bg(bgc, 1.0));
+        }
         let t = text(content.to_string())
             .font(mono.clone())
             .color(color)
+            .spans(spans)
             .grow(1.0)
             .min_w(0.0)
             .selectable(true);
@@ -1171,26 +1302,36 @@ fn render_diff_hunk(hunk: &ChangesDiffHunk, split: bool, wrap: bool, dark: bool)
 
     if !split {
         for ln in &hunk.lines {
-            let (bg, fg) = if ln.starts_with('+') {
-                (d.success.alpha(0.11), d.text)
-            } else if ln.starts_with('-') {
-                (d.error.alpha(0.11), d.text)
+            let (body_txt, kind) = diff_line_pair(ln);
+            let (bg, fg, bar_c) = if kind > 0 {
+                (d.success.alpha(0.11), d.text, d.success)
+            } else if kind < 0 {
+                (d.error.alpha(0.11), d.text, d.error)
             } else {
-                (d.code_bg, d.secondary)
+                (d.code_bg, d.secondary, Color::TRANSPARENT)
             };
+            let prefix = if kind > 0 { "+" } else if kind < 0 { "-" } else { " " };
             c = c.child(
                 row()
                     .w_full()
-                    .px(10.0)
-                    .py(1.5)
                     .fill(bg)
-                    .child(line_text(ln, fg)),
+                    .child(el().w(2.0).min_h(19.0).fill(bar_c))
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .px(8.0)
+                            .py(1.5)
+                            .gap(6.0)
+                            .child(text(prefix).font(mono.clone()).color(if kind == 0 { d.caption } else { bar_c }))
+                            .child(line_text(body_txt, fg, None)),
+                    ),
             );
         }
         return c.into();
     }
 
-    // Split 左右并排 Diff（连续 - 块与连续 + 块逐行配对）
+    // Split 左右并排 Diff（连续 - 块与连续 + 块逐行配对 + 行内 token 级增量高亮）
     let mut old_ln = hunk.old_start;
     let mut new_ln = hunk.new_start;
     let mut i = 0;
@@ -1211,7 +1352,7 @@ fn render_diff_hunk(hunk: &ChangesDiffHunk, split: bool, wrap: bool, dark: bool)
                             .gap(6.0)
                             .border_sides([0.0, 0.8, 0.0, 0.0], d.border_l1)
                             .child(text(format!("{old_ln:>3}")).font(mono.clone()).color(d.caption))
-                            .child(line_text(txt, d.secondary)),
+                            .child(line_text(txt, d.secondary, None)),
                     )
                     .child(
                         row()
@@ -1221,7 +1362,7 @@ fn render_diff_hunk(hunk: &ChangesDiffHunk, split: bool, wrap: bool, dark: bool)
                             .py(1.5)
                             .gap(6.0)
                             .child(text(format!("{new_ln:>3}")).font(mono.clone()).color(d.caption))
-                            .child(line_text(txt, d.secondary)),
+                            .child(line_text(txt, d.secondary, None)),
                     ),
             );
             old_ln += 1;
@@ -1241,19 +1382,29 @@ fn render_diff_hunk(hunk: &ChangesDiffHunk, split: bool, wrap: bool, dark: bool)
         }
         let rows_count = dels.len().max(adds.len());
         for k in 0..rows_count {
+            let (old_intra, new_intra) = match (dels.get(k), adds.get(k)) {
+                (Some(a), Some(b)) => files_panel::intra_line_diff_ranges(a, b),
+                _ => (None, None),
+            };
             let left = if let Some(txt) = dels.get(k) {
                 let n = old_ln;
                 old_ln += 1;
                 row()
                     .grow(1.0)
                     .min_w(0.0)
-                    .px(6.0)
-                    .py(1.5)
-                    .gap(6.0)
                     .fill(d.error.alpha(0.11))
                     .border_sides([0.0, 0.8, 0.0, 0.0], d.border_l1)
-                    .child(text(format!("{n:>3}")).font(mono.clone()).color(d.error))
-                    .child(line_text(txt, d.text))
+                    .child(el().w(2.0).min_h(19.0).fill(d.error))
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .px(6.0)
+                            .py(1.5)
+                            .gap(6.0)
+                            .child(text(format!("{n:>3}")).font(mono.clone()).color(d.error))
+                            .child(line_text(txt, d.text, old_intra.map(|r| (r, d.error.alpha(0.28))))),
+                    )
             } else {
                 row()
                     .grow(1.0)
@@ -1270,12 +1421,18 @@ fn render_diff_hunk(hunk: &ChangesDiffHunk, split: bool, wrap: bool, dark: bool)
                 row()
                     .grow(1.0)
                     .min_w(0.0)
-                    .px(6.0)
-                    .py(1.5)
-                    .gap(6.0)
                     .fill(d.success.alpha(0.11))
-                    .child(text(format!("{n:>3}")).font(mono.clone()).color(d.success))
-                    .child(line_text(txt, d.text))
+                    .child(el().w(2.0).min_h(19.0).fill(d.success))
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .px(6.0)
+                            .py(1.5)
+                            .gap(6.0)
+                            .child(text(format!("{n:>3}")).font(mono.clone()).color(d.success))
+                            .child(line_text(txt, d.text, new_intra.map(|r| (r, d.success.alpha(0.28))))),
+                    )
             } else {
                 row()
                     .grow(1.0)
@@ -1494,7 +1651,7 @@ fn changes_review_view(
                         diff_area = diff_area.child(text(m).font(type_xxs12(400.0)).color(d.secondary));
                     } else {
                         for h in &diff.hunks {
-                            diff_area = diff_area.child(render_diff_hunk(h, rev.split_mode, rev.wrap, s.dark));
+                            diff_area = diff_area.child(render_diff_hunk(&diff.display, h, rev.split_mode, rev.wrap, s.dark));
                         }
                     }
                 }
@@ -1728,10 +1885,13 @@ fn subagent_preview_view(s: &State, pane_idx: usize, tab_idx: usize, sub: &Subag
 fn submit_browser_url(s: &mut State, pane_idx: usize, tab_idx: usize) {
     let Some(sid) = s.selected.clone() else { return };
     let origin = s.right_dock.host_origin.clone();
+    let engine = s.browser_engine.clone();
     let Some(b) = s.right_dock.browser_mut(&sid, pane_idx, tab_idx) else { return };
     match validate_browser_url(&b.url_edit.text, origin.as_deref()) {
         Ok(valid) => {
             b.validation_error = None;
+            b.error = None;
+            b.popup_notice = None;
             if b.current_url != valid {
                 if b.history_pos + 1 < b.history.len() {
                     b.history.truncate(b.history_pos + 1);
@@ -1741,6 +1901,21 @@ fn submit_browser_url(s: &mut State, pane_idx: usize, tab_idx: usize) {
             }
             b.current_url = valid.clone();
             b.url_edit = text_edit_from(&valid);
+            if b.native_surface.is_none() {
+                if b.tab_id == 0 {
+                    b.tab_id = engine.alloc_tab_id();
+                }
+                b.native_surface = engine.start_tab(
+                    b.tab_id,
+                    b.sandbox_enabled,
+                    Some(BrowserCmd::Navigate(valid)),
+                );
+            } else {
+                engine.send(b.tab_id, BrowserCmd::Navigate(valid));
+            }
+            if b.native_surface.is_some() {
+                b.loading = true;
+            }
         }
         Err(msg) => {
             b.validation_error = Some(msg.to_string());
@@ -1750,8 +1925,13 @@ fn submit_browser_url(s: &mut State, pane_idx: usize, tab_idx: usize) {
 
 fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTabState) -> El {
     let d = dsw(s.dark);
-    let can_back = b.history_pos > 0;
-    let can_fwd = !b.history.is_empty() && b.history_pos + 1 < b.history.len();
+    let can_back = (b.tab_id != 0 && b.can_go_back) || b.history_pos > 0;
+    let can_fwd = (b.tab_id != 0 && b.can_go_forward)
+        || (!b.history.is_empty() && b.history_pos + 1 < b.history.len());
+    let has_engine = b.native_surface.is_some() && b.tab_id != 0;
+    let is_loading = b.loading;
+    let tid = b.tab_id;
+    let ext_bar_url = b.current_url.clone();
 
     let bar = row()
         .w_full()
@@ -1776,13 +1956,16 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                 .on_press(move |s: &mut State| {
                     if let Some(sid) = s.selected.clone()
                         && let Some(b) = s.right_dock.browser_mut(&sid, pane_idx, tab_idx)
-                        && b.history_pos > 0
                     {
-                        b.history_pos -= 1;
-                        let u = b.history[b.history_pos].clone();
-                        b.current_url = u.clone();
-                        b.url_edit = text_edit_from(&u);
-                        b.validation_error = None;
+                        if b.tab_id != 0 && b.native_surface.is_some() && b.can_go_back {
+                            s.browser_engine.send(b.tab_id, BrowserCmd::Back);
+                        } else if b.history_pos > 0 {
+                            b.history_pos -= 1;
+                            let u = b.history[b.history_pos].clone();
+                            b.current_url = u.clone();
+                            b.url_edit = text_edit_from(&u);
+                            b.validation_error = None;
+                        }
                     }
                 }),
         )
@@ -1800,13 +1983,41 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                 .on_press(move |s: &mut State| {
                     if let Some(sid) = s.selected.clone()
                         && let Some(b) = s.right_dock.browser_mut(&sid, pane_idx, tab_idx)
-                        && b.history_pos + 1 < b.history.len()
                     {
-                        b.history_pos += 1;
-                        let u = b.history[b.history_pos].clone();
-                        b.current_url = u.clone();
-                        b.url_edit = text_edit_from(&u);
-                        b.validation_error = None;
+                        if b.tab_id != 0 && b.native_surface.is_some() && b.can_go_forward {
+                            s.browser_engine.send(b.tab_id, BrowserCmd::Forward);
+                        } else if b.history_pos + 1 < b.history.len() {
+                            b.history_pos += 1;
+                            let u = b.history[b.history_pos].clone();
+                            b.current_url = u.clone();
+                            b.url_edit = text_edit_from(&u);
+                            b.validation_error = None;
+                        }
+                    }
+                }),
+        )
+        .child(
+            row()
+                .role("button")
+                .label(if is_loading { "停止加载" } else { "刷新页面" })
+                .focusable(!b.current_url.is_empty())
+                .w(24.0)
+                .h(24.0)
+                .radius(5.0)
+                .center()
+                .hover_fill(d.hover)
+                .child(
+                    icon(if is_loading { &icons::CLOSE } else { &icons::REFRESH }, 12.0)
+                        .color(if b.current_url.is_empty() { d.caption } else { d.text }),
+                )
+                .on_press(move |s: &mut State| {
+                    if has_engine {
+                        s.browser_engine.send(
+                            tid,
+                            if is_loading { BrowserCmd::Stop } else { BrowserCmd::Reload },
+                        );
+                    } else {
+                        submit_browser_url(s, pane_idx, tab_idx);
                     }
                 }),
         )
@@ -1878,6 +2089,28 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                         && let Some(b) = s.right_dock.browser_mut(&sid, pane_idx, tab_idx)
                     {
                         b.sandbox_enabled = !b.sandbox_enabled;
+                        let sb = b.sandbox_enabled;
+                        let tid = b.tab_id;
+                        if tid != 0 {
+                            s.browser_engine.send(tid, BrowserCmd::SetSandbox(sb));
+                        }
+                    }
+                }),
+        )
+        .child(
+            row()
+                .role("button")
+                .label("在系统浏览器中打开")
+                .focusable(!ext_bar_url.is_empty())
+                .w(24.0)
+                .h(24.0)
+                .radius(5.0)
+                .center()
+                .hover_fill(d.hover)
+                .child(icon(&icons::RIGHT_UP, 12.0).color(if ext_bar_url.is_empty() { d.caption } else { d.secondary }))
+                .on_press(move |_s: &mut State| {
+                    if !ext_bar_url.is_empty() {
+                        open_in_browser(&ext_bar_url);
                     }
                 }),
         );
@@ -1895,7 +2128,7 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                 .border_sides([0.0, 0.0, 0.8, 0.0], d.warn.alpha(0.3))
                 .child(icon(&icons::WARNING_TRIANGLE, 12.0).color(d.warn_label))
                 .child(
-                    text("沙箱限制已关闭；页面可以导航顶层应用，并使用下载、模态对话框与输入锁定。")
+                    text("沙箱限制已关闭；页面可允许弹窗、文件下载及非受限脚本交互。")
                         .font(type_t11(400.0))
                         .color(d.warn_label)
                         .wrap()
@@ -1905,7 +2138,41 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
         );
     }
 
-    if let Some(err) = &b.validation_error {
+    if let Some(pop_note) = &b.popup_notice {
+        body = body.child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .gap(6.0)
+                .center_y()
+                .fill(d.layer_1)
+                .border_sides([0.0, 0.0, 0.8, 0.0], d.border_l1)
+                .child(icon(&icons::SHIELD, 12.0).color(d.secondary))
+                .child(text(format!("已拦截：{pop_note}")).font(type_t11(400.0)).color(d.secondary).grow(1.0).truncate())
+                .child(
+                    row()
+                        .role("button")
+                        .label("关闭提示")
+                        .focusable(true)
+                        .w(18.0)
+                        .h(18.0)
+                        .radius(4.0)
+                        .center()
+                        .hover_fill(d.hover)
+                        .child(icon(&icons::CLOSE, 10.0).color(d.tertiary))
+                        .on_press(move |s: &mut State| {
+                            if let Some(sid) = s.selected.clone()
+                                && let Some(b) = s.right_dock.browser_mut(&sid, pane_idx, tab_idx)
+                            {
+                                b.popup_notice = None;
+                            }
+                        }),
+                ),
+        );
+    }
+
+    if let Some(err) = b.validation_error.as_ref().or(b.error.as_ref()) {
         body = body.child(
             row()
                 .w_full()
@@ -1915,7 +2182,7 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                 .center_y()
                 .fill(d.error_bg)
                 .child(icon(&icons::WARNING_TRIANGLE, 12.0).color(d.error))
-                .child(text(err.clone()).font(type_t11(400.0)).color(d.error).wrap()),
+                .child(text(err.clone()).font(type_t11(400.0)).color(d.error).wrap().grow(1.0).min_w(0.0)),
         );
     }
 
@@ -1931,13 +2198,211 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                     .child(icon(&icons::GLOBE, 26.0).color(d.tertiary))
                     .child(text("输入 HTTP(S) 地址开始浏览").font(type_xs13(500.0)).color(d.text))
                     .child(
-                        text("支持 http:// 与 https:// 链接校验与历史记录；原生窗口通过系统浏览器安全打开外部页面。")
+                        text("支持页面内点击、滚轮、键鼠输入与沙箱防护（Edge/Chrome headless CDP 内嵌渲染）。")
                             .font(type_xxs12(400.0))
                             .color(d.secondary)
                             .wrap(),
                     ),
             )
             .into();
+    }
+
+    if let Some(surface) = &b.native_surface
+        && tid != 0
+    {
+        let surf_key = format!("browser-surface-{tid}");
+        let s_key_focus = surf_key.clone();
+        let s_key_drag = surf_key.clone();
+        let s_key_rclick = surf_key.clone();
+
+        let page_el = el()
+            .key(surf_key)
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .focusable(true)
+            .no_focus_ring()
+            .pointer_buttons([PointerButton::Middle])
+            .native_surface(surface, SurfaceFit::Fill)
+            .surface_anchor(Align::Start, Align::Start)
+            .surface_unscaled(true)
+            .on_layout_tx(move |s: &mut State, [_, _, w, h], tx: &mut Tx| {
+                let dpr = tx.scale().max(1.0);
+                let pw = (w * dpr).round().max(120.0) as u32;
+                let ph = (h * dpr).round().max(120.0) as u32;
+                let logical_w = w.round().max(120.0) as u32;
+                let logical_h = h.round().max(120.0) as u32;
+                if let Some(sid) = s.selected.clone()
+                    && let Some(tab) = s.right_dock.browser_mut(&sid, pane_idx, tab_idx)
+                    && tab.viewport_px != (pw, ph)
+                {
+                    tab.viewport_px = (pw, ph);
+                    s.browser_engine.send(
+                        tid,
+                        BrowserCmd::Resize {
+                            width: logical_w,
+                            height: logical_h,
+                            dpr,
+                        },
+                    );
+                }
+                tx.live_only();
+            })
+            .on_pointer_move_local(move |s: &mut State, p: PointerEvent, tx: &mut Tx| {
+                s.browser_engine.send(
+                    tid,
+                    BrowserCmd::MouseMove {
+                        x: p.x,
+                        y: p.y,
+                        mods: cdp_modifiers(tx.mods()),
+                    },
+                );
+                tx.live_only();
+            })
+            .on_hover_change(move |s: &mut State, inside: bool, tx: &mut Tx| {
+                if !inside {
+                    s.browser_engine.send(
+                        tid,
+                        BrowserCmd::MouseMove {
+                            x: -1.0,
+                            y: -1.0,
+                            mods: cdp_modifiers(tx.mods()),
+                        },
+                    );
+                }
+                tx.live_only();
+            })
+            .on_drag(move |s: &mut State, dr: &mut Drag, tx: &mut Tx| {
+                let mods = cdp_modifiers(tx.mods());
+                let btn = match tx.button() {
+                    PointerButton::Middle => "middle",
+                    PointerButton::Secondary => "right",
+                    _ => "left",
+                };
+                match dr.phase {
+                    Phase::Down => {
+                        tx.focus(&s_key_drag, false);
+                        s.browser_engine.send(
+                            tid,
+                            BrowserCmd::MouseButton {
+                                x: dr.x,
+                                y: dr.y,
+                                button: btn,
+                                down: true,
+                                clicks: dr.clicks.clamp(1, 3),
+                                mods,
+                            },
+                        );
+                    }
+                    Phase::Move => {
+                        s.browser_engine.send(
+                            tid,
+                            BrowserCmd::MouseMove { x: dr.x, y: dr.y, mods },
+                        );
+                        tx.live_only();
+                    }
+                    Phase::Up => {
+                        s.browser_engine.send(
+                            tid,
+                            BrowserCmd::MouseButton {
+                                x: dr.x,
+                                y: dr.y,
+                                button: btn,
+                                down: false,
+                                clicks: dr.clicks.clamp(1, 3),
+                                mods,
+                            },
+                        );
+                        tx.live_only();
+                    }
+                }
+            })
+            .on_secondary_press_local(move |s: &mut State, p: PointerEvent, tx: &mut Tx| {
+                tx.focus(&s_key_rclick, false);
+                let mods = cdp_modifiers(tx.mods());
+                for down in [true, false] {
+                    s.browser_engine.send(
+                        tid,
+                        BrowserCmd::MouseButton {
+                            x: p.x,
+                            y: p.y,
+                            button: "right",
+                            down,
+                            clicks: 1,
+                            mods,
+                        },
+                    );
+                }
+            })
+            .on_wheel(move |s: &mut State, w: WheelEvent, tx: &mut Tx| {
+                s.browser_engine.send(
+                    tid,
+                    BrowserCmd::Wheel {
+                        x: w.x,
+                        y: w.y,
+                        dx: -w.dx,
+                        dy: -w.dy,
+                        mods: cdp_modifiers(w.mods),
+                    },
+                );
+                tx.live_only();
+                true
+            })
+            .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                if ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt
+                    && matches!(ev.key, Key::Command('b' | 't' | 'w' | 'p' | 'k' | 'n' | ','))
+                {
+                    return false;
+                }
+                if ev.mods.ctrl && ev.mods.alt {
+                    return false;
+                }
+                if ev.mods.ctrl && !ev.mods.alt && ev.is_command('v') {
+                    tx.read_clipboard(move |st: &mut State, content, _| {
+                        let txt = content.text().to_string();
+                        if !txt.is_empty() {
+                            st.browser_engine.send(tid, BrowserCmd::InsertText(txt));
+                        }
+                    });
+                    return true;
+                }
+                let Some((key, text)) = map_rune_key_to_cdp(ev) else {
+                    return false;
+                };
+                s.browser_engine.send(
+                    tid,
+                    BrowserCmd::Key {
+                        down: true,
+                        key,
+                        text,
+                        mods: cdp_modifiers(ev.mods),
+                    },
+                );
+                tx.live_only();
+                true
+            })
+            .on_key_up(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                let Some((key, _)) = map_rune_key_to_cdp(ev) else {
+                    return false;
+                };
+                s.browser_engine.send(
+                    tid,
+                    BrowserCmd::Key {
+                        down: false,
+                        key,
+                        text: None,
+                        mods: cdp_modifiers(ev.mods),
+                    },
+                );
+                tx.live_only();
+                true
+            })
+            .on_press_tx(move |_s: &mut State, tx| {
+                tx.focus(&s_key_focus, false);
+            });
+
+        return body.child(page_el).into();
     }
 
     let ext_url = b.current_url.clone();
@@ -2179,7 +2644,7 @@ fn pane_view(
         match &tab.panel {
             DockPanelKind::Guide => guide_panel_view(s),
             DockPanelKind::Files => files_panel::files_panel_view(s),
-            DockPanelKind::DocumentPreview(doc) => files_panel::document_preview_view(s, pane_idx, active_tab_idx, doc),
+            DockPanelKind::DocumentPreview(doc) => files_panel::document_preview_view(s, pane_idx, active_tab_idx, doc, layers),
             DockPanelKind::ChangesReview(rev) => changes_review_view(s, pane_idx, active_tab_idx, rev),
             DockPanelKind::Plan(plan) => plan_preview_view(s, pane_idx, active_tab_idx, plan),
             DockPanelKind::Subagent(sub) => subagent_preview_view(s, pane_idx, active_tab_idx, sub),
@@ -2218,12 +2683,14 @@ pub(crate) fn right_sidebar_view(s: &State, layers: &mut Vec<El>) -> El {
     if st.panes.len() <= 1 {
         content = content.child(pane_view(s, st, 0, true, layers));
     } else {
-        let total_w = if st.fullscreen { 840.0 } else { s.right_dock.width.max(SPLIT_MIN_SIDEBAR_W) };
-        let f = st.split_fraction.clamp(0.2, 0.8);
-        let left_w = ((total_w - 5.0) * f).max(160.0);
-        let right_w = ((total_w - 5.0) * (1.0 - f)).max(160.0);
-
-        let left_pane = col().w(left_w).h_full().min_w(120.0).min_h(0.0).child(pane_view(s, st, 0, false, layers));
+        let f = st.split_fraction.clamp(0.25, 0.75);
+        let left_pane = col()
+            .grow(f)
+            .h_full()
+            .min_w(120.0)
+            .min_h(0.0)
+            .clip_rounded(0.0)
+            .child(pane_view(s, st, 0, false, layers));
         let divider = el()
             .key("rdock-split-resize")
             .w(5.0)
@@ -2245,12 +2712,18 @@ pub(crate) fn right_sidebar_view(s: &State, layers: &mut Vec<El>) -> El {
                         if drag.phase == Phase::Up && drag.cancelled() {
                             dstate.split_fraction = dstate.split_drag_start;
                         } else {
-                            dstate.split_fraction = (dstate.split_drag_start + drag.dx / dock_w).clamp(0.2, 0.8);
+                            dstate.split_fraction = (dstate.split_drag_start + drag.dx / dock_w).clamp(0.25, 0.75);
                         }
                     }
                 }
             });
-        let right_pane = col().w(right_w).grow(1.0).h_full().min_w(120.0).min_h(0.0).child(pane_view(s, st, 1, true, layers));
+        let right_pane = col()
+            .grow(1.0 - f)
+            .h_full()
+            .min_w(120.0)
+            .min_h(0.0)
+            .clip_rounded(0.0)
+            .child(pane_view(s, st, 1, true, layers));
         content = content.child(left_pane).child(divider).child(right_pane);
     }
 
@@ -2265,7 +2738,7 @@ pub(crate) fn right_sidebar_view(s: &State, layers: &mut Vec<El>) -> El {
     if st.fullscreen {
         shell = shell.grow(1.0).min_w(0.0);
     } else {
-        shell = shell.w(s.right_dock.width);
+        shell = shell.w(s.right_dock.width).shrink().min_w(RIGHT_MIN_W).clip_rounded(0.0);
     }
     shell.into()
 }

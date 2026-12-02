@@ -1068,16 +1068,15 @@ fn queue_dock(s: &State) -> Option<El> {
         if s.queue_editing.as_deref() == Some(item_id.as_str()) {
             let id_save = id_str.clone();
             let id_save2 = id_str.clone();
-            let edit_row = row()
+            let edit_row = col()
                 .key(format!("queued-{item_id}"))
                 .w_full()
                 .gap(6.0)
-                .center_y()
                 .child(
                     text_input(&s.queue_edit, type_xs13(400.0))
                         .key(format!("queue-edit-{item_id}"))
                         .label("编辑排队消息")
-                        .grow(1.0)
+                        .w_full()
                         .min_w(0.0)
                         .color(d.text)
                         .on_edit(|s: &mut State| &mut s.queue_edit)
@@ -1095,41 +1094,48 @@ fn queue_dock(s: &State) -> Option<El> {
                 )
                 .child(
                     row()
-                        .key(format!("queue-edit-confirm-{item_id}"))
-                        .role("button")
-                        .label("保存修改")
-                        .focusable(true)
-                        .h(24.0)
-                        .px(8.0)
-                        .radius(5.0)
+                        .w_full()
+                        .gap(6.0)
                         .center_y()
-                        .fill(d.blue)
-                        .child(text("保存").font(type_xxs12(500.0)).color(d.inverted_fg))
-                        .on_press(move |s: &mut State| {
-                            let txt = s.queue_edit.text.trim().to_string();
-                            s.queue_editing = None;
-                            if !txt.is_empty() && let Some(sid) = s.selected.clone() {
-                                s.send(Cmd::EditQueued {
-                                    session_id: sid,
-                                    item_id: id_save2.clone(),
-                                    text: txt,
-                                });
-                            }
-                        }),
-                )
-                .child(
-                    row()
-                        .key(format!("queue-edit-cancel-{item_id}"))
-                        .role("button")
-                        .label("取消编辑")
-                        .focusable(true)
-                        .h(24.0)
-                        .px(8.0)
-                        .radius(5.0)
-                        .center_y()
-                        .hover_fill(d.hover)
-                        .child(text("取消").font(type_xxs12(400.0)).color(d.secondary))
-                        .on_press(|s: &mut State| s.queue_editing = None),
+                        .child(spacer())
+                        .child(
+                            row()
+                                .key(format!("queue-edit-confirm-{item_id}"))
+                                .role("button")
+                                .label("保存修改")
+                                .focusable(true)
+                                .h(24.0)
+                                .px(8.0)
+                                .radius(5.0)
+                                .center_y()
+                                .fill(d.blue)
+                                .child(text("保存").font(type_xxs12(500.0)).color(d.inverted_fg))
+                                .on_press(move |s: &mut State| {
+                                    let txt = s.queue_edit.text.trim().to_string();
+                                    s.queue_editing = None;
+                                    if !txt.is_empty() && let Some(sid) = s.selected.clone() {
+                                        s.send(Cmd::EditQueued {
+                                            session_id: sid,
+                                            item_id: id_save2.clone(),
+                                            text: txt,
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            row()
+                                .key(format!("queue-edit-cancel-{item_id}"))
+                                .role("button")
+                                .label("取消编辑")
+                                .focusable(true)
+                                .h(24.0)
+                                .px(8.0)
+                                .radius(5.0)
+                                .center_y()
+                                .hover_fill(d.hover)
+                                .child(text("取消").font(type_xxs12(400.0)).color(d.secondary))
+                                .on_press(|s: &mut State| s.queue_editing = None),
+                        ),
                 );
             dock = dock.child(edit_row);
             continue;
@@ -1589,140 +1595,199 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
     let has_tokens = billed_in > 0 || out > 0;
     let steps = s.timeline.step_count.max(s.timeline.turn_step_counts().1 as u64);
     let turns = s.timeline.turn_count.max(s.timeline.turn_step_counts().0 as u64);
+    let hit_pct = if billed_in == 0 {
+        None
+    } else {
+        Some(cr as f64 / billed_in as f64 * 100.0)
+    };
+    let tps_opt = if s.timeline.decode_ms > 0 && s.timeline.decode_tokens > 0 {
+        Some(s.timeline.decode_tokens as f64 / (s.timeline.decode_ms as f64 / 1000.0))
+    } else {
+        s.timeline.tok_rate()
+    };
 
-    let mut left = row().gap(8.0).center_y().flex_wrap().min_w(0.0);
-    if steps > 0 {
-        let mut summary = format!("{turns} 轮 · {steps} 步");
-        if s.performance_usage != "compact" {
-            if s.timeline.decode_ms > 0 && s.timeline.decode_tokens > 0 {
-                let tps = s.timeline.decode_tokens as f64 / (s.timeline.decode_ms as f64 / 1000.0);
-                summary.push_str(&format!(" · {tps:.1} tok/s"));
-            } else if let Some(tps) = s.timeline.tok_rate() {
+    let mut pills = row().gap(12.0).center_y().center().min_w(0.0);
+
+    if s.performance_usage == "compact" {
+        if let Some(tps) = tps_opt {
+            pills = pills.child(
+                row()
+                    .key("stats-compact-speed")
+                    .h(22.0)
+                    .px(6.0)
+                    .gap(4.0)
+                    .center_y()
+                    .min_w(0.0)
+                    .child(icon(&icons::GAUGE, 12.0).color(d.tertiary))
+                    .child(
+                        text(format!("{tps:.1} tok/s"))
+                            .font(type_xxs12(400.0))
+                            .color(d.tertiary)
+                            .truncate()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+        if let Some(pct) = hit_pct
+            && has_tokens
+        {
+            pills = pills.child(
+                row()
+                    .key("stats-compact-cache")
+                    .h(22.0)
+                    .px(6.0)
+                    .gap(4.0)
+                    .center_y()
+                    .min_w(0.0)
+                    .child(icon(&icons::DATABASE, 12.0).color(d.tertiary))
+                    .child(
+                        text(format!("缓存命中 {pct:.0}%"))
+                            .font(type_xxs12(400.0))
+                            .color(d.tertiary)
+                            .truncate()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+    } else {
+        if steps > 0 {
+            let mut summary = format!("{turns} 轮 · {steps} 步");
+            if let Some(tps) = tps_opt {
                 summary.push_str(&format!(" · {tps:.1} tok/s"));
             }
-        }
-        let open = s.stats_popover == Some(StatsPopover::Time);
-        let trigger = row()
-            .key("stats-time-vis")
-            .h(22.0)
-            .px(7.0)
-            .gap(5.0)
-            .radius(5.0)
-            .center_y()
-            .hover_fill(d.hover)
-            .fill(if open { d.hover } else { Color::TRANSPARENT })
-            .child(icon(&icons::CLOCK, 12.0).color(d.tertiary))
-            .child(text(summary.clone()).font(type_xxs12(400.0)).color(d.tertiary));
+            let open = s.stats_popover == Some(StatsPopover::Time);
+            let trigger = row()
+                .key("stats-time-vis")
+                .h(22.0)
+                .px(6.0)
+                .gap(4.0)
+                .radius(5.0)
+                .center_y()
+                .min_w(0.0)
+                .hover_fill(d.hover)
+                .fill(if open { d.hover } else { Color::TRANSPARENT })
+                .child(icon(&icons::GAUGE, 12.0).color(d.tertiary))
+                .child(
+                    text(summary.clone())
+                        .font(type_xxs12(400.0))
+                        .color(d.tertiary)
+                        .truncate()
+                        .min_w(0.0),
+                );
 
-        let avg_ttft = if s.timeline.ttft_steps > 0 {
-            format!("{}ms", s.timeline.ttft_ms / s.timeline.ttft_steps)
-        } else {
-            "—".to_string()
-        };
-        let panel = col()
-            .w(230.0)
-            .px(8.0)
-            .py(8.0)
-            .gap(6.0)
-            .child(text("耗时与速率统计").font(type_xxs12(500.0)).color(d.text))
-            .child(stat_kv("LLM 耗时", &format!("{:.1}s", s.timeline.llm_ms as f64 / 1000.0), d))
-            .child(stat_kv("工具执行", &format!("{:.1}s", s.timeline.tool_ms as f64 / 1000.0), d))
-            .child(stat_kv("平均首字延迟", &avg_ttft, d))
-            .child(stat_kv("总耗时", &format!("{:.1}s", s.timeline.total_duration_ms as f64 / 1000.0), d));
+            let avg_ttft = if s.timeline.ttft_steps > 0 {
+                format!("{}ms", s.timeline.ttft_ms / s.timeline.ttft_steps)
+            } else {
+                "—".to_string()
+            };
+            let panel = col()
+                .w(230.0)
+                .px(8.0)
+                .py(8.0)
+                .gap(6.0)
+                .child(text("耗时与速率统计").font(type_xxs12(500.0)).color(d.text))
+                .child(stat_kv("LLM 耗时", &format!("{:.1}s", s.timeline.llm_ms as f64 / 1000.0), d))
+                .child(stat_kv("工具执行", &format!("{:.1}s", s.timeline.tool_ms as f64 / 1000.0), d))
+                .child(stat_kv("平均首字延迟", &avg_ttft, d))
+                .child(stat_kv("总耗时", &format!("{:.1}s", s.timeline.total_duration_ms as f64 / 1000.0), d));
 
-        left = left.child(
-            Popover::new("stats-time-pop")
-                .label("时间统计")
-                .trigger(trigger)
-                .open(open)
-                .placement(Placement::TopStart)
-                .gutter(8.0)
-                .padding(4.0)
-                .child(panel)
-                .on_close(|s: &mut State| {
-                    if s.stats_popover == Some(StatsPopover::Time) {
-                        s.stats_popover = None;
-                    }
-                })
-                .build(&kit, layers)
-                .role("button")
-                .label(summary)
-                .focusable(true)
-                .focus_ring_radius(5.0)
-                .on_press(|s: &mut State| {
-                    let next = s.stats_popover != Some(StatsPopover::Time);
-                    close_all_popovers(s);
-                    s.stats_popover = next.then_some(StatsPopover::Time);
-                }),
-        );
-    }
-
-    if has_tokens {
-        let hit_pct = if billed_in == 0 {
-            0.0
-        } else {
-            cr as f64 / billed_in as f64 * 100.0
-        };
-        let pill_txt = if s.performance_usage == "compact" {
-            format!("{} / {}", fmt_tokens(billed_in), fmt_tokens(out))
-        } else {
-            format!("输入 {} · 输出 {} · 缓存 {hit_pct:.0}%", fmt_tokens(billed_in), fmt_tokens(out))
-        };
-        let open = s.stats_popover == Some(StatsPopover::Usage);
-        let trigger = row()
-            .key("stats-usage-vis")
-            .h(22.0)
-            .px(7.0)
-            .gap(5.0)
-            .radius(5.0)
-            .center_y()
-            .hover_fill(d.hover)
-            .fill(if open { d.hover } else { Color::TRANSPARENT })
-            .child(icon(&icons::DATABASE, 12.0).color(d.tertiary))
-            .child(text(pill_txt.clone()).font(type_xxs12(400.0)).color(d.tertiary));
-
-        let mut panel = col()
-            .w(240.0)
-            .px(8.0)
-            .py(8.0)
-            .gap(5.0)
-            .child(text("Token 用量详情").font(type_xxs12(500.0)).color(d.text))
-            .child(stat_kv("未缓存输入", &fmt_tokens(ui), d))
-            .child(stat_kv("缓存命中读取", &fmt_tokens(cr), d))
-            .child(stat_kv("缓存写入", &fmt_tokens(cw), d))
-            .child(stat_kv("输出", &fmt_tokens(out), d));
-        if reas > 0 {
-            panel = panel.child(stat_kv("含思考 tokens", &fmt_tokens(reas), d));
+            pills = pills.child(
+                Popover::new("stats-time-pop")
+                    .label("时间统计")
+                    .trigger(trigger)
+                    .open(open)
+                    .placement(Placement::TopStart)
+                    .gutter(8.0)
+                    .padding(4.0)
+                    .child(panel)
+                    .on_close(|s: &mut State| {
+                        if s.stats_popover == Some(StatsPopover::Time) {
+                            s.stats_popover = None;
+                        }
+                    })
+                    .build(&kit, layers)
+                    .role("button")
+                    .label(summary)
+                    .focusable(true)
+                    .focus_ring_radius(5.0)
+                    .shrink()
+                    .on_press(|s: &mut State| {
+                        let next = s.stats_popover != Some(StatsPopover::Time);
+                        close_all_popovers(s);
+                        s.stats_popover = next.then_some(StatsPopover::Time);
+                    }),
+            );
         }
 
-        left = left.child(
-            Popover::new("stats-usage-pop")
-                .label("Token 用量")
-                .trigger(trigger)
-                .open(open)
-                .placement(Placement::TopStart)
-                .gutter(8.0)
-                .padding(4.0)
-                .child(panel)
-                .on_close(|s: &mut State| {
-                    if s.stats_popover == Some(StatsPopover::Usage) {
-                        s.stats_popover = None;
-                    }
-                })
-                .build(&kit, layers)
-                .role("button")
-                .label(pill_txt)
-                .focusable(true)
-                .focus_ring_radius(5.0)
-                .on_press(|s: &mut State| {
-                    let next = s.stats_popover != Some(StatsPopover::Usage);
-                    close_all_popovers(s);
-                    s.stats_popover = next.then_some(StatsPopover::Usage);
-                }),
-        );
+        if has_tokens {
+            let total_tok = fmt_tokens(billed_in + out);
+            let pill_txt = match hit_pct {
+                Some(pct) => format!("{total_tok} tok · 缓存命中 {pct:.0}%"),
+                None => format!("{total_tok} tok"),
+            };
+            let open = s.stats_popover == Some(StatsPopover::Usage);
+            let trigger = row()
+                .key("stats-usage-vis")
+                .h(22.0)
+                .px(6.0)
+                .gap(4.0)
+                .radius(5.0)
+                .center_y()
+                .min_w(0.0)
+                .hover_fill(d.hover)
+                .fill(if open { d.hover } else { Color::TRANSPARENT })
+                .child(icon(&icons::DATABASE, 12.0).color(d.tertiary))
+                .child(
+                    text(pill_txt.clone())
+                        .font(type_xxs12(400.0))
+                        .color(d.tertiary)
+                        .truncate()
+                        .min_w(0.0),
+                );
+
+            let mut panel = col()
+                .w(240.0)
+                .px(8.0)
+                .py(8.0)
+                .gap(5.0)
+                .child(text("Token 用量详情").font(type_xxs12(500.0)).color(d.text))
+                .child(stat_kv("未缓存输入", &fmt_tokens(ui), d))
+                .child(stat_kv("缓存命中读取", &fmt_tokens(cr), d))
+                .child(stat_kv("缓存写入", &fmt_tokens(cw), d))
+                .child(stat_kv("输出", &fmt_tokens(out), d));
+            if reas > 0 {
+                panel = panel.child(stat_kv("含思考 tokens", &fmt_tokens(reas), d));
+            }
+
+            pills = pills.child(
+                Popover::new("stats-usage-pop")
+                    .label("Token 用量")
+                    .trigger(trigger)
+                    .open(open)
+                    .placement(Placement::TopStart)
+                    .gutter(8.0)
+                    .padding(4.0)
+                    .child(panel)
+                    .on_close(|s: &mut State| {
+                        if s.stats_popover == Some(StatsPopover::Usage) {
+                            s.stats_popover = None;
+                        }
+                    })
+                    .build(&kit, layers)
+                    .role("button")
+                    .label(pill_txt)
+                    .focusable(true)
+                    .focus_ring_radius(5.0)
+                    .shrink()
+                    .on_press(|s: &mut State| {
+                        let next = s.stats_popover != Some(StatsPopover::Usage);
+                        close_all_popovers(s);
+                        s.stats_popover = next.then_some(StatsPopover::Usage);
+                    }),
+            );
+        }
     }
 
-    let mut right = row().gap(6.0).center_y();
     let used = s.timeline.latest_input();
     let window = s.timeline.context_window;
     if window > 0 && used > 0 {
@@ -1732,8 +1797,8 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
         let trigger = row()
             .key("stats-context-vis")
             .h(22.0)
-            .px(8.0)
-            .gap(6.0)
+            .px(6.0)
+            .gap(5.0)
             .radius(5.0)
             .center_y()
             .hover_fill(d.hover)
@@ -1783,7 +1848,7 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
                 .child(context_row("对话消息", msg_c, &fmt_tokens(bd.message_tokens), d));
         }
 
-        right = right.child(
+        pills = pills.child(
             Popover::new("stats-context-pop")
                 .label("上下文详情")
                 .trigger(trigger)
@@ -1816,12 +1881,9 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
         .min_h(24.0)
         .px(6.0)
         .pt(4.0)
-        .gap(6.0)
-        .flex_wrap()
-        .center_y()
-        .child(left)
-        .child(spacer())
-        .child(right)
+        .center()
+        .min_w(0.0)
+        .child(pills)
         .into()
 }
 
@@ -2184,7 +2246,18 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
     let current = current_idx.map(|(gi, mi)| (&cat.groups[gi], &cat.groups[gi].models[mi]));
     let model_label = current
         .map(|(g, m)| if m.name.is_empty() { format!("{}/{}", g.id, m.id) } else { m.name.clone() })
-        .unwrap_or_else(|| "选择模型".to_string());
+        .unwrap_or_else(|| {
+            if current_spec.is_empty() {
+                "选择模型".to_string()
+            } else {
+                current_spec
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(current_spec)
+                    .to_string()
+            }
+        });
     let effective_effort = current.and_then(|(_, m)| {
         s.timeline
             .model_effort
@@ -2206,7 +2279,7 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
             })
         }
     });
-    let has_current = current.is_some();
+    let has_current = current.is_some() || !current_spec.is_empty();
     let has_session = s.selected.is_some();
     let d = dsw(s.dark);
 

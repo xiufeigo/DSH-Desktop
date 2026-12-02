@@ -1,10 +1,15 @@
 //! Wave 4 右侧栏 Workspace Files 树形浏览 + DocumentPreview 多视图文档预览
 //!（对标 dsh-client-ui-sidebar-files / dsh-client-ui-sidebar-documentpreview）。
 
+use crate::browser_engine::{BrowserCmd, BrowserEngine, cdp_modifiers, map_rune_key_to_cdp};
 use crate::net::{Cmd, WorkspaceDirListing};
-use crate::theme::{dsw, mono_style, type_t11, type_xs13, type_xxs12};
+use crate::theme::{Dsw, dsw, dsw_kit, hexrgb, mono_style, type_t11, type_xs13, type_xxs12};
 use crate::{State, icons, open_in_app_dispatch, open_reveal_path, timeline};
-use rune::{El, Image, ScrollSpec, SurfaceFit, col, el, icon, row, text};
+use rune::{
+    Align, Color, Drag, El, Image, KeyEvent, NativeSurface, Phase, PointerButton, PointerEvent,
+    ScrollSpec, Span, SurfaceFit, TextEdit, Tx, WheelEvent, col, el, icon, row, text, text_input,
+};
+use rune_kit::{Placement, Popover};
 use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Default)]
@@ -15,6 +20,7 @@ pub(crate) struct FilesTreeState {
     pub(crate) loading: BTreeSet<String>,
     pub(crate) auto_refresh: bool,
     pub(crate) watching: BTreeSet<String>,
+    pub(crate) filter_edit: TextEdit,
 }
 
 impl FilesTreeState {
@@ -30,8 +36,48 @@ impl FilesTreeState {
             loading: BTreeSet::new(),
             auto_refresh: true,
             watching: BTreeSet::new(),
+            filter_edit: TextEdit::default(),
         }
     }
+}
+
+fn file_icon_and_color(name: &str, d: Dsw) -> (&'static rune::Icon, Color) {
+    if is_img_ext(name) {
+        return (&icons::IMAGE, hexrgb(0x2DD4BF, 1.0));
+    }
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let col = match ext.as_str() {
+        "rs" => hexrgb(0xE07A5F, 1.0),
+        "ts" | "tsx" | "mts" | "cts" => d.blue,
+        "js" | "jsx" | "mjs" | "cjs" => hexrgb(0xE5C07B, 1.0),
+        "py" => hexrgb(0x7EC699, 1.0),
+        "md" | "markdown" => hexrgb(0x56B6C2, 1.0),
+        "json" | "jsonl" | "toml" | "yaml" | "yml" => hexrgb(0xC678DD, 1.0),
+        "html" | "htm" | "css" | "scss" => hexrgb(0xF97583, 1.0),
+        _ => d.secondary,
+    };
+    (&icons::FILE_TEXT, col)
+}
+
+fn dir_matches_filter(tree: &FilesTreeState, dir_path: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let Some(Ok(listing)) = tree.listings.get(dir_path) else {
+        return false;
+    };
+    for e in &listing.entries {
+        if e.name.to_lowercase().contains(needle) {
+            return true;
+        }
+        if e.kind == "directory" {
+            let child = join_child_path(&listing.path, &e.name);
+            if dir_matches_filter(tree, &child, needle) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn join_child_path(parent: &str, name: &str) -> String {
@@ -58,6 +104,7 @@ fn render_dir_children(
     tree: &FilesTreeState,
     dir_path: &str,
     depth: usize,
+    filter: &str,
     out: &mut Vec<El>,
 ) {
     let d = dsw(s.dark);
@@ -121,7 +168,14 @@ fn render_dir_children(
                 let child_path = join_child_path(&listing.path, &entry.name);
                 let is_dir = entry.kind == "directory";
                 let is_other = entry.kind != "file" && !is_dir;
-                let expanded = is_dir && tree.expanded_dirs.contains(&child_path);
+                if !filter.is_empty() {
+                    let self_match = entry.name.to_lowercase().contains(filter);
+                    let child_match = is_dir && dir_matches_filter(tree, &child_path, filter);
+                    if !self_match && !child_match {
+                        continue;
+                    }
+                }
+                let expanded = is_dir && (tree.expanded_dirs.contains(&child_path) || !filter.is_empty());
                 let indent = 10.0 + (depth as f32) * 14.0;
                 let path_click = child_path.clone();
 
@@ -149,14 +203,9 @@ fn render_dir_children(
                             .color(d.tertiary),
                         )
                         .child(icon(&icons::FOLDER, 13.0).color(d.blue));
-                } else if is_img_ext(&entry.name) {
-                    r = r
-                        .child(el().w(11.0))
-                        .child(icon(&icons::IMAGE, 13.0).color(d.secondary));
                 } else {
-                    r = r
-                        .child(el().w(11.0))
-                        .child(icon(&icons::FILE_TEXT, 13.0).color(d.secondary));
+                    let (fic, fcol) = file_icon_and_color(&entry.name, d);
+                    r = r.child(el().w(11.0)).child(icon(fic, 13.0).color(fcol));
                 }
 
                 r = r.child(
@@ -187,7 +236,7 @@ fn render_dir_children(
                 out.push(r.into());
 
                 if expanded {
-                    render_dir_children(s, tree, &child_path, depth + 1, out);
+                    render_dir_children(s, tree, &child_path, depth + 1, filter, out);
                 }
             }
             if listing.truncated {
@@ -339,11 +388,57 @@ pub(crate) fn files_panel_view(s: &State) -> El {
             .into();
     }
 
+    let sid_f = sid.clone();
+    let filter_bar = row()
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .border_sides([0.0, 0.0, 0.8, 0.0], d.border_l1)
+        .child(
+            row()
+                .w_full()
+                .h(26.0)
+                .px(8.0)
+                .gap(5.0)
+                .radius(6.0)
+                .center_y()
+                .fill(d.input)
+                .border(0.8, d.border_l2)
+                .child(icon(&icons::SEARCH, 11.5).color(d.tertiary))
+                .child(
+                    text_input(&tree.filter_edit, type_xxs12(400.0))
+                        .key("files-filter-input")
+                        .label("过滤文件名")
+                        .color(d.text)
+                        .placeholder("过滤文件名称…", d.caption)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_edit(move |s: &mut State| {
+                            match s.right_dock.files_by_session.get_mut(&sid_f) {
+                                Some(t) => &mut t.filter_edit,
+                                None => &mut s.orphan_edit,
+                            }
+                        }),
+                ),
+        );
+
+    let filter = tree.filter_edit.text.trim().to_lowercase();
     let mut rows = Vec::new();
     let root = tree.root_path.clone();
-    render_dir_children(s, tree, &root, 0, &mut rows);
+    render_dir_children(s, tree, &root, 0, &filter, &mut rows);
+    if rows.is_empty() && !filter.is_empty() {
+        rows.push(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .center()
+                .child(text("没有匹配的已展开文件").font(type_t11(400.0)).color(d.caption))
+                .into(),
+        );
+    }
     let tree_col = col().w_full().px(6.0).py(6.0).gap(1.0).children(rows);
-    body = body.child(
+    body = body.child(filter_bar).child(
         col()
             .w_full()
             .grow(1.0)
@@ -385,6 +480,18 @@ pub(crate) struct DocPreviewState {
     pub(crate) image_bytes: Option<Vec<u8>>,
     pub(crate) disk_changed: bool,
     pub(crate) disk_absent: bool,
+    pub(crate) find_open: bool,
+    pub(crate) find_edit: TextEdit,
+    pub(crate) find_last_query: String,
+    pub(crate) find_matches: Vec<usize>,
+    pub(crate) find_idx: usize,
+    pub(crate) hl_cache_key: (String, usize, bool),
+    pub(crate) hl_line_spans: Vec<Vec<Span>>,
+    pub(crate) open_menu_open: bool,
+    pub(crate) html_tab_id: u64,
+    pub(crate) html_surface: Option<NativeSurface>,
+    pub(crate) html_viewport_px: (u32, u32),
+    pub(crate) html_pushed_len: usize,
 }
 
 impl std::fmt::Debug for DocPreviewState {
@@ -472,8 +579,152 @@ impl DocPreviewState {
             image_bytes: None,
             disk_changed: false,
             disk_absent: false,
+            find_open: false,
+            find_edit: TextEdit::default(),
+            find_last_query: String::new(),
+            find_matches: Vec::new(),
+            find_idx: 0,
+            hl_cache_key: (String::new(), 0, false),
+            hl_line_spans: Vec::new(),
+            open_menu_open: false,
+            html_tab_id: 0,
+            html_surface: None,
+            html_viewport_px: (0, 0),
+            html_pushed_len: 0,
         }
     }
+
+    pub(crate) fn recompute_find(&mut self) {
+        self.find_matches.clear();
+        self.find_idx = 0;
+        let q = self.find_edit.text.trim().to_lowercase();
+        if q.is_empty() {
+            return;
+        }
+        for (idx, ln) in self.text_content.lines().enumerate() {
+            if ln.to_lowercase().contains(&q) {
+                self.find_matches.push(idx);
+            }
+        }
+    }
+
+    pub(crate) fn sync_state(&mut self, dark: bool, engine: &BrowserEngine) {
+        let lang = ext_lang(&self.path);
+        let desired_key = (self.path.clone(), self.text_content.len(), dark);
+        if self.hl_cache_key != desired_key {
+            self.hl_cache_key = desired_key;
+            self.hl_line_spans = if lang.is_empty() || self.text_content.is_empty() {
+                Vec::new()
+            } else {
+                compute_line_spans(lang, &self.text_content, dark)
+            };
+            if self.find_open {
+                self.recompute_find();
+            }
+        }
+        if self.find_open && self.find_last_query != self.find_edit.text {
+            self.find_last_query = self.find_edit.text.clone();
+            self.recompute_find();
+        }
+        if self.viewer == DocViewerKind::HtmlSource
+            && !self.source_mode
+            && !self.text_content.is_empty()
+            && !rune::is_headless()
+        {
+            if self.html_tab_id == 0 {
+                let tid = engine.alloc_tab_id();
+                self.html_tab_id = tid;
+                self.html_surface = engine.start_tab(
+                    tid,
+                    true,
+                    Some(BrowserCmd::SetHtml(self.text_content.clone())),
+                );
+                self.html_pushed_len = self.text_content.len();
+            } else if self.html_pushed_len != self.text_content.len() {
+                self.html_pushed_len = self.text_content.len();
+                engine.send(self.html_tab_id, BrowserCmd::SetHtml(self.text_content.clone()));
+            }
+        }
+    }
+}
+
+pub(crate) fn highlight_single_line(lang: &str, line: &str, dark: bool) -> Vec<Span> {
+    if lang.is_empty() || line.is_empty() {
+        return Vec::new();
+    }
+    let theme = rune_kit::syntax::SyntaxTheme::from_kit(&dsw_kit(dark));
+    let hls = rune_kit::syntax::highlight(Some(lang), line);
+    theme.spans(&hls, 0)
+}
+
+pub(crate) fn compute_line_spans(lang: &str, code: &str, dark: bool) -> Vec<Vec<Span>> {
+    if code.is_empty() {
+        return Vec::new();
+    }
+    let theme = rune_kit::syntax::SyntaxTheme::from_kit(&dsw_kit(dark));
+    let hls = rune_kit::syntax::highlight(Some(lang), code);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut line_start = 0usize;
+    for part in code.split('\n') {
+        let len_no_cr = part.strip_suffix('\r').unwrap_or(part).len();
+        ranges.push((line_start, line_start + len_no_cr));
+        line_start += part.len() + 1;
+    }
+    let mut out = vec![Vec::new(); ranges.len()];
+    let mut li = 0usize;
+    for &(ref range, paint) in hls.iter() {
+        while li < ranges.len() && ranges[li].1 <= range.start {
+            li += 1;
+        }
+        let mut cur_li = li;
+        while cur_li < ranges.len() && ranges[cur_li].0 < range.end {
+            let (ls, le) = ranges[cur_li];
+            let s = range.start.max(ls);
+            let e = range.end.min(le);
+            if e > s {
+                let mut sp = Span::new(s - ls, e - ls).color(theme.paint(paint));
+                if let rune_kit::syntax::Paint::Kind(k) = paint {
+                    sp.weight = theme.weight(k);
+                }
+                out[cur_li].push(sp);
+            }
+            cur_li += 1;
+        }
+    }
+    out
+}
+
+pub(crate) fn intra_line_diff_ranges(
+    old: &str,
+    new: &str,
+) -> (Option<std::ops::Range<usize>>, Option<std::ops::Range<usize>>) {
+    if old == new {
+        return (None, None);
+    }
+    let old_chars: Vec<(usize, char)> = old.char_indices().collect();
+    let new_chars: Vec<(usize, char)> = new.char_indices().collect();
+    let mut pref = 0usize;
+    while pref < old_chars.len() && pref < new_chars.len() && old_chars[pref].1 == new_chars[pref].1 {
+        pref += 1;
+    }
+    let mut suf = 0usize;
+    while suf + pref < old_chars.len()
+        && suf + pref < new_chars.len()
+        && old_chars[old_chars.len() - 1 - suf].1 == new_chars[new_chars.len() - 1 - suf].1
+    {
+        suf += 1;
+    }
+    let old_start = old_chars.get(pref).map_or(old.len(), |x| x.0);
+    let old_end = old_chars
+        .get(old_chars.len().saturating_sub(suf))
+        .map_or(old.len(), |x| x.0);
+    let new_start = new_chars.get(pref).map_or(new.len(), |x| x.0);
+    let new_end = new_chars
+        .get(new_chars.len().saturating_sub(suf))
+        .map_or(new.len(), |x| x.0);
+    let r_old = (old_end > old_start).then_some(old_start..old_end);
+    let r_new = (new_end > new_start).then_some(new_start..new_end);
+    (r_old, r_new)
 }
 
 pub(crate) fn parse_csv_rows(src: &str, tab_delim: bool) -> Vec<Vec<String>> {
@@ -524,8 +775,10 @@ pub(crate) fn document_preview_view(
     pane_idx: usize,
     tab_idx: usize,
     doc: &DocPreviewState,
+    layers: &mut Vec<El>,
 ) -> El {
     let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
     let path_owned = doc.path.clone();
     let abs_or_rel = if doc.absolute_path.is_empty() {
         doc.path.clone()
@@ -688,6 +941,38 @@ pub(crate) fn document_preview_view(
         );
     }
 
+    let can_find = matches!(
+        doc.viewer,
+        DocViewerKind::Code | DocViewerKind::PlainText | DocViewerKind::HtmlSource
+    ) || (doc.viewer == DocViewerKind::Markdown && doc.source_mode);
+    if can_find {
+        bar = bar.child(
+            row()
+                .key(format!("doc-find-toggle-{pane_idx}-{tab_idx}"))
+                .role("button")
+                .label("文内查找")
+                .focusable(true)
+                .w(24.0)
+                .h(24.0)
+                .radius(5.0)
+                .center()
+                .fill(if doc.find_open { d.active } else { rune::Color::TRANSPARENT })
+                .hover_fill(d.hover)
+                .child(icon(&icons::SEARCH, 11.5).color(if doc.find_open { d.blue } else { d.secondary }))
+                .on_press_tx(move |s: &mut State, tx| {
+                    if let Some(sid) = s.selected.clone()
+                        && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                    {
+                        dp.find_open = !dp.find_open;
+                        if dp.find_open {
+                            dp.recompute_find();
+                            tx.focus(&format!("doc-find-input-{pane_idx}-{tab_idx}"), true);
+                        }
+                    }
+                }),
+        );
+    }
+
     let copy_key = format!("doc-copy-{}", doc.path);
     let copied = s.copied_feedback.as_ref().is_some_and(|(k, _)| k == &copy_key);
     if !doc.text_content.is_empty() {
@@ -714,6 +999,101 @@ pub(crate) fn document_preview_view(
     }
 
     let reload_path = doc.path.clone();
+    let open_trigger = row()
+        .key(format!("doc-open-app-{pane_idx}-{tab_idx}"))
+        .h(24.0)
+        .px(6.0)
+        .gap(3.0)
+        .radius(5.0)
+        .center_y()
+        .hover_fill(d.hover)
+        .child(icon(&icons::RIGHT_UP, 12.0).color(d.secondary))
+        .child(icon(&icons::CHEVRON_DOWN, 9.5).color(d.tertiary));
+
+    let mut open_menu = col().min_w(180.0).py(4.0).gap(1.0);
+    if s.open_in_apps.is_empty() {
+        let target = abs_or_rel.clone();
+        open_menu = open_menu.child(
+            row()
+                .role("menuitem")
+                .label("在文件管理器中显示")
+                .focusable(true)
+                .w_full()
+                .h(28.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .hover_fill(d.hover)
+                .child(icon(&icons::FOLDER_OPEN, 12.0).color(d.secondary))
+                .child(text("在文件管理器中显示").font(type_xxs12(400.0)).color(d.text))
+                .on_press(move |s: &mut State| {
+                    if let Some(sid) = s.selected.clone()
+                        && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                    {
+                        dp.open_menu_open = false;
+                    }
+                    open_reveal_path(&target);
+                }),
+        );
+    } else {
+        for app in &s.open_in_apps {
+            let aid = app.id.clone();
+            let lbl = icons::open_in_app_label(&aid);
+            let target = abs_or_rel.clone();
+            open_menu = open_menu.child(
+                row()
+                    .role("menuitem")
+                    .label(format!("在 {lbl} 中打开"))
+                    .focusable(true)
+                    .w_full()
+                    .h(28.0)
+                    .px(10.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::RIGHT_UP, 11.5).color(d.secondary))
+                    .child(text(lbl.to_string()).font(type_xxs12(400.0)).color(d.text))
+                    .on_press(move |s: &mut State| {
+                        if let Some(sid) = s.selected.clone()
+                            && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                        {
+                            dp.open_menu_open = false;
+                        }
+                        open_in_app_dispatch(s, &aid, Some(target.clone()));
+                    }),
+            );
+        }
+    }
+
+    let open_pop = Popover::new(format!("doc-open-pop-{pane_idx}-{tab_idx}"))
+        .label("选择应用打开文件")
+        .trigger(open_trigger)
+        .open(doc.open_menu_open)
+        .placement(Placement::BottomEnd)
+        .gutter(6.0)
+        .padding(4.0)
+        .child(rune_kit::popover::fit_scroll(open_menu).max_h(260.0))
+        .on_close(move |s: &mut State| {
+            if let Some(sid) = s.selected.clone()
+                && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+            {
+                dp.open_menu_open = false;
+            }
+        })
+        .build(&kit, layers)
+        .role("button")
+        .label("使用系统应用打开")
+        .focusable(true)
+        .on_press(move |s: &mut State| {
+            if let Some(sid) = s.selected.clone()
+                && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+            {
+                dp.open_menu_open = !dp.open_menu_open;
+            }
+        });
+
     bar = bar
         .child(
             row()
@@ -731,29 +1111,145 @@ pub(crate) fn document_preview_view(
                     s.reload_doc_preview(&reload_path);
                 }),
         )
-        .child(
-            row()
-                .key(format!("doc-open-app-{pane_idx}-{tab_idx}"))
-                .role("button")
-                .label("使用系统应用打开")
-                .focusable(true)
-                .w(24.0)
-                .h(24.0)
-                .radius(5.0)
-                .center()
-                .hover_fill(d.hover)
-                .child(icon(&icons::RIGHT_UP, 12.0).color(d.secondary))
-                .on_press(move |s: &mut State| {
-                    if let Some(app) = s.open_in_apps.first() {
-                        let id = app.id.clone();
-                        open_in_app_dispatch(s, &id, Some(abs_or_rel.clone()));
-                    } else {
-                        open_reveal_path(&abs_or_rel);
-                    }
-                }),
-        );
+        .child(open_pop);
 
-    let mut root = col().w_full().grow(1.0).min_h(0.0).fill(d.base).child(bar);
+    let mut root = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(d.base)
+        .child(bar)
+        .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if can_find && ev.mods.ctrl && !ev.mods.alt && ev.is_command('f') {
+                if let Some(sid) = s.selected.clone()
+                    && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                {
+                    dp.find_open = !dp.find_open;
+                    if dp.find_open {
+                        dp.recompute_find();
+                        tx.focus(&format!("doc-find-input-{pane_idx}-{tab_idx}"), true);
+                    }
+                }
+                return true;
+            }
+            false
+        });
+
+    if doc.find_open && can_find {
+        let count_txt = if doc.find_matches.is_empty() {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", doc.find_idx + 1, doc.find_matches.len())
+        };
+        let total_matches = doc.find_matches.len();
+        root = root.child(
+            row()
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .fill(d.layer_1)
+                .border_sides([0.0, 0.0, 0.8, 0.0], d.border_l1)
+                .child(icon(&icons::SEARCH, 12.0).color(d.tertiary))
+                .child(
+                    text_input(&doc.find_edit, type_xxs12(400.0))
+                        .key(format!("doc-find-input-{pane_idx}-{tab_idx}"))
+                        .label("文档内查找")
+                        .color(d.text)
+                        .placeholder("查找文档内容…", d.caption)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_edit(move |s: &mut State| {
+                            let sid = s.selected.clone().unwrap_or_default();
+                            match s.right_dock.doc_mut(&sid, pane_idx, tab_idx) {
+                                Some(dp) => &mut dp.find_edit,
+                                None => &mut s.orphan_edit,
+                            }
+                        })
+                        .on_submit(move |s: &mut State, tx| {
+                            if let Some(sid) = s.selected.clone()
+                                && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                            {
+                                dp.recompute_find();
+                                if !dp.find_matches.is_empty() {
+                                    dp.find_idx = (dp.find_idx + 1) % dp.find_matches.len();
+                                    let line_no = dp.find_matches[dp.find_idx];
+                                    tx.scroll_into_view(format!("doc-line-{pane_idx}-{tab_idx}-{line_no}"));
+                                }
+                            }
+                        }),
+                )
+                .child(text(count_txt).font(type_t11(400.0)).color(d.tertiary))
+                .child(
+                    row()
+                        .role("button")
+                        .label("上一处")
+                        .focusable(total_matches > 0)
+                        .w(22.0)
+                        .h(22.0)
+                        .radius(4.0)
+                        .center()
+                        .hover_fill(d.hover)
+                        .child(icon(&icons::CHEVRON_UP, 11.0).color(d.secondary))
+                        .on_press_tx(move |s: &mut State, tx| {
+                            if let Some(sid) = s.selected.clone()
+                                && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                                && !dp.find_matches.is_empty()
+                            {
+                                dp.find_idx = if dp.find_idx == 0 {
+                                    dp.find_matches.len() - 1
+                                } else {
+                                    dp.find_idx - 1
+                                };
+                                let line_no = dp.find_matches[dp.find_idx];
+                                tx.scroll_into_view(format!("doc-line-{pane_idx}-{tab_idx}-{line_no}"));
+                            }
+                        }),
+                )
+                .child(
+                    row()
+                        .role("button")
+                        .label("下一处")
+                        .focusable(total_matches > 0)
+                        .w(22.0)
+                        .h(22.0)
+                        .radius(4.0)
+                        .center()
+                        .hover_fill(d.hover)
+                        .child(icon(&icons::CHEVRON_DOWN, 11.0).color(d.secondary))
+                        .on_press_tx(move |s: &mut State, tx| {
+                            if let Some(sid) = s.selected.clone()
+                                && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                                && !dp.find_matches.is_empty()
+                            {
+                                dp.find_idx = (dp.find_idx + 1) % dp.find_matches.len();
+                                let line_no = dp.find_matches[dp.find_idx];
+                                tx.scroll_into_view(format!("doc-line-{pane_idx}-{tab_idx}-{line_no}"));
+                            }
+                        }),
+                )
+                .child(
+                    row()
+                        .role("button")
+                        .label("关闭查找")
+                        .focusable(true)
+                        .w(22.0)
+                        .h(22.0)
+                        .radius(4.0)
+                        .center()
+                        .hover_fill(d.hover)
+                        .child(icon(&icons::CLOSE, 11.0).color(d.secondary))
+                        .on_press(move |s: &mut State| {
+                            if let Some(sid) = s.selected.clone()
+                                && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                            {
+                                dp.find_open = false;
+                            }
+                        }),
+                ),
+        );
+    }
 
     if doc.disk_changed || doc.disk_absent {
         let p_rel = path_owned.clone();
@@ -1030,6 +1526,125 @@ pub(crate) fn document_preview_view(
                 )
                 .into()
         }
+        DocViewerKind::HtmlSource if !doc.source_mode => {
+            if let Some(surface) = &doc.html_surface
+                && doc.html_tab_id != 0
+            {
+                let htid = doc.html_tab_id;
+                el().key(format!("html-preview-surface-{htid}"))
+                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .focusable(true)
+                    .no_focus_ring()
+                    .native_surface(surface, SurfaceFit::Fill)
+                    .surface_anchor(Align::Start, Align::Start)
+                    .surface_unscaled(true)
+                    .on_layout_tx(move |s: &mut State, [_, _, w, h], tx: &mut Tx| {
+                        let dpr = tx.scale().max(1.0);
+                        let pw = (w * dpr).round().max(120.0) as u32;
+                        let ph = (h * dpr).round().max(120.0) as u32;
+                        if let Some(sid) = s.selected.clone()
+                            && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                            && dp.html_viewport_px != (pw, ph)
+                        {
+                            dp.html_viewport_px = (pw, ph);
+                            s.browser_engine.send(
+                                htid,
+                                BrowserCmd::Resize {
+                                    width: w.round().max(120.0) as u32,
+                                    height: h.round().max(120.0) as u32,
+                                    dpr,
+                                },
+                            );
+                        }
+                        tx.live_only();
+                    })
+                    .on_pointer_move_local(move |s: &mut State, p: PointerEvent, tx: &mut Tx| {
+                        s.browser_engine.send(
+                            htid,
+                            BrowserCmd::MouseMove {
+                                x: p.x,
+                                y: p.y,
+                                mods: cdp_modifiers(tx.mods()),
+                            },
+                        );
+                        tx.live_only();
+                    })
+                    .on_drag(move |s: &mut State, dr: &mut Drag, tx: &mut Tx| {
+                        let mods = cdp_modifiers(tx.mods());
+                        let btn = match tx.button() {
+                            PointerButton::Middle => "middle",
+                            PointerButton::Secondary => "right",
+                            _ => "left",
+                        };
+                        let down = match dr.phase {
+                            Phase::Down => Some(true),
+                            Phase::Up => Some(false),
+                            Phase::Move => {
+                                s.browser_engine.send(htid, BrowserCmd::MouseMove { x: dr.x, y: dr.y, mods });
+                                tx.live_only();
+                                None
+                            }
+                        };
+                        if let Some(d_flag) = down {
+                            s.browser_engine.send(
+                                htid,
+                                BrowserCmd::MouseButton {
+                                    x: dr.x,
+                                    y: dr.y,
+                                    button: btn,
+                                    down: d_flag,
+                                    clicks: dr.clicks.clamp(1, 3),
+                                    mods,
+                                },
+                            );
+                        }
+                    })
+                    .on_wheel(move |s: &mut State, w: WheelEvent, tx: &mut Tx| {
+                        s.browser_engine.send(
+                            htid,
+                            BrowserCmd::Wheel {
+                                x: w.x,
+                                y: w.y,
+                                dx: -w.dx,
+                                dy: -w.dy,
+                                mods: cdp_modifiers(w.mods),
+                            },
+                        );
+                        tx.live_only();
+                        true
+                    })
+                    .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                        let Some((key, txt)) = map_rune_key_to_cdp(ev) else {
+                            return false;
+                        };
+                        s.browser_engine.send(
+                            htid,
+                            BrowserCmd::Key {
+                                down: true,
+                                key,
+                                text: txt,
+                                mods: cdp_modifiers(ev.mods),
+                            },
+                        );
+                        tx.live_only();
+                        true
+                    })
+            } else {
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .center()
+                    .px(20.0)
+                    .gap(8.0)
+                    .child(icon(&icons::GLOBE, 22.0).color(d.blue))
+                    .child(text("HTML 实时沙箱预览准备中").font(type_xs13(500.0)).color(d.text))
+                    .child(text("切至桌面运行窗口即可实时交互渲染该 HTML 页面。").font(type_t11(400.0)).color(d.secondary))
+                    .into()
+            }
+        }
         _ => {
             // Code / PlainText / HtmlSource(源码) / Markdown(源码)
             let lang = ext_lang(&doc.path);
@@ -1039,8 +1654,35 @@ pub(crate) fn document_preview_view(
             if doc.text_content.is_empty() {
                 code_col = code_col.child(text("（空文件）").font(type_xxs12(400.0)).color(d.caption));
             } else {
+                let fallback_hl;
+                let line_spans: &[Vec<Span>] = if !doc.hl_line_spans.is_empty() || lang.is_empty() {
+                    &doc.hl_line_spans
+                } else {
+                    fallback_hl = compute_line_spans(lang, &doc.text_content, s.dark);
+                    &fallback_hl
+                };
+                let needle = if doc.find_open {
+                    doc.find_edit.text.trim().to_lowercase()
+                } else {
+                    String::new()
+                };
+                let cur_match_line = doc.find_matches.get(doc.find_idx).copied();
                 for (i, ln) in doc.text_content.lines().enumerate() {
-                    let mut line_row = row().w_full().gap(10.0);
+                    let is_cur = cur_match_line == Some(i);
+                    let has_match = !needle.is_empty() && doc.find_matches.contains(&i);
+                    let row_bg = if is_cur {
+                        hexrgb(0xE5C07B, 0.25)
+                    } else if has_match {
+                        hexrgb(0xE5C07B, 0.12)
+                    } else {
+                        rune::Color::TRANSPARENT
+                    };
+                    let mut line_row = row()
+                        .key(format!("doc-line-{pane_idx}-{tab_idx}-{i}"))
+                        .w_full()
+                        .gap(10.0)
+                        .radius(3.0)
+                        .fill(row_bg);
                     if show_nums {
                         line_row = line_row.child(
                             text(format!("{:>4}", i + 1))
@@ -1050,7 +1692,26 @@ pub(crate) fn document_preview_view(
                         );
                     }
                     let txt = if ln.is_empty() { " ".to_string() } else { ln.to_string() };
-                    let mut t_el = text(txt).font(mono.clone()).color(d.text).selectable(true).grow(1.0).min_w(0.0);
+                    let mut spans = line_spans.get(i).cloned().unwrap_or_default();
+                    if !needle.is_empty() && !ln.is_empty() {
+                        let lower = ln.to_lowercase();
+                        let mut start = 0usize;
+                        while let Some(pos) = lower[start..].find(&needle) {
+                            let s0 = start + pos;
+                            let e0 = (s0 + needle.len()).min(ln.len());
+                            if ln.is_char_boundary(s0) && ln.is_char_boundary(e0) {
+                                spans.push(Span::new(s0, e0).bg(hexrgb(0xE5C07B, if is_cur { 0.55 } else { 0.30 }), 1.0));
+                            }
+                            start = s0 + needle.len().max(1);
+                        }
+                    }
+                    let mut t_el = text(txt)
+                        .font(mono.clone())
+                        .color(d.text)
+                        .spans(spans)
+                        .selectable(true)
+                        .grow(1.0)
+                        .min_w(0.0);
                     if doc.wrap {
                         t_el = t_el.wrap_anywhere();
                     }
@@ -1146,5 +1807,27 @@ mod tests {
         assert_eq!(detect_viewer("index.html"), DocViewerKind::HtmlSource);
         assert_eq!(detect_viewer("spec.pdf"), DocViewerKind::Fallback);
         assert_eq!(detect_viewer("NOTES"), DocViewerKind::PlainText);
+    }
+
+    #[test]
+    fn compute_line_spans_preserves_lines_and_tokens() {
+        let code = "fn main() {\n    let x = 42;\n}";
+        let lines = compute_line_spans("rust", code, false);
+        assert_eq!(lines.len(), 3);
+        let dark_lines = compute_line_spans("rust", code, true);
+        assert_eq!(dark_lines.len(), 3);
+        let empty = compute_line_spans("rust", "", false);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn intra_line_diff_ranges_identifies_changed_span() {
+        assert_eq!(intra_line_diff_ranges("same", "same"), (None, None));
+        let (old_r, new_r) = intra_line_diff_ranges("let count = 10;", "let count = 42;");
+        assert!(old_r.is_some() && new_r.is_some());
+        let old_r = old_r.unwrap();
+        let new_r = new_r.unwrap();
+        assert_eq!(&"let count = 10;"[old_r], "10");
+        assert_eq!(&"let count = 42;"[new_r], "42");
     }
 }
