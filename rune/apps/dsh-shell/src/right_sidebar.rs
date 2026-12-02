@@ -67,6 +67,7 @@ pub(crate) struct BrowserTabState {
     pub(crate) can_go_forward: bool,
     pub(crate) loading: bool,
     pub(crate) sandbox_enabled: bool,
+    pub(crate) zoom: f32,
     pub(crate) validation_error: Option<String>,
     pub(crate) error: Option<String>,
     pub(crate) popup_notice: Option<String>,
@@ -95,6 +96,7 @@ impl BrowserTabState {
             can_go_forward: false,
             loading: false,
             sandbox_enabled: true,
+            zoom: 1.0,
             validation_error: None,
             error: None,
             popup_notice: None,
@@ -123,32 +125,55 @@ pub(crate) struct DockTab {
 }
 
 impl DockTab {
+    #[allow(dead_code)]
     pub(crate) fn title(&self) -> String {
+        self.title_for("zh")
+    }
+
+    pub(crate) fn title_for(&self, locale: &str) -> String {
+        let en = crate::i18n::is_en(locale);
         match &self.panel {
-            DockPanelKind::Guide => "开始".to_string(),
-            DockPanelKind::Files => "工作区文件".to_string(),
+            DockPanelKind::Guide => if en { "Start".to_string() } else { "开始".to_string() },
+            DockPanelKind::Files => {
+                if en { "Workspace files".to_string() } else { "工作区文件".to_string() }
+            }
             DockPanelKind::DocumentPreview(d) => d.title.clone(),
-            DockPanelKind::ChangesReview(c) => format!("第 {} 轮改动", c.turn),
+            DockPanelKind::ChangesReview(c) => {
+                if en {
+                    format!("Turn {} changes", c.turn)
+                } else {
+                    format!("第 {} 轮改动", c.turn)
+                }
+            }
             DockPanelKind::Plan(p) => {
                 if p.title.is_empty() {
-                    "计划".to_string()
+                    if en { "Plan".to_string() } else { "计划".to_string() }
+                } else if en {
+                    format!("Plan · {}", p.title)
                 } else {
                     format!("计划 · {}", p.title)
                 }
             }
             DockPanelKind::Subagent(sub) => {
                 if sub.label.is_empty() {
-                    "子智能体".to_string()
+                    if en { "Subagent".to_string() } else { "子智能体".to_string() }
                 } else {
                     sub.label.clone()
                 }
             }
-            DockPanelKind::Terminal(t) => t.title.clone(),
+            DockPanelKind::Terminal(t) => {
+                if en && t.title == "终端" {
+                    "Terminal".to_string()
+                } else {
+                    t.title.clone()
+                }
+            }
             DockPanelKind::Browser(b) => {
+                let fallback = if en { "Browser" } else { "浏览器" };
                 if !b.title.trim().is_empty() {
                     b.title.clone()
                 } else if b.current_url.is_empty() {
-                    "浏览器".to_string()
+                    fallback.to_string()
                 } else {
                     b.current_url
                         .strip_prefix("https://")
@@ -156,7 +181,7 @@ impl DockTab {
                         .unwrap_or(&b.current_url)
                         .split('/')
                         .next()
-                        .unwrap_or("浏览器")
+                        .unwrap_or(fallback)
                         .to_string()
                 }
             }
@@ -350,14 +375,35 @@ impl RightDockState {
         Some(removed)
     }
 
+    #[cfg(test)]
     pub(crate) fn split_pane(&mut self, width: f32, source_pane: usize) -> Result<(), &'static str> {
+        self.split_pane_in(width, source_pane, "zh")
+    }
+
+    pub(crate) fn split_pane_in(
+        &mut self,
+        width: f32,
+        source_pane: usize,
+        locale: &str,
+    ) -> Result<(), &'static str> {
         if self.panes.len() >= 2 {
-            return Err("已达两格上限");
+            return Err(crate::i18n::tr(
+                locale,
+                "已达两格上限",
+                "Maximum of 2 panes reached",
+            ));
         }
         if !self.fullscreen && width < SPLIT_MIN_SIDEBAR_W {
-            return Err("栏宽不足，拖宽侧边栏后再分栏");
+            return Err(crate::i18n::tr(
+                locale,
+                "栏宽不足，拖宽侧边栏后再分栏",
+                "Panel too narrow; widen the sidebar to split",
+            ));
         }
-        let src = self.panes.get_mut(source_pane).ok_or("无效面板")?;
+        let src = self
+            .panes
+            .get_mut(source_pane)
+            .ok_or_else(|| crate::i18n::tr(locale, "无效面板", "Invalid pane"))?;
         if src.tabs.len() > 1 {
             let idx = src.active_tab.min(src.tabs.len() - 1);
             let moved = src.tabs.remove(idx);
@@ -553,31 +599,65 @@ impl RightDockManager {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate_browser_url(raw: &str, app_origin: Option<&str>) -> Result<String, &'static str> {
+    validate_browser_url_in(raw, app_origin, "zh")
+}
+
+pub(crate) fn validate_browser_url_in(
+    raw: &str,
+    app_origin: Option<&str>,
+    locale: &str,
+) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("请输入地址。");
+        return Err(crate::i18n::tr(locale, "请输入地址。", "Enter a URL."));
     }
-    if trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("这个地址无效或过长。");
+    if trimmed.len() > 16384 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(crate::i18n::tr(locale, "这个地址无效或过长。", "This URL is invalid or too long."));
     }
-    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let lower = trimmed.to_ascii_lowercase();
+    let normalized = if lower.starts_with("http://") || lower.starts_with("https://") {
         trimmed.to_string()
-    } else if trimmed.contains("://") {
-        return Err("只支持 HTTP 和 HTTPS 地址；本地文件请使用文档预览。");
+    } else if let Some(colon) = trimmed.find(':') {
+        let scheme = &trimmed[..colon];
+        let is_scheme = !scheme.is_empty()
+            && scheme.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        let host_port = &trimmed[colon + 1..];
+        let first_seg = host_port.split('/').next().unwrap_or("");
+        let looks_like_port = !first_seg.is_empty() && first_seg.chars().all(|c| c.is_ascii_digit());
+        if is_scheme && !looks_like_port {
+            return Err(crate::i18n::tr(
+                locale,
+                "只支持 HTTP 和 HTTPS 地址；已阻止不安全或非网页协议。",
+                "Only HTTP and HTTPS URLs are supported; unsafe or non-web protocols were blocked.",
+            ));
+        }
+        format!("https://{trimmed}")
     } else {
         format!("https://{trimmed}")
     };
     let rest = normalized
         .strip_prefix("https://")
         .or_else(|| normalized.strip_prefix("http://"))
-        .ok_or("只支持 HTTP 和 HTTPS 地址；本地文件请使用文档预览。")?;
+        .ok_or_else(|| {
+            crate::i18n::tr(
+                locale,
+                "只支持 HTTP 和 HTTPS 地址；本地文件请使用文档预览。",
+                "Only HTTP and HTTPS URLs are supported; use Document Preview for local files.",
+            )
+        })?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() {
-        return Err("这个地址无效或过长。");
+        return Err(crate::i18n::tr(locale, "这个地址无效或过长。", "This URL is invalid or too long."));
     }
     if authority.contains('@') {
-        return Err("地址不能包含用户名或密码。");
+        return Err(crate::i18n::tr(
+            locale,
+            "地址不能包含用户名或密码。",
+            "URLs cannot contain a username or password.",
+        ));
     }
     if let Some(origin) = app_origin
         && let Some(app_auth) = origin
@@ -586,12 +666,35 @@ pub(crate) fn validate_browser_url(raw: &str, app_origin: Option<&str>) -> Resul
             .and_then(|s| s.split(['/', '?', '#']).next())
         && authority.eq_ignore_ascii_case(app_auth)
     {
-        return Err("不能在嵌入浏览器中打开 DSH 应用自身。");
+        return Err(crate::i18n::tr(
+            locale,
+            "不能在嵌入浏览器中打开 DSH 应用自身。",
+            "Cannot open the DSH app itself inside the embedded browser.",
+        ));
     }
     Ok(normalized)
 }
 
 impl State {
+    pub(crate) fn auto_collapse_sidebar_if_narrow(&mut self) {
+        if self.window_width > 0.0 && self.window_width < 1024.0 {
+            self.sidebar_collapsed = true;
+        }
+    }
+
+    pub(crate) fn mark_scroll_right_tab(&mut self, sid: &str, pi: usize, ti: usize) {
+        if let Some(id) = self
+            .right_dock
+            .sessions
+            .get(sid)
+            .and_then(|st| st.panes.get(pi))
+            .and_then(|p| p.tabs.get(ti))
+            .map(|t| t.id)
+        {
+            self.pending_scroll_right_tab = Some(format!("rdock-tab-wrap-{id}"));
+        }
+    }
+
     pub(crate) fn right_sidebar_expanded(&self) -> bool {
         self.right_dock.is_expanded(self.selected.as_deref())
     }
@@ -602,7 +705,8 @@ impl State {
 
     pub(crate) fn toggle_right_sidebar(&mut self) {
         let Some(sid) = self.selected.clone() else {
-            show_toast(self, "请先选择会话");
+            let msg = crate::i18n::tr(&self.locale, "请先选择会话", "Select a chat first");
+            show_toast(self, msg);
             return;
         };
         let opening = {
@@ -616,18 +720,21 @@ impl State {
             st.expanded
         };
         if opening {
+            self.auto_collapse_sidebar_if_narrow();
             self.load_terminal_env_if_needed(&sid);
         }
     }
 
     pub(crate) fn toggle_right_fullscreen(&mut self) {
         let Some(sid) = self.selected.clone() else {
-            show_toast(self, "请先选择会话");
+            let msg = crate::i18n::tr(&self.locale, "请先选择会话", "Select a chat first");
+            show_toast(self, msg);
             return;
         };
         let expanded = self.right_dock.get(&sid).is_some_and(|st| st.expanded);
         if !expanded {
-            show_toast(self, "请先展开右侧栏");
+            let msg = crate::i18n::tr(&self.locale, "请先展开右侧栏", "Open the right sidebar first");
+            show_toast(self, msg);
             return;
         }
         let st = self.right_dock.get_or_insert(&sid);
@@ -642,12 +749,18 @@ impl State {
 
     pub(crate) fn open_guide_tab(&mut self) {
         let Some(sid) = self.selected.clone() else {
-            show_toast(self, "请先选择会话");
+            let msg = crate::i18n::tr(&self.locale, "请先选择会话", "Select a chat first");
+            show_toast(self, msg);
             return;
         };
-        let st = self.right_dock.get_or_insert(&sid);
-        st.expanded = true;
-        st.push_or_focus_tab(DockPanelKind::Guide);
+        let (pi, ti) = {
+            let st = self.right_dock.get_or_insert(&sid);
+            st.expanded = true;
+            st.push_or_focus_tab(DockPanelKind::Guide)
+        };
+        self.auto_collapse_sidebar_if_narrow();
+        self.load_terminal_env_if_needed(&sid);
+        self.mark_scroll_right_tab(&sid, pi, ti);
     }
 
     pub(crate) fn open_files_tab(&mut self) {
@@ -656,7 +769,8 @@ impl State {
 
     pub(crate) fn open_files_tab_ex(&mut self, replace_guide: bool) {
         let Some(sid) = self.selected.clone() else {
-            show_toast(self, "请先选择会话");
+            let msg = crate::i18n::tr(&self.locale, "请先选择会话", "Select a chat first");
+            show_toast(self, msg);
             return;
         };
         let cwd = self
@@ -665,13 +779,17 @@ impl State {
             .find(|sess| sess.id == sid)
             .map(|sess| sess.cwd.clone())
             .unwrap_or_default();
-        let st = self.right_dock.get_or_insert(&sid);
-        st.expanded = true;
-        if replace_guide {
-            st.replace_or_open_tab(DockPanelKind::Files);
-        } else {
-            st.push_or_focus_tab(DockPanelKind::Files);
-        }
+        let (pi, ti) = {
+            let st = self.right_dock.get_or_insert(&sid);
+            st.expanded = true;
+            if replace_guide {
+                st.replace_or_open_tab(DockPanelKind::Files)
+            } else {
+                st.push_or_focus_tab(DockPanelKind::Files)
+            }
+        };
+        self.auto_collapse_sidebar_if_narrow();
+        self.mark_scroll_right_tab(&sid, pi, ti);
 
         if cwd.is_empty() {
             self.right_dock
@@ -794,16 +912,40 @@ impl State {
     }
 
     pub(crate) fn open_file_in_right_sidebar(&mut self, path: &str) {
+        self.open_doc_preview_at_line(path, None);
+    }
+
+    pub(crate) fn open_doc_preview_at_line(&mut self, path: &str, target_line: Option<usize>) {
         let Some(sid) = self.selected.clone() else {
-            show_toast(self, "请先选择会话");
+            let msg = crate::i18n::tr(&self.locale, "请先选择会话", "Select a chat first");
+            show_toast(self, msg);
             return;
         };
-        let doc = DocPreviewState::new(path.to_string());
+        let mut doc = DocPreviewState::new(path.to_string());
+        doc.target_line = target_line;
+        if target_line.is_some() && doc.viewer == files_panel::DocViewerKind::Markdown {
+            doc.source_mode = true;
+        }
         let viewer = doc.viewer;
         let p_owned = doc.path.clone();
-        let st = self.right_dock.get_or_insert(&sid);
-        st.expanded = true;
-        st.push_or_focus_tab(DockPanelKind::DocumentPreview(doc));
+        let (pi, ti) = {
+            let st = self.right_dock.get_or_insert(&sid);
+            st.expanded = true;
+            st.push_or_focus_tab(DockPanelKind::DocumentPreview(doc))
+        };
+        if let Some(dp) = self.right_dock.doc_mut(&sid, pi, ti) {
+            dp.target_line = target_line;
+            if let Some(ln) = target_line {
+                if dp.viewer == files_panel::DocViewerKind::Markdown {
+                    dp.source_mode = true;
+                }
+                self.pending_scroll_right_tab = Some(format!("doc-line-{pi}-{ti}-{}", ln.saturating_sub(1)));
+            }
+        }
+        self.auto_collapse_sidebar_if_narrow();
+        if target_line.is_none() {
+            self.mark_scroll_right_tab(&sid, pi, ti);
+        }
         self.fetch_doc_preview(&sid, &p_owned, viewer);
     }
 
@@ -823,11 +965,20 @@ impl State {
     }
 
     fn fetch_doc_preview(&self, sid: &str, path: &str, viewer: files_panel::DocViewerKind) {
-        if viewer == files_panel::DocViewerKind::Image {
+        if matches!(
+            viewer,
+            files_panel::DocViewerKind::Image | files_panel::DocViewerKind::HtmlSource
+        ) {
             self.send(Cmd::WorkspaceFilesReadBytes {
                 session_id: sid.to_string(),
                 path: path.to_string(),
             });
+            if viewer == files_panel::DocViewerKind::HtmlSource {
+                self.send(Cmd::WorkspaceFilesWatch {
+                    session_id: sid.to_string(),
+                    path: path.to_string(),
+                });
+            }
         } else if viewer == files_panel::DocViewerKind::Fallback {
             self.send(Cmd::WorkspaceFilesStat {
                 session_id: sid.to_string(),
@@ -850,15 +1001,19 @@ impl State {
 
     pub(crate) fn open_changes_review_tab(&mut self, seq: u64, turn: u64, index: usize) {
         let Some(sid) = self.selected.clone() else { return };
-        let st = self.right_dock.get_or_insert(&sid);
-        st.expanded = true;
-        st.push_or_focus_tab(DockPanelKind::ChangesReview(ChangesReviewState {
-            seq,
-            turn,
-            selected_index: index,
-            split_mode: true,
-            wrap: true,
-        }));
+        let (pi, ti) = {
+            let st = self.right_dock.get_or_insert(&sid);
+            st.expanded = true;
+            st.push_or_focus_tab(DockPanelKind::ChangesReview(ChangesReviewState {
+                seq,
+                turn,
+                selected_index: index,
+                split_mode: true,
+                wrap: true,
+            }))
+        };
+        self.auto_collapse_sidebar_if_narrow();
+        self.mark_scroll_right_tab(&sid, pi, ti);
         if !self.changes_summaries.contains_key(&seq) && !self.changes_loading.contains(&seq) {
             self.changes_loading.insert(seq);
             self.send(Cmd::FetchChangesSummary { session_id: sid.clone(), seq });
@@ -870,23 +1025,31 @@ impl State {
 
     pub(crate) fn open_plan_tab(&mut self, title: String, markdown: String) {
         let Some(sid) = self.selected.clone() else { return };
-        let st = self.right_dock.get_or_insert(&sid);
-        st.expanded = true;
-        st.push_or_focus_tab(DockPanelKind::Plan(PlanPreviewState { title, markdown }));
+        let (pi, ti) = {
+            let st = self.right_dock.get_or_insert(&sid);
+            st.expanded = true;
+            st.push_or_focus_tab(DockPanelKind::Plan(PlanPreviewState { title, markdown }))
+        };
+        self.auto_collapse_sidebar_if_narrow();
+        self.mark_scroll_right_tab(&sid, pi, ti);
     }
 
     pub(crate) fn open_subagent_tab(&mut self, child_id: String, label: String, mode: String) {
         let Some(sid) = self.selected.clone() else { return };
-        let st = self.right_dock.get_or_insert(&sid);
-        st.expanded = true;
-        st.push_or_focus_tab(DockPanelKind::Subagent(SubagentPreviewState {
-            child_id: child_id.clone(),
-            label,
-            mode,
-            timeline: Timeline::default(),
-            loading: true,
-            error: None,
-        }));
+        let (pi, ti) = {
+            let st = self.right_dock.get_or_insert(&sid);
+            st.expanded = true;
+            st.push_or_focus_tab(DockPanelKind::Subagent(SubagentPreviewState {
+                child_id: child_id.clone(),
+                label,
+                mode,
+                timeline: Timeline::default(),
+                loading: true,
+                error: None,
+            }))
+        };
+        self.auto_collapse_sidebar_if_narrow();
+        self.mark_scroll_right_tab(&sid, pi, ti);
         self.send(Cmd::FetchSubagentSnapshot { session_id: child_id, parent_id: sid });
     }
 
@@ -896,7 +1059,8 @@ impl State {
 
     pub(crate) fn open_new_terminal_tab_ex(&mut self, shell_path: Option<String>, replace_guide: bool) {
         let Some(sid) = self.selected.clone() else {
-            show_toast(self, "请先选择会话");
+            let msg = crate::i18n::tr(&self.locale, "请先选择会话", "Select a chat first");
+            show_toast(self, msg);
             return;
         };
         self.load_terminal_env_if_needed(&sid);
@@ -908,13 +1072,17 @@ impl State {
                 .and_then(|(_, shs, _)| shs.iter().find(|sh| sh.path == *sp).cloned())
         });
         let tab = TerminalTabState::new(term_id.clone(), att_id, chosen_shell);
-        let st = self.right_dock.get_or_insert(&sid);
-        st.expanded = true;
-        if replace_guide {
-            st.replace_or_open_tab(DockPanelKind::Terminal(tab));
-        } else {
-            st.push_or_focus_tab(DockPanelKind::Terminal(tab));
-        }
+        let (pi, ti) = {
+            let st = self.right_dock.get_or_insert(&sid);
+            st.expanded = true;
+            if replace_guide {
+                st.replace_or_open_tab(DockPanelKind::Terminal(tab))
+            } else {
+                st.push_or_focus_tab(DockPanelKind::Terminal(tab))
+            }
+        };
+        self.auto_collapse_sidebar_if_narrow();
+        self.mark_scroll_right_tab(&sid, pi, ti);
         self.send(Cmd::TerminalCreate {
             session_id: sid,
             id: term_id,
@@ -935,20 +1103,28 @@ impl State {
             })
         });
         if let Some((pi, ti)) = existing_pos {
-            let st = self.right_dock.get_or_insert(&sid);
-            st.expanded = true;
-            st.active_pane = pi;
-            st.panes[pi].active_tab = ti;
+            {
+                let st = self.right_dock.get_or_insert(&sid);
+                st.expanded = true;
+                st.active_pane = pi;
+                st.panes[pi].active_tab = ti;
+            }
+            self.auto_collapse_sidebar_if_narrow();
+            self.mark_scroll_right_tab(&sid, pi, ti);
             self.reattach_terminal(pi, ti);
             return;
         }
         let att_id = uuid::Uuid::new_v4().to_string();
         let mut tab = TerminalTabState::new(info.id.clone(), att_id.clone(), Some(info.shell.clone()));
         tab.apply_info(&info);
-        let st = self.right_dock.get_or_insert(&sid);
-        st.expanded = true;
+        let (pi, ti) = {
+            let st = self.right_dock.get_or_insert(&sid);
+            st.expanded = true;
+            st.push_or_focus_tab(DockPanelKind::Terminal(tab))
+        };
+        self.auto_collapse_sidebar_if_narrow();
+        self.mark_scroll_right_tab(&sid, pi, ti);
         let tid = info.id.clone();
-        st.push_or_focus_tab(DockPanelKind::Terminal(tab));
         self.send(Cmd::TerminalAttach { session_id: sid, id: tid, attachment_id: att_id });
     }
 
@@ -979,13 +1155,14 @@ impl State {
 
     pub(crate) fn open_browser_tab_ex(&mut self, initial_url: Option<String>, replace_guide: bool) {
         let Some(sid) = self.selected.clone() else {
-            show_toast(self, "请先选择会话");
+            let msg = crate::i18n::tr(&self.locale, "请先选择会话", "Select a chat first");
+            show_toast(self, msg);
             return;
         };
         let mut tab = BrowserTabState::new(initial_url.clone());
         let mut start_url: Option<String> = None;
         if let Some(u) = initial_url {
-            match validate_browser_url(&u, self.right_dock.host_origin.as_deref()) {
+            match validate_browser_url_in(&u, self.right_dock.host_origin.as_deref(), &self.locale) {
                 Ok(valid) => {
                     tab.current_url = valid.clone();
                     tab.url_edit = text_edit_from(&valid);
@@ -1006,26 +1183,36 @@ impl State {
                 tab.loading = true;
             }
         }
-        let st = self.right_dock.get_or_insert(&sid);
-        st.expanded = true;
-        if replace_guide {
-            st.replace_or_open_tab(DockPanelKind::Browser(tab));
-        } else {
-            st.push_or_focus_tab(DockPanelKind::Browser(tab));
-        }
+        let (pi, ti) = {
+            let st = self.right_dock.get_or_insert(&sid);
+            st.expanded = true;
+            if replace_guide {
+                st.replace_or_open_tab(DockPanelKind::Browser(tab))
+            } else {
+                st.push_or_focus_tab(DockPanelKind::Browser(tab))
+            }
+        };
+        self.auto_collapse_sidebar_if_narrow();
+        self.mark_scroll_right_tab(&sid, pi, ti);
     }
 
     pub(crate) fn split_right_pane(&mut self) {
         let Some(sid) = self.selected.clone() else { return };
         let w = self.right_dock.width;
-        let st = self.right_dock.get_or_insert(&sid);
-        if !st.expanded {
-            show_toast(self, "请先展开右侧栏");
-            return;
-        }
-        let src_pane = st.active_pane.min(st.panes.len().saturating_sub(1));
-        if let Err(msg) = st.split_pane(w, src_pane) {
-            show_toast(self, msg);
+        let loc = self.locale.clone();
+        let res = {
+            let st = self.right_dock.get_or_insert(&sid);
+            if !st.expanded {
+                Err(crate::i18n::tr(&loc, "请先展开右侧栏", "Open the right sidebar first"))
+            } else {
+                let src_pane = st.active_pane.min(st.panes.len().saturating_sub(1));
+                st.split_pane_in(w, src_pane, &loc)
+                    .map(|()| (st.active_pane, st.panes[st.active_pane].active_tab))
+            }
+        };
+        match res {
+            Ok((pi, ti)) => self.mark_scroll_right_tab(&sid, pi, ti),
+            Err(msg) => show_toast(self, msg),
         }
     }
 
@@ -1104,7 +1291,8 @@ impl State {
                     None
                 }
                 _ => {
-                    show_toast(self, "当前页面不支持刷新");
+                    let msg = crate::i18n::tr(&self.locale, "当前页面不支持刷新", "Refresh is not supported on this page");
+                    show_toast(self, msg);
                     None
                 }
             }
@@ -1153,7 +1341,7 @@ fn guide_panel_view(s: &State) -> El {
                    ic: &'static rune::Icon,
                    title: &'static str,
                    desc: &'static str,
-                   shortcut: &'static str| {
+                   shortcut: String| {
         row()
             .key(key_id)
             .role("button")
@@ -1191,7 +1379,25 @@ fn guide_panel_view(s: &State) -> El {
             )
     };
 
-    col()
+    let en = crate::i18n::is_en(&s.locale);
+    let guide_key = |id: &str, def: &str| -> String {
+        match s.custom_shortcuts.get(id).map(String::as_str) {
+            Some(v) if v.eq_ignore_ascii_case("NONE") || v.trim().is_empty() => {
+                if en { "Unbound".to_string() } else { "未绑定".to_string() }
+            }
+            Some(v) => v.to_string(),
+            None => def.to_string(),
+        }
+    };
+
+    let shells = s
+        .selected
+        .as_deref()
+        .and_then(|sid| s.right_dock.terminal_env(sid))
+        .map(|(_, shs, _)| shs.clone())
+        .unwrap_or_default();
+
+    let mut page = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -1203,9 +1409,9 @@ fn guide_panel_view(s: &State) -> El {
             capsule(
                 "guide-open-files",
                 &icons::FOLDER_OPEN,
-                "工作区文件",
-                "浏览会话工作区的文件",
-                "Ctrl+P",
+                if en { "Workspace files" } else { "工作区文件" },
+                if en { "Browse files in session workspace" } else { "浏览会话工作区的文件" },
+                guide_key("open_workspace_files", "Ctrl+P"),
             )
             .on_press(|s: &mut State| s.open_files_tab_ex(true)),
         )
@@ -1213,9 +1419,9 @@ fn guide_panel_view(s: &State) -> El {
             capsule(
                 "guide-open-terminal",
                 &icons::TERMINAL,
-                "终端",
-                "在会话工作区运行命令",
-                "Ctrl+`",
+                if en { "Terminal" } else { "终端" },
+                if en { "Run commands in session workspace" } else { "在会话工作区运行命令" },
+                guide_key("new_terminal", "Ctrl+`"),
             )
             .on_press(|s: &mut State| s.open_new_terminal_tab_ex(None, true)),
         )
@@ -1223,14 +1429,49 @@ fn guide_panel_view(s: &State) -> El {
             capsule(
                 "guide-open-browser",
                 &icons::GLOBE,
-                "浏览器",
-                "浏览网页",
-                "Ctrl+T",
+                if en { "Browser" } else { "浏览器" },
+                if en { "Browse web pages" } else { "浏览网页" },
+                guide_key("new_browser", "Ctrl+T"),
             )
             .on_press(|s: &mut State| s.open_browser_tab_ex(None, true)),
-        )
-        .child(el().h(28.0))
-        .into()
+        );
+
+    if !shells.is_empty() {
+        let mut pills_row = row().w_full().max_w(380.0).gap(6.0).flex_wrap().center();
+        for (idx, sh) in shells.iter().take(6).enumerate() {
+            let sh_path = sh.path.clone();
+            let sh_name = if sh.name.is_empty() {
+                sh.path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(if en { "Terminal" } else { "终端" })
+                    .to_string()
+            } else {
+                sh.name.clone()
+            };
+            pills_row = pills_row.child(
+                row()
+                    .key(format!("guide-shell-{idx}"))
+                    .role("button")
+                    .label(if en { format!("Open {sh_name}") } else { format!("打开 {sh_name}") })
+                    .focusable(true)
+                    .h(26.0)
+                    .px(10.0)
+                    .gap(5.0)
+                    .radius(8.0)
+                    .center_y()
+                    .fill(d.layer_1)
+                    .border(0.5, d.border_l2)
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::TERMINAL, 11.5).color(d.secondary))
+                    .child(text(sh_name).font(type_t11(400.0)).color(d.secondary).truncate())
+                    .on_press(move |s: &mut State| s.open_new_terminal_tab_ex(Some(sh_path.clone()), true)),
+            );
+        }
+        page = page.child(pills_row);
+    }
+
+    page.child(el().h(28.0)).into()
 }
 
 fn diff_line_pair(ln: &str) -> (&str, i8) {
@@ -1459,6 +1700,7 @@ fn changes_review_view(
     let selected = rev.selected_index;
     let summary_res = s.changes_summaries.get(&seq);
 
+    let en = crate::i18n::is_en(&s.locale);
     let mut header = row()
         .w_full()
         .min_h(34.0)
@@ -1470,7 +1712,11 @@ fn changes_review_view(
         .border_sides([0.0, 0.0, 0.8, 0.0], d.border_l1)
         .child(icon(&icons::DIFF, 13.0).color(d.blue))
         .child(
-            text(format!("第 {} 轮改动", rev.turn))
+            text(if en {
+                format!("Turn {} changes", rev.turn)
+            } else {
+                format!("第 {} 轮改动", rev.turn)
+            })
                 .font(type_xs13(600.0))
                 .color(d.text),
         )
@@ -1479,7 +1725,7 @@ fn changes_review_view(
             row()
                 .key(format!("rev-split-{pane_idx}-{tab_idx}"))
                 .role("button")
-                .label("左右对比")
+                .label(if en { "Split diff" } else { "左右对比" })
                 .focusable(true)
                 .h(24.0)
                 .px(8.0)
@@ -1490,7 +1736,13 @@ fn changes_review_view(
                 .border(0.8, if rev.split_mode { d.blue.alpha(0.4) } else { d.border_l1 })
                 .child(icon(&icons::COMPARE_SPLIT, 11.5).color(if rev.split_mode { d.blue } else { d.secondary }))
                 .child(
-                    text(if rev.split_mode { "左右对比" } else { "单栏对比" })
+                    text(if rev.split_mode {
+                        if en { "Split diff" } else { "左右对比" }
+                    } else if en {
+                        "Unified diff"
+                    } else {
+                        "单栏对比"
+                    })
                         .font(type_t11(500.0))
                         .color(if rev.split_mode { d.blue } else { d.secondary }),
                 )
@@ -1508,7 +1760,7 @@ fn changes_review_view(
             row()
                 .key(format!("rev-wrap-{pane_idx}-{tab_idx}"))
                 .role("button")
-                .label("自动换行")
+                .label(if en { "Word wrap" } else { "自动换行" })
                 .focusable(true)
                 .h(24.0)
                 .px(7.0)
@@ -1517,7 +1769,17 @@ fn changes_review_view(
                 .center_y()
                 .hover_fill(d.hover)
                 .child(icon(if rev.wrap { &icons::WRAP_FILL } else { &icons::NOWRAP_FILL }, 11.5).color(d.secondary))
-                .child(text(if rev.wrap { "换行" } else { "不换行" }).font(type_t11(400.0)).color(d.secondary))
+                .child(
+                    text(if rev.wrap {
+                        if en { "Wrap" } else { "换行" }
+                    } else if en {
+                        "No wrap"
+                    } else {
+                        "不换行"
+                    })
+                    .font(type_t11(400.0))
+                    .color(d.secondary),
+                )
                 .on_press(move |s: &mut State| {
                     if let Some(sid) = s.selected.clone()
                         && let Some(st) = s.right_dock.sessions.get_mut(&sid)
@@ -1537,7 +1799,7 @@ fn changes_review_view(
             row()
                 .key(format!("rev-open-file-{pane_idx}-{tab_idx}"))
                 .role("button")
-                .label("在侧边栏打开整个文件")
+                .label(if en { "Open full file in sidebar" } else { "在侧边栏打开整个文件" })
                 .focusable(true)
                 .h(24.0)
                 .px(8.0)
@@ -1548,7 +1810,7 @@ fn changes_review_view(
                 .border(0.8, d.border_l1)
                 .hover_fill(d.hover)
                 .child(icon(&icons::FILE_TEXT, 11.5).color(d.secondary))
-                .child(text("打开文件").font(type_t11(500.0)).color(d.secondary))
+                .child(text(if en { "Open file" } else { "打开文件" }).font(type_t11(500.0)).color(d.secondary))
                 .on_press(move |s: &mut State| {
                     s.open_file_in_right_sidebar(&fpath);
                 }),
@@ -1560,12 +1822,13 @@ fn changes_review_view(
     match summary_res {
         None => {
             return body
-                .child(col().w_full().grow(1.0).center().child(text("正在读取改动…").font(type_xxs12(400.0)).color(d.tertiary)))
+                .child(col().w_full().grow(1.0).center().child(text(if en { "Loading changes…" } else { "正在读取改动…" }).font(type_xxs12(400.0)).color(d.tertiary)))
                 .into();
         }
         Some(Err(err)) => {
+            let emsg = if en { format!("Failed to load changes: {err}") } else { format!("无法读取改动：{err}") };
             return body
-                .child(col().w_full().grow(1.0).center().px(16.0).child(text(format!("无法读取改动：{err}")).font(type_xxs12(400.0)).color(d.error).wrap()))
+                .child(col().w_full().grow(1.0).center().px(16.0).child(text(emsg).font(type_xxs12(400.0)).color(d.error).wrap()))
                 .into();
         }
         Some(Ok(sum)) => {
@@ -1582,7 +1845,7 @@ fn changes_review_view(
                     let mut p = row()
                         .key(format!("rev-file-{pane_idx}-{tab_idx}-{idx}"))
                         .role("button")
-                        .label(format!("查看 {} 的改动", f.display))
+                        .label(if en { format!("View changes in {}", f.display) } else { format!("查看 {} 的改动", f.display) })
                         .focusable(true)
                         .h(24.0)
                         .px(8.0)
@@ -1593,9 +1856,9 @@ fn changes_review_view(
                         .border(0.8, if on { d.blue } else { d.border_l1 })
                         .child(text(f.display.clone()).font(type_t11(if on { 500.0 } else { 400.0 })).color(if on { d.text } else { d.secondary }));
                     if f.binary {
-                        p = p.child(text("二进制").font(type_t11(400.0)).color(d.caption));
+                        p = p.child(text(if en { "Binary" } else { "二进制" }).font(type_t11(400.0)).color(d.caption));
                     } else if f.oversized {
-                        p = p.child(text("过大").font(type_t11(400.0)).color(d.warn_label));
+                        p = p.child(text(if en { "Large" } else { "过大" }).font(type_t11(400.0)).color(d.warn_label));
                     } else {
                         if f.added > 0 {
                             p = p.child(text(format!("+{}", f.added)).font(type_t11(500.0)).color(d.success));
@@ -1625,24 +1888,29 @@ fn changes_review_view(
             let mut diff_area = col().w_full().px(12.0).py(10.0).gap(8.0);
             match s.changes_diffs.get(&(seq, selected)) {
                 None => {
-                    diff_area = diff_area.child(text("正在读取改动…").font(type_xxs12(400.0)).color(d.tertiary));
+                    diff_area = diff_area.child(text(if en { "Loading diff…" } else { "正在读取改动…" }).font(type_xxs12(400.0)).color(d.tertiary));
                 }
                 Some(Err(err)) => {
-                    diff_area = diff_area.child(text(format!("无法读取改动：{err}")).font(type_xxs12(400.0)).color(d.error).wrap());
+                    let emsg = if en { format!("Failed to load diff: {err}") } else { format!("无法读取改动：{err}") };
+                    diff_area = diff_area.child(text(emsg).font(type_xxs12(400.0)).color(d.error).wrap());
                 }
                 Some(Ok(diff)) => {
                     let msg = match diff.kind.as_str() {
-                        "binary" => Some("二进制文件，无法显示改动"),
-                        "oversized" => Some("文件过大，无法显示改动"),
-                        "missing" => Some("这轮改动的内容已不可用"),
-                        _ if diff.hunks.is_empty() && diff.after && !diff.before => Some("本轮新建的文件"),
-                        _ if diff.hunks.is_empty() && diff.before && !diff.after => Some("本轮删除的文件"),
-                        _ if diff.hunks.is_empty() => Some("两侧内容相同"),
+                        "binary" => Some(if en { "Binary file — diff not shown" } else { "二进制文件，无法显示改动" }),
+                        "oversized" => Some(if en { "File too large to display diff" } else { "文件过大，无法显示改动" }),
+                        "missing" => Some(if en { "Changes for this turn are no longer available" } else { "这轮改动的内容已不可用" }),
+                        _ if diff.hunks.is_empty() && diff.after && !diff.before => Some(if en { "Created in this turn" } else { "本轮新建的文件" }),
+                        _ if diff.hunks.is_empty() && diff.before && !diff.after => Some(if en { "Deleted in this turn" } else { "本轮删除的文件" }),
+                        _ if diff.hunks.is_empty() => Some(if en { "Contents are identical" } else { "两侧内容相同" }),
                         _ => None,
                     };
                     if diff.coarse {
                         diff_area = diff_area.child(
-                            text("逐行对比超时，按整个文件替换显示")
+                            text(if en {
+                                "Line-by-line diff timed out; showing whole-file replacement"
+                            } else {
+                                "逐行对比超时，按整个文件替换显示"
+                            })
                                 .font(type_t11(400.0))
                                 .color(d.warn_label),
                         );
@@ -1669,6 +1937,7 @@ fn changes_review_view(
 
 fn plan_preview_view(s: &State, pane_idx: usize, tab_idx: usize, plan: &PlanPreviewState) -> El {
     let d = dsw(s.dark);
+    let en = crate::i18n::is_en(&s.locale);
     let copy_key = format!("plan-copy-{pane_idx}-{tab_idx}");
     let copied = s.copied_feedback.as_ref().is_some_and(|(k, _)| k == &copy_key);
     let md_owned = plan.markdown.clone();
@@ -1681,12 +1950,12 @@ fn plan_preview_view(s: &State, pane_idx: usize, tab_idx: usize, plan: &PlanPrev
         .center_y()
         .border_sides([0.0, 0.0, 0.8, 0.0], d.border_l1)
         .child(icon(&icons::PLAN, 13.0).color(d.blue))
-        .child(text("计划 · Markdown").font(type_xxs12(600.0)).color(d.text))
+        .child(text(if en { "Plan · Markdown" } else { "计划 · Markdown" }).font(type_xxs12(600.0)).color(d.text))
         .child(spacer())
         .child(
             row()
                 .role("button")
-                .label("复制计划正文")
+                .label(if en { "Copy plan markdown" } else { "复制计划正文" })
                 .focusable(true)
                 .h(22.0)
                 .px(7.0)
@@ -1695,7 +1964,17 @@ fn plan_preview_view(s: &State, pane_idx: usize, tab_idx: usize, plan: &PlanPrev
                 .center_y()
                 .hover_fill(d.hover)
                 .child(icon(if copied { &icons::CHECK } else { &icons::COPY }, 11.5).color(if copied { d.success } else { d.secondary }))
-                .child(text(if copied { "已复制" } else { "复制" }).font(type_t11(400.0)).color(if copied { d.success } else { d.secondary }))
+                .child(
+                    text(if copied {
+                        if en { "Copied" } else { "已复制" }
+                    } else if en {
+                        "Copy"
+                    } else {
+                        "复制"
+                    })
+                    .font(type_t11(400.0))
+                    .color(if copied { d.success } else { d.secondary }),
+                )
                 .on_press_tx(move |s: &mut State, tx| {
                     tx.copy(md_owned.clone());
                     s.copied_feedback = Some((copy_key.clone(), s.last_clock + 1.5));
@@ -1708,7 +1987,11 @@ fn plan_preview_view(s: &State, pane_idx: usize, tab_idx: usize, plan: &PlanPrev
             .w_full()
             .grow(1.0)
             .center()
-            .child(text("未找到这份计划").font(type_xxs12(400.0)).color(d.tertiary))
+            .child(
+                text(if en { "Plan not found" } else { "未找到这份计划" })
+                    .font(type_xxs12(400.0))
+                    .color(d.tertiary),
+            )
             .into()
     } else {
         col()
@@ -1732,16 +2015,19 @@ fn plan_preview_view(s: &State, pane_idx: usize, tab_idx: usize, plan: &PlanPrev
 fn subagent_preview_view(s: &State, pane_idx: usize, tab_idx: usize, sub: &SubagentPreviewState) -> El {
     let d = dsw(s.dark);
     let sid = s.selected.clone().unwrap_or_default();
-    let mode_zh = match sub.mode.as_str() {
-        "continuable" => "可继续",
-        "one-shot" | "oneshot" => "一次性",
-        _ => "模式未知",
+    let en = crate::i18n::is_en(&s.locale);
+    let mode_lbl = match sub.mode.as_str() {
+        "continuable" => if en { "Continuable" } else { "可继续" },
+        "one-shot" | "oneshot" => if en { "One-shot" } else { "一次性" },
+        _ => if en { "Unknown mode" } else { "模式未知" },
     };
     let child_open = sub.child_id.clone();
     let parent_open = sid.clone();
     let child_reload = sub.child_id.clone();
 
-    let header = row()
+    let is_running = sub.timeline.working.is_some()
+        || s.sessions.iter().any(|x| x.id == sub.child_id && x.running);
+    let mut header = row()
         .w_full()
         .min_h(34.0)
         .px(10.0)
@@ -1758,7 +2044,21 @@ fn subagent_preview_view(s: &State, pane_idx: usize, tab_idx: usize, sub: &Subag
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
-        )
+        );
+    if is_running {
+        header = header.child(
+            row()
+                .h(20.0)
+                .px(7.0)
+                .gap(4.0)
+                .radius(10.0)
+                .center_y()
+                .fill(d.blue.alpha(0.14))
+                .child(el().w(6.0).h(6.0).radius(3.0).fill(d.blue))
+                .child(text(if en { "Running" } else { "运行中" }).font(type_t11(500.0)).color(d.blue)),
+        );
+    }
+    header = header
         .child(
             row()
                 .h(20.0)
@@ -1767,13 +2067,13 @@ fn subagent_preview_view(s: &State, pane_idx: usize, tab_idx: usize, sub: &Subag
                 .center()
                 .fill(d.layer_1)
                 .border(0.8, d.border_l1)
-                .child(text(mode_zh).font(type_t11(500.0)).color(d.secondary)),
+                .child(text(mode_lbl).font(type_t11(500.0)).color(d.secondary)),
         )
         .child(
             row()
                 .key(format!("sub-open-main-{pane_idx}-{tab_idx}"))
                 .role("button")
-                .label("在主视图打开")
+                .label(if en { "Open in main view" } else { "在主视图打开" })
                 .focusable(true)
                 .h(24.0)
                 .px(8.0)
@@ -1784,7 +2084,7 @@ fn subagent_preview_view(s: &State, pane_idx: usize, tab_idx: usize, sub: &Subag
                 .border(0.8, d.border_l1)
                 .hover_fill(d.hover)
                 .child(icon(&icons::RIGHT_UP, 11.5).color(d.blue))
-                .child(text("切换为主对话").font(type_t11(500.0)).color(d.blue))
+                .child(text(if en { "Open as main chat" } else { "切换为主对话" }).font(type_t11(500.0)).color(d.blue))
                 .on_press(move |s: &mut State| {
                     s.select_session_with_parent(&child_open, Some(parent_open.clone()));
                 }),
@@ -1792,7 +2092,7 @@ fn subagent_preview_view(s: &State, pane_idx: usize, tab_idx: usize, sub: &Subag
         .child(
             row()
                 .role("button")
-                .label("重试")
+                .label(if en { "Retry" } else { "重试" })
                 .focusable(true)
                 .w(24.0)
                 .h(24.0)
@@ -1812,13 +2112,24 @@ fn subagent_preview_view(s: &State, pane_idx: usize, tab_idx: usize, sub: &Subag
 
     let body = col().w_full().grow(1.0).min_h(0.0).fill(d.base).child(header);
     if let Some(err) = &sub.error {
+        let emsg = if en {
+            format!("Failed to load subagent: {err}")
+        } else {
+            format!("无法加载子智能体：{err}")
+        };
         return body
-            .child(col().w_full().grow(1.0).center().px(16.0).child(text(format!("无法加载子智能体：{err}")).font(type_xxs12(400.0)).color(d.error).wrap()))
+            .child(col().w_full().grow(1.0).center().px(16.0).child(text(emsg).font(type_xxs12(400.0)).color(d.error).wrap()))
             .into();
     }
     if sub.loading && sub.timeline.rows.is_empty() {
         return body
-            .child(col().w_full().grow(1.0).center().child(text("正在加载子智能体…").font(type_xxs12(400.0)).color(d.tertiary)))
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .center()
+                    .child(text(if en { "Loading subagent…" } else { "正在加载子智能体…" }).font(type_xxs12(400.0)).color(d.tertiary)),
+            )
             .into();
     }
 
@@ -1833,37 +2144,46 @@ fn subagent_preview_view(s: &State, pane_idx: usize, tab_idx: usize, sub: &Subag
                         .py(8.0)
                         .radius(8.0)
                         .fill(d.bubble)
-                        .child(text(r.text.clone()).font(type_xxs12(400.0)).color(d.text).wrap().selectable(true)),
+                        .child(
+                            text(r.text.clone())
+                                .font(crate::theme::scaled_text(13.0, 400.0, 19.0, s.font_size))
+                                .color(d.text)
+                                .wrap()
+                                .selectable(true),
+                        ),
                 );
             }
             RowKind::Assistant => {
                 list = list.child(timeline::assistant_md(s, 0x5355_4200u64 ^ r.id, &r.text, false));
             }
-            RowKind::Tool => {
-                let (name, is_err) = if let Some(ti) = &r.tool {
-                    (
-                        ti.name.as_str(),
-                        matches!(ti.stage, dsh_session::reduce::ToolStage::Error | dsh_session::reduce::ToolStage::Denied)
-                            || ti.result_full.as_ref().is_some_and(|(_, err)| *err),
-                    )
+            RowKind::Reasoning => {
+                let nchars = r.text.chars().count();
+                let r_lbl = if en {
+                    format!("Thinking ({nchars} chars)")
                 } else {
-                    ("工具", false)
+                    format!("思考 ({nchars} 字)")
                 };
-                let st_col = if is_err { d.error } else { d.success };
                 list = list.child(
-                    row()
+                    col()
                         .w_full()
-                        .px(9.0)
-                        .py(6.0)
-                        .gap(6.0)
-                        .radius(6.0)
-                        .center_y()
-                        .fill(d.layer_1)
-                        .border(0.8, d.border_l1)
-                        .child(el().w(6.0).h(6.0).radius(3.0).fill(st_col))
-                        .child(text(name.to_string()).font(type_t11(600.0)).color(d.text))
-                        .child(text(r.text.clone()).font(type_t11(400.0)).color(d.secondary).grow(1.0).min_w(0.0).truncate()),
+                        .px(8.0)
+                        .py(4.0)
+                        .border_sides([0.0, 0.0, 0.0, 1.5], d.border_l2)
+                        .child(text(r_lbl).font(type_t11(500.0)).color(d.tertiary))
+                        .child(timeline::assistant_md(s, 0x5355_5200u64 ^ r.id, &r.text, false)),
                 );
+            }
+            RowKind::Tool => {
+                if let Some(ti) = &r.tool {
+                    list = list.child(crate::tools::render_tool_row(s, r, ti, 1));
+                } else {
+                    list = list.child(
+                        text(r.text.clone())
+                            .font(type_t11(400.0))
+                            .color(d.secondary)
+                            .wrap(),
+                    );
+                }
             }
             RowKind::Error => {
                 list = list.child(text(r.text.clone()).font(type_xxs12(400.0)).color(d.error).wrap());
@@ -1886,8 +2206,9 @@ fn submit_browser_url(s: &mut State, pane_idx: usize, tab_idx: usize) {
     let Some(sid) = s.selected.clone() else { return };
     let origin = s.right_dock.host_origin.clone();
     let engine = s.browser_engine.clone();
+    let locale = s.locale.clone();
     let Some(b) = s.right_dock.browser_mut(&sid, pane_idx, tab_idx) else { return };
-    match validate_browser_url(&b.url_edit.text, origin.as_deref()) {
+    match validate_browser_url_in(&b.url_edit.text, origin.as_deref(), &locale) {
         Ok(valid) => {
             b.validation_error = None;
             b.error = None;
@@ -1933,6 +2254,7 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
     let tid = b.tab_id;
     let ext_bar_url = b.current_url.clone();
 
+    let en = crate::i18n::is_en(&s.locale);
     let bar = row()
         .w_full()
         .min_h(36.0)
@@ -1945,7 +2267,7 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
         .child(
             row()
                 .role("button")
-                .label("后退")
+                .label(if en { "Back" } else { "后退" })
                 .focusable(can_back)
                 .w(24.0)
                 .h(24.0)
@@ -1972,7 +2294,7 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
         .child(
             row()
                 .role("button")
-                .label("前进")
+                .label(if en { "Forward" } else { "前进" })
                 .focusable(can_fwd)
                 .w(24.0)
                 .h(24.0)
@@ -1999,7 +2321,13 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
         .child(
             row()
                 .role("button")
-                .label(if is_loading { "停止加载" } else { "刷新页面" })
+                .label(if is_loading {
+                    if en { "Stop loading" } else { "停止加载" }
+                } else if en {
+                    "Reload page"
+                } else {
+                    "刷新页面"
+                })
                 .focusable(!b.current_url.is_empty())
                 .w(24.0)
                 .h(24.0)
@@ -2036,9 +2364,9 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                 .child(
                     text_input(&b.url_edit, type_xxs12(400.0))
                         .key(format!("browser-url-{pane_idx}-{tab_idx}"))
-                        .label("浏览器地址栏")
+                        .label(if en { "Browser address bar" } else { "浏览器地址栏" })
                         .color(d.text)
-                        .placeholder("输入 HTTP(S) 地址", d.caption)
+                        .placeholder(if en { "Enter HTTP(S) URL" } else { "输入 HTTP(S) 地址" }, d.caption)
                         .grow(1.0)
                         .min_w(0.0)
                         .on_edit(move |s: &mut State| {
@@ -2055,21 +2383,27 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
             row()
                 .key(format!("browser-go-{pane_idx}-{tab_idx}"))
                 .role("button")
-                .label("前往")
+                .label(if en { "Go" } else { "前往" })
                 .focusable(true)
                 .h(24.0)
                 .px(8.0)
                 .radius(5.0)
                 .center()
                 .fill(d.blue)
-                .child(text("前往").font(type_t11(500.0)).color(d.inverted_fg))
+                .child(text(if en { "Go" } else { "前往" }).font(type_t11(500.0)).color(d.inverted_fg))
                 .on_press(move |s: &mut State| submit_browser_url(s, pane_idx, tab_idx)),
         )
         .child(
             row()
                 .key(format!("browser-sandbox-{pane_idx}-{tab_idx}"))
                 .role("button")
-                .label(if b.sandbox_enabled { "关闭沙箱限制" } else { "恢复沙箱限制" })
+                .label(if b.sandbox_enabled {
+                    if en { "Disable sandbox" } else { "关闭沙箱限制" }
+                } else if en {
+                    "Enable sandbox"
+                } else {
+                    "恢复沙箱限制"
+                })
                 .focusable(true)
                 .h(24.0)
                 .px(7.0)
@@ -2080,7 +2414,13 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                 .border(0.8, if b.sandbox_enabled { d.border_l1 } else { d.warn.alpha(0.4) })
                 .child(icon(&icons::SHIELD, 11.5).color(if b.sandbox_enabled { d.secondary } else { d.warn_label }))
                 .child(
-                    text(if b.sandbox_enabled { "沙箱开" } else { "沙箱关" })
+                    text(if b.sandbox_enabled {
+                        if en { "Sandbox on" } else { "沙箱开" }
+                    } else if en {
+                        "Sandbox off"
+                    } else {
+                        "沙箱关"
+                    })
                         .font(type_t11(500.0))
                         .color(if b.sandbox_enabled { d.secondary } else { d.warn_label }),
                 )
@@ -2099,8 +2439,91 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
         )
         .child(
             row()
+                .gap(2.0)
+                .center_y()
+                .child(
+                    row()
+                        .key(format!("browser-zoom-out-{pane_idx}-{tab_idx}"))
+                        .role("button")
+                        .label(if en { "Zoom out page" } else { "缩小页面" })
+                        .focusable(b.zoom > 0.51)
+                        .w(20.0)
+                        .h(24.0)
+                        .radius(4.0)
+                        .center()
+                        .hover_fill(d.hover)
+                        .child(text("-").font(type_t11(500.0)).color(if b.zoom > 0.51 { d.text } else { d.caption }))
+                        .on_press(move |s: &mut State| {
+                            if let Some(sid) = s.selected.clone()
+                                && let Some(tab) = s.right_dock.browser_mut(&sid, pane_idx, tab_idx)
+                            {
+                                tab.zoom = ((tab.zoom - 0.1).max(0.5) * 10.0).round() / 10.0;
+                                let z = tab.zoom;
+                                let tid = tab.tab_id;
+                                if tid != 0 {
+                                    s.browser_engine.send(tid, BrowserCmd::SetZoom(z));
+                                }
+                            }
+                        }),
+                )
+                .child(
+                    row()
+                        .key(format!("browser-zoom-reset-{pane_idx}-{tab_idx}"))
+                        .role("button")
+                        .label(if en { "Reset zoom" } else { "重置缩放" })
+                        .focusable((b.zoom - 1.0).abs() > 0.01)
+                        .h(24.0)
+                        .px(4.0)
+                        .radius(4.0)
+                        .center()
+                        .hover_fill(d.hover)
+                        .child(
+                            text(format!("{}%", (b.zoom * 100.0).round() as u32))
+                                .font(mono_style(10.5, 14.0))
+                                .color(d.secondary),
+                        )
+                        .on_press(move |s: &mut State| {
+                            if let Some(sid) = s.selected.clone()
+                                && let Some(tab) = s.right_dock.browser_mut(&sid, pane_idx, tab_idx)
+                            {
+                                tab.zoom = 1.0;
+                                let tid = tab.tab_id;
+                                if tid != 0 {
+                                    s.browser_engine.send(tid, BrowserCmd::SetZoom(1.0));
+                                }
+                            }
+                        }),
+                )
+                .child(
+                    row()
+                        .key(format!("browser-zoom-in-{pane_idx}-{tab_idx}"))
+                        .role("button")
+                        .label(if en { "Zoom in page" } else { "放大页面" })
+                        .focusable(b.zoom < 1.99)
+                        .w(20.0)
+                        .h(24.0)
+                        .radius(4.0)
+                        .center()
+                        .hover_fill(d.hover)
+                        .child(text("+").font(type_t11(500.0)).color(if b.zoom < 1.99 { d.text } else { d.caption }))
+                        .on_press(move |s: &mut State| {
+                            if let Some(sid) = s.selected.clone()
+                                && let Some(tab) = s.right_dock.browser_mut(&sid, pane_idx, tab_idx)
+                            {
+                                tab.zoom = ((tab.zoom + 0.1).min(2.0) * 10.0).round() / 10.0;
+                                let z = tab.zoom;
+                                let tid = tab.tab_id;
+                                if tid != 0 {
+                                    s.browser_engine.send(tid, BrowserCmd::SetZoom(z));
+                                }
+                            }
+                        }),
+                ),
+        )
+        .child(
+            row()
                 .role("button")
-                .label("在系统浏览器中打开")
+                .label(if en { "Open in system browser" } else { "在系统浏览器中打开" })
                 .focusable(!ext_bar_url.is_empty())
                 .w(24.0)
                 .h(24.0)
@@ -2128,7 +2551,11 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                 .border_sides([0.0, 0.0, 0.8, 0.0], d.warn.alpha(0.3))
                 .child(icon(&icons::WARNING_TRIANGLE, 12.0).color(d.warn_label))
                 .child(
-                    text("沙箱限制已关闭；页面可允许弹窗、文件下载及非受限脚本交互。")
+                    text(crate::i18n::tr(
+                        &s.locale,
+                        "沙箱限制已关闭；页面可允许弹窗、文件下载及非受限脚本交互。",
+                        "Sandbox disabled; page may allow popups, file downloads, and unrestricted scripting.",
+                    ))
                         .font(type_t11(400.0))
                         .color(d.warn_label)
                         .wrap()
@@ -2149,11 +2576,21 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                 .fill(d.layer_1)
                 .border_sides([0.0, 0.0, 0.8, 0.0], d.border_l1)
                 .child(icon(&icons::SHIELD, 12.0).color(d.secondary))
-                .child(text(format!("已拦截：{pop_note}")).font(type_t11(400.0)).color(d.secondary).grow(1.0).truncate())
+                .child(
+                    text(if crate::i18n::is_en(&s.locale) {
+                        format!("Blocked: {pop_note}")
+                    } else {
+                        format!("已拦截：{pop_note}")
+                    })
+                    .font(type_t11(400.0))
+                    .color(d.secondary)
+                    .grow(1.0)
+                    .truncate(),
+                )
                 .child(
                     row()
                         .role("button")
-                        .label("关闭提示")
+                        .label(crate::i18n::tr(&s.locale, "关闭提示", "Dismiss notice"))
                         .focusable(true)
                         .w(18.0)
                         .h(18.0)
@@ -2196,9 +2633,17 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                     .px(20.0)
                     .gap(8.0)
                     .child(icon(&icons::GLOBE, 26.0).color(d.tertiary))
-                    .child(text("输入 HTTP(S) 地址开始浏览").font(type_xs13(500.0)).color(d.text))
                     .child(
-                        text("支持页面内点击、滚轮、键鼠输入与沙箱防护（Edge/Chrome headless CDP 内嵌渲染）。")
+                        text(crate::i18n::tr(&s.locale, "输入 HTTP(S) 地址开始浏览", "Enter an HTTP(S) URL to browse"))
+                            .font(type_xs13(500.0))
+                            .color(d.text),
+                    )
+                    .child(
+                        text(crate::i18n::tr(
+                            &s.locale,
+                            "支持页面内点击、滚轮、键鼠输入与沙箱防护（Edge/Chrome headless CDP 内嵌渲染）。",
+                            "Supports clicks, scroll, keyboard/mouse input, and sandbox protection (headless Edge/Chrome CDP).",
+                        ))
                             .font(type_xxs12(400.0))
                             .color(d.secondary)
                             .wrap(),
@@ -2367,6 +2812,27 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                     });
                     return true;
                 }
+                if ev.mods.ctrl && !ev.mods.alt {
+                    let zoom_delta = match ev.key {
+                        Key::Command('=' | '+') => Some(0.1f32),
+                        Key::Command('-') => Some(-0.1f32),
+                        Key::Command('0') => Some(0.0f32),
+                        _ => None,
+                    };
+                    if let Some(delta) = zoom_delta {
+                        if let Some(sid) = s.selected.clone()
+                            && let Some(tab) = s.right_dock.browser_mut(&sid, pane_idx, tab_idx)
+                        {
+                            tab.zoom = if delta == 0.0 {
+                                1.0
+                            } else {
+                                ((tab.zoom + delta).clamp(0.5, 2.0) * 10.0).round() / 10.0
+                            };
+                            s.browser_engine.send(tid, BrowserCmd::SetZoom(tab.zoom));
+                        }
+                        return true;
+                    }
+                }
                 let Some((key, text)) = map_rune_key_to_cdp(ev) else {
                     return false;
                 };
@@ -2419,7 +2885,7 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                 row()
                     .key(format!("browser-ext-{pane_idx}-{tab_idx}"))
                     .role("button")
-                    .label("在系统浏览器中打开")
+                    .label(crate::i18n::tr(&s.locale, "在系统浏览器中打开", "Open in system browser"))
                     .focusable(true)
                     .h(32.0)
                     .px(14.0)
@@ -2428,7 +2894,11 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                     .center_y()
                     .fill(d.blue)
                     .child(icon(&icons::RIGHT_UP, 13.0).color(d.inverted_fg))
-                    .child(text("在系统浏览器中打开").font(type_xxs12(500.0)).color(d.inverted_fg))
+                    .child(
+                        text(crate::i18n::tr(&s.locale, "在系统浏览器中打开", "Open in system browser"))
+                            .font(type_xxs12(500.0))
+                            .color(d.inverted_fg),
+                    )
                     .on_press(move |_s: &mut State| {
                         open_in_browser(&ext_url);
                     }),
@@ -2449,36 +2919,155 @@ fn pane_view(
     let pane = &st.panes[pane_idx];
     let active_tab_idx = pane.active_tab.min(pane.tabs.len().saturating_sub(1));
     let is_active_pane = st.active_pane == pane_idx;
+    let is_split = st.panes.len() > 1;
+    let max_tab_w = if is_split { 128.0 } else { 164.0 };
+    let has_guide = pane.tabs.iter().any(|t| matches!(t.panel, DockPanelKind::Guide));
 
-    let mut tabs_row = row().grow(1.0).min_w(0.0).h(34.0).gap(3.0).center_y().scroll_x();
+    let mut tabs_row = row()
+        .key(format!("rdock-tabs-{pane_idx}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .h(34.0)
+        .gap(3.0)
+        .center_y()
+        .scroll_x();
     for (ti, tab) in pane.tabs.iter().enumerate() {
         let on = ti == active_tab_idx;
-        let title = tab.title();
+        let title = tab.title_for(&s.locale);
         let menu_open = st.tab_menu == Some((pane_idx, ti));
         let tab_id = tab.id;
-        let tab_pill = row()
+        let wrap_key = format!("rdock-tab-wrap-{tab_id}");
+        let wrap_key_layout = wrap_key.clone();
+        let show_close = !(!is_split && pane.tabs.len() == 1 && matches!(tab.panel, DockPanelKind::Guide));
+
+        let mut tab_face = row()
             .key(format!("rdock-tab-{tab_id}"))
+            .grow(1.0)
+            .min_w(0.0)
             .h(26.0)
-            .px(8.0)
+            .pl(8.0)
+            .pr(if show_close { 2.0 } else { 8.0 })
             .gap(5.0)
-            .radius(6.0)
             .center_y()
-            .fill(if on { d.base } else { Color::TRANSPARENT })
-            .border(0.8, if on { d.border_l1 } else { Color::TRANSPARENT })
-            .hover_fill(if on { d.base } else { d.hover })
             .child(icon(tab.icon(), 12.0).color(if on { d.blue } else { d.tertiary }))
             .child(
                 text(title.clone())
                     .font(type_t11(if on { 600.0 } else { 400.0 }))
                     .color(if on { d.text } else { d.secondary })
-                    .max_w(130.0)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
                     .truncate(),
-            )
-            .child(
+            );
+        if is_split {
+            tab_face = tab_face.on_secondary_press_local(move |s: &mut State, _, _| {
+                let Some(sid) = s.selected.clone() else { return };
+                let dock = s.right_dock.get_or_insert(&sid);
+                if let Some(p) = dock.panes.get_mut(pane_idx) {
+                    p.active_tab = ti;
+                    dock.active_pane = pane_idx;
+                }
+                dock.tab_menu = Some((pane_idx, ti));
+            });
+        }
+
+        // 右键菜单挂在仅含标题的 tab_face 上，关闭按钮 × 保留为兄弟节点避免 AccessKit 叶子遮挡
+        let tab_trigger: El = if is_split && on {
+            let move_lbl = crate::i18n::tr(&s.locale, "移到另一栏", "Move to other pane");
+            Popover::new(format!("rdock-tab-pop-{tab_id}"))
+                .label(title.clone())
+                .trigger(tab_face)
+                .open(menu_open)
+                .placement(Placement::BottomStart)
+                .gutter(4.0)
+                .padding(4.0)
+                .child(
+                    col()
+                        .min_w(140.0)
+                        .py(4.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .role("menuitem")
+                                .label(move_lbl)
+                                .focusable(true)
+                                .w_full()
+                                .h(28.0)
+                                .px(10.0)
+                                .center_y()
+                                .radius(6.0)
+                                .hover_fill(d.hover)
+                                .child(text(move_lbl).font(type_xxs12(400.0)).color(d.text))
+                                .on_press(move |s: &mut State| {
+                                    if let Some(sid) = s.selected.clone() {
+                                        s.right_dock.get_or_insert(&sid).move_tab_to_other_pane(pane_idx, ti);
+                                    }
+                                }),
+                        ),
+                )
+                .on_close(|s: &mut State| s.right_dock.close_all_menus())
+                .build(&kit, layers)
+                .role("tab")
+                .label(title)
+                .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .on_press(move |s: &mut State| {
+                    let Some(sid) = s.selected.clone() else { return };
+                    let dock = s.right_dock.get_or_insert(&sid);
+                    if let Some(p) = dock.panes.get_mut(pane_idx) {
+                        p.active_tab = ti;
+                        dock.active_pane = pane_idx;
+                    }
+                    dock.tab_menu = None;
+                })
+        } else {
+            tab_face
+                .role("tab")
+                .label(title)
+                .focusable(true)
+                .on_press(move |s: &mut State| {
+                    let Some(sid) = s.selected.clone() else { return };
+                    {
+                        let dock = s.right_dock.get_or_insert(&sid);
+                        if let Some(p) = dock.panes.get_mut(pane_idx) {
+                            p.active_tab = ti;
+                            dock.active_pane = pane_idx;
+                        }
+                        dock.tab_menu = None;
+                    }
+                    s.mark_scroll_right_tab(&sid, pane_idx, ti);
+                })
+                .into()
+        };
+
+        let mut tab_pill = row()
+            .key(wrap_key)
+            .min_w(72.0)
+            .max_w(max_tab_w)
+            .h(26.0)
+            .pr(if show_close { 4.0 } else { 0.0 })
+            .gap(2.0)
+            .radius(6.0)
+            .shrink()
+            .center_y()
+            .fill(if on { d.base } else { Color::TRANSPARENT })
+            .border(0.8, if on { d.border_l1 } else { Color::TRANSPARENT })
+            .hover_fill(if on { d.base } else { d.hover })
+            .on_layout_tx(move |s: &mut State, _rect, tx: &mut Tx| {
+                if s.pending_scroll_right_tab.as_deref() == Some(wrap_key_layout.as_str()) {
+                    s.pending_scroll_right_tab = None;
+                    tx.scroll_into_view(wrap_key_layout.clone());
+                }
+            })
+            .child(tab_trigger);
+
+        if show_close {
+            tab_pill = tab_pill.child(
                 row()
                     .key(format!("rdock-tab-close-{tab_id}"))
                     .role("button")
-                    .label("关闭")
+                    .label(crate::i18n::tr(&s.locale, "关闭", "Close"))
                     .focusable(true)
                     .w(16.0)
                     .h(16.0)
@@ -2494,71 +3083,11 @@ fn pane_view(
                         }
                     }),
             );
-
-        // 仅在多栏切换后且为当前活动标签页上挂载菜单（避免每栏嵌套按钮冲突）
-        let wrapped = if st.panes.len() > 1 && on {
-            Popover::new(format!("rdock-tab-pop-{tab_id}"))
-                .label(title.clone())
-                .trigger(tab_pill)
-                .open(menu_open)
-                .placement(Placement::BottomStart)
-                .gutter(4.0)
-                .padding(4.0)
-                .child(
-                    col()
-                        .min_w(140.0)
-                        .py(4.0)
-                        .gap(2.0)
-                        .child(
-                            row()
-                                .role("menuitem")
-                                .label("移到另一栏")
-                                .focusable(true)
-                                .w_full()
-                                .h(28.0)
-                                .px(10.0)
-                                .center_y()
-                                .radius(6.0)
-                                .hover_fill(d.hover)
-                                .child(text("移到另一栏").font(type_xxs12(400.0)).color(d.text))
-                                .on_press(move |s: &mut State| {
-                                    if let Some(sid) = s.selected.clone() {
-                                        s.right_dock.get_or_insert(&sid).move_tab_to_other_pane(pane_idx, ti);
-                                    }
-                                }),
-                        ),
-                )
-                .on_close(|s: &mut State| s.right_dock.close_all_menus())
-                .build(&kit, layers)
-                .role("tab")
-                .label(title)
-                .focusable(true)
-                .on_press(move |s: &mut State| {
-                    let Some(sid) = s.selected.clone() else { return };
-                    let dock = s.right_dock.get_or_insert(&sid);
-                    let next = if dock.tab_menu == Some((pane_idx, ti)) { None } else { Some((pane_idx, ti)) };
-                    dock.tab_menu = next;
-                })
-        } else {
-            tab_pill
-                .role("tab")
-                .label(title)
-                .focusable(true)
-                .on_press(move |s: &mut State| {
-                    let Some(sid) = s.selected.clone() else { return };
-                    let dock = s.right_dock.get_or_insert(&sid);
-                    if let Some(p) = dock.panes.get_mut(pane_idx) {
-                        p.active_tab = ti;
-                        dock.active_pane = pane_idx;
-                    }
-                    dock.tab_menu = None;
-                })
-                .into()
-        };
-        tabs_row = tabs_row.child(wrapped);
+        }
+        tabs_row = tabs_row.child(tab_pill);
     }
 
-    let can_split = st.panes.len() < 2 && (st.fullscreen || s.right_dock.width >= SPLIT_MIN_SIDEBAR_W);
+    let can_split = !is_split && (st.fullscreen || s.right_dock.width >= SPLIT_MIN_SIDEBAR_W);
     let can_refresh = pane.current_tab().is_some_and(DockTab::can_refresh);
     let ctrl_btn = |key_s: String, ic: &'static rune::Icon, aria: &'static str, active_hl: bool, enabled: bool| {
         row()
@@ -2583,20 +3112,40 @@ fn pane_view(
         .center_y()
         .fill(d.layer_1)
         .border_sides([0.0, 0.0, 0.8, 0.0], if is_active_pane { d.border_l2 } else { d.border_l1 })
-        .child(tabs_row)
-        .child(
-            ctrl_btn(format!("rdock-add-{pane_idx}"), &icons::PLUS, "新标签页", false, true).on_press(move |s: &mut State| {
+        .child(tabs_row);
+
+    let en = crate::i18n::is_en(&s.locale);
+    if !has_guide {
+        strip = strip.child(
+            ctrl_btn(
+                format!("rdock-add-{pane_idx}"),
+                &icons::PLUS,
+                if en { "New tab" } else { "新标签页" },
+                false,
+                true,
+            )
+            .on_press(move |s: &mut State| {
                 if let Some(sid) = s.selected.clone() {
-                    let st = s.right_dock.get_or_insert(&sid);
-                    st.active_pane = pane_idx;
-                    st.push_or_focus_tab(DockPanelKind::Guide);
+                    let (pi, ti) = {
+                        let st = s.right_dock.get_or_insert(&sid);
+                        st.active_pane = pane_idx;
+                        st.push_or_focus_tab(DockPanelKind::Guide)
+                    };
+                    s.mark_scroll_right_tab(&sid, pi, ti);
                 }
             }),
         );
+    }
 
     if can_refresh {
         strip = strip.child(
-            ctrl_btn(format!("rdock-refresh-{pane_idx}"), &icons::REFRESH, "刷新当前页面", false, true)
+            ctrl_btn(
+                format!("rdock-refresh-{pane_idx}"),
+                &icons::REFRESH,
+                if en { "Refresh current page" } else { "刷新当前页面" },
+                false,
+                true,
+            )
                 .on_press(move |s: &mut State| {
                     if let Some(sid) = s.selected.clone() {
                         s.right_dock.get_or_insert(&sid).active_pane = pane_idx;
@@ -2606,21 +3155,33 @@ fn pane_view(
         );
     }
 
-    strip = strip.child(
-        ctrl_btn(
-            format!("rdock-split-{pane_idx}"),
-            &icons::SPLIT_PANE,
-            if st.panes.len() >= 2 { "已达两格上限" } else if !can_split { "栏宽不足，拖宽侧边栏后再分栏" } else { "分栏" },
-            false,
-            true,
-        )
-        .on_press(move |s: &mut State| {
-            if let Some(sid) = s.selected.clone() {
-                s.right_dock.get_or_insert(&sid).active_pane = pane_idx;
-                s.split_right_pane();
-            }
-        }),
-    );
+    if !is_split {
+        strip = strip.child(
+            ctrl_btn(
+                format!("rdock-split-{pane_idx}"),
+                &icons::SPLIT_PANE,
+                if !can_split {
+                    if en {
+                        "Panel too narrow; widen sidebar to split"
+                    } else {
+                        "栏宽不足，拖宽侧边栏后再分栏"
+                    }
+                } else if en {
+                    "Split view"
+                } else {
+                    "分栏"
+                },
+                false,
+                true,
+            )
+            .on_press(move |s: &mut State| {
+                if let Some(sid) = s.selected.clone() {
+                    s.right_dock.get_or_insert(&sid).active_pane = pane_idx;
+                    s.split_right_pane();
+                }
+            }),
+        );
+    }
 
     if is_rightmost {
         strip = strip
@@ -2628,14 +3189,26 @@ fn pane_view(
                 ctrl_btn(
                     format!("rdock-fs-{pane_idx}"),
                     if st.fullscreen { &icons::EXIT_FULLSCREEN } else { &icons::FULLSCREEN },
-                    if st.fullscreen { "退出全屏" } else { "全屏" },
+                    if st.fullscreen {
+                        if en { "Exit fullscreen" } else { "退出全屏" }
+                    } else if en {
+                        "Fullscreen"
+                    } else {
+                        "全屏"
+                    },
                     st.fullscreen,
                     true,
                 )
                 .on_press(|s: &mut State| s.toggle_right_fullscreen()),
             )
             .child(
-                ctrl_btn(format!("rdock-collapse-{pane_idx}"), &icons::CLOSE, "收起侧边栏", false, true)
+                ctrl_btn(
+                    format!("rdock-collapse-{pane_idx}"),
+                    &icons::CLOSE,
+                    if en { "Collapse sidebar" } else { "收起侧边栏" },
+                    false,
+                    true,
+                )
                     .on_press(|s: &mut State| s.toggle_right_sidebar()),
             );
     }
@@ -2652,7 +3225,12 @@ fn pane_view(
             DockPanelKind::Browser(b) => browser_panel_view(s, pane_idx, active_tab_idx, b),
         }
     } else {
-        col().w_full().grow(1.0).center().child(text("空面板").font(type_xxs12(400.0)).color(d.caption)).into()
+        col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .child(text(if en { "Empty pane" } else { "空面板" }).font(type_xxs12(400.0)).color(d.caption))
+            .into()
     };
 
     col()
@@ -2738,7 +3316,9 @@ pub(crate) fn right_sidebar_view(s: &State, layers: &mut Vec<El>) -> El {
     if st.fullscreen {
         shell = shell.grow(1.0).min_w(0.0);
     } else {
-        shell = shell.w(s.right_dock.width).shrink().min_w(RIGHT_MIN_W).clip_rounded(0.0);
+        let min_w = if st.panes.len() >= 2 { SPLIT_MIN_SIDEBAR_W } else { RIGHT_MIN_W };
+        let w = s.right_dock.width.max(min_w);
+        shell = shell.w(w).shrink().min_w(min_w).clip_rounded(0.0);
     }
     shell.into()
 }
@@ -2752,19 +3332,33 @@ pub(crate) fn right_resize_handle(s: &State) -> El {
         .fill(d.base)
         .border_sides([0.0, 0.0, 0.0, 0.8], d.border_l1)
         .cursor(Cursor::ResizeEw)
-        .on_drag(|s: &mut State, drag: &mut Drag, _tx| match drag.phase {
-            Phase::Down => {
-                s.right_dock.drag_start_w = s.right_dock.width;
-            }
-            Phase::Move => {
-                s.right_dock.width = (s.right_dock.drag_start_w - drag.dx).clamp(RIGHT_MIN_W, RIGHT_MAX_W);
-            }
-            Phase::Up => {
-                if drag.cancelled() {
-                    s.right_dock.width = s.right_dock.drag_start_w;
-                } else {
-                    s.right_dock.width = (s.right_dock.drag_start_w - drag.dx).clamp(RIGHT_MIN_W, RIGHT_MAX_W);
-                    save_settings(s);
+        .on_drag(|s: &mut State, drag: &mut Drag, _tx| {
+            let split_active = s
+                .selected
+                .as_deref()
+                .and_then(|sid| s.right_dock.get(sid))
+                .is_some_and(|st| st.panes.len() >= 2);
+            let min_w = if split_active { SPLIT_MIN_SIDEBAR_W } else { RIGHT_MIN_W };
+            let left_w = if s.sidebar_collapsed { 56.0 } else { s.sidebar_width + 4.0 };
+            let max_w = if s.window_width > 0.0 {
+                (s.window_width - left_w - 400.0 - 5.0).min(RIGHT_MAX_W).max(min_w)
+            } else {
+                RIGHT_MAX_W
+            };
+            match drag.phase {
+                Phase::Down => {
+                    s.right_dock.drag_start_w = s.right_dock.width;
+                }
+                Phase::Move => {
+                    s.right_dock.width = (s.right_dock.drag_start_w - drag.dx).clamp(min_w, max_w);
+                }
+                Phase::Up => {
+                    if drag.cancelled() {
+                        s.right_dock.width = s.right_dock.drag_start_w;
+                    } else {
+                        s.right_dock.width = (s.right_dock.drag_start_w - drag.dx).clamp(min_w, max_w);
+                        save_settings(s);
+                    }
                 }
             }
         })
@@ -2808,8 +3402,19 @@ mod tests {
             validate_browser_url("example.com/docs", Some("http://127.0.0.1:57346")),
             Ok("https://example.com/docs".to_string())
         );
+        assert_eq!(
+            validate_browser_url("localhost:8080/foo", None),
+            Ok("https://localhost:8080/foo".to_string())
+        );
+        let long_ok = format!("https://example.com/{}", "a".repeat(3000));
+        assert!(validate_browser_url(&long_ok, None).is_ok());
+        let too_long = format!("https://example.com/{}", "a".repeat(17000));
+        assert!(validate_browser_url(&too_long, None).is_err());
+
         assert!(validate_browser_url("", None).is_err());
         assert!(validate_browser_url("file:///etc/passwd", None).is_err());
+        assert!(validate_browser_url("javascript:alert(1)", None).is_err());
+        assert!(validate_browser_url("data:text/html,hi", None).is_err());
         assert!(validate_browser_url("https://user:pass@example.com", None).is_err());
         assert!(validate_browser_url("http://127.0.0.1:57346/foo", Some("http://127.0.0.1:57346")).is_err());
     }

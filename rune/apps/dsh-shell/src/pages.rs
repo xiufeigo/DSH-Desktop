@@ -43,6 +43,7 @@ pub(crate) struct PluginsUiState {
     pub(crate) installing: bool,
     pub(crate) install_req_id: String,
     pub(crate) install_result: Option<Result<Value, String>>,
+    pub(crate) active_tab: String,
     pub(crate) notice: Option<Result<String, String>>,
 }
 
@@ -75,6 +76,7 @@ impl Default for PluginsUiState {
             installing: false,
             install_req_id: String::new(),
             install_result: None,
+            active_tab: "all".to_string(),
             notice: None,
         }
     }
@@ -93,7 +95,9 @@ pub(crate) struct ScheduleUiState {
     pub(crate) edit_prompt: TextEdit,
     pub(crate) edit_kind: String,
     pub(crate) edit_arg_edit: TextEdit,
+    pub(crate) edit_weekdays: Vec<u8>,
     pub(crate) edit_tz_edit: TextEdit,
+    pub(crate) edit_error: Option<String>,
     pub(crate) delete_confirm_id: Option<String>,
     pub(crate) history: HashMap<String, ScheduleHistoryPageDto>,
     pub(crate) history_loading: bool,
@@ -117,7 +121,9 @@ impl Default for ScheduleUiState {
             edit_prompt: TextEdit::default(),
             edit_kind: "every".to_string(),
             edit_arg_edit: TextEdit::default(),
+            edit_weekdays: vec![1, 3, 5],
             edit_tz_edit: text_edit_from("Asia/Shanghai"),
+            edit_error: None,
             delete_confirm_id: None,
             history: HashMap::new(),
             history_loading: false,
@@ -152,6 +158,7 @@ impl State {
 
     pub(crate) fn begin_edit_schedule(&mut self, item: &ScheduleEntryDto) {
         self.schedule_ui.editing = true;
+        self.schedule_ui.edit_error = None;
         self.schedule_ui.edit_title = text_edit_from(&item.title);
         self.schedule_ui.edit_prompt = text_edit_from(&item.prompt);
         let k = match item.kind.as_str() {
@@ -159,6 +166,11 @@ impl State {
             _ => "every",
         };
         self.schedule_ui.edit_kind = k.to_string();
+        self.schedule_ui.edit_weekdays = if item.weekdays.is_empty() {
+            vec![1, 3, 5]
+        } else {
+            item.weekdays.clone()
+        };
         let arg = match k {
             "every" => item
                 .every_seconds
@@ -172,25 +184,11 @@ impl State {
                 }
             }
             "weekly" => {
-                let ds = item
-                    .weekdays
-                    .iter()
-                    .map(|d| d.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!(
-                    "{}|{}",
-                    if ds.is_empty() {
-                        "1,3,5".to_string()
-                    } else {
-                        ds
-                    },
-                    if item.time.is_empty() {
-                        "09:00".to_string()
-                    } else {
-                        item.time.clone()
-                    }
-                )
+                if item.time.is_empty() {
+                    "09:00".to_string()
+                } else {
+                    item.time.clone()
+                }
             }
             "cron" => item.expression.clone(),
             "at" => item.scheduled_at.clone(),
@@ -364,6 +362,7 @@ fn form_input_box(
 }
 
 fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
+    let en = crate::i18n::is_en(&s.locale);
     let mut c = col().w_full().gap(16.0);
 
     // 面包屑返回
@@ -374,7 +373,7 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                 row()
                     .key("plug-back-list")
                     .role("button")
-                    .label("返回插件列表")
+                    .label(if en { "Back to plugins" } else { "返回插件列表" })
                     .focusable(true)
                     .h(30.0)
                     .px(10.0)
@@ -383,7 +382,11 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                     .center_y()
                     .hover_fill(d.hover)
                     .child(icon(&icons::ARROW_LEFT, 13.0).color(d.secondary))
-                    .child(text("插件列表").font(type_xs13(500.0)).color(d.secondary))
+                    .child(
+                        text(if en { "Plugins" } else { "插件列表" })
+                            .font(type_xs13(500.0))
+                            .color(d.secondary),
+                    )
                     .on_press(|s: &mut State| {
                         s.plugins_ui.selected_official = None;
                         s.plugins_ui.notice = None;
@@ -395,26 +398,42 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
     let (icon_ref, title, desc, ns_for_rev): (&'static rune::Icon, &str, &str, &str) = match id {
         "shell" => (
             &icons::SLIDERS_TWO,
-            "终端",
-            "控制命令超时和最大输出字节上限。",
+            if en { "Terminal" } else { "终端" },
+            if en {
+                "Configure command timeout and max output bytes."
+            } else {
+                "控制命令超时和最大输出字节上限。"
+            },
             shell_ns,
         ),
         "agent-loop" => (
             &icons::PLUGIN_PINWHEEL,
-            "Agent 循环",
-            "控制 Agent 派发工具调用的方式。",
+            if en { "Agent loop" } else { "Agent 循环" },
+            if en {
+                "Configure how the Agent dispatches tool calls."
+            } else {
+                "控制 Agent 派发工具调用的方式。"
+            },
             "agent-loop",
         ),
         "subagent" => (
             &icons::AGENT_PRESET,
-            "子智能体",
-            "设置子智能体的递归层级、数量上限与模型。",
+            if en { "Subagent" } else { "子智能体" },
+            if en {
+                "Configure subagent recursion depth, active limits, and models."
+            } else {
+                "设置子智能体的递归层级、数量上限与模型。"
+            },
             "subagent",
         ),
         _ => (
             &icons::GLOBE,
-            "网页搜索",
-            "设置 DeepSeek 的搜索提供方。",
+            if en { "Web search" } else { "网页搜索" },
+            if en {
+                "Configure DeepSeek's search provider."
+            } else {
+                "设置 DeepSeek 的搜索提供方。"
+            },
             "web-search-deepseek",
         ),
     };
@@ -455,19 +474,26 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
         .as_ref()
         .and_then(|sn| sn.namespaces.get(ns_for_rev))
         .map(|n| n.revision);
+    let default_ph = if en { "Default" } else { "默认" };
 
     let mut fields = col().w_full().pt(4.0);
     match id {
         "shell" => {
+            let timeout_lbl = if en { "Command timeout (ms)" } else { "命令超时（毫秒）" };
+            let max_out_lbl = if en { "Max output bytes" } else { "最大输出字节数" };
             fields = fields
                 .child(flat_divider_row(
-                    "命令超时（毫秒）",
-                    Some("单条命令允许运行多久，超时即终止。留空使用默认值。"),
+                    timeout_lbl,
+                    Some(if en {
+                        "Maximum duration a single command may run before termination. Leave empty for default."
+                    } else {
+                        "单条命令允许运行多久，超时即终止。留空使用默认值。"
+                    }),
                     form_input_box(
                         "plug-off-f1",
-                        "命令超时（毫秒）",
+                        timeout_lbl,
                         &s.plugins_ui.official_f1_edit,
-                        "默认",
+                        default_ph,
                         d,
                         |s: &mut State| &mut s.plugins_ui.official_f1_edit,
                     ),
@@ -475,13 +501,17 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                     d,
                 ))
                 .child(flat_divider_row(
-                    "最大输出字节数",
-                    Some("单条命令捕获输出的最大字节数。留空使用默认值。"),
+                    max_out_lbl,
+                    Some(if en {
+                        "Maximum bytes captured per command output. Leave empty for default."
+                    } else {
+                        "单条命令捕获输出的最大字节数。留空使用默认值。"
+                    }),
                     form_input_box(
                         "plug-off-f2",
-                        "最大输出字节数",
+                        max_out_lbl,
                         &s.plugins_ui.official_f2_edit,
-                        "默认",
+                        default_ph,
                         d,
                         |s: &mut State| &mut s.plugins_ui.official_f2_edit,
                     ),
@@ -490,14 +520,19 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                 ));
         }
         "agent-loop" => {
+            let par_lbl = if en { "Max parallel tool calls" } else { "并行工具调用数" };
             fields = fields.child(flat_divider_row(
-                "并行工具调用数",
-                Some("同一步内最多同时运行多少个可并行的调用。留空使用默认值。"),
+                par_lbl,
+                Some(if en {
+                    "Maximum parallelizable calls running concurrently per step. Leave empty for default."
+                } else {
+                    "同一步内最多同时运行多少个可并行的调用。留空使用默认值。"
+                }),
                 form_input_box(
                     "plug-off-f1",
-                    "并行工具调用数",
+                    par_lbl,
                     &s.plugins_ui.official_f1_edit,
-                    "默认",
+                    default_ph,
                     d,
                     |s: &mut State| &mut s.plugins_ui.official_f1_edit,
                 ),
@@ -506,9 +541,14 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
             ));
         }
         "subagent" => {
+            let sub_model_lbl = if en {
+                "Allow Agent to select models for subagents"
+            } else {
+                "允许 Agent 为子智能体选择模型"
+            };
             let mut sub_model_sw = toggle_switch(
                 "plug-off-sub-model-toggle",
-                "允许 Agent 为子智能体选择模型",
+                sub_model_lbl,
                 s.plugins_ui.subagent_model_sel_enabled,
                 d,
             );
@@ -524,13 +564,17 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                 .gap(10.0)
                 .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l2)
                 .child(
-                    text("模型选择")
+                    text(if en { "Model selection" } else { "模型选择" })
                         .font(type_s14(500.0))
                         .color(d.text),
                 )
                 .child(flat_divider_row(
-                    "允许 Agent 为子智能体选择模型",
-                    Some("开启后，Agent 可以从下方授权模型中，为每个子智能体选择提供方、模型和推理强度。仅影响新会话。"),
+                    sub_model_lbl,
+                    Some(if en {
+                        "When enabled, the Agent may choose provider, model, and reasoning effort for each subagent from allowed models below. New chats only."
+                    } else {
+                        "开启后，Agent 可以从下方授权模型中，为每个子智能体选择提供方、模型和推理强度。仅影响新会话。"
+                    }),
                     sub_model_sw,
                     false,
                     d,
@@ -635,7 +679,15 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                         .radius(12.0)
                         .fill(d.layer_2)
                         .border(0.5, d.border_l4)
-                        .child(text("已保存但当前不可用").font(type_xxs12(600.0)).color(d.warn_label));
+                        .child(
+                            text(if en {
+                                "Saved (currently unavailable)"
+                            } else {
+                                "已保存但当前不可用"
+                            })
+                            .font(type_xxs12(600.0))
+                            .color(d.warn_label),
+                        );
                     for (prov_id, mdl_id) in missing {
                         let pv = prov_id.clone();
                         let mv = mdl_id.clone();
@@ -643,7 +695,11 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                             row()
                                 .key(format!("sub-mdl-missing-{prov_id}-{mdl_id}"))
                                 .role("button")
-                                .label(format!("移除 {prov_id}/{mdl_id}"))
+                                .label(if en {
+                                    format!("Remove {prov_id}/{mdl_id}")
+                                } else {
+                                    format!("移除 {prov_id}/{mdl_id}")
+                                })
                                 .focusable(true)
                                 .w_full()
                                 .h(28.0)
@@ -666,22 +722,32 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                 sub_model_box = sub_model_box.child(groups_col);
             } else {
                 sub_model_box = sub_model_box.child(
-                    text("关闭后，子智能体使用配置的默认模型或继承父 Agent 的模型；已选模型会保留。")
-                        .font(type_xxs12(400.0))
-                        .color(d.tertiary)
-                        .wrap(),
+                    text(if en {
+                        "When off, subagents use the configured default or inherit the parent Agent's model; saved choices are kept."
+                    } else {
+                        "关闭后，子智能体使用配置的默认模型或继承父 Agent 的模型；已选模型会保留。"
+                    })
+                    .font(type_xxs12(400.0))
+                    .color(d.tertiary)
+                    .wrap(),
                 );
             }
 
+            let depth_lbl = if en { "Max recursion depth" } else { "最大递归深度" };
+            let active_lbl = if en { "Max active subagents" } else { "子智能体并行数量上限" };
             fields = fields
                 .child(flat_divider_row(
-                    "最大递归深度",
-                    Some("限制 Agent 创建子智能体的递归层级（0 = 禁用，1 = 仅主 Agent）。"),
+                    depth_lbl,
+                    Some(if en {
+                        "Limit how deep subagents can nest (0 = disabled, 1 = main Agent only)."
+                    } else {
+                        "限制 Agent 创建子智能体的递归层级（0 = 禁用，1 = 仅主 Agent）。"
+                    }),
                     form_input_box(
                         "plug-off-f1",
-                        "最大递归深度",
+                        depth_lbl,
                         &s.plugins_ui.official_f1_edit,
-                        "默认",
+                        default_ph,
                         d,
                         |s: &mut State| &mut s.plugins_ui.official_f1_edit,
                     ),
@@ -689,13 +755,17 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                     d,
                 ))
                 .child(flat_divider_row(
-                    "子智能体并行数量上限",
-                    Some("同一主 Agent 下同时存活的子智能体总数上限（不小于 1）。"),
+                    active_lbl,
+                    Some(if en {
+                        "Maximum concurrent live subagents under one main Agent (at least 1)."
+                    } else {
+                        "同一主 Agent 下同时存活的子智能体总数上限（不小于 1）。"
+                    }),
                     form_input_box(
                         "plug-off-f2",
-                        "子智能体并行数量上限",
+                        active_lbl,
                         &s.plugins_ui.official_f2_edit,
-                        "默认",
+                        default_ph,
                         d,
                         |s: &mut State| &mut s.plugins_ui.official_f2_edit,
                     ),
@@ -709,30 +779,46 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
             let cred_stat = s.settings_ui.credentials.get(&cred_ref);
             let configured = cred_stat.is_some_and(|c| c.configured);
             let cred_hint = if configured {
-                "已配置密钥。不写入设置文件，留空表示保持当前密钥。"
+                if en {
+                    "Key saved. Not written to settings file; leave empty to keep the current key."
+                } else {
+                    "已配置密钥。不写入设置文件，留空表示保持当前密钥。"
+                }
+            } else if en {
+                "No key configured; chats using DeepSeek account models can search via the default endpoint."
             } else {
                 "未配置密钥；仅使用 DeepSeek 账号模型的对话可以通过默认接口地址搜索。"
             };
             let cred_unset = cred_ref.clone();
             let mut key_ctrl = row().gap(8.0).center_y().child(form_input_box(
                 "plug-off-secret",
-                "网页搜索 API Key",
+                if en { "Web search API Key" } else { "网页搜索 API Key" },
                 &s.plugins_ui.official_secret_edit,
-                if configured { "••••••••（留空保持）" } else { "输入 API Key" },
+                if configured {
+                    if en { "•••••••• (leave empty to keep)" } else { "••••••••（留空保持）" }
+                } else if en {
+                    "Enter API Key"
+                } else {
+                    "输入 API Key"
+                },
                 d,
                 |s: &mut State| &mut s.plugins_ui.official_secret_edit,
             ));
             if configured {
                 key_ctrl = key_ctrl.child(
-                    chip_btn("plug-off-unset-key".into(), "移除密钥".into(), false, d).on_press(
-                        move |s: &mut State| {
-                            if is_valid_credential_ref(&cred_unset) {
-                                s.send(Cmd::UnsetCredential {
-                                    cred_ref: cred_unset.clone(),
-                                });
-                            }
-                        },
-                    ),
+                    chip_btn(
+                        "plug-off-unset-key".into(),
+                        if en { "Remove key" } else { "移除密钥" }.into(),
+                        false,
+                        d,
+                    )
+                    .on_press(move |s: &mut State| {
+                        if is_valid_credential_ref(&cred_unset) {
+                            s.send(Cmd::UnsetCredential {
+                                cred_ref: cred_unset.clone(),
+                            });
+                        }
+                    }),
                 );
             }
             fields = fields
@@ -744,13 +830,13 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                     d,
                 ))
                 .child(flat_divider_row(
-                    "接口地址",
-                    Some("留空则使用提供方默认地址。"),
+                    if en { "Base URL" } else { "接口地址" },
+                    Some(if en { "Leave empty to use provider default." } else { "留空则使用提供方默认地址。" }),
                     form_input_box(
                         "plug-off-f1",
-                        "接口地址",
+                        if en { "Base URL" } else { "接口地址" },
                         &s.plugins_ui.official_f1_edit,
-                        "默认接口地址",
+                        if en { "Default base URL" } else { "默认接口地址" },
                         d,
                         |s: &mut State| &mut s.plugins_ui.official_f1_edit,
                     ),
@@ -758,13 +844,17 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                     d,
                 ))
                 .child(flat_divider_row(
-                    "单次请求最多搜索次数",
-                    Some("一次请求在必须作答前最多可以搜索多少次。留空使用默认值。"),
+                    if en { "Max searches per turn" } else { "单次请求最多搜索次数" },
+                    Some(if en {
+                        "Maximum number of searches allowed per turn before answering. Leave blank for default."
+                    } else {
+                        "一次请求在必须作答前最多可以搜索多少次。留空使用默认值。"
+                    }),
                     form_input_box(
                         "plug-off-f2",
-                        "单次请求最多搜索次数",
+                        if en { "Max searches per turn" } else { "单次请求最多搜索次数" },
                         &s.plugins_ui.official_f2_edit,
-                        "默认",
+                        if en { "Default" } else { "默认" },
                         d,
                         |s: &mut State| &mut s.plugins_ui.official_f2_edit,
                     ),
@@ -775,9 +865,14 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
     }
     c = c.child(fields);
 
+    let en = crate::i18n::is_en(&s.locale);
     if !writable {
         c = c.child(
-            text("本部署的设置为只读。")
+            text(if en {
+                "Settings for this deployment are read-only."
+            } else {
+                "本部署的设置为只读。"
+            })
                 .font(type_xxs12(400.0))
                 .color(d.warn_label),
         );
@@ -793,16 +888,23 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
             .center_y()
             .child(spacer())
             .child(
-                btn_md("plug-off-reset".into(), "清空并恢复默认", false, d).on_press(
-                    |s: &mut State| {
-                        s.plugins_ui.official_f1_edit = TextEdit::default();
-                        s.plugins_ui.official_f2_edit = TextEdit::default();
-                        s.plugins_ui.official_secret_edit = TextEdit::default();
-                    },
-                ),
+                btn_md(
+                    "plug-off-reset".into(),
+                    if en { "Clear & reset defaults" } else { "清空并恢复默认" },
+                    false,
+                    d,
+                )
+                .on_press(|s: &mut State| {
+                    s.plugins_ui.official_f1_edit = TextEdit::default();
+                    s.plugins_ui.official_f2_edit = TextEdit::default();
+                    s.plugins_ui.official_secret_edit = TextEdit::default();
+                    s.plugins_ui.subagent_model_sel_enabled = false;
+                    s.plugins_ui.subagent_allowed_models.clear();
+                }),
             )
-            .child(btn_md("plug-off-save".into(), "保存", true, d).on_press(
+            .child(btn_md("plug-off-save".into(), if en { "Save" } else { "保存" }, true, d).on_press(
                 move |s: &mut State| {
+                    let en = crate::i18n::is_en(&s.locale);
                     let f1 = s.plugins_ui.official_f1_edit.text.trim().to_string();
                     let f2 = s.plugins_ui.official_f2_edit.text.trim().to_string();
                     let secret = s.plugins_ui.official_secret_edit.text.trim().to_string();
@@ -814,7 +916,12 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                             } else if let Ok(n) = f1.parse::<u64>() {
                                 map.insert("timeoutMs".into(), json!(n));
                             } else {
-                                s.plugins_ui.notice = Some(Err("命令超时请填正整数。".into()));
+                                s.plugins_ui.notice = Some(Err(if en {
+                                    "Timeout must be a positive integer."
+                                } else {
+                                    "命令超时请填正整数。"
+                                }
+                                .into()));
                                 return;
                             }
                             if f2.is_empty() {
@@ -822,7 +929,12 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                             } else if let Ok(n) = f2.parse::<u64>() {
                                 map.insert("maxOutputBytes".into(), json!(n));
                             } else {
-                                s.plugins_ui.notice = Some(Err("最大输出字节数请填正整数。".into()));
+                                s.plugins_ui.notice = Some(Err(if en {
+                                    "Max output bytes must be a positive integer."
+                                } else {
+                                    "最大输出字节数请填正整数。"
+                                }
+                                .into()));
                                 return;
                             }
                         }
@@ -834,8 +946,12 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                             {
                                 map.insert("maxParallelToolCalls".into(), json!(n));
                             } else {
-                                s.plugins_ui.notice =
-                                    Some(Err("并行工具调用数请填不小于 1 的整数。".into()));
+                                s.plugins_ui.notice = Some(Err(if en {
+                                    "Parallel tool calls must be an integer >= 1."
+                                } else {
+                                    "并行工具调用数请填不小于 1 的整数。"
+                                }
+                                .into()));
                                 return;
                             }
                         }
@@ -845,8 +961,12 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                             } else if let Ok(n) = f1.parse::<u64>() {
                                 map.insert("maxDepth".into(), json!(n));
                             } else {
-                                s.plugins_ui.notice =
-                                    Some(Err("请输入不小于 0 的整数。".into()));
+                                s.plugins_ui.notice = Some(Err(if en {
+                                    "Enter an integer >= 0."
+                                } else {
+                                    "请输入不小于 0 的整数。"
+                                }
+                                .into()));
                                 return;
                             }
                             if f2.is_empty() {
@@ -856,15 +976,23 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                             {
                                 map.insert("maxActiveSubagents".into(), json!(n));
                             } else {
-                                s.plugins_ui.notice =
-                                    Some(Err("请输入不小于 1 的整数。".into()));
+                                s.plugins_ui.notice = Some(Err(if en {
+                                    "Enter an integer >= 1."
+                                } else {
+                                    "请输入不小于 1 的整数。"
+                                }
+                                .into()));
                                 return;
                             }
                             if s.plugins_ui.subagent_model_sel_enabled
                                 && s.plugins_ui.subagent_allowed_models.is_empty()
                             {
-                                s.plugins_ui.notice =
-                                    Some(Err("保存前请至少选择一个模型。".into()));
+                                s.plugins_ui.notice = Some(Err(if en {
+                                    "Select at least one model before saving."
+                                } else {
+                                    "保存前请至少选择一个模型。"
+                                }
+                                .into()));
                                 return;
                             }
                             let ms_ns = s
@@ -910,7 +1038,12 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                             {
                                 map.insert("maxUses".into(), json!(n));
                             } else {
-                                s.plugins_ui.notice = Some(Err("搜索次数上限请填正整数。".into()));
+                                s.plugins_ui.notice = Some(Err(if en {
+                                    "Max search count must be a positive integer."
+                                } else {
+                                    "搜索次数上限请填正整数。"
+                                }
+                                .into()));
                                 return;
                             }
                             if !secret.is_empty() {
@@ -925,7 +1058,12 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                             }
                         }
                     }
-                    s.plugins_ui.notice = Some(Ok("已提交配置保存请求。".into()));
+                    s.plugins_ui.notice = Some(Ok(if en {
+                        "Configuration save submitted."
+                    } else {
+                        "已提交配置保存请求。"
+                    }
+                    .into()));
                     s.send(Cmd::UpdateSettings {
                         ns: ns_save.clone(),
                         patch: Value::Object(map),
@@ -938,10 +1076,11 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
     c.into()
 }
 
-fn render_installed_bundle_row(b: &BundleInfoDto, d: Dsw) -> El {
+fn render_installed_bundle_row(b: &BundleInfoDto, locale: &str, d: Dsw) -> El {
+    let is_en = crate::i18n::is_en(locale);
     let bname_open = b.name.clone();
     let bname_toggle = b.name.clone();
-    let en = b.enabled;
+    let bundle_on = b.enabled;
     let editable = b.read_only_reason.is_none();
     let ver = b
         .version
@@ -973,7 +1112,11 @@ fn render_installed_bundle_row(b: &BundleInfoDto, d: Dsw) -> El {
                 .radius(6.0)
                 .center()
                 .fill(d.blue_bg)
-                .child(text("实验性").font(type_t11(500.0)).color(d.blue)),
+                .child(
+                    text(if is_en { "Experimental" } else { "实验性" })
+                        .font(type_t11(500.0))
+                        .color(d.blue),
+                ),
         );
     }
     if b.error_code.is_some() || b.meta_error.is_some() {
@@ -984,7 +1127,11 @@ fn render_installed_bundle_row(b: &BundleInfoDto, d: Dsw) -> El {
                 .radius(6.0)
                 .center()
                 .fill(d.error_bg)
-                .child(text("异常").font(type_t11(500.0)).color(d.error)),
+                .child(
+                    text(if is_en { "Error" } else { "异常" })
+                        .font(type_t11(500.0))
+                        .color(d.error),
+                ),
         );
     }
 
@@ -999,9 +1146,13 @@ fn render_installed_bundle_row(b: &BundleInfoDto, d: Dsw) -> El {
     }
     if !b.overrides.is_empty() {
         sub_col = sub_col.child(
-            text("已被更高优先级的配置覆盖")
-                .font(type_t11(400.0))
-                .color(d.warn_label),
+            text(if is_en {
+                "Overridden by a higher-priority configuration"
+            } else {
+                "已被更高优先级的配置覆盖"
+            })
+            .font(type_t11(400.0))
+            .color(d.warn_label),
         );
     }
     if let Some(diag) = b.error_diagnostic.as_ref().or(b.meta_error.as_ref()) {
@@ -1016,7 +1167,11 @@ fn render_installed_bundle_row(b: &BundleInfoDto, d: Dsw) -> El {
     let main_hit = row()
         .key(format!("plug-open-{}", b.name))
         .role("button")
-        .label(format!("查看 {}", b.title))
+        .label(if is_en {
+            format!("View {}", b.title)
+        } else {
+            format!("查看 {}", b.title)
+        })
         .focusable(true)
         .grow(1.0)
         .min_w(0.0)
@@ -1029,7 +1184,7 @@ fn render_installed_bundle_row(b: &BundleInfoDto, d: Dsw) -> El {
                 .radius(14.0)
                 .center()
                 .fill(d.module_platform)
-                .child(icon(&icons::PACKAGE, 20.0).color(if en { d.text } else { d.tertiary })),
+                .child(icon(&icons::PACKAGE, 20.0).color(if bundle_on { d.text } else { d.tertiary })),
         )
         .child(sub_col)
         .on_press(move |s: &mut State| {
@@ -1052,14 +1207,14 @@ fn render_installed_bundle_row(b: &BundleInfoDto, d: Dsw) -> El {
         outer = outer.child(
             toggle_switch(
                 &format!("plug-toggle-{}", b.name),
-                &format!("切换插件 {}", b.title),
-                en,
+                &format!("{}{}", if is_en { "Toggle plugin " } else { "切换插件 " }, b.title),
+                bundle_on,
                 d,
             )
             .on_press(move |s: &mut State| {
                 s.send(Cmd::SetBundleEnabled {
                     name: bname_toggle.clone(),
-                    enabled: !en,
+                    enabled: !bundle_on,
                 });
             }),
         );
@@ -1068,12 +1223,13 @@ fn render_installed_bundle_row(b: &BundleInfoDto, d: Dsw) -> El {
 }
 
 fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
+    let is_en = crate::i18n::is_en(&s.locale);
     let mut c = col().w_full().gap(14.0);
     let bname = b.name.clone();
     let bname_toggle = b.name.clone();
     let bname_rm_req = b.name.clone();
     let bname_rm_confirm = b.name.clone();
-    let en = b.enabled;
+    let bundle_on = b.enabled;
 
     c = c.child(
         row()
@@ -1084,7 +1240,7 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                 row()
                     .key("plug-back-list")
                     .role("button")
-                    .label("返回插件列表")
+                    .label(if is_en { "Back to plugins" } else { "返回插件列表" })
                     .focusable(true)
                     .h(30.0)
                     .px(10.0)
@@ -1093,7 +1249,11 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                     .center_y()
                     .hover_fill(d.hover)
                     .child(icon(&icons::ARROW_LEFT, 13.0).color(d.secondary))
-                    .child(text("插件列表").font(type_xs13(500.0)).color(d.secondary))
+                    .child(
+                        text(if is_en { "Plugins" } else { "插件列表" })
+                            .font(type_xs13(500.0))
+                            .color(d.secondary),
+                    )
                     .on_press(|s: &mut State| {
                         s.plugins_ui.selected_bundle = None;
                         s.plugins_ui.uninstall_confirm = None;
@@ -1101,12 +1261,16 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
             )
             .child(spacer())
             .child(
-                chip_btn("plug-detail-cfg".into(), "内置插件配置".into(), false, d).on_press(
-                    |s: &mut State| {
-                        s.open_settings("内置插件");
-                        s.settings_ui.plugins_subtab = "config".to_string();
-                    },
-                ),
+                chip_btn(
+                    "plug-detail-cfg".into(),
+                    if is_en { "Built-in plugin settings" } else { "内置插件配置" }.into(),
+                    false,
+                    d,
+                )
+                .on_press(|s: &mut State| {
+                    s.open_settings("内置插件");
+                    s.settings_ui.plugins_subtab = "config".to_string();
+                }),
             ),
     );
 
@@ -1122,7 +1286,7 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                     .radius(14.0)
                     .center()
                     .fill(d.module_platform)
-                    .child(icon(&icons::PACKAGE, 22.0).color(if en { d.text } else { d.tertiary })),
+                    .child(icon(&icons::PACKAGE, 22.0).color(if bundle_on { d.text } else { d.tertiary })),
             )
             .child(
                 col()
@@ -1144,14 +1308,22 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                     ),
             )
             .child(if b.read_only_reason.is_none() {
-                toggle_switch("plug-detail-toggle", "启用或停用插件包", en, d).on_press(
-                    move |s: &mut State| {
-                        s.send(Cmd::SetBundleEnabled {
-                            name: bname_toggle.clone(),
-                            enabled: !en,
-                        });
+                toggle_switch(
+                    "plug-detail-toggle",
+                    if is_en {
+                        "Enable or disable plugin bundle"
+                    } else {
+                        "启用或停用插件包"
                     },
+                    bundle_on,
+                    d,
                 )
+                .on_press(move |s: &mut State| {
+                    s.send(Cmd::SetBundleEnabled {
+                        name: bname_toggle.clone(),
+                        enabled: !bundle_on,
+                    });
+                })
             } else {
                 el().into()
             }),
@@ -1172,7 +1344,11 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                 row()
                     .key("plug-detail-remove")
                     .role("button")
-                    .label(format!("卸载 {}", b.title))
+                    .label(if is_en {
+                        format!("Uninstall {}", b.title)
+                    } else {
+                        format!("卸载 {}", b.title)
+                    })
                     .focusable(true)
                     .h(30.0)
                     .px(12.0)
@@ -1182,7 +1358,11 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                     .border(0.5, d.border_l3)
                     .hover_fill(d.hover_danger)
                     .child(icon(&icons::TRASH, 12.0).color(d.error))
-                    .child(text("卸载").font(type_xxs12(500.0)).color(d.error))
+                    .child(
+                        text(if is_en { "Uninstall" } else { "卸载" })
+                            .font(type_xxs12(500.0))
+                            .color(d.error),
+                    )
                     .on_press(move |s: &mut State| {
                         s.plugins_ui.uninstall_confirm = Some(bname_rm_req.clone());
                     }),
@@ -1191,6 +1371,7 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
     }
 
     if s.plugins_ui.uninstall_confirm.as_deref() == Some(bname.as_str()) {
+        let confirm_uninst = crate::i18n::tr(&s.locale, "确认卸载", "Confirm uninstall");
         c = c.child(
             row()
                 .w_full()
@@ -1201,24 +1382,37 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                 .center_y()
                 .fill(d.warn_bg)
                 .border(0.5, d.warn.alpha(0.45))
-                .child(text(format!("确定要卸载「{}」？", b.title)).font(type_xs13(500.0)).color(d.text))
+                .child(
+                    text(if is_en {
+                        format!("Uninstall \"{}\"?", b.title)
+                    } else {
+                        format!("确定要卸载「{}」？", b.title)
+                    })
+                    .font(type_xs13(500.0))
+                    .color(d.text),
+                )
                 .child(spacer())
                 .child(
-                    chip_btn("plug-rm-cancel".into(), "取消".into(), false, d)
-                        .on_press(|s: &mut State| s.plugins_ui.uninstall_confirm = None),
+                    chip_btn(
+                        "plug-rm-cancel".into(),
+                        if is_en { "Cancel" } else { "取消" }.into(),
+                        false,
+                        d,
+                    )
+                    .on_press(|s: &mut State| s.plugins_ui.uninstall_confirm = None),
                 )
                 .child(
                     row()
                         .key("plug-rm-confirm")
                         .role("button")
-                        .label("确认卸载")
+                        .label(confirm_uninst)
                         .focusable(true)
                         .h(28.0)
                         .px(12.0)
                         .radius(8.0)
                         .center()
                         .fill(d.error)
-                        .child(text("确认卸载").font(type_xxs12(500.0)).color(Color::WHITE))
+                        .child(text(confirm_uninst).font(type_xxs12(500.0)).color(Color::WHITE))
                         .on_press(move |s: &mut State| {
                             s.plugins_ui.uninstall_confirm = None;
                             s.send(Cmd::RemovePluginBundle {
@@ -1237,9 +1431,13 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
             .gap(8.0)
             .center_y()
             .child(
-                text(format!("包含的组件（共 {} 个）", b.rows.len()))
-                    .font(type_xs13(600.0))
-                    .color(d.text),
+                text(if is_en {
+                    format!("Included components ({})", b.rows.len())
+                } else {
+                    format!("包含的组件（共 {} 个）", b.rows.len())
+                })
+                .font(type_xs13(600.0))
+                .color(d.text),
             )
             .child(spacer())
             .child(
@@ -1257,7 +1455,7 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                         text_input(&s.plugins_ui.component_filter_edit, type_t11(400.0))
                             .key("plug-comp-filter")
                             .color(d.text)
-                            .placeholder("筛选组件", d.caption)
+                            .placeholder(if is_en { "Filter components" } else { "筛选组件" }, d.caption)
                             .grow(1.0)
                             .min_w(0.0)
                             .on_edit(|s: &mut State| &mut s.plugins_ui.component_filter_edit),
@@ -1267,9 +1465,13 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
 
     if b.rows.is_empty() {
         c = c.child(
-            text("这个插件包不包含任何组件。")
-                .font(type_xxs12(400.0))
-                .color(d.tertiary),
+            text(if is_en {
+                "This plugin bundle contains no components."
+            } else {
+                "这个插件包不包含任何组件。"
+            })
+            .font(type_xxs12(400.0))
+            .color(d.tertiary),
         );
     } else {
         let mut matched_count = 0usize;
@@ -1286,12 +1488,12 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                 .and_then(|eid| s.plugins_ui.plugins.iter().find(|p| &p.entry_id == eid));
             let phase = live_entry.and_then(|e| e.fiber_phase.as_deref());
             let phase_txt = match phase {
-                Some("active") => "运行中",
-                Some("loading") => "加载中",
-                Some("pending") => "等待依赖",
-                Some("failed") => "异常",
-                Some("unloading") => "卸载中",
-                _ => "未运行",
+                Some("active") => if is_en { "Running" } else { "运行中" },
+                Some("loading") => if is_en { "Loading" } else { "加载中" },
+                Some("pending") => if is_en { "Pending" } else { "等待依赖" },
+                Some("failed") => if is_en { "Error" } else { "异常" },
+                Some("unloading") => if is_en { "Unloading" } else { "卸载中" },
+                _ => if is_en { "Idle" } else { "未运行" },
             };
             let title = if r.title.is_empty() {
                 r.module_name.clone()
@@ -1342,7 +1544,10 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                 row_el = row_el.child(
                     toggle_switch(
                         &format!("plug-comp-tog-{}", r.row_id),
-                        &format!("启用组件 {title}"),
+                        &format!(
+                            "{}{title}",
+                            if is_en { "Enable component " } else { "启用组件 " }
+                        ),
                         cur_on,
                         d,
                     )
@@ -1358,9 +1563,13 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
         }
         if matched_count == 0 {
             c = c.child(
-                text("没有匹配的组件。")
-                    .font(type_xxs12(400.0))
-                    .color(d.tertiary),
+                text(if is_en {
+                    "No matching components."
+                } else {
+                    "没有匹配的组件。"
+                })
+                .font(type_xxs12(400.0))
+                .color(d.tertiary),
             );
         }
     }
@@ -1384,18 +1593,19 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
             })
             .is_some();
 
+    let en = crate::i18n::is_en(&s.locale);
     if !showing_detail {
         canvas = canvas.child(
             row()
                 .w_full()
                 .gap(10.0)
                 .center_y()
-                .child(text("插件").font(type_s20(600.0)).color(d.text))
+                .child(text(if en { "Plugins" } else { "插件" }).font(type_s20(600.0)).color(d.text))
                 .child(
                     row()
                         .key("plugins-info-btn")
                         .role("button")
-                        .label("关于插件")
+                        .label(if en { "About plugins" } else { "关于插件" })
                         .focusable(true)
                         .w(24.0)
                         .h(24.0)
@@ -1412,7 +1622,7 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                     row()
                         .key("plugins-refresh")
                         .role("button")
-                        .label("刷新")
+                        .label(if en { "Refresh" } else { "刷新" })
                         .focusable(true)
                         .w(32.0)
                         .h(32.0)
@@ -1426,7 +1636,7 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                             s.send(Cmd::FetchSettings);
                         }),
                 )
-                .child(btn_md("plugins-add-btn".into(), "+ 添加插件", true, d).on_press(
+                .child(btn_md("plugins-add-btn".into(), if en { "+ Add plugin" } else { "+ 添加插件" }, true, d).on_press(
                     |s: &mut State| {
                         s.plugins_ui.install_open = true;
                         s.plugins_ui.inspect_result = None;
@@ -1434,7 +1644,7 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                     },
                 ))
                 .child(
-                    btn_md("plugins-close".into(), "← 返回", false, d)
+                    btn_md("plugins-close".into(), if en { "← Back" } else { "← 返回" }, false, d)
                         .on_press(|s: &mut State| s.view_plugins = false),
                 ),
         );
@@ -1451,18 +1661,63 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                     .fill(d.layer_1)
                     .border(0.5, d.border_l2)
                     .child(
-                        text("官方插件随宿主环境提供并直接配置运行参数；内置组件启停可在「设置 → 内置插件」中管理。")
+                        text(if en {
+                            "Official plugins ship with the host and expose runtime configuration directly; built-in components can be toggled in Settings → Built-in Plugins."
+                        } else {
+                            "官方插件随宿主环境提供并直接配置运行参数；内置组件启停可在「设置 → 内置插件」中管理。"
+                        })
                             .font(type_xxs12(400.0))
                             .color(d.secondary)
                             .grow(1.0)
                             .wrap(),
                     )
                     .child(
-                        chip_btn("plugins-open-settings".into(), "内置插件设置".into(), false, d)
+                        chip_btn(
+                            "plugins-open-settings".into(),
+                            if en { "Built-in plugin settings" } else { "内置插件设置" }.into(),
+                            false,
+                            d,
+                        )
                             .on_press(|s: &mut State| s.open_settings("内置插件")),
                     ),
             );
         }
+
+        let mut tab_bar = row()
+            .w_full()
+            .px(4.0)
+            .py(4.0)
+            .gap(4.0)
+            .radius(12.0)
+            .fill(d.module_platform);
+        for (tid, tlbl) in [
+            ("all", if en { "All" } else { "全部" }),
+            ("official", if en { "Official" } else { "官方" }),
+            ("installed", if en { "Installed" } else { "已安装" }),
+        ] {
+            let on = s.plugins_ui.active_tab == tid;
+            let tid_s = tid.to_string();
+            tab_bar = tab_bar.child(
+                row()
+                    .key(format!("plug-tab-{tid}"))
+                    .role("tab")
+                    .label(tlbl)
+                    .focusable(true)
+                    .h(28.0)
+                    .px(14.0)
+                    .radius(8.0)
+                    .center()
+                    .fill(if on { d.layer_1 } else { Color::TRANSPARENT })
+                    .hover_fill(if on { d.layer_1 } else { d.hover })
+                    .child(
+                        text(tlbl)
+                            .font(type_xxs12(if on { 600.0 } else { 400.0 }))
+                            .color(if on { d.text } else { d.secondary }),
+                    )
+                    .on_press(move |s: &mut State| s.plugins_ui.active_tab = tid_s.clone()),
+            );
+        }
+        canvas = canvas.child(tab_bar);
     }
 
     if let Some(res) = &s.plugins_ui.notice {
@@ -1490,7 +1745,7 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                     row()
                         .key("plug-notice-close")
                         .role("button")
-                        .label("关闭提示")
+                        .label(if en { "Dismiss notice" } else { "关闭提示" })
                         .focusable(true)
                         .w(20.0)
                         .h(20.0)
@@ -1516,7 +1771,11 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                 .w_full()
                 .py(48.0)
                 .center()
-                .child(text("正在读取插件…").font(type_s14(400.0)).color(d.tertiary)),
+                .child(
+                    text(crate::i18n::tr(&s.locale, "正在读取插件…", "Loading plugins…"))
+                        .font(type_s14(400.0))
+                        .color(d.tertiary),
+                ),
         );
     } else if let Some(err) = &s.plugins_ui.error {
         canvas = canvas.child(
@@ -1528,7 +1787,11 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                 .radius(12.0)
                 .fill(d.error_bg)
                 .child(
-                    text("可能由于网络或 profile 限制，无法读取全部插件")
+                    text(crate::i18n::tr(
+                        &s.locale,
+                        "可能由于网络或 profile 限制，无法读取全部插件",
+                        "Unable to load all plugins, possibly due to network or profile limits",
+                    ))
                         .font(type_s14(500.0))
                         .color(d.error),
                 )
@@ -1536,6 +1799,7 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
         );
     } else {
         // 组一：官方插件（plugins.item slot 1:1 — 无框扁平悬停行，无右侧开关）
+        let en = crate::i18n::is_en(&s.locale);
         let shell_ns = resolve_shell_ns(s);
         let snap = s.settings_ui.snapshot.as_ref();
         let any_official_served = snap.is_some_and(|sn| {
@@ -1548,119 +1812,131 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
         let official_defs: [(&str, &str, &str, &str, &'static rune::Icon); 4] = [
             (
                 "shell",
-                "终端",
-                "设置命令执行器超时和输出上限",
+                if en { "Terminal" } else { "终端" },
+                if en { "Configure command timeout and max output byte limit." } else { "设置命令执行器超时和输出上限" },
                 shell_ns,
                 &icons::SLIDERS_TWO,
             ),
             (
                 "agent-loop",
-                "Agent 循环",
-                "控制 Agent 派发工具调用的方式。",
+                if en { "Agent loop" } else { "Agent 循环" },
+                if en { "Control how the Agent dispatches tool calls." } else { "控制 Agent 派发工具调用的方式。" },
                 "agent-loop",
                 &icons::PLUGIN_PINWHEEL,
             ),
             (
                 "subagent",
-                "子智能体",
-                "设置子智能体的递归层级、数量和模型。",
+                if en { "Subagent" } else { "子智能体" },
+                if en { "Configure subagent recursion depth, active limits, and models." } else { "设置子智能体的递归层级、数量和模型。" },
                 "subagent",
                 &icons::AGENT_PRESET,
             ),
             (
                 "web-search",
-                "网页搜索",
-                "设置 DeepSeek 的搜索提供方。",
+                if en { "Web search" } else { "网页搜索" },
+                if en { "Configure DeepSeek search provider." } else { "设置 DeepSeek 的搜索提供方。" },
                 "web-search-deepseek",
                 &icons::GLOBE,
             ),
         ];
 
-        let mut official_sec = col()
-            .w_full()
-            .gap(4.0)
-            .child(
-                text("官方")
-                    .font(type_xxs12(500.0))
-                    .color(d.tertiary)
-                    .px(12.0)
-                    .pb(4.0),
-            );
-        for (id, lbl, desc, ns_key, ic) in official_defs {
-            let show = !any_official_served
-                || snap.is_some_and(|sn| sn.namespaces.contains_key(ns_key));
-            if !show {
-                continue;
+        let active_tab = s.plugins_ui.active_tab.as_str();
+        let show_official = active_tab != "installed";
+        let show_installed = active_tab != "official";
+
+        if show_official {
+            let mut official_sec = col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text(if en { "Official" } else { "官方" })
+                        .font(type_xxs12(500.0))
+                        .color(d.tertiary)
+                        .px(12.0)
+                        .pb(4.0),
+                );
+            for (id, lbl, desc, ns_key, ic) in official_defs {
+                let show = !any_official_served
+                    || snap.is_some_and(|sn| sn.namespaces.contains_key(ns_key));
+                if !show {
+                    continue;
+                }
+                let id_owned = id.to_string();
+                official_sec = official_sec.child(
+                    row()
+                        .key(format!("plug-official-{id}"))
+                        .role("button")
+                        .label(lbl.to_string())
+                        .focusable(true)
+                        .w_full()
+                        .px(12.0)
+                        .py(12.0)
+                        .gap(14.0)
+                        .radius(20.0)
+                        .center_y()
+                        .hover_fill(d.hover)
+                        .child(
+                            row()
+                                .w(48.0)
+                                .h(48.0)
+                                .radius(14.0)
+                                .center()
+                                .fill(d.module_platform)
+                                .child(icon(ic, 20.0).color(d.text)),
+                        )
+                        .child(
+                            col()
+                                .gap(3.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(text(lbl).font(type_s14(500.0)).color(d.text))
+                                .child(text(desc).font(type_xxs12(400.0)).color(d.secondary).truncate()),
+                        )
+                        .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(d.caption))
+                        .on_press(move |s: &mut State| open_official_plugin(s, &id_owned)),
+                );
             }
-            let id_owned = id.to_string();
-            official_sec = official_sec.child(
-                row()
-                    .key(format!("plug-official-{id}"))
-                    .role("button")
-                    .label(lbl.to_string())
-                    .focusable(true)
-                    .w_full()
-                    .px(12.0)
-                    .py(12.0)
-                    .gap(14.0)
-                    .radius(20.0)
-                    .center_y()
-                    .hover_fill(d.hover)
-                    .child(
-                        row()
-                            .w(48.0)
-                            .h(48.0)
-                            .radius(14.0)
-                            .center()
-                            .fill(d.module_platform)
-                            .child(icon(ic, 20.0).color(d.text)),
-                    )
-                    .child(
-                        col()
-                            .gap(3.0)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .child(text(lbl).font(type_s14(500.0)).color(d.text))
-                            .child(text(desc).font(type_xxs12(400.0)).color(d.secondary).truncate()),
-                    )
-                    .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(d.caption))
-                    .on_press(move |s: &mut State| open_official_plugin(s, &id_owned)),
-            );
+            canvas = canvas.child(official_sec);
         }
-        canvas = canvas.child(official_sec);
 
-        // 组二：已安装插件包
-        let installed: Vec<&BundleInfoDto> = s
-            .plugins_ui
-            .bundles
-            .as_ref()
-            .map(|bs| bs.iter().filter(|b| b.installed && b.removable).collect())
-            .unwrap_or_default();
+        if show_installed {
+            // 组二：已安装插件包
+            let installed: Vec<&BundleInfoDto> = s
+                .plugins_ui
+                .bundles
+                .as_ref()
+                .map(|bs| bs.iter().filter(|b| b.installed && b.removable).collect())
+                .unwrap_or_default();
 
-        let mut installed_sec = col()
-            .w_full()
-            .gap(4.0)
-            .child(
-                text("已安装")
-                    .font(type_xxs12(500.0))
-                    .color(d.tertiary)
-                    .px(12.0)
-                    .pb(4.0),
-            );
-        if installed.is_empty() {
-            installed_sec = installed_sec.child(
-                text("还没有安装任何插件。")
+            let mut installed_sec = col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text(if en { "Installed" } else { "已安装" })
+                        .font(type_xxs12(500.0))
+                        .color(d.tertiary)
+                        .px(12.0)
+                        .pb(4.0),
+                );
+            if installed.is_empty() {
+                installed_sec = installed_sec.child(
+                    text(if en {
+                        "No plugins installed yet."
+                    } else {
+                        "还没有安装任何插件。"
+                    })
                     .font(type_s14(400.0))
                     .color(d.tertiary)
                     .px(12.0)
                     .py(12.0),
-            );
-        } else {
-            for b in installed {
-                installed_sec = installed_sec.child(render_installed_bundle_row(b, d));
+                );
+            } else {
+                for b in installed {
+                    installed_sec = installed_sec.child(render_installed_bundle_row(b, &s.locale, d));
+                }
             }
+            canvas = canvas.child(installed_sec);
         }
-        canvas = canvas.child(installed_sec);
     }
 
     let inner = col()
@@ -1685,15 +1961,20 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
     if !s.plugins_ui.install_open {
         return;
     }
+    let en = crate::i18n::is_en(&s.locale);
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
     let p = &s.plugins_ui;
 
     let mut body = col().w_full().px(20.0).pb(20.0).gap(12.0);
     body = body.child(
-        text("输入 npm 包名、npm tarball / tgz、GitHub 地址或本机目录路径")
-            .font(type_xxs12(400.0))
-            .color(d.secondary),
+        text(if en {
+            "Enter an npm package name, tarball/tgz, GitHub URL, or local directory path"
+        } else {
+            "输入 npm 包名、npm tarball / tgz、GitHub 地址或本机目录路径"
+        })
+        .font(type_xxs12(400.0))
+        .color(d.secondary),
     );
     body = body.child(
         row()
@@ -1708,7 +1989,14 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
                 text_input(&p.install_spec_edit, type_xs13(400.0))
                     .key("install-spec-input")
                     .color(d.text)
-                    .placeholder("例如 dsh-plugin-whale-pet", d.caption)
+                    .placeholder(
+                        if en {
+                            "e.g. dsh-plugin-whale-pet"
+                        } else {
+                            "例如 dsh-plugin-whale-pet"
+                        },
+                        d.caption,
+                    )
                     .grow(1.0)
                     .min_w(0.0)
                     .on_edit(|s: &mut State| &mut s.plugins_ui.install_spec_edit),
@@ -1716,12 +2004,16 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
     );
 
     let mut reg_row = row().w_full().gap(6.0).flex_wrap().center_y();
-    reg_row = reg_row.child(text("安装源：").font(type_t11(500.0)).color(d.secondary));
+    reg_row = reg_row.child(
+        text(if en { "Registry: " } else { "安装源：" })
+            .font(type_t11(500.0))
+            .color(d.secondary),
+    );
     for (mode, lbl) in [
-        ("default", "默认安装源"),
-        ("official", "npm 官方源"),
-        ("npmmirror", "中国大陆镜像源"),
-        ("custom", "自定义地址"),
+        ("default", if en { "Default" } else { "默认安装源" }),
+        ("official", if en { "npm official" } else { "npm 官方源" }),
+        ("npmmirror", if en { "China mirror" } else { "中国大陆镜像源" }),
+        ("custom", if en { "Custom URL" } else { "自定义地址" }),
     ] {
         let on = p.install_registry_mode == mode;
         let m_s = mode.to_string();
@@ -1737,10 +2029,14 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
         && let Some(resolved) = &reg.resolved
     {
         body = body.child(
-            text(format!("当前默认源：{resolved}"))
-                .font(type_t11(400.0))
-                .color(d.tertiary)
-                .truncate(),
+            text(if en {
+                format!("Current default: {resolved}")
+            } else {
+                format!("当前默认源：{resolved}")
+            })
+            .font(type_t11(400.0))
+            .color(d.tertiary)
+            .truncate(),
         );
     }
 
@@ -1771,7 +2067,9 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
             chip_btn(
                 "install-guide-tog".into(),
                 if p.install_guide_open {
-                    "收起安装引导"
+                    if en { "Hide install guide" } else { "收起安装引导" }
+                } else if en {
+                    "Install guide & example"
                 } else {
                     "插件安装引导与示例"
                 }
@@ -1799,24 +2097,37 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
                         .gap(8.0)
                         .center_y()
                         .child(
-                            text("示例：dsh-plugin-whale-pet")
-                                .font(mono_style(11.5, 15.0))
-                                .color(d.text),
+                            text(if en {
+                                "Example: dsh-plugin-whale-pet"
+                            } else {
+                                "示例：dsh-plugin-whale-pet"
+                            })
+                            .font(mono_style(11.5, 15.0))
+                            .color(d.text),
                         )
                         .child(spacer())
                         .child(
-                            chip_btn("install-fill-ex".into(), "填入示例".into(), false, d)
-                                .on_press(|s: &mut State| {
-                                    s.plugins_ui.install_spec_edit =
-                                        text_edit_from("dsh-plugin-whale-pet");
-                                }),
+                            chip_btn(
+                                "install-fill-ex".into(),
+                                if en { "Use example" } else { "填入示例" }.into(),
+                                false,
+                                d,
+                            )
+                            .on_press(|s: &mut State| {
+                                s.plugins_ui.install_spec_edit =
+                                    text_edit_from("dsh-plugin-whale-pet");
+                            }),
                         ),
                 )
                 .child(
-                    text("安全提示：请确认插件来源可信。插件在本机以你的权限运行，来源不明的插件可能损坏 DeepSeek Harness。")
-                        .font(type_t11(400.0))
-                        .color(d.warn_label)
-                        .wrap(),
+                    text(if en {
+                        "Security note: verify the plugin source is trusted. Plugins run locally with your permissions, and untrusted plugins may damage DeepSeek Harness."
+                    } else {
+                        "安全提示：请确认插件来源可信。插件在本机以你的权限运行，来源不明的插件可能损坏 DeepSeek Harness。"
+                    })
+                    .font(type_t11(400.0))
+                    .color(d.warn_label)
+                    .wrap(),
                 ),
         );
     }
@@ -1826,13 +2137,27 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
             Ok(v) => {
                 let st = v.get("status").and_then(Value::as_str).unwrap_or("");
                 let msg = if st == "accepted" {
-                    let name = v.get("name").and_then(Value::as_str).unwrap_or("插件包");
+                    let name = v
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(if en { "plugin" } else { "插件包" });
                     let ver = v.get("version").and_then(Value::as_str).unwrap_or("");
                     let desc = v.get("description").and_then(Value::as_str).unwrap_or("");
-                    format!("检查通过：{name} {ver} {desc}")
+                    if en {
+                        format!("Check passed: {name} {ver} {desc}")
+                    } else {
+                        format!("检查通过：{name} {ver} {desc}")
+                    }
                 } else {
-                    let reason = v.get("reason").and_then(Value::as_str).unwrap_or("未通过检查");
-                    format!("检查被拒：{reason}")
+                    let reason = v
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or(if en { "Check failed" } else { "未通过检查" });
+                    if en {
+                        format!("Check rejected: {reason}")
+                    } else {
+                        format!("检查被拒：{reason}")
+                    }
                 };
                 body = body.child(
                     text(msg)
@@ -1871,10 +2196,14 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
                             .radius(10.0)
                             .fill(d.warn_bg)
                             .child(
-                                text(format!(
-                                    "以下依赖请求执行构建脚本：{}",
-                                    pending_builds.join(", ")
-                                ))
+                                text(if en {
+                                    format!(
+                                        "The following dependencies request build scripts: {}",
+                                        pending_builds.join(", ")
+                                    )
+                                } else {
+                                    format!("以下依赖请求执行构建脚本：{}", pending_builds.join(", "))
+                                })
                                 .font(type_t11(500.0))
                                 .color(d.warn_label)
                                 .wrap(),
@@ -1882,7 +2211,12 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
                             .child(
                                 chip_btn(
                                     "install-approve-builds".into(),
-                                    "允许构建并重试安装".into(),
+                                    if en {
+                                        "Allow builds & retry install"
+                                    } else {
+                                        "允许构建并重试安装"
+                                    }
+                                    .into(),
                                     true,
                                     d,
                                 )
@@ -1912,6 +2246,8 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
                         .unwrap_or("applied");
                     let show = if !msg.is_empty() {
                         msg
+                    } else if en {
+                        format!("Install result: {status}")
                     } else {
                         format!("安装结果：{status}")
                     };
@@ -1942,7 +2278,13 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
             .child(
                 btn_md(
                     "install-inspect-btn".into(),
-                    if p.inspecting { "检查中…" } else { "检查" },
+                    if p.inspecting {
+                        if en { "Checking…" } else { "检查中…" }
+                    } else if en {
+                        "Check"
+                    } else {
+                        "检查"
+                    },
                     false,
                     d,
                 )
@@ -1956,64 +2298,99 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
                 }),
             )
             .child(if p.installing {
-                btn_md("install-cancel-btn".into(), "取消安装", false, d).on_press(|s: &mut State| {
+                btn_md(
+                    "install-cancel-btn".into(),
+                    if en { "Cancel install" } else { "取消安装" },
+                    false,
+                    d,
+                )
+                .on_press(|s: &mut State| {
                     let req = s.plugins_ui.install_req_id.clone();
                     if !req.is_empty() {
                         s.send(Cmd::CancelPluginInstall { request_id: req });
                     }
                 })
             } else {
-                btn_md("install-run-btn".into(), "安装", true, d).on_press(|s: &mut State| {
-                    let spec = s.plugins_ui.install_spec_edit.text.trim().to_string();
-                    if !spec.is_empty() {
-                        let reg = active_registry_override(&s.plugins_ui);
-                        let req_id = uuid::Uuid::new_v4().to_string();
-                        s.plugins_ui.installing = true;
-                        s.plugins_ui.install_req_id = req_id.clone();
-                        s.send(Cmd::InstallPluginBundle {
-                            spec,
-                            registry: reg,
-                            request_id: req_id,
-                            approved_builds: None,
-                        });
-                    }
-                })
+                btn_md("install-run-btn".into(), if en { "Install" } else { "安装" }, true, d).on_press(
+                    |s: &mut State| {
+                        let spec = s.plugins_ui.install_spec_edit.text.trim().to_string();
+                        if !spec.is_empty() {
+                            let reg = active_registry_override(&s.plugins_ui);
+                            let req_id = uuid::Uuid::new_v4().to_string();
+                            s.plugins_ui.installing = true;
+                            s.plugins_ui.install_req_id = req_id.clone();
+                            s.send(Cmd::InstallPluginBundle {
+                                spec,
+                                registry: reg,
+                                request_id: req_id,
+                                approved_builds: None,
+                            });
+                        }
+                    },
+                )
             }),
     );
 
-    Dialog::new("install-plugin-dialog", "添加插件")
-        .open(true)
-        .fit()
-        .width(520.0)
-        .close_label("关闭添加插件")
-        .on_close(|s: &mut State| s.plugins_ui.install_open = false)
-        .child(body)
-        .build(&kit, layers);
+    Dialog::new(
+        "install-plugin-dialog",
+        if en { "Add plugin" } else { "添加插件" },
+    )
+    .open(true)
+    .fit()
+    .width(520.0)
+    .close_label(if en { "Close add plugin dialog" } else { "关闭添加插件" })
+    .on_close(|s: &mut State| s.plugins_ui.install_open = false)
+    .child(body)
+    .build(&kit, layers);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
 // 自动化任务页面（@deepseek-ai/dsh-client-ui-schedule 1:1）
 // ═════════════════════════════════════════════════════════════════════════════
 
-fn fmt_interval_zh(secs: u64) -> String {
+fn fmt_interval_in(secs: u64, en: bool) -> String {
     if secs >= 3600 && secs % 3600 == 0 {
-        format!("{} 小时", secs / 3600)
+        let h = secs / 3600;
+        if en {
+            if h == 1 { "1 hour".into() } else { format!("{h} hours") }
+        } else {
+            format!("{h} 小时")
+        }
     } else if secs >= 60 {
-        format!("{} 分钟", secs / 60)
+        let m = secs / 60;
+        if en {
+            if m == 1 { "1 minute".into() } else { format!("{m} minutes") }
+        } else {
+            format!("{m} 分钟")
+        }
+    } else if en {
+        if secs == 1 { "1 second".into() } else { format!("{secs} seconds") }
     } else {
         format!("{secs} 秒")
     }
 }
 
-fn weekday_zh(day: u8) -> &'static str {
-    match day % 7 {
-        0 => "日",
-        1 => "一",
-        2 => "二",
-        3 => "三",
-        4 => "四",
-        5 => "五",
-        _ => "六",
+fn weekday_in(day: u8, en: bool) -> &'static str {
+    if en {
+        match day % 7 {
+            0 => "Sun",
+            1 => "Mon",
+            2 => "Tue",
+            3 => "Wed",
+            4 => "Thu",
+            5 => "Fri",
+            _ => "Sat",
+        }
+    } else {
+        match day % 7 {
+            0 => "日",
+            1 => "一",
+            2 => "二",
+            3 => "三",
+            4 => "四",
+            5 => "五",
+            _ => "六",
+        }
     }
 }
 
@@ -2026,27 +2403,54 @@ pub(crate) fn normalize_schedule_time_hms(raw: &str) -> String {
     }
 }
 
-pub(crate) fn format_schedule_frequency(s: &ScheduleEntryDto) -> String {
+pub(crate) fn format_schedule_frequency_in(s: &ScheduleEntryDto, locale: &str) -> String {
+    let en = crate::i18n::is_en(locale);
     match s.kind.as_str() {
         "after" => match s.after_seconds {
-            Some(sec) => format!("仅一次（创建后 {}）", fmt_interval_zh(sec)),
-            None => "仅一次".to_string(),
+            Some(sec) => {
+                let dur = fmt_interval_in(sec, en);
+                if en {
+                    format!("Once (after {dur})")
+                } else {
+                    format!("仅一次（创建后 {dur}）")
+                }
+            }
+            None => if en { "Once" } else { "仅一次" }.to_string(),
         },
-        "at" => "仅一次".to_string(),
-        "every" => format!("每 {}", fmt_interval_zh(s.every_seconds.unwrap_or(60))),
-        "daily" => format!("每天 {}", s.time),
+        "at" => if en { "Once" } else { "仅一次" }.to_string(),
+        "every" => {
+            let dur = fmt_interval_in(s.every_seconds.unwrap_or(60), en);
+            if en { format!("Every {dur}") } else { format!("每 {dur}") }
+        }
+        "daily" => if en {
+            format!("Daily {}", s.time)
+        } else {
+            format!("每天 {}", s.time)
+        },
         "weekly" => {
             let days = s
                 .weekdays
                 .iter()
-                .map(|w| format!("周{}", weekday_zh(*w)))
+                .map(|w| {
+                    let wd = weekday_in(*w, en);
+                    if en { wd.to_string() } else { format!("周{wd}") }
+                })
                 .collect::<Vec<_>>()
-                .join("、");
-            format!("每周 {days} {}", s.time)
+                .join(if en { ", " } else { "、" });
+            if en {
+                format!("Weekly {days} {}", s.time)
+            } else {
+                format!("每周 {days} {}", s.time)
+            }
         }
         "cron" => format!("Cron {}", s.expression),
         other => other.to_string(),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn format_schedule_frequency(s: &ScheduleEntryDto) -> String {
+    format_schedule_frequency_in(s, "zh")
 }
 
 pub(crate) fn filter_schedule_items<'a>(
@@ -2072,6 +2476,7 @@ pub(crate) fn filter_schedule_items<'a>(
 
 pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
     let d = dsw(s.dark);
+    let en = crate::i18n::is_en(&s.locale);
 
     let mut left_pane = col().grow(11.0).min_w(0.0).h_full();
     left_pane = left_pane.child(
@@ -2082,13 +2487,17 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
             .pb(12.0)
             .gap(8.0)
             .center_y()
-            .child(text("自动化任务").font(type_s20(600.0)).color(d.text))
+            .child(
+                text(if en { "Schedules" } else { "自动化任务" })
+                    .font(type_s20(600.0))
+                    .color(d.text),
+            )
             .child(spacer())
             .child(
                 row()
                     .key("sch-refresh-btn")
                     .role("button")
-                    .label("刷新")
+                    .label(crate::i18n::tr(&s.locale, "刷新", "Refresh"))
                     .focusable(true)
                     .w(32.0)
                     .h(32.0)
@@ -2102,16 +2511,30 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
                     }),
             )
             .child(
-                btn_md("sch-new-btn".into(), "+ 新建自动化任务", true, d).on_press(
-                    |s: &mut State| {
-                        s.view_schedules = false;
-                        s.input = text_edit_from("请帮我创建一个定时自动化任务：");
-                    },
-                ),
+                btn_md(
+                    "sch-new-btn".into(),
+                    crate::i18n::tr(&s.locale, "+ 新建自动化任务", "+ New schedule"),
+                    true,
+                    d,
+                )
+                .on_press(|s: &mut State| {
+                    s.view_schedules = false;
+                    let prompt = crate::i18n::tr(
+                        &s.locale,
+                        "请帮我创建一个定时自动化任务：",
+                        "Please help me create a scheduled automation task: ",
+                    );
+                    s.input = text_edit_from(prompt);
+                }),
             )
             .child(
-                btn_md("sch-close-btn".into(), "← 返回", false, d)
-                    .on_press(|s: &mut State| s.view_schedules = false),
+                btn_md(
+                    "sch-close-btn".into(),
+                    crate::i18n::tr(&s.locale, "← 返回", "← Back"),
+                    false,
+                    d,
+                )
+                .on_press(|s: &mut State| s.view_schedules = false),
             ),
     );
 
@@ -2123,7 +2546,11 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
         .radius(10.0)
         .fill(d.layer_1)
         .border(0.5, d.border_l2);
-    for (st_id, st_lbl) in [("all", "全部"), ("active", "已开启"), ("inactive", "已结束")] {
+    for (st_id, st_lbl) in [
+        ("all", if en { "All" } else { "全部" }),
+        ("active", if en { "Active" } else { "已开启" }),
+        ("inactive", if en { "Inactive" } else { "已结束" }),
+    ] {
         let on = s.schedule_ui.status_filter == st_id;
         let st_owned = st_id.to_string();
         seg = seg.child(
@@ -2174,7 +2601,7 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
                         text_input(&s.schedule_ui.search_edit, type_xs13(400.0))
                             .key("sch-search-input")
                             .color(d.text)
-                            .placeholder("搜索自动化任务", d.caption)
+                            .placeholder(if en { "Search schedules" } else { "搜索自动化任务" }, d.caption)
                             .grow(1.0)
                             .min_w(0.0)
                             .on_edit(|s: &mut State| &mut s.schedule_ui.search_edit),
@@ -2223,7 +2650,7 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
                         .w_full()
                         .grow(1.0)
                         .center()
-                        .child(text("正在加载任务…").font(type_s14(400.0)).color(d.tertiary)),
+                        .child(text(if en { "Loading schedules…" } else { "正在加载任务…" }).font(type_s14(400.0)).color(d.tertiary)),
                 ),
             )
             .into();
@@ -2242,7 +2669,7 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
                         .grow(1.0)
                         .center()
                         .gap(8.0)
-                        .child(text("无法加载任务").font(type_s14(500.0)).color(d.error))
+                        .child(text(if en { "Failed to load schedules" } else { "无法加载任务" }).font(type_s14(500.0)).color(d.error))
                         .child(text(err.clone()).font(type_t11(400.0)).color(d.secondary)),
                 ),
             )
@@ -2265,28 +2692,64 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
         &s.schedule_ui.search_edit.text,
     );
     if filtered.is_empty() {
-        let empty_msg = if items.is_empty() {
-            "还没有自动化任务，在会话中创建的任务会显示在这里"
+        let is_truly_empty = items.is_empty();
+        let empty_msg = if is_truly_empty {
+            if en {
+                "No scheduled automations yet — tasks created in a chat will appear here"
+            } else {
+                "还没有自动化任务，在会话中创建的任务会显示在这里"
+            }
         } else if s.schedule_ui.status_filter == "inactive" {
-            "没有已结束的自动化任务"
+            if en { "No inactive schedules" } else { "没有已结束的自动化任务" }
+        } else if en {
+            "No matching schedules"
         } else {
             "没有匹配的自动化任务"
         };
+        let mut empty_col = col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(12.0)
+            .child(text(empty_msg).font(type_s14(400.0)).color(d.tertiary));
+        if is_truly_empty {
+            empty_col = empty_col.child(
+                row()
+                    .key("sch-empty-create-cta")
+                    .role("button")
+                    .label(if en { "Create automation in current chat" } else { "在当前会话创建自动化任务" })
+                    .focusable(true)
+                    .h(34.0)
+                    .px(14.0)
+                    .gap(6.0)
+                    .radius(10.0)
+                    .center_y()
+                    .fill(d.brand_primary)
+                    .hover_fill(d.brand_primary_hover)
+                    .child(icon(&icons::PLUS, 13.0).color(d.inverted_fg))
+                    .child(text(if en { "Create task in chat" } else { "在会话中创建任务" }).font(type_xs13(500.0)).color(d.inverted_fg))
+                    .on_press_tx(|s: &mut State, tx| {
+                        s.view_schedules = false;
+                        s.schedule_ui.editing = false;
+                        if s.input.text.trim().is_empty() {
+                            let msg = crate::i18n::tr(
+                                &s.locale,
+                                "帮我创建一个定时任务：",
+                                "Help me create a scheduled task: ",
+                            );
+                            s.input.insert(msg);
+                        }
+                        tx.focus("composer", false);
+                    }),
+            );
+        }
         return row()
             .key("schedules-page")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .fill(d.base)
-            .child(
-                left_pane.child(
-                    col()
-                        .w_full()
-                        .grow(1.0)
-                        .center()
-                        .child(text(empty_msg).font(type_s14(400.0)).color(d.tertiary)),
-                ),
-            )
+            .child(left_pane.child(empty_col))
             .into();
     }
 
@@ -2341,7 +2804,13 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
                                     d.module_platform
                                 })
                                 .child(
-                                    text(if is_active { "已开启" } else { "已结束" })
+                                    text(if is_active {
+                                        if en { "Active" } else { "已开启" }
+                                    } else if en {
+                                        "Inactive"
+                                    } else {
+                                        "已结束"
+                                    })
                                         .font(type_t11(500.0))
                                         .color(if is_active { d.success } else { d.secondary }),
                                 ),
@@ -2349,9 +2818,11 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
                 )
                 .child(
                     text(if it.scheduled_at.is_empty() {
-                        format_schedule_frequency(it)
+                        format_schedule_frequency_in(it, &s.locale)
+                    } else if en {
+                        format!("{} · Next {}", format_schedule_frequency_in(it, &s.locale), it.scheduled_at)
                     } else {
-                        format!("{} · 下次 {}", format_schedule_frequency(it), it.scheduled_at)
+                        format!("{} · 下次 {}", format_schedule_frequency_in(it, &s.locale), it.scheduled_at)
                     })
                     .font(type_xxs12(400.0))
                     .color(d.secondary)
@@ -2432,6 +2903,7 @@ fn underline_tab(key_s: &str, label: &str, active: bool, d: Dsw) -> El {
 }
 
 fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
+    let en = s.locale == "en";
     let tab = s.schedule_ui.detail_tab.as_str();
     let id_hist = item.id.clone();
     let sess_hist = item.session_id.clone();
@@ -2449,11 +2921,11 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
         .center_y()
         .border_sides([0.0, 0.0, 0.5, 0.0], d.border_l2)
         .child(
-            underline_tab("sch-tab-rule", "规则", tab != "history", d)
+            underline_tab("sch-tab-rule", if en { "Rule" } else { "规则" }, tab != "history", d)
                 .on_press(|s: &mut State| s.schedule_ui.detail_tab = "rule".to_string()),
         )
         .child(
-            underline_tab("sch-tab-hist", "任务运行记录", tab == "history", d).on_press(
+            underline_tab("sch-tab-hist", if en { "Run history" } else { "任务运行记录" }, tab == "history", d).on_press(
                 move |s: &mut State| {
                     s.schedule_ui.detail_tab = "history".to_string();
                     if !s.schedule_ui.history.contains_key(&id_hist) {
@@ -2472,12 +2944,16 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
         .child(spacer());
     if !jump_sid.is_empty() {
         header_bar = header_bar.child(
-            chip_btn("sch-jump-session".into(), "打开原会话".into(), false, d).on_press(
-                move |s: &mut State| {
-                    s.view_schedules = false;
-                    s.select_session(jump_sid.clone());
-                },
-            ),
+            chip_btn(
+                "sch-jump-session".into(),
+                if en { "Open chat" } else { "打开原会话" }.into(),
+                false,
+                d,
+            )
+            .on_press(move |s: &mut State| {
+                s.view_schedules = false;
+                s.select_session(jump_sid.clone());
+            }),
         );
     }
     pane = pane.child(header_bar);
@@ -2507,36 +2983,138 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
     if s.schedule_ui.editing {
         let mut kinds = row().w_full().gap(6.0).flex_wrap();
         for (k, kl) in [
-            ("every", "每隔"),
-            ("daily", "每天"),
-            ("weekly", "每周"),
+            ("every", if en { "Every" } else { "每隔" }),
+            ("daily", if en { "Daily" } else { "每天" }),
+            ("weekly", if en { "Weekly" } else { "每周" }),
             ("cron", "Cron"),
-            ("at", "单次"),
+            ("at", if en { "Once" } else { "单次" }),
         ] {
             let on = s.schedule_ui.edit_kind == k;
             let k_s = k.to_string();
             kinds = kinds.child(
-                chip_btn(format!("sch-ed-kind-{k}"), kl.to_string(), on, d)
-                    .on_press(move |s: &mut State| s.schedule_ui.edit_kind = k_s.clone()),
+                chip_btn(format!("sch-ed-kind-{k}"), kl.to_string(), on, d).on_press(move |s: &mut State| {
+                    s.schedule_ui.edit_kind = k_s.clone();
+                    s.schedule_ui.edit_error = None;
+                }),
             );
         }
         let expected_raw = item.raw_record.clone();
         let ed_id = item.id.clone();
         let ed_sess = item.session_id.clone();
 
-        rule_col = rule_col.child(
-            col()
+        let arg_placeholder = match s.schedule_ui.edit_kind.as_str() {
+            "every" => if en {
+                "Interval seconds (>= 60, e.g. 1800)"
+            } else {
+                "间隔秒数（>= 60，例如 1800）"
+            },
+            "daily" | "weekly" => if en {
+                "Time (HH:MM, e.g. 09:00)"
+            } else {
+                "执行时间（HH:MM，例如 09:00）"
+            },
+            "cron" => if en {
+                "5-field Cron (e.g. 0 9 * * 1-5)"
+            } else {
+                "5 段 Cron 表达式（例如 0 9 * * 1-5）"
+            },
+            "at" => if en {
+                "Date/time (YYYY-MM-DD HH:MM or ISO)"
+            } else {
+                "日期时间（YYYY-MM-DD HH:MM 或 ISO 时间）"
+            },
+            _ => if en { "Schedule argument" } else { "时间参数" },
+        };
+
+        let mut ed_card = col()
+            .w_full()
+            .px(16.0)
+            .py(16.0)
+            .gap(10.0)
+            .radius(16.0)
+            .fill(d.layer_1)
+            .border(0.5, d.blue)
+            .child(
+                text(if en { "Edit schedule" } else { "编辑自动化任务" })
+                    .font(type_xs13(600.0))
+                    .color(d.text),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .h(34.0)
+                    .px(10.0)
+                    .radius(10.0)
+                    .center_y()
+                    .fill(d.base)
+                    .border(0.5, d.border_l3)
+                    .child(
+                        text_input(&s.schedule_ui.edit_title, type_xxs12(400.0))
+                            .key("sch-edit-title")
+                            .color(d.text)
+                            .placeholder(if en { "Schedule title" } else { "自动化任务名称" }, d.caption)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .on_edit(|s: &mut State| &mut s.schedule_ui.edit_title),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .h(34.0)
+                    .px(10.0)
+                    .radius(10.0)
+                    .center_y()
+                    .fill(d.base)
+                    .border(0.5, d.border_l3)
+                    .child(
+                        text_input(&s.schedule_ui.edit_prompt, type_xxs12(400.0))
+                            .key("sch-edit-prompt")
+                            .color(d.text)
+                            .placeholder(if en { "Schedule prompt" } else { "自动化任务内容" }, d.caption)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .on_edit(|s: &mut State| &mut s.schedule_ui.edit_prompt),
+                    ),
+            )
+            .child(kinds);
+
+        if s.schedule_ui.edit_kind == "weekly" {
+            let mut wd_row = row().w_full().gap(6.0).flex_wrap().center_y();
+            for (wd_num, wd_lbl) in [
+                (1u8, if en { "Mon" } else { "周一" }),
+                (2, if en { "Tue" } else { "周二" }),
+                (3, if en { "Wed" } else { "周三" }),
+                (4, if en { "Thu" } else { "周四" }),
+                (5, if en { "Fri" } else { "周五" }),
+                (6, if en { "Sat" } else { "周六" }),
+                (0, if en { "Sun" } else { "周日" }),
+            ] {
+                let on = s.schedule_ui.edit_weekdays.contains(&wd_num);
+                wd_row = wd_row.child(
+                    chip_btn(format!("sch-ed-wd-{wd_num}"), wd_lbl.to_string(), on, d).on_press(
+                        move |s: &mut State| {
+                            s.schedule_ui.edit_error = None;
+                            if let Some(pos) = s.schedule_ui.edit_weekdays.iter().position(|d| *d == wd_num) {
+                                s.schedule_ui.edit_weekdays.remove(pos);
+                            } else {
+                                s.schedule_ui.edit_weekdays.push(wd_num);
+                                s.schedule_ui.edit_weekdays.sort();
+                            }
+                        },
+                    ),
+                );
+            }
+            ed_card = ed_card.child(wd_row);
+        }
+
+        ed_card = ed_card.child(
+            row()
                 .w_full()
-                .px(16.0)
-                .py(16.0)
-                .gap(10.0)
-                .radius(16.0)
-                .fill(d.layer_1)
-                .border(0.5, d.blue)
-                .child(text("编辑自动化任务").font(type_xs13(600.0)).color(d.text))
+                .gap(8.0)
                 .child(
                     row()
-                        .w_full()
+                        .grow(1.0)
                         .h(34.0)
                         .px(10.0)
                         .radius(10.0)
@@ -2544,18 +3122,18 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
                         .fill(d.base)
                         .border(0.5, d.border_l3)
                         .child(
-                            text_input(&s.schedule_ui.edit_title, type_xxs12(400.0))
-                                .key("sch-edit-title")
+                            text_input(&s.schedule_ui.edit_arg_edit, type_xxs12(400.0))
+                                .key("sch-edit-arg")
                                 .color(d.text)
-                                .placeholder("自动化任务名称", d.caption)
+                                .placeholder(arg_placeholder, d.caption)
                                 .grow(1.0)
                                 .min_w(0.0)
-                                .on_edit(|s: &mut State| &mut s.schedule_ui.edit_title),
+                                .on_edit(|s: &mut State| &mut s.schedule_ui.edit_arg_edit),
                         ),
                 )
                 .child(
                     row()
-                        .w_full()
+                        .w(140.0)
                         .h(34.0)
                         .px(10.0)
                         .radius(10.0)
@@ -2563,113 +3141,176 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
                         .fill(d.base)
                         .border(0.5, d.border_l3)
                         .child(
-                            text_input(&s.schedule_ui.edit_prompt, type_xxs12(400.0))
-                                .key("sch-edit-prompt")
+                            text_input(&s.schedule_ui.edit_tz_edit, type_xxs12(400.0))
+                                .key("sch-edit-tz")
                                 .color(d.text)
-                                .placeholder("自动化任务内容", d.caption)
+                                .placeholder(if en { "Time zone" } else { "时区" }, d.caption)
                                 .grow(1.0)
                                 .min_w(0.0)
-                                .on_edit(|s: &mut State| &mut s.schedule_ui.edit_prompt),
+                                .on_edit(|s: &mut State| &mut s.schedule_ui.edit_tz_edit),
                         ),
-                )
-                .child(kinds)
+                ),
+        );
+        if let Some(err) = &s.schedule_ui.edit_error {
+            ed_card = ed_card.child(
+                text(err.clone())
+                    .font(type_t11(500.0))
+                    .color(d.error)
+                    .wrap(),
+            );
+        }
+        ed_card = ed_card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(spacer())
                 .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .child(
-                            row()
-                                .grow(1.0)
-                                .h(34.0)
-                                .px(10.0)
-                                .radius(10.0)
-                                .center_y()
-                                .fill(d.base)
-                                .border(0.5, d.border_l3)
-                                .child(
-                                    text_input(&s.schedule_ui.edit_arg_edit, type_xxs12(400.0))
-                                        .key("sch-edit-arg")
-                                        .color(d.text)
-                                        .placeholder(
-                                            "时间参数（秒数 / HH:MM / weekdays|HH:MM / cron）",
-                                            d.caption,
-                                        )
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .on_edit(|s: &mut State| &mut s.schedule_ui.edit_arg_edit),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .w(140.0)
-                                .h(34.0)
-                                .px(10.0)
-                                .radius(10.0)
-                                .center_y()
-                                .fill(d.base)
-                                .border(0.5, d.border_l3)
-                                .child(
-                                    text_input(&s.schedule_ui.edit_tz_edit, type_xxs12(400.0))
-                                        .key("sch-edit-tz")
-                                        .color(d.text)
-                                        .placeholder("时区", d.caption)
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .on_edit(|s: &mut State| &mut s.schedule_ui.edit_tz_edit),
-                                ),
-                        ),
+                    btn_md("sch-ed-cancel".into(), if en { "Cancel" } else { "取消" }, false, d).on_press(|s: &mut State| {
+                        s.schedule_ui.editing = false;
+                        s.schedule_ui.edit_error = None;
+                    }),
                 )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .child(spacer())
-                        .child(
-                            btn_md("sch-ed-cancel".into(), "取消", false, d)
-                                .on_press(|s: &mut State| s.schedule_ui.editing = false),
-                        )
-                        .child(btn_md("sch-ed-save".into(), "保存", true, d).on_press(
-                            move |s: &mut State| {
-                                let t = s.schedule_ui.edit_title.text.trim().to_string();
-                                let p = s.schedule_ui.edit_prompt.text.trim().to_string();
-                                let arg = s.schedule_ui.edit_arg_edit.text.trim().to_string();
-                                let tz = s.schedule_ui.edit_tz_edit.text.trim().to_string();
-                                let tz = if tz.is_empty() {
-                                    "Asia/Shanghai".to_string()
+                .child(btn_md("sch-ed-save".into(), if en { "Save" } else { "保存" }, true, d).on_press(
+                    move |s: &mut State| {
+                        let en = s.locale == "en";
+                        let t = s.schedule_ui.edit_title.text.trim().to_string();
+                        let p = s.schedule_ui.edit_prompt.text.trim().to_string();
+                        let arg = s.schedule_ui.edit_arg_edit.text.trim().to_string();
+                        let tz = s.schedule_ui.edit_tz_edit.text.trim().to_string();
+                        let tz = if tz.is_empty() {
+                            "Asia/Shanghai".to_string()
+                        } else {
+                            tz
+                        };
+                        let valid_hms = |raw: &str| -> bool {
+                            let mut it = raw.trim().split(':');
+                            let Some(h) = it.next().and_then(|x| x.parse::<u8>().ok()) else {
+                                return false;
+                            };
+                            let Some(m) = it.next().and_then(|x| x.parse::<u8>().ok()) else {
+                                return false;
+                            };
+                            let sec_ok = match it.next() {
+                                Some(sv) => sv.parse::<u8>().ok().is_some_and(|s| s < 60),
+                                None => true,
+                            };
+                            it.next().is_none() && h < 24 && m < 60 && sec_ok
+                        };
+                        let valid_date = |d: &str| -> bool {
+                            let parts: Vec<&str> = d.split('-').collect();
+                            parts.len() == 3
+                                && parts[0].len() == 4
+                                && parts[1].len() == 2
+                                && parts[2].len() == 2
+                                && parts.iter().all(|seg| seg.chars().all(|c| c.is_ascii_digit()))
+                        };
+                        let change = match s.schedule_ui.edit_kind.as_str() {
+                            "every" => match arg.parse::<u64>() {
+                                Ok(sec) if sec >= 60 => Ok(Some(json!({"kind": "every", "every_seconds": sec}))),
+                                _ => Err(if en {
+                                    "Enter an integer >= 60 seconds"
                                 } else {
-                                    tz
-                                };
-                                let change = match s.schedule_ui.edit_kind.as_str() {
-                                    "every" => arg
-                                        .parse::<u64>()
-                                        .ok()
-                                        .map(|sec| json!({"kind": "every", "every_seconds": sec.max(60)})),
-                                    "daily" => Some(json!({
+                                    "间隔秒数请填写不少于 60 的整数"
+                                }
+                                .to_string()),
+                            },
+                            "daily" => {
+                                if valid_hms(&arg) {
+                                    Ok(Some(json!({
                                         "kind": "daily",
                                         "daily": {"time": normalize_schedule_time_hms(&arg), "time_zone": tz}
-                                    })),
-                                    "weekly" => {
-                                        let (ds, tm) =
-                                            arg.split_once('|').unwrap_or(("1,3,5", "09:00"));
-                                        let wds: Vec<u8> = ds
-                                            .split(',')
-                                            .filter_map(|x| x.trim().parse::<u8>().ok())
-                                            .collect();
-                                        Some(json!({
-                                            "kind": "weekly",
-                                            "weekly": {
-                                                "time": normalize_schedule_time_hms(tm),
-                                                "time_zone": tz,
-                                                "weekdays": wds
-                                            }
-                                        }))
+                                    })))
+                                } else {
+                                    Err(if en {
+                                        "Enter a valid time (HH:MM, e.g. 09:00)"
+                                    } else {
+                                        "请输入有效时间（HH:MM，如 09:00）"
                                     }
-                                    "cron" => {
-                                        Some(json!({"kind": "cron", "cron": {"expression": arg, "time_zone": tz}}))
-                                    }
-                                    "at" => Some(json!({"kind": "at", "at": arg})),
-                                    _ => None,
+                                    .to_string())
+                                }
+                            }
+                            "weekly" => {
+                                let (wds, tm_str) = if let Some((ds, tm)) = arg.split_once('|') {
+                                    let parsed: Vec<u8> = ds
+                                        .split(',')
+                                        .filter_map(|x| x.trim().parse::<u8>().ok())
+                                        .filter(|d| *d <= 6)
+                                        .collect();
+                                    (parsed, tm.trim())
+                                } else {
+                                    (s.schedule_ui.edit_weekdays.clone(), arg.as_str())
                                 };
+                                if wds.is_empty() {
+                                    Err(if en {
+                                        "Select at least one weekday"
+                                    } else {
+                                        "请至少选择一个星期执行日"
+                                    }
+                                    .to_string())
+                                } else if !valid_hms(tm_str) {
+                                    Err(if en {
+                                        "Enter a valid time (HH:MM, e.g. 09:00)"
+                                    } else {
+                                        "请输入有效执行时间（HH:MM，如 09:00）"
+                                    }
+                                    .to_string())
+                                } else {
+                                    Ok(Some(json!({
+                                        "kind": "weekly",
+                                        "weekly": {
+                                            "time": normalize_schedule_time_hms(tm_str),
+                                            "time_zone": tz,
+                                            "weekdays": wds
+                                        }
+                                    })))
+                                }
+                            }
+                            "cron" => {
+                                if arg.split_whitespace().count() == 5 {
+                                    Ok(Some(json!({"kind": "cron", "cron": {"expression": arg, "time_zone": tz}})))
+                                } else {
+                                    Err(if en {
+                                        "Cron expression must have 5 space-separated fields"
+                                    } else {
+                                        "Cron 表达式需为 5 段空格分隔格式（分 时 日 月 周）"
+                                    }
+                                    .to_string())
+                                }
+                            }
+                            "at" => {
+                                let has_iso_offset = arg.contains('Z')
+                                    || arg.split_once('T').is_some_and(|(_, rest)| rest.contains('+') || rest.contains('-'));
+                                if has_iso_offset && arg.len() >= 16 {
+                                    Ok(Some(json!({"kind": "at", "at": arg})))
+                                } else if let Some((dt, tm)) = arg.split_once('T').or_else(|| arg.split_once(' '))
+                                    && valid_date(dt.trim())
+                                    && valid_hms(tm.trim())
+                                {
+                                    Ok(Some(json!({
+                                        "kind": "at",
+                                        "at": {
+                                            "date": dt.trim(),
+                                            "time": normalize_schedule_time_hms(tm.trim()),
+                                            "time_zone": tz
+                                        }
+                                    })))
+                                } else {
+                                    Err(if en {
+                                        "Enter YYYY-MM-DD HH:MM or ISO timestamp with timezone"
+                                    } else {
+                                        "请输入 YYYY-MM-DD HH:MM 或带时区的 ISO 时间"
+                                    }
+                                    .to_string())
+                                }
+                            }
+                            _ => Ok(None),
+                        };
+                        match change {
+                            Err(msg) => {
+                                s.schedule_ui.edit_error = Some(msg);
+                            }
+                            Ok(ch) => {
+                                s.schedule_ui.edit_error = None;
                                 s.schedule_ui.editing = false;
                                 s.send(Cmd::UpdateSchedule {
                                     session_id: ed_sess.clone(),
@@ -2677,12 +3318,14 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
                                     expected: expected_raw.clone(),
                                     title: if t.is_empty() { None } else { Some(t) },
                                     prompt: if p.is_empty() { None } else { Some(p) },
-                                    change,
+                                    change: ch,
                                 });
-                            },
-                        )),
-                ),
+                            }
+                        }
+                    },
+                )),
         );
+        rule_col = rule_col.child(ed_card);
     }
 
     let kv = |k: &str, v: String, divider: bool| {
@@ -2714,10 +3357,25 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
         .radius(16.0)
         .fill(d.layer_1)
         .border(0.5, d.border_l2)
-        .child(kv("状态", if is_active { "已开启".into() } else { "已结束".into() }, true))
-        .child(kv("提醒频率", format_schedule_frequency(item), true))
         .child(kv(
-            "下次计划时间",
+            if en { "Status" } else { "状态" },
+            if is_active {
+                if en { "Active" } else { "已开启" }
+            } else if en {
+                "Inactive"
+            } else {
+                "已结束"
+            }
+            .into(),
+            true,
+        ))
+        .child(kv(
+            if en { "Frequency" } else { "提醒频率" },
+            format_schedule_frequency_in(item, &s.locale),
+            true,
+        ))
+        .child(kv(
+            if en { "Next scheduled" } else { "下次计划时间" },
             if item.scheduled_at.is_empty() {
                 "—".into()
             } else {
@@ -2726,18 +3384,26 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
             true,
         ))
         .child(kv(
-            "时区",
+            if en { "Time zone" } else { "时区" },
             if item.time_zone.is_empty() {
-                "默认".into()
+                if en { "Default" } else { "默认" }.into()
             } else {
                 item.time_zone.clone()
             },
             true,
         ))
-        .child(kv("任务 ID", item.id.clone(), item.last_delivery.is_some()));
+        .child(kv(
+            if en { "Task ID" } else { "任务 ID" },
+            item.id.clone(),
+            item.last_delivery.is_some(),
+        ));
 
     if let Some(last) = &item.last_delivery {
-        summary_card = summary_card.child(kv("最近执行", last.delivered_at.clone(), false));
+        summary_card = summary_card.child(kv(
+            if en { "Last run" } else { "最近执行" },
+            last.delivered_at.clone(),
+            false,
+        ));
     }
     rule_col = rule_col.child(summary_card);
 
@@ -2750,7 +3416,11 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
             .radius(16.0)
             .fill(d.layer_1)
             .border(0.5, d.border_l2)
-            .child(text("任务指令").font(type_xxs12(500.0)).color(d.tertiary))
+            .child(
+                text(if en { "Prompt" } else { "任务指令" })
+                    .font(type_xxs12(500.0))
+                    .color(d.tertiary),
+            )
             .child(
                 text(item.prompt.clone())
                     .font(type_xs13(400.0))
@@ -2768,7 +3438,7 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
     let mut act = row().w_full().gap(8.0).flex_wrap().center_y().child(spacer());
     if is_active {
         act = act.child(
-            btn_md("sch-edit-btn".into(), "编辑规则", false, d)
+            btn_md("sch-edit-btn".into(), if en { "Edit rule" } else { "编辑规则" }, false, d)
                 .on_press(move |s: &mut State| s.begin_edit_schedule(&item_for_edit)),
         );
     }
@@ -2776,7 +3446,7 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
         row()
             .key("sch-del-btn")
             .role("button")
-            .label("删除自动化任务")
+            .label(if en { "Delete schedule" } else { "删除自动化任务" })
             .focusable(true)
             .h(36.0)
             .px(14.0)
@@ -2786,7 +3456,11 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
             .border(0.5, d.border_l3)
             .hover_fill(d.hover_danger)
             .child(icon(&icons::TRASH, 13.0).color(d.error))
-            .child(text("删除").font(type_s14(400.0)).color(d.error))
+            .child(
+                text(if en { "Delete" } else { "删除" })
+                    .font(type_s14(400.0))
+                    .color(d.error),
+            )
             .on_press(move |s: &mut State| {
                 s.schedule_ui.delete_confirm_id = Some(del_id.clone());
             }),
@@ -2794,6 +3468,7 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
     rule_col = rule_col.child(act);
 
     if s.schedule_ui.delete_confirm_id.as_deref() == Some(item.id.as_str()) {
+        let confirm_del = crate::i18n::tr(&s.locale, "确认删除", "Confirm delete");
         rule_col = rule_col.child(
             row()
                 .w_full()
@@ -2805,28 +3480,37 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
                 .fill(d.warn_bg)
                 .border(0.5, d.warn.alpha(0.45))
                 .child(
-                    text("确定删除该自动化任务？关联会话消息保留，定时规则将被移除。")
-                        .font(type_t11(500.0))
-                        .color(d.text)
-                        .grow(1.0)
-                        .wrap(),
+                    text(if en {
+                        "Delete this schedule? Chat history stays intact, but the timer rule will be removed."
+                    } else {
+                        "确定删除该自动化任务？关联会话消息保留，定时规则将被移除。"
+                    })
+                    .font(type_t11(500.0))
+                    .color(d.text)
+                    .grow(1.0)
+                    .wrap(),
                 )
                 .child(
-                    chip_btn("sch-del-cancel".into(), "取消".into(), false, d)
-                        .on_press(|s: &mut State| s.schedule_ui.delete_confirm_id = None),
+                    chip_btn(
+                        "sch-del-cancel".into(),
+                        if en { "Cancel" } else { "取消" }.into(),
+                        false,
+                        d,
+                    )
+                    .on_press(|s: &mut State| s.schedule_ui.delete_confirm_id = None),
                 )
                 .child(
                     row()
                         .key("sch-del-confirm")
                         .role("button")
-                        .label("确认删除")
+                        .label(confirm_del)
                         .focusable(true)
                         .h(28.0)
                         .px(12.0)
                         .radius(8.0)
                         .center()
                         .fill(d.error)
-                        .child(text("确认删除").font(type_xxs12(500.0)).color(Color::WHITE))
+                        .child(text(confirm_del).font(type_xxs12(500.0)).color(Color::WHITE))
                         .on_press(move |s: &mut State| {
                             s.schedule_ui.delete_confirm_id = None;
                             s.send(Cmd::DeleteSchedule {
@@ -2850,6 +3534,7 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
 }
 
 fn render_schedule_history_tab(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
+    let en = s.locale == "en";
     let mut c = col().w_full().grow(1.0).min_h(0.0).gap(10.0);
     let id_ref = item.id.clone();
     let sess_ref = item.session_id.clone();
@@ -2859,28 +3544,36 @@ fn render_schedule_history_tab(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(text("已保存的任务运行记录").font(type_xs13(600.0)).color(d.secondary))
+            .child(
+                text(if en { "Saved run history" } else { "已保存的任务运行记录" })
+                    .font(type_xs13(600.0))
+                    .color(d.secondary),
+            )
             .child(spacer())
             .child(
-                chip_btn("sch-hist-refresh".into(), "刷新记录".into(), false, d).on_press(
-                    move |s: &mut State| {
-                        s.schedule_ui.history_loading = true;
-                        s.send(Cmd::FetchScheduleHistory {
-                            session_id: sess_ref.clone(),
-                            id: id_ref.clone(),
-                            limit: 20,
-                            before: None,
-                            append: false,
-                        });
-                    },
-                ),
+                chip_btn(
+                    "sch-hist-refresh".into(),
+                    if en { "Refresh" } else { "刷新记录" }.into(),
+                    false,
+                    d,
+                )
+                .on_press(move |s: &mut State| {
+                    s.schedule_ui.history_loading = true;
+                    s.send(Cmd::FetchScheduleHistory {
+                        session_id: sess_ref.clone(),
+                        id: id_ref.clone(),
+                        limit: 20,
+                        before: None,
+                        append: false,
+                    });
+                }),
             ),
     );
 
     if s.schedule_ui.history_loading && !s.schedule_ui.history.contains_key(&item.id) {
         return c
             .child(
-                text("正在加载任务运行记录…")
+                text(if en { "Loading run history…" } else { "正在加载任务运行记录…" })
                     .font(type_xxs12(400.0))
                     .color(d.tertiary),
             )
@@ -2889,39 +3582,58 @@ fn render_schedule_history_tab(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El
     if let Some(err) = &s.schedule_ui.history_error {
         return c
             .child(
-                text(format!("无法加载任务运行记录：{err}"))
-                    .font(type_xxs12(400.0))
-                    .color(d.error),
+                text(if en {
+                    format!("Failed to load run history: {err}")
+                } else {
+                    format!("无法加载任务运行记录：{err}")
+                })
+                .font(type_xxs12(400.0))
+                .color(d.error),
             )
             .into();
     }
     let Some(page) = s.schedule_ui.history.get(&item.id) else {
         return c
-            .child(text("暂无任务运行记录").font(type_xxs12(400.0)).color(d.tertiary))
+            .child(
+                text(if en { "No run history yet" } else { "暂无任务运行记录" })
+                    .font(type_xxs12(400.0))
+                    .color(d.tertiary),
+            )
             .into();
     };
 
     let mut list = col().w_full().gap(6.0);
     if page.retention_days > 0 || page.retention_records > 0 {
         list = list.child(
-            text(format!(
-                "保留规则：每个任务最多保留近 {} 天内的 {} 条运行记录。",
-                page.retention_days, page.retention_records
-            ))
+            text(if en {
+                format!(
+                    "Retention: up to {} records from the last {} days per task.",
+                    page.retention_records, page.retention_days
+                )
+            } else {
+                format!(
+                    "保留规则：每个任务最多保留近 {} 天内的 {} 条运行记录。",
+                    page.retention_days, page.retention_records
+                )
+            })
             .font(type_t11(400.0))
             .color(d.tertiary),
         );
     }
     if page.earlier_pruned || page.earlier_unavailable {
         list = list.child(
-            text("更早的运行记录已清理")
-                .font(type_t11(400.0))
-                .color(d.caption),
+            text(if en {
+                "Earlier run history has been pruned"
+            } else {
+                "更早的运行记录已清理"
+            })
+            .font(type_t11(400.0))
+            .color(d.caption),
         );
     }
     if page.records.is_empty() {
         list = list.child(
-            text("暂无任务运行记录")
+            text(if en { "No run history yet" } else { "暂无任务运行记录" })
                 .font(type_xxs12(400.0))
                 .color(d.tertiary)
                 .py(16.0),
@@ -2930,6 +3642,11 @@ fn render_schedule_history_tab(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El
     for rec in &page.records {
         let exp = s.schedule_ui.expanded_delivery_ids.contains(&rec.message_id);
         let mid = rec.message_id.clone();
+        let exp_lbl = if exp {
+            crate::i18n::tr(&s.locale, "收起", "Collapse")
+        } else {
+            crate::i18n::tr(&s.locale, "展开", "Expand")
+        };
         let mut r_card = col()
             .w_full()
             .px(12.0)
@@ -2945,32 +3662,36 @@ fn render_schedule_history_tab(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El
                     .center_y()
                     .child(icon(&icons::HISTORY, 12.5).color(d.blue))
                     .child(
-                        text(format!("交付于 {}", rec.delivered_at))
-                            .font(type_xxs12(500.0))
-                            .color(d.text),
+                        text(if en {
+                            format!("Delivered {}", rec.delivered_at)
+                        } else {
+                            format!("交付于 {}", rec.delivered_at)
+                        })
+                        .font(type_xxs12(500.0))
+                        .color(d.text),
                     )
                     .child(
-                        text(format!("计划：{}", rec.scheduled_at))
-                            .font(type_t11(400.0))
-                            .color(d.tertiary),
+                        text(if en {
+                            format!("Scheduled: {}", rec.scheduled_at)
+                        } else {
+                            format!("计划：{}", rec.scheduled_at)
+                        })
+                        .font(type_t11(400.0))
+                        .color(d.tertiary),
                     )
                     .child(spacer())
                     .child(
                         row()
                             .key(format!("sch-deliv-exp-{}", rec.message_id))
                             .role("button")
-                            .label(if exp { "收起" } else { "展开" })
+                            .label(exp_lbl)
                             .focusable(true)
                             .h(22.0)
                             .px(7.0)
                             .radius(6.0)
                             .center()
                             .hover_fill(d.hover)
-                            .child(
-                                text(if exp { "收起" } else { "展开" })
-                                    .font(type_t11(400.0))
-                                    .color(d.blue),
-                            )
+                            .child(text(exp_lbl).font(type_t11(400.0)).color(d.blue))
                             .on_press(move |s: &mut State| {
                                 if !s.schedule_ui.expanded_delivery_ids.remove(&mid) {
                                     s.schedule_ui.expanded_delivery_ids.insert(mid.clone());
@@ -2996,18 +3717,22 @@ fn render_schedule_history_tab(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El
         let sess_m = item.session_id.clone();
         list = list.child(
             row().w_full().center().py(6.0).child(
-                chip_btn("sch-hist-more".into(), "加载更多".into(), false, d).on_press(
-                    move |s: &mut State| {
-                        s.schedule_ui.history_loading = true;
-                        s.send(Cmd::FetchScheduleHistory {
-                            session_id: sess_m.clone(),
-                            id: id_m.clone(),
-                            limit: 20,
-                            before: Some(nb_c.clone()),
-                            append: true,
-                        });
-                    },
-                ),
+                chip_btn(
+                    "sch-hist-more".into(),
+                    if en { "Load more" } else { "加载更多" }.into(),
+                    false,
+                    d,
+                )
+                .on_press(move |s: &mut State| {
+                    s.schedule_ui.history_loading = true;
+                    s.send(Cmd::FetchScheduleHistory {
+                        session_id: sess_m.clone(),
+                        id: id_m.clone(),
+                        limit: 20,
+                        before: Some(nb_c.clone()),
+                        append: true,
+                    });
+                }),
             ),
         );
     }

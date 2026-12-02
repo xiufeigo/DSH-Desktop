@@ -58,6 +58,7 @@ pub(crate) struct SettingsUiState {
     pub(crate) custom_models: Vec<(TextEdit, TextEdit, TextEdit)>,
     pub(crate) edit_models: Vec<(TextEdit, TextEdit, TextEdit)>,
     pub(crate) edit_models_provider: Option<String>,
+    pub(crate) delete_provider_confirm: Option<(String, String)>,
     pub(crate) status_notice: Option<String>,
     pub(crate) account_state: Option<AccountStateDto>,
     pub(crate) open_menu: Option<String>,
@@ -83,6 +84,7 @@ pub(crate) struct ShortcutsUiState {
     pub(crate) open: bool,
     pub(crate) search_edit: TextEdit,
     pub(crate) recording_id: Option<String>,
+    pub(crate) conflict_msg: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -238,6 +240,14 @@ impl State {
     }
 
     pub(crate) fn apply_theme_mode(&mut self, mode: &str) {
+        self.apply_theme_mode_local(mode);
+        self.mutate_host_setting(
+            "ui-theme",
+            json!([{"op": "set", "path": ["preference"], "value": mode}]),
+        );
+    }
+
+    pub(crate) fn apply_theme_mode_local(&mut self, mode: &str) {
         self.theme_mode = mode.to_string();
         self.dark = match mode {
             "dark" => true,
@@ -255,11 +265,68 @@ impl State {
             self.default_permission = p.to_string();
         }
         if let Some(ui_ns) = snap.namespaces.get("ui-settings")
-            && let Some(u) = &ui_ns.user
-            && let Some(en) = u.get("enabled").and_then(Value::as_bool)
+            && let Some(en) = ui_ns
+                .user
+                .as_ref()
+                .or(Some(&ui_ns.value))
+                .and_then(|u| u.get("enabled"))
+                .and_then(Value::as_bool)
         {
             self.developer_tools = en;
         }
+        if let Some(loc_ns) = snap.namespaces.get("locale")
+            && let Some(pref) = loc_ns.value.get("preference").and_then(Value::as_str)
+        {
+            let norm = if pref.starts_with("en") { "en" } else { "zh" };
+            if self.locale != norm {
+                self.locale = norm.to_string();
+                self.send(Cmd::SetLocale(self.locale.clone()));
+            }
+        }
+        if let Some(theme_ns) = snap.namespaces.get("ui-theme") {
+            if let Some(pref) = theme_ns.value.get("preference").and_then(Value::as_str)
+                && matches!(pref, "light" | "dark" | "system")
+            {
+                self.apply_theme_mode_local(pref);
+            }
+            if let Some(fs) = theme_ns.value.get("fontSize").and_then(Value::as_f64) {
+                self.font_size = (fs as f32).clamp(10.0, 22.0);
+            }
+        }
+        if let Some(chat_ns) = snap.namespaces.get("ui-chat") {
+            if let Some(tv) = chat_ns.value.get("transcriptView").and_then(Value::as_str) {
+                let mapped = match tv {
+                    "compact" | "standard" | "detailed" | "verbose" => tv,
+                    "normal" | "expanded" => "detailed",
+                    _ => "",
+                };
+                if !mapped.is_empty() {
+                    self.transcript_view = mapped.to_string();
+                }
+            }
+            if let Some(pu) = chat_ns.value.get("performanceUsage").and_then(Value::as_str)
+                && matches!(pu, "compact" | "detailed")
+            {
+                self.performance_usage = pu.to_string();
+            }
+            if let Some(lo) = chat_ns.value.get("linkOpening").and_then(Value::as_str) {
+                let mapped = match lo {
+                    "sidebar" => "sidebar",
+                    "new-tab" | "browser" => "browser",
+                    _ => "",
+                };
+                if !mapped.is_empty() {
+                    self.link_opening = mapped.to_string();
+                }
+            }
+        }
+        if let Some(conv_ns) = snap.namespaces.get("ui-conversation")
+            && let Some(be) = conv_ns.value.get("busyEnter").and_then(Value::as_str)
+            && matches!(be, "queue" | "steer")
+        {
+            self.busy_enter_mode = be.to_string();
+        }
+        save_settings(self);
         let refs = self.collect_valid_cred_refs(&snap);
         self.settings_ui.snapshot = Some(snap);
         self.settings_ui.loading = false;
@@ -441,18 +508,30 @@ pub(crate) fn serialize_custom_models(rows: &[(TextEdit, TextEdit, TextEdit)]) -
 fn models_editor_block(
     prefix: &str,
     models: &[(TextEdit, TextEdit, TextEdit)],
+    locale: &str,
     d: Dsw,
     is_edit: bool,
 ) -> El {
+    let en = crate::i18n::is_en(locale);
     let mut box_col = col().w_full().gap(6.0);
     box_col = box_col.child(
         row()
             .w_full()
             .center_y()
-            .child(text("自定义模型列表").font(type_xxs12(500.0)).color(d.secondary))
+            .child(
+                text(if en { "Custom models" } else { "自定义模型列表" })
+                    .font(type_xxs12(500.0))
+                    .color(d.secondary),
+            )
             .child(spacer())
             .child(
-                chip_btn(format!("{prefix}-add"), "+ 添加模型".into(), false, d).on_press(move |s: &mut State| {
+                chip_btn(
+                    format!("{prefix}-add"),
+                    if en { "+ Add model" } else { "+ 添加模型" }.into(),
+                    false,
+                    d,
+                )
+                .on_press(move |s: &mut State| {
                     let blank = (TextEdit::default(), TextEdit::default(), TextEdit::default());
                     if is_edit {
                         s.settings_ui.edit_models.push(blank);
@@ -464,9 +543,13 @@ fn models_editor_block(
     );
     if models.is_empty() {
         box_col = box_col.child(
-            text("暂未配置自定义模型，可点击「+ 添加模型」新增或使用远端发现。")
-                .font(type_t11(400.0))
-                .color(d.caption),
+            text(if en {
+                "No custom models configured yet. Click \"+ Add model\" or use remote discovery."
+            } else {
+                "暂未配置自定义模型，可点击「+ 添加模型」新增或使用远端发现。"
+            })
+            .font(type_t11(400.0))
+            .color(d.caption),
         );
         return box_col.into();
     }
@@ -510,14 +593,35 @@ fn models_editor_block(
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .child(cell(format!("{prefix}-id-{idx}"), id_ed, "模型 ID", 1.2, None, 0))
-                .child(cell(format!("{prefix}-name-{idx}"), name_ed, "显示名（可选）", 1.0, None, 1))
-                .child(cell(format!("{prefix}-cw-{idx}"), cw_ed, "上下文 256K", 0.0, Some(92.0), 2))
+                .child(cell(
+                    format!("{prefix}-id-{idx}"),
+                    id_ed,
+                    if en { "Model ID" } else { "模型 ID" },
+                    1.2,
+                    None,
+                    0,
+                ))
+                .child(cell(
+                    format!("{prefix}-name-{idx}"),
+                    name_ed,
+                    if en { "Display name (optional)" } else { "显示名（可选）" },
+                    1.0,
+                    None,
+                    1,
+                ))
+                .child(cell(
+                    format!("{prefix}-cw-{idx}"),
+                    cw_ed,
+                    if en { "Context 256K" } else { "上下文 256K" },
+                    0.0,
+                    Some(92.0),
+                    2,
+                ))
                 .child(
                     row()
                         .key(format!("{prefix}-del-{idx}"))
                         .role("button")
-                        .label("删除模型")
+                        .label(if en { "Remove model" } else { "删除模型" })
                         .focusable(true)
                         .w(26.0)
                         .h(26.0)
@@ -592,7 +696,11 @@ pub(crate) fn btn_md(key_s: String, label: &str, primary: bool, d: Dsw) -> El {
 }
 
 pub(crate) fn toggle_switch(key_s: &str, aria: &str, on: bool, d: Dsw) -> El {
-    let knob = el().w(16.0).h(16.0).radius(8.0).fill(Color::WHITE);
+    let knob = el()
+        .w(16.0)
+        .h(16.0)
+        .radius(8.0)
+        .fill(if on { d.inverted_fg } else { d.switch_thumb_off });
     let mut track = row()
         .key(key_s.to_string())
         .role("switch")
@@ -710,12 +818,13 @@ where
     .into()
 }
 
-fn preset_display(id: &str, name: &str) -> (String, String) {
-    let zh_title = match id {
-        "standard" => "标准模式",
-        "ptc" => "PTC 模式",
-        "minimal" => "极简模式",
-        "cordis" => "创造模式",
+fn preset_display_in(id: &str, name: &str, locale: &str) -> (String, String) {
+    let en = crate::i18n::is_en(locale);
+    let title = match id {
+        "standard" => if en { "Standard" } else { "标准模式" },
+        "ptc" => if en { "PTC" } else { "PTC 模式" },
+        "minimal" => if en { "Minimal" } else { "极简模式" },
+        "cordis" => if en { "Creator" } else { "创造模式" },
         _ => {
             if !name.is_empty() {
                 name
@@ -724,19 +833,36 @@ fn preset_display(id: &str, name: &str) -> (String, String) {
             }
         }
     };
-    let zh_desc = match id {
-        "standard" => "适合日常对话与软件开发任务的默认完整工具集",
-        "ptc" => "适合数据统计与多步分析（按需脚本调度工具链）",
-        "minimal" => "仅保留核心读写与搜索，轻量且快速聚焦",
-        "cordis" => "可用于创建与调试 DeepSeek Harness 插件及预设",
+    let desc = match id {
+        "standard" => if en {
+            "Default full toolset for daily chat and software engineering"
+        } else {
+            "适合日常对话与软件开发任务的默认完整工具集"
+        },
+        "ptc" => if en {
+            "Programmatic tool calling for data analytics and multi-step workflows"
+        } else {
+            "适合数据统计与多步分析（按需脚本调度工具链）"
+        },
+        "minimal" => if en {
+            "Core read/write and search tools only — lightweight and focused"
+        } else {
+            "仅保留核心读写与搜索，轻量且快速聚焦"
+        },
+        "cordis" => if en {
+            "Build and debug DeepSeek Harness plugins and presets"
+        } else {
+            "可用于创建与调试 DeepSeek Harness 插件及预设"
+        },
         _ => "",
     };
-    (zh_title.to_string(), zh_desc.to_string())
+    (title.to_string(), desc.to_string())
 }
 
 // ── 1. 账号与余额 (dsh-client-ui-settings-account) ──
 
 fn render_account_section(s: &State, d: Dsw) -> El {
+    let en = crate::i18n::is_en(&s.locale);
     let mut c = col().w_full().py(8.0).gap(16.0);
     let st_opt = s.settings_ui.account_state.as_ref();
     let signed_in = !s.account_name.is_empty()
@@ -762,16 +888,16 @@ fn render_account_section(s: &State, d: Dsw) -> El {
             .unwrap_or('D')
             .to_string();
         let name_str = if s.account_name.is_empty() {
-            "已登录 DeepSeek".to_string()
+            if en { "Signed in to DeepSeek" } else { "已登录 DeepSeek" }.to_string()
         } else {
             s.account_name.clone()
         };
         let status_str = if s.account_contact.is_empty() {
-            "账号已连接".to_string()
+            if en { "Account connected" } else { "账号已连接" }.to_string()
         } else {
             s.account_contact.clone()
         };
-        let bal_available = !s.account_balance.is_empty();
+        let more_info_lbl = crate::i18n::tr(&s.locale, "更多账号信息", "Account details");
 
         c = c.child(
             row()
@@ -806,7 +932,7 @@ fn render_account_section(s: &State, d: Dsw) -> El {
                     row()
                         .key("acc-more-info")
                         .role("button")
-                        .label("更多账号信息")
+                        .label(more_info_lbl)
                         .focusable(true)
                         .px(8.0)
                         .h(28.0)
@@ -814,11 +940,20 @@ fn render_account_section(s: &State, d: Dsw) -> El {
                         .radius(8.0)
                         .center_y()
                         .hover_fill(d.hover)
-                        .child(text("更多账号信息").font(type_xs13(400.0)).color(d.secondary))
+                        .child(text(more_info_lbl).font(type_xs13(400.0)).color(d.secondary))
                         .child(icon(&icons::RIGHT_UP, 12.0).color(d.secondary))
                         .on_press(|_s: &mut State| open_in_browser("https://platform.deepseek.com")),
                 ),
         );
+
+        let wallets: Vec<crate::net::AccountWalletDto> = st_opt
+            .map(|x| x.wallets.clone())
+            .unwrap_or_default();
+        let bonus_wallets: Vec<crate::net::AccountWalletDto> = st_opt
+            .map(|x| x.bonus_wallets.clone())
+            .unwrap_or_default();
+        let bal_available = !wallets.is_empty() || !s.account_balance.is_empty();
+        let currency_sym = |c: &str| if c.eq_ignore_ascii_case("USD") { "$" } else { "¥" };
 
         let mut bal_card = col()
             .w_full()
@@ -827,8 +962,46 @@ fn render_account_section(s: &State, d: Dsw) -> El {
             .gap(4.0)
             .radius(20.0)
             .fill(d.layer_2)
-            .border(0.5, d.border_l4)
-            .child(
+            .border(0.5, d.border_l4);
+
+        if !wallets.is_empty() {
+            let show_cur = wallets.len() > 1;
+            for w in &wallets {
+                let lbl = if show_cur {
+                    if en {
+                        format!("Top-up balance ({})", w.currency)
+                    } else {
+                        format!("充值余额 ({})", w.currency)
+                    }
+                } else if en {
+                    "Top-up balance".to_string()
+                } else {
+                    "充值余额".to_string()
+                };
+                bal_card = bal_card.child(
+                    row()
+                        .w_full()
+                        .min_h(40.0)
+                        .py(6.0)
+                        .center_y()
+                        .border_sides([0.0, 0.0, 0.5, 0.0], d.border_l2)
+                        .child(text(lbl).font(type_xs13(400.0)).color(d.secondary))
+                        .child(spacer())
+                        .child(
+                            text(format!("{}{}", currency_sym(&w.currency), w.balance))
+                                .font(rune::tok::TextStyle {
+                                    size: 18.0,
+                                    weight: 500.0,
+                                    line_height: 28.0,
+                                    ..rune::tok::type_::BODY
+                                })
+                                .color(d.text),
+                        ),
+                );
+            }
+        } else {
+            let platform_lbl = crate::i18n::tr(&s.locale, "前往开放平台查看", "View on Platform");
+            bal_card = bal_card.child(
                 row()
                     .w_full()
                     .min_h(40.0)
@@ -838,7 +1011,11 @@ fn render_account_section(s: &State, d: Dsw) -> El {
                         [0.0, 0.0, 0.5, 0.0],
                         d.border_l2,
                     )
-                    .child(text("充值余额").font(type_xs13(400.0)).color(d.secondary))
+                    .child(
+                        text(if en { "Top-up balance" } else { "充值余额" })
+                            .font(type_xs13(400.0))
+                            .color(d.secondary),
+                    )
                     .child(spacer())
                     .child(if bal_available {
                         text(format!("¥{}", s.account_balance))
@@ -853,19 +1030,55 @@ fn render_account_section(s: &State, d: Dsw) -> El {
                     } else {
                         row()
                             .role("button")
-                            .label("前往开放平台查看")
+                            .label(platform_lbl)
                             .focusable(true)
                             .px(4.0)
                             .hover_fill(d.hover)
-                            .child(text("前往开放平台查看").font(type_xs13(400.0)).color(d.blue))
+                            .child(text(platform_lbl).font(type_xs13(400.0)).color(d.blue))
                             .on_press(move |_s: &mut State| {
                                 open_in_browser("https://platform.deepseek.com/usage");
                             })
                             .into()
                     }),
             );
+        }
 
-        if !bonus.is_empty() {
+        if !bonus_wallets.is_empty() {
+            let show_cur = bonus_wallets.len() > 1;
+            for w in &bonus_wallets {
+                let lbl = if show_cur {
+                    if en {
+                        format!("Granted balance ({})", w.currency)
+                    } else {
+                        format!("赠金余额 ({})", w.currency)
+                    }
+                } else if en {
+                    "Granted balance".to_string()
+                } else {
+                    "赠金余额".to_string()
+                };
+                bal_card = bal_card.child(
+                    row()
+                        .w_full()
+                        .min_h(40.0)
+                        .py(6.0)
+                        .center_y()
+                        .border_sides([0.0, 0.0, 0.5, 0.0], d.border_l2)
+                        .child(text(lbl).font(type_xs13(400.0)).color(d.secondary))
+                        .child(spacer())
+                        .child(
+                            text(format!("{}{}", currency_sym(&w.currency), w.balance))
+                                .font(rune::tok::TextStyle {
+                                    size: 18.0,
+                                    weight: 500.0,
+                                    line_height: 28.0,
+                                    ..rune::tok::type_::BODY
+                                })
+                                .color(d.text),
+                        ),
+                );
+            }
+        } else if !bonus.is_empty() {
             bal_card = bal_card.child(
                 row()
                     .w_full()
@@ -873,7 +1086,11 @@ fn render_account_section(s: &State, d: Dsw) -> El {
                     .py(6.0)
                     .center_y()
                     .border_sides([0.0, 0.0, 0.5, 0.0], d.border_l2)
-                    .child(text("赠金余额").font(type_xs13(400.0)).color(d.secondary))
+                    .child(
+                        text(if en { "Granted balance" } else { "赠金余额" })
+                            .font(type_xs13(400.0))
+                            .color(d.secondary),
+                    )
                     .child(spacer())
                     .child(
                         text(format!("¥{bonus}"))
@@ -896,14 +1113,14 @@ fn render_account_section(s: &State, d: Dsw) -> El {
                 .pb(4.0)
                 .gap(10.0)
                 .center_y()
-                .child(text("更多").font(type_xs13(400.0)).color(d.tertiary))
+                .child(text(if en { "More" } else { "更多" }).font(type_xs13(400.0)).color(d.tertiary))
                 .child(spacer())
                 .child(
-                    btn_md("acc-usage".into(), "查询用量", false, d)
+                    btn_md("acc-usage".into(), if en { "Usage" } else { "查询用量" }, false, d)
                         .on_press(move |_s: &mut State| open_in_browser(&usage_url)),
                 )
                 .child(
-                    btn_md("acc-topup".into(), "充值", true, d)
+                    btn_md("acc-topup".into(), if en { "Top up" } else { "充值" }, true, d)
                         .on_press(move |_s: &mut State| open_in_browser(&top_up_url)),
                 ),
         );
@@ -928,13 +1145,21 @@ fn render_account_section(s: &State, d: Dsw) -> El {
                 .radius(20.0)
                 .fill(d.layer_2)
                 .border(0.5, d.border_l4)
-                .child(text("请在浏览器中完成 DeepSeek 账号登录…").font(type_s14(500.0)).color(d.text))
+                .child(
+                    text(if en {
+                        "Complete DeepSeek sign-in in your browser…"
+                    } else {
+                        "请在浏览器中完成 DeepSeek 账号登录…"
+                    })
+                    .font(type_s14(500.0))
+                    .color(d.text),
+                )
                 .child(
                     row()
                         .gap(10.0)
                         .center_y()
                         .child(
-                            btn_md("acc-open-browser".into(), "打开浏览器", true, d).on_press(
+                            btn_md("acc-open-browser".into(), if en { "Open browser" } else { "打开浏览器" }, true, d).on_press(
                                 move |_s: &mut State| {
                                     if !auth_url.is_empty() {
                                         open_in_browser(&auth_url);
@@ -943,7 +1168,7 @@ fn render_account_section(s: &State, d: Dsw) -> El {
                             ),
                         )
                         .child(
-                            btn_md("acc-cancel-signin".into(), "取消", false, d).on_press(
+                            btn_md("acc-cancel-signin".into(), if en { "Cancel" } else { "取消" }, false, d).on_press(
                                 move |s: &mut State| {
                                     if !att_id.is_empty() {
                                         s.send(Cmd::AccountCancelSignIn { attempt_id: att_id.clone() });
@@ -964,15 +1189,27 @@ fn render_account_section(s: &State, d: Dsw) -> El {
                     col()
                         .gap(6.0)
                         .center()
-                        .child(text("当前未登录 DeepSeek Harness 账号").font(type_s14(400.0)).color(d.text))
                         .child(
-                            text("登录 DeepSeek Harness 账号获取专属 API Key")
-                                .font(type_xxs12(400.0))
-                                .color(d.tertiary),
+                            text(if en {
+                                "Not signed in to DeepSeek Harness"
+                            } else {
+                                "当前未登录 DeepSeek Harness 账号"
+                            })
+                            .font(type_s14(400.0))
+                            .color(d.text),
+                        )
+                        .child(
+                            text(if en {
+                                "Sign in to DeepSeek Harness to get your API key"
+                            } else {
+                                "登录 DeepSeek Harness 账号获取专属 API Key"
+                            })
+                            .font(type_xxs12(400.0))
+                            .color(d.tertiary),
                         ),
                 )
                 .child(
-                    btn_md("acc-start-signin".into(), "登录", true, d).on_press(|s: &mut State| {
+                    btn_md("acc-start-signin".into(), if en { "Sign in" } else { "登录" }, true, d).on_press(|s: &mut State| {
                         let origin = s
                             .right_dock
                             .host_origin
@@ -995,6 +1232,7 @@ fn render_general_section(
     kit: &rune_kit::Kit,
     popups: &mut Vec<El>,
 ) -> El {
+    let en = crate::i18n::is_en(&s.locale);
     let mut c = col().w_full();
     let om = s.settings_ui.open_menu.as_deref();
 
@@ -1007,18 +1245,18 @@ fn render_general_section(
         .unwrap_or(true);
     if show_perm {
         let perm_label = match s.default_permission.as_str() {
-            "read-only" => "仅可查看",
-            "danger-full-access" => "完全权限",
-            _ => "工作区内修改",
+            "read-only" => if en { "Read-only" } else { "仅可查看" },
+            "danger-full-access" => if en { "Full access" } else { "完全权限" },
+            _ => if en { "Workspace write" } else { "工作区内修改" },
         };
         let perm_ctrl = selector_pill_menu(
             "set-perm-menu",
-            "默认权限模式",
+            if en { "Default permissions" } else { "默认权限模式" },
             perm_label.to_string(),
             vec![
-                ("read-only".into(), "仅可查看".into()),
-                ("workspace-write".into(), "工作区内修改".into()),
-                ("danger-full-access".into(), "完全权限".into()),
+                ("read-only".into(), if en { "Read-only" } else { "仅可查看" }.into()),
+                ("workspace-write".into(), if en { "Workspace write" } else { "工作区内修改" }.into()),
+                ("danger-full-access".into(), if en { "Full access" } else { "完全权限" }.into()),
             ],
             s.default_permission.clone(),
             om == Some("set-perm-menu"),
@@ -1040,8 +1278,12 @@ fn render_general_section(
             popups,
         );
         c = c.child(flat_divider_row(
-            "权限",
-            Some("选择新会话的默认权限模式"),
+            if en { "Permissions" } else { "权限" },
+            Some(if en {
+                "Choose the default permission mode for new chats"
+            } else {
+                "选择新会话的默认权限模式"
+            }),
             perm_ctrl,
             true,
             d,
@@ -1052,32 +1294,39 @@ fn render_general_section(
     let lang_label = if s.locale == "en" { "English" } else { "简体中文" };
     let lang_ctrl = selector_pill_menu(
         "set-lang-menu",
-        "界面语言",
+        if en { "Interface language" } else { "界面语言" },
         lang_label.to_string(),
         vec![("zh".into(), "简体中文".into()), ("en".into(), "English".into())],
         s.locale.clone(),
         om == Some("set-lang-menu"),
         |s, val| {
             s.locale = val.clone();
-            if val == "en" {
-                s.settings_ui.status_notice = Some("当前原生界面以中文为主；已保存语言偏好".to_string());
-            } else {
-                s.settings_ui.status_notice = None;
-            }
+            s.settings_ui.status_notice = None;
             save_settings(s);
+            s.send(Cmd::SetLocale(val.clone()));
+            s.mutate_host_setting(
+                "locale",
+                json!([{"op": "set", "path": ["preference"], "value": val}]),
+            );
         },
         d,
         kit,
         popups,
     );
-    c = c.child(flat_divider_row("语言", None, lang_ctrl, true, d));
+    c = c.child(flat_divider_row(
+        if en { "Language" } else { "语言" },
+        None,
+        lang_ctrl,
+        true,
+        d,
+    ));
 
     // 3. 外观 (order 10 — 官方 3 个竖排方块 ThemeCube)
     let mut cubes = row().w_full().gap(8.0);
     for (mode, lbl, ic) in [
-        ("light", "浅色", &icons::LIGHT),
-        ("dark", "深色", &icons::DARK),
-        ("system", "跟随系统", &icons::FOLLOW_SYSTEM),
+        ("light", if en { "Light" } else { "浅色" }, &icons::LIGHT),
+        ("dark", if en { "Dark" } else { "深色" }, &icons::DARK),
+        ("system", if en { "System" } else { "跟随系统" }, &icons::FOLLOW_SYSTEM),
     ] {
         let on = s.theme_mode == mode;
         let mode_s = mode.to_string();
@@ -1108,7 +1357,7 @@ fn render_general_section(
             .py(16.0)
             .gap(12.0)
             .border_sides([0.0, 0.0, 0.5, 0.0], d.border_l2)
-            .child(text("外观").font(type_s14(400.0)).color(d.text))
+            .child(text(if en { "Appearance" } else { "外观" }).font(type_s14(400.0)).color(d.text))
             .child(cubes),
     );
 
@@ -1128,7 +1377,7 @@ fn render_general_section(
                     row()
                         .key("set-font-dec")
                         .role("button")
-                        .label("减小字号")
+                        .label(if en { "Decrease font size" } else { "减小字号" })
                         .focusable(s.font_size > 10.0)
                         .w(24.0)
                         .h(24.0)
@@ -1139,6 +1388,10 @@ fn render_general_section(
                         .on_press(|s: &mut State| {
                             s.font_size = (s.font_size - 1.0).clamp(10.0, 22.0);
                             save_settings(s);
+                            s.mutate_host_setting(
+                                "ui-theme",
+                                json!([{"op": "set", "path": ["fontSize"], "value": s.font_size.round() as u32}]),
+                            );
                         }),
                 )
                 .child(
@@ -1151,7 +1404,7 @@ fn render_general_section(
                     row()
                         .key("set-font-inc")
                         .role("button")
-                        .label("增大字号")
+                        .label(if en { "Increase font size" } else { "增大字号" })
                         .focusable(s.font_size < 22.0)
                         .w(24.0)
                         .h(24.0)
@@ -1162,13 +1415,21 @@ fn render_general_section(
                         .on_press(|s: &mut State| {
                             s.font_size = (s.font_size + 1.0).clamp(10.0, 22.0);
                             save_settings(s);
+                            s.mutate_host_setting(
+                                "ui-theme",
+                                json!([{"op": "set", "path": ["fontSize"], "value": s.font_size.round() as u32}]),
+                            );
                         }),
                 ),
         )
         .child(text("px").font(type_s14(400.0)).color(d.secondary));
     c = c.child(flat_divider_row(
-        "字号大小",
-        Some("仅影响会话内容的字号"),
+        if en { "Font size" } else { "字号大小" },
+        Some(if en {
+            "Affects chat message font size only"
+        } else {
+            "仅影响会话内容的字号"
+        }),
         fs_ctrl.into(),
         true,
         d,
@@ -1176,44 +1437,58 @@ fn render_general_section(
 
     // 5. 工作步骤展示 (order 12)
     let tv_label = match s.transcript_view.as_str() {
-        "compact" => "简洁",
-        "detailed" => "详细",
-        "verbose" => "完全展开",
-        _ => "标准",
+        "compact" => if en { "Compact" } else { "简洁" },
+        "detailed" => if en { "Detailed" } else { "详细" },
+        "verbose" => if en { "Verbose" } else { "完全展开" },
+        _ => if en { "Standard" } else { "标准" },
     };
+    let steps_lbl = crate::i18n::tr(&s.locale, "工作步骤展示", "Transcript detail");
     let tv_ctrl = selector_pill_menu(
         "set-transcript-menu",
-        "工作步骤展示",
+        steps_lbl,
         tv_label.to_string(),
         vec![
-            ("compact".into(), "简洁".into()),
-            ("standard".into(), "标准".into()),
-            ("detailed".into(), "详细".into()),
-            ("verbose".into(), "完全展开".into()),
+            ("compact".into(), if en { "Compact" } else { "简洁" }.into()),
+            ("standard".into(), if en { "Standard" } else { "标准" }.into()),
+            ("detailed".into(), if en { "Detailed" } else { "详细" }.into()),
+            ("verbose".into(), if en { "Verbose" } else { "完全展开" }.into()),
         ],
         s.transcript_view.clone(),
         om == Some("set-transcript-menu"),
         |s, val| {
-            s.transcript_view = val;
+            s.transcript_view = val.clone();
             save_settings(s);
+            s.mutate_host_setting(
+                "ui-chat",
+                json!([{"op": "set", "path": ["transcriptView"], "value": val}]),
+            );
         },
         d,
         kit,
         popups,
     );
     c = c.child(flat_divider_row(
-        "工作步骤展示",
-        Some("选择希望看到多少工具调用细节"),
+        steps_lbl,
+        Some(if en {
+            "Choose how much tool call detail to display"
+        } else {
+            "选择希望看到多少工具调用细节"
+        }),
         tv_ctrl,
         true,
         d,
     ));
 
     // 6. 显示代码工作视图 (order 15)
+    let devtools_lbl = crate::i18n::tr(&s.locale, "显示代码工作视图", "Developer code view");
     c = c.child(flat_divider_row(
-        "显示代码工作视图",
-        Some("开启后，显示轨迹、本轮代码差异，可选择完整的 Agent 预设切换"),
-        toggle_switch("set-devtools-toggle", "显示代码工作视图", s.developer_tools, d).on_press(
+        devtools_lbl,
+        Some(if en {
+            "Show trajectory, turn code diffs, and full Agent preset switcher"
+        } else {
+            "开启后，显示轨迹、本轮代码差异，可选择完整的 Agent 预设切换"
+        }),
+        toggle_switch("set-devtools-toggle", devtools_lbl, s.developer_tools, d).on_press(
             |s: &mut State| {
                 let next = !s.developer_tools;
                 s.developer_tools = next;
@@ -1229,10 +1504,11 @@ fn render_general_section(
     ));
 
     // 7. 快捷键 (order 16)
+    let edit_sc_lbl = crate::i18n::tr(&s.locale, "编辑快捷键", "Edit shortcuts");
     let sc_btn = row()
         .key("set-open-shortcuts")
         .role("button")
-        .label("编辑快捷键")
+        .label(edit_sc_lbl)
         .focusable(true)
         .h(36.0)
         .min_w(90.0)
@@ -1241,96 +1517,155 @@ fn render_general_section(
         .center()
         .fill(d.module_platform)
         .hover_fill(d.hover)
-        .child(text("编辑快捷键").font(type_s14(400.0)).color(d.text))
+        .child(text(edit_sc_lbl).font(type_s14(400.0)).color(d.text))
         .on_press(|s: &mut State| {
             s.settings_ui.open_menu = None;
             s.shortcuts_ui.open = true;
             s.shortcuts_ui.search_edit = TextEdit::default();
         });
     c = c.child(flat_divider_row(
-        "快捷键",
-        Some("查看和编辑当前可用的快捷键和输入操作"),
+        if en { "Keyboard shortcuts" } else { "快捷键" },
+        Some(if en {
+            "View and edit available keyboard shortcuts and input actions"
+        } else {
+            "查看和编辑当前可用的快捷键和输入操作"
+        }),
         sc_btn.into(),
         true,
         d,
     ));
 
     // 8. 网页链接默认打开方式 (order 17)
-    let link_label = if s.link_opening == "sidebar" { "应用内侧边栏" } else { "默认浏览器" };
+    let link_label = if s.link_opening == "sidebar" {
+        if en { "In-app sidebar" } else { "应用内侧边栏" }
+    } else if en {
+        "Default browser"
+    } else {
+        "默认浏览器"
+    };
+    let link_lbl = crate::i18n::tr(&s.locale, "网页链接默认打开方式", "Default link target");
     let link_ctrl = selector_pill_menu(
         "set-link-menu",
-        "网页链接默认打开方式",
+        link_lbl,
         link_label.to_string(),
-        vec![("sidebar".into(), "应用内侧边栏".into()), ("browser".into(), "默认浏览器".into())],
+        vec![
+            ("sidebar".into(), if en { "In-app sidebar" } else { "应用内侧边栏" }.into()),
+            ("browser".into(), if en { "Default browser" } else { "默认浏览器" }.into()),
+        ],
         s.link_opening.clone(),
         om == Some("set-link-menu"),
         |s, val| {
-            s.link_opening = val;
+            s.link_opening = val.clone();
             save_settings(s);
+            let wire_val = if val == "sidebar" { "sidebar" } else { "new-tab" };
+            s.mutate_host_setting(
+                "ui-chat",
+                json!([{"op": "set", "path": ["linkOpening"], "value": wire_val}]),
+            );
         },
         d,
         kit,
         popups,
     );
     c = c.child(flat_divider_row(
-        "网页链接默认打开方式",
-        Some("对话中网页链接的打开位置"),
+        link_lbl,
+        Some(if en {
+            "Where web links clicked in conversation open"
+        } else {
+            "对话中网页链接的打开位置"
+        }),
         link_ctrl,
         true,
         d,
     ));
 
     // 9. 繁忙时的发送行为 (order 20)
-    let enter_label = if s.busy_enter_mode == "steer" { "插话发送" } else { "排队发送" };
+    let enter_label = if s.busy_enter_mode == "steer" {
+        if en { "Steer" } else { "插话发送" }
+    } else if en {
+        "Queue"
+    } else {
+        "排队发送"
+    };
+    let busy_lbl = crate::i18n::tr(&s.locale, "繁忙时的发送行为", "Send behavior while busy");
     let enter_ctrl = selector_pill_menu(
         "set-enter-menu",
-        "繁忙时的发送行为",
+        busy_lbl,
         enter_label.to_string(),
-        vec![("queue".into(), "排队发送".into()), ("steer".into(), "插话发送".into())],
+        vec![
+            ("queue".into(), if en { "Queue" } else { "排队发送" }.into()),
+            ("steer".into(), if en { "Steer" } else { "插话发送" }.into()),
+        ],
         s.busy_enter_mode.clone(),
         om == Some("set-enter-menu"),
         |s, val| {
-            s.busy_enter_mode = val;
+            s.busy_enter_mode = val.clone();
             save_settings(s);
+            s.mutate_host_setting(
+                "ui-conversation",
+                json!([{"op": "set", "path": ["busyEnter"], "value": val}]),
+            );
         },
         d,
         kit,
         popups,
     );
     c = c.child(flat_divider_row(
-        "繁忙时的发送行为",
-        Some("智能体运行时 Enter 键和发送按钮的行为；Cmd/Ctrl+Enter 使用另一行为"),
+        busy_lbl,
+        Some(if en {
+            "Enter / Send action while the agent runs; Cmd/Ctrl+Enter uses the opposite action"
+        } else {
+            "智能体运行时 Enter 键和发送按钮的行为；Cmd/Ctrl+Enter 使用另一行为"
+        }),
         enter_ctrl,
         true,
         d,
     ));
 
     // 10. 性能与用量 (order 30)
-    let perf_label = if s.performance_usage == "compact" { "简洁" } else { "详细" };
+    let perf_label = if s.performance_usage == "compact" {
+        if en { "Compact" } else { "简洁" }
+    } else if en {
+        "Detailed"
+    } else {
+        "详细"
+    };
+    let perf_lbl = crate::i18n::tr(&s.locale, "性能与用量", "Performance & usage");
     let perf_ctrl = selector_pill_menu(
         "set-perf-menu",
-        "性能与用量",
+        perf_lbl,
         perf_label.to_string(),
-        vec![("compact".into(), "简洁".into()), ("detailed".into(), "详细".into())],
+        vec![
+            ("compact".into(), if en { "Compact" } else { "简洁" }.into()),
+            ("detailed".into(), if en { "Detailed" } else { "详细" }.into()),
+        ],
         s.performance_usage.clone(),
         om == Some("set-perf-menu"),
         |s, val| {
-            s.performance_usage = val;
+            s.performance_usage = val.clone();
             save_settings(s);
+            s.mutate_host_setting(
+                "ui-chat",
+                json!([{"op": "set", "path": ["performanceUsage"], "value": val}]),
+            );
         },
         d,
         kit,
         popups,
     );
     c = c.child(flat_divider_row(
-        "性能与用量",
-        Some("选择性能与用量信息展示的详细程度"),
+        perf_lbl,
+        Some(if en {
+            "Choose how detailed performance and token usage metrics appear"
+        } else {
+            "选择性能与用量信息展示的详细程度"
+        }),
         perf_ctrl,
         true,
         d,
     ));
 
-    // 11. Session Log 上传 (order 90)
+    // 11. Session Log 上传 (order 90, 默认开启)
     let session_log_on = s
         .settings_ui
         .snapshot
@@ -1338,7 +1673,7 @@ fn render_general_section(
         .and_then(|sn| sn.namespaces.get("session-log-deepseek"))
         .and_then(|ns| ns.value.get("enabled"))
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(true);
     if s.settings_ui
         .snapshot
         .as_ref()
@@ -1346,16 +1681,28 @@ fn render_general_section(
         || s.settings_ui.snapshot.is_none()
     {
         c = c.child(flat_divider_row(
-            "在使用官方模型 API 时上传 Session Log",
-            Some("帮助改进 DeepSeek 模型与产品"),
-            toggle_switch("set-session-log", "上传 Session Log", session_log_on, d).on_press(
-                move |s: &mut State| {
-                    s.mutate_host_setting(
-                        "session-log-deepseek",
-                        json!([{"op": "set", "path": ["enabled"], "value": !session_log_on}]),
-                    );
-                },
-            ),
+            if en {
+                "Upload Session Log when using official model API"
+            } else {
+                "在使用官方模型 API 时上传 Session Log"
+            },
+            Some(if en {
+                "Help improve DeepSeek models and products"
+            } else {
+                "帮助改进 DeepSeek 模型与产品"
+            }),
+            toggle_switch(
+                "set-session-log",
+                if en { "Upload Session Log" } else { "上传 Session Log" },
+                session_log_on,
+                d,
+            )
+            .on_press(move |s: &mut State| {
+                s.mutate_host_setting(
+                    "session-log-deepseek",
+                    json!([{"op": "set", "path": ["enabled"], "value": !session_log_on}]),
+                );
+            }),
             true,
             d,
         ));
@@ -1364,7 +1711,13 @@ fn render_general_section(
     // 12. React 兼容层（普通设置项——非固定底栏）
     let can_open = s.compat_enabled && s.web_url.is_some();
     let compat_hint = if s.compat_enabled {
-        "按需在系统浏览器打开官方 Web GUI 渲染 React 插件（未启动时零内存占用）"
+        if en {
+            "Open official Web GUI on demand in your system browser to render React plugins (zero memory until opened)"
+        } else {
+            "按需在系统浏览器打开官方 Web GUI 渲染 React 插件（未启动时零内存占用）"
+        }
+    } else if en {
+        "Disabled — open official Web GUI on demand in browser to render React plugins (some plugins may error when off)"
     } else {
         "已关闭——按需在浏览器打开官方 Web GUI 渲染 React 插件（关闭时相关插件可能报错）"
     };
@@ -1372,29 +1725,52 @@ fn render_general_section(
         .gap(10.0)
         .center_y()
         .child(
-            toggle_switch("compat-toggle", "切换 React 兼容层", s.compat_enabled, d).on_press(
-                |s: &mut State| {
-                    s.compat_enabled = !s.compat_enabled;
-                    save_settings(s);
+            toggle_switch(
+                "compat-toggle",
+                if en {
+                    "Toggle React compatibility layer"
+                } else {
+                    "切换 React 兼容层"
                 },
-            ),
+                s.compat_enabled,
+                d,
+            )
+            .on_press(|s: &mut State| {
+                s.compat_enabled = !s.compat_enabled;
+                save_settings(s);
+            }),
         )
         .child(
-            chip_btn("compat-open".into(), "在浏览器中打开".into(), false, d).on_press(
-                move |s: &mut State| {
-                    if can_open
-                        && let Some(url) = s.web_url.clone()
-                    {
-                        s.compat_opened_once = true;
-                        open_in_browser(&url);
-                    } else if !s.compat_enabled {
-                        s.settings_ui.status_notice = Some("请先启用 React 兼容层".to_string());
-                    }
-                },
-            ),
+            chip_btn(
+                "compat-open".into(),
+                if en { "Open in browser" } else { "在浏览器中打开" }.into(),
+                false,
+                d,
+            )
+            .on_press(move |s: &mut State| {
+                if can_open
+                    && let Some(url) = s.web_url.clone()
+                {
+                    s.compat_opened_once = true;
+                    open_in_browser(&url);
+                } else if !s.compat_enabled {
+                    s.settings_ui.status_notice = Some(
+                        crate::i18n::tr(
+                            &s.locale,
+                            "请先启用 React 兼容层",
+                            "Enable the React compatibility layer first",
+                        )
+                        .to_string(),
+                    );
+                }
+            }),
         );
     c = c.child(flat_divider_row(
-        "React 兼容层（Web GUI 表面）",
+        if en {
+            "React compatibility layer (Web GUI surface)"
+        } else {
+            "React 兼容层（Web GUI 表面）"
+        },
         Some(compat_hint),
         compat_ctrl.into(),
         true,
@@ -1403,12 +1779,17 @@ fn render_general_section(
 
     // 12.5 重启后端服务
     c = c.child(flat_divider_row(
-        "重启后端服务",
-        Some("重新启动后台 Node Host 进程，保留现有会话与设置。"),
-        btn_md("gen-restart-host".into(), "重启服务", false, d)
+        if en { "Restart host service" } else { "重启后端服务" },
+        Some(if en {
+            "Restart the background Node host process while preserving chats and settings."
+        } else {
+            "重新启动后台 Node Host 进程，保留现有会话与设置。"
+        }),
+        btn_md("gen-restart-host".into(), if en { "Restart" } else { "重启服务" }, false, d)
             .on_press(|s: &mut State| {
                 s.send(Cmd::RestartHost);
-                s.toast_msg = Some(("正在重启后端服务…".into(), s.last_clock + 3.0));
+                let msg = crate::i18n::tr(&s.locale, "正在重启后端服务…", "Restarting host service…");
+                s.toast_msg = Some((msg.into(), s.last_clock + 3.0));
             })
             .into(),
         true,
@@ -1418,9 +1799,13 @@ fn render_general_section(
     // 13. 当前版本 (order 100 — 无底边分割线)
     c = c.child(
         row().w_full().py(16.0).child(
-            text(format!("当前版本：{}（Rune 原生）", env!("CARGO_PKG_VERSION")))
-                .font(type_s14(400.0))
-                .color(d.text),
+            text(if en {
+                format!("Version: {} (Rune native)", env!("CARGO_PKG_VERSION"))
+            } else {
+                format!("当前版本：{}（Rune 原生）", env!("CARGO_PKG_VERSION"))
+            })
+            .font(type_s14(400.0))
+            .color(d.text),
         ),
     );
 
@@ -1435,13 +1820,18 @@ fn render_models_section(
     kit: &rune_kit::Kit,
     popups: &mut Vec<El>,
 ) -> El {
+    let en = crate::i18n::is_en(&s.locale);
     let mut c = col().w_full().max_w(720.0).gap(12.0);
-    c = c.child(text("模型").font(type_s16(500.0)).color(d.text));
+    c = c.child(text(if en { "Models" } else { "模型" }).font(type_s16(500.0)).color(d.text));
     c = c.child(
-        text("填入各提供商的 API 密钥即可使用其模型。")
-            .font(type_s14(400.0))
-            .color(d.tertiary)
-            .wrap(),
+        text(if en {
+            "Enter an API key for each provider to use its models."
+        } else {
+            "填入各提供商的 API 密钥即可使用其模型。"
+        })
+        .font(type_s14(400.0))
+        .color(d.tertiary)
+        .wrap(),
     );
     if !s.settings_ui.llm_providers.is_empty() {
         let names: Vec<&str> = s
@@ -1452,12 +1842,20 @@ fn render_models_section(
             .take(8)
             .collect();
         let suffix = if s.settings_ui.llm_providers.len() > 8 {
-            format!(" 等共 {} 个", s.settings_ui.llm_providers.len())
+            if en {
+                format!(" and {} total", s.settings_ui.llm_providers.len())
+            } else {
+                format!(" 等共 {} 个", s.settings_ui.llm_providers.len())
+            }
+        } else if en {
+            format!(" ({} total)", s.settings_ui.llm_providers.len())
         } else {
             format!("（共 {} 个）", s.settings_ui.llm_providers.len())
         };
+        let sep = if en { ", " } else { "、" };
+        let prefix = if en { "Discovered LLM providers: " } else { "已发现 LLM 提供商：" };
         c = c.child(
-            text(format!("已发现 LLM 提供商：{}{}", names.join("、"), suffix))
+            text(format!("{prefix}{}{}", names.join(sep), suffix))
                 .font(type_t11(400.0))
                 .color(d.caption)
                 .wrap(),
@@ -1534,7 +1932,7 @@ fn render_models_section(
                     .py(1.0)
                     .radius(4.0)
                     .border(0.5, d.border_l3)
-                    .child(text("自定义").font(type_t11(400.0)).color(d.tertiary)),
+                    .child(text(if en { "Custom" } else { "自定义" }).font(type_t11(400.0)).color(d.tertiary)),
             );
         }
         head = head.child(
@@ -1549,7 +1947,14 @@ fn render_models_section(
         head = head.child(spacer()).child(
             chip_btn(
                 format!("mdl-edit-{pid}"),
-                if is_editing { "收起" } else { "编辑" }.into(),
+                if is_editing {
+                    if en { "Collapse" } else { "收起" }
+                } else if en {
+                    "Edit"
+                } else {
+                    "编辑"
+                }
+                .into(),
                 false,
                 d,
             )
@@ -1569,7 +1974,7 @@ fn render_models_section(
                 row()
                     .key(format!("mdl-del-{pid}"))
                     .role("button")
-                    .label(format!("删除 {ptitle}"))
+                    .label(if en { format!("Delete {ptitle}") } else { format!("删除 {ptitle}") })
                     .focusable(true)
                     .h(28.0)
                     .px(10.0)
@@ -1577,26 +1982,91 @@ fn render_models_section(
                     .center()
                     .border(0.5, d.border_l3)
                     .hover_fill(d.hover_danger)
-                    .child(text("删除").font(type_xxs12(400.0)).color(d.error))
+                    .child(text(if en { "Delete" } else { "删除" }).font(type_xxs12(400.0)).color(d.error))
                     .on_press(move |s: &mut State| {
-                        s.mutate_host_setting(
-                            &pns_del,
-                            json!([{"op": "unset", "path": ["providers", pid_del.clone()]}]),
-                        );
-                        if s.settings_ui.editing_provider.as_deref() == Some(pid_del.as_str()) {
-                            s.settings_ui.editing_provider = None;
-                        }
-                        s.send(Cmd::ListConfigurableProviders);
+                        s.settings_ui.delete_provider_confirm =
+                            Some((pid_del.clone(), pns_del.clone()));
                     }),
             );
         }
         card = card.child(head);
+        if s.settings_ui
+            .delete_provider_confirm
+            .as_ref()
+            .is_some_and(|(id, _)| id == &pid)
+        {
+            let pid_yes = pid.clone();
+            let pns_yes = pns.clone();
+            card = card.child(
+                row()
+                    .key(format!("mdl-del-confirm-{pid}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .radius(12.0)
+                    .center_y()
+                    .fill(d.error_bg)
+                    .border(0.5, d.error.alpha(0.4))
+                    .child(icon(&icons::WARNING_TRIANGLE, 13.0).color(d.error))
+                    .child(
+                        text(if en {
+                            format!("Delete custom provider \"{ptitle}\"?")
+                        } else {
+                            format!("确认删除自定义提供商“{ptitle}”？")
+                        })
+                        .font(type_xxs12(500.0))
+                        .color(d.error)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                    )
+                    .child(
+                        btn_md(format!("mdl-del-no-{pid}"), if en { "Cancel" } else { "取消" }, false, d)
+                            .on_press(|s: &mut State| s.settings_ui.delete_provider_confirm = None),
+                    )
+                    .child(
+                        row()
+                            .key(format!("mdl-del-yes-{pid}"))
+                            .role("button")
+                            .label(if en {
+                                format!("Confirm delete {ptitle}")
+                            } else {
+                                format!("确认删除 {ptitle}")
+                            })
+                            .focusable(true)
+                            .h(30.0)
+                            .px(12.0)
+                            .radius(10.0)
+                            .center()
+                            .fill(d.error)
+                            .child(
+                                text(if en { "Confirm delete" } else { "确认删除" })
+                                    .font(type_xxs12(500.0))
+                                    .color(Color::WHITE),
+                            )
+                            .on_press(move |s: &mut State| {
+                                s.settings_ui.delete_provider_confirm = None;
+                                s.mutate_host_setting(
+                                    &pns_yes,
+                                    json!([{"op": "unset", "path": ["providers", pid_yes.clone()]}]),
+                                );
+                                if s.settings_ui.editing_provider.as_deref() == Some(pid_yes.as_str()) {
+                                    s.settings_ui.editing_provider = None;
+                                }
+                                s.send(Cmd::ListConfigurableProviders);
+                            }),
+                    ),
+            );
+        }
 
         if is_editing {
             let key_placeholder = if readonly_env {
-                "由启动环境提供（只读）"
+                if en { "Provided by host environment (read-only)" } else { "由启动环境提供（只读）" }
             } else if configured {
-                "已配置——输入新值可替换"
+                if en { "Configured — enter a new key to replace" } else { "已配置——输入新值可替换" }
+            } else if en {
+                "Enter API key"
             } else {
                 "输入 API 密钥"
             };
@@ -1621,12 +2091,39 @@ fn render_models_section(
                         .center_y()
                         .child(text(ptitle).font(type_s14(500.0)).color(d.text))
                         .child(text(format!("· {pid} ({cred_key})")).font(type_xxs12(400.0)).color(d.tertiary)),
-                )
+                );
+            if readonly_env {
+                ed = ed.child(
+                    row()
+                        .w_full()
+                        .px(10.0)
+                        .py(6.0)
+                        .gap(6.0)
+                        .radius(8.0)
+                        .center_y()
+                        .fill(d.layer_1)
+                        .border(0.5, d.border_l2)
+                        .child(icon(&icons::SHIELD, 12.0).color(d.secondary))
+                        .child(
+                            text(if en {
+                                "Managed by environment variables or external config (read-only)."
+                            } else {
+                                "密钥由环境变量或外部配置管理，处于只读锁定状态"
+                            })
+                            .font(type_t11(400.0))
+                            .color(d.secondary)
+                            .wrap(),
+                        ),
+                );
+            }
+            let api_key_lbl = crate::i18n::tr(&s.locale, "API 密钥", "API key");
+            let adv_lbl = crate::i18n::tr(&s.locale, "自定义设置", "Custom settings");
+            ed = ed
                 .child(
                     col()
                         .w_full()
                         .gap(6.0)
-                        .child(text("API 密钥").font(type_xxs12(500.0)).color(d.secondary))
+                        .child(text(api_key_lbl).font(type_xxs12(500.0)).color(d.secondary))
                         .child(
                             row()
                                 .w_full()
@@ -1644,8 +2141,8 @@ fn render_models_section(
                                         .child(
                                             text_input(&s.settings_ui.api_key_edit, type_xs13(400.0))
                                                 .key("mdl-apikey-input")
-                                                .label("API 密钥")
-                                                .color(d.text)
+                                                .label(api_key_lbl)
+                                                .color(if readonly_env { d.caption } else { d.text })
                                                 .placeholder(key_placeholder, d.caption)
                                                 .grow(1.0)
                                                 .min_w(0.0)
@@ -1653,10 +2150,18 @@ fn render_models_section(
                                         ),
                                 )
                                 .child(
-                                    chip_btn("mdl-apikey-clear".into(), "清除".into(), false, d)
-                                        .on_press(move |s: &mut State| {
+                                    chip_btn(
+                                        "mdl-apikey-clear".into(),
+                                        if en { "Clear" } else { "清除" }.into(),
+                                        false,
+                                        d,
+                                    )
+                                    .focusable(!readonly_env)
+                                    .on_press(move |s: &mut State| {
+                                        if !readonly_env {
                                             s.send(Cmd::UnsetCredential { cred_ref: cred_unset.clone() });
-                                        }),
+                                        }
+                                    }),
                                 ),
                         ),
                 )
@@ -1664,7 +2169,7 @@ fn render_models_section(
                     row()
                         .key("mdl-adv-toggle")
                         .role("button")
-                        .label("自定义设置")
+                        .label(adv_lbl)
                         .focusable(true)
                         .w_full()
                         .pt(8.0)
@@ -1682,18 +2187,19 @@ fn render_models_section(
                             )
                             .color(d.secondary),
                         )
-                        .child(text("自定义设置").font(type_xxs12(500.0)).color(d.secondary))
+                        .child(text(adv_lbl).font(type_xxs12(500.0)).color(d.secondary))
                         .on_press(|s: &mut State| {
                             s.settings_ui.edit_advanced_open = !s.settings_ui.edit_advanced_open;
                         }),
                 );
 
             if s.settings_ui.edit_advanced_open {
+                let api_url_lbl = crate::i18n::tr(&s.locale, "API 地址", "API base URL");
                 ed = ed.child(
                     col()
                         .w_full()
                         .gap(8.0)
-                        .child(text("API 地址").font(type_xxs12(500.0)).color(d.secondary))
+                        .child(text(api_url_lbl).font(type_xxs12(500.0)).color(d.secondary))
                         .child(
                             row()
                                 .w_full()
@@ -1711,9 +2217,12 @@ fn render_models_section(
                                         .child(
                                             text_input(&s.settings_ui.base_url_edit, type_xs13(400.0))
                                                 .key("mdl-baseurl-input")
-                                                .label("API 地址")
+                                                .label(api_url_lbl)
                                                 .color(d.text)
-                                                .placeholder("提供商默认", d.caption)
+                                                .placeholder(
+                                                    if en { "Provider default" } else { "提供商默认" },
+                                                    d.caption,
+                                                )
                                                 .grow(1.0)
                                                 .min_w(0.0)
                                                 .on_edit(|s: &mut State| &mut s.settings_ui.base_url_edit),
@@ -1722,7 +2231,14 @@ fn render_models_section(
                                 .child(
                                     chip_btn(
                                         "mdl-discover-btn".into(),
-                                        if s.settings_ui.discovering { "获取中…" } else { "获取可用模型" }.into(),
+                                        if s.settings_ui.discovering {
+                                            if en { "Fetching…" } else { "获取中…" }
+                                        } else if en {
+                                            "Fetch models"
+                                        } else {
+                                            "获取可用模型"
+                                        }
+                                        .into(),
                                         false,
                                         d,
                                     )
@@ -1748,11 +2264,67 @@ fn render_models_section(
                 if !s.settings_ui.discovered_models.is_empty() {
                     let mut disc_box = col().w_full().gap(4.0);
                     disc_box = disc_box.child(
-                        text(format!("远端发现 {} 个模型：", s.settings_ui.discovered_models.len()))
-                            .font(type_t11(500.0))
-                            .color(d.blue),
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(8.0)
+                            .child(
+                                text(if en {
+                                    format!("{} models discovered:", s.settings_ui.discovered_models.len())
+                                } else {
+                                    format!("远端发现 {} 个模型：", s.settings_ui.discovered_models.len())
+                                })
+                                .font(type_t11(500.0))
+                                .color(d.blue),
+                            )
+                            .child(spacer())
+                            .child(
+                                chip_btn(
+                                    "mdl-import-all-discovered".into(),
+                                    if en { "Import all" } else { "全部导入" }.into(),
+                                    false,
+                                    d,
+                                )
+                                .on_press(|s: &mut State| {
+                                    let en = crate::i18n::is_en(&s.locale);
+                                    let mut added = 0usize;
+                                    let existing: HashSet<String> = s
+                                        .settings_ui
+                                        .edit_models
+                                        .iter()
+                                        .map(|(id, _, _)| id.text.trim().to_string())
+                                        .collect();
+                                    let mut seen = existing;
+                                    for dm in s.settings_ui.discovered_models.clone() {
+                                        if !dm.id.is_empty() && seen.insert(dm.id.clone()) {
+                                            let name = dm.name.unwrap_or_else(|| dm.id.clone());
+                                            let cw = dm.context_window.map(format_capacity_tokens).unwrap_or_default();
+                                            s.settings_ui.edit_models.push((
+                                                text_edit_from(&dm.id),
+                                                text_edit_from(&name),
+                                                text_edit_from(&cw),
+                                            ));
+                                            added += 1;
+                                        }
+                                    }
+                                    s.settings_ui.status_notice = Some(if added > 0 {
+                                        if en {
+                                            format!("Imported {added} discovered models; click Save to apply")
+                                        } else {
+                                            format!("已导入 {added} 个发现模型，点击“保存”生效")
+                                        }
+                                    } else {
+                                        crate::i18n::tr(
+                                            &s.locale,
+                                            "所有发现模型已在列表中",
+                                            "All discovered models are already in the list",
+                                        )
+                                        .to_string()
+                                    });
+                                }),
+                            ),
                     );
-                    for dm in &s.settings_ui.discovered_models {
+                    for (d_idx, dm) in s.settings_ui.discovered_models.iter().enumerate() {
                         let mut specs = Vec::new();
                         if let Some(cw) = dm.context_window {
                             specs.push(format!("{}K", cw / 1000));
@@ -1760,6 +2332,14 @@ fn render_models_section(
                         if !dm.input_modalities.is_empty() {
                             specs.push(dm.input_modalities.join("+"));
                         }
+                        let dm_id = dm.id.clone();
+                        let dm_name = dm.name.clone().unwrap_or_else(|| dm.id.clone());
+                        let dm_cw = dm.context_window.map(format_capacity_tokens).unwrap_or_default();
+                        let already = s
+                            .settings_ui
+                            .edit_models
+                            .iter()
+                            .any(|(id, _, _)| id.text.trim() == dm_id);
                         disc_box = disc_box.child(
                             row()
                                 .w_full()
@@ -1767,26 +2347,52 @@ fn render_models_section(
                                 .py(6.0)
                                 .gap(8.0)
                                 .radius(10.0)
+                                .center_y()
                                 .fill(d.layer_1)
                                 .child(
-                                    text(dm.name.clone().unwrap_or_else(|| dm.id.clone()))
+                                    text(dm_name.clone())
                                         .font(type_xxs12(500.0))
                                         .color(d.text),
                                 )
                                 .child(
-                                    text(dm.id.clone())
+                                    text(dm_id.clone())
                                         .font(type_t11(400.0))
                                         .color(d.tertiary)
                                         .truncate()
                                         .grow(1.0)
                                         .min_w(0.0),
                                 )
-                                .child(text(specs.join(" · ")).font(type_t11(400.0)).color(d.secondary)),
+                                .child(text(specs.join(" · ")).font(type_t11(400.0)).color(d.secondary))
+                                .child(
+                                    chip_btn(
+                                        format!("mdl-import-disc-{d_idx}"),
+                                        if already {
+                                            if en { "Added" } else { "已添加" }
+                                        } else if en {
+                                            "+ Import"
+                                        } else {
+                                            "+ 导入"
+                                        }
+                                        .into(),
+                                        false,
+                                        d,
+                                    )
+                                    .focusable(!already)
+                                    .on_press(move |s: &mut State| {
+                                        if !s.settings_ui.edit_models.iter().any(|(id, _, _)| id.text.trim() == dm_id) {
+                                            s.settings_ui.edit_models.push((
+                                                text_edit_from(&dm_id),
+                                                text_edit_from(&dm_name),
+                                                text_edit_from(&dm_cw),
+                                            ));
+                                        }
+                                    }),
+                                ),
                         );
                     }
                     ed = ed.child(disc_box);
                 }
-                ed = ed.child(models_editor_block("mdl-edit-m", &s.settings_ui.edit_models, d, true));
+                ed = ed.child(models_editor_block("mdl-edit-m", &s.settings_ui.edit_models, &s.locale, d, true));
             }
 
             ed = ed.child(
@@ -1796,11 +2402,11 @@ fn render_models_section(
                     .gap(8.0)
                     .child(spacer())
                     .child(
-                        btn_md("mdl-edit-cancel".into(), "取消", false, d)
+                        btn_md("mdl-edit-cancel".into(), if en { "Cancel" } else { "取消" }, false, d)
                             .on_press(|s: &mut State| s.settings_ui.editing_provider = None),
                     )
                     .child(
-                        btn_md("mdl-edit-save".into(), "保存", true, d).on_press(
+                        btn_md("mdl-edit-save".into(), if en { "Save" } else { "保存" }, true, d).on_press(
                             move |s: &mut State| {
                                 let k = s.settings_ui.api_key_edit.text.trim().to_string();
                                 if !k.is_empty() {
@@ -1858,7 +2464,7 @@ fn render_models_section(
             row()
                 .key("models-custom-toggle")
                 .role("button")
-                .label("添加模型提供商")
+                .label(if en { "Add model provider" } else { "添加模型提供商" })
                 .focusable(true)
                 .w_full()
                 .h(44.0)
@@ -1866,7 +2472,11 @@ fn render_models_section(
                 .center()
                 .border(1.0, d.border_l3)
                 .hover_fill(d.hover)
-                .child(text("+ 添加模型提供商").font(type_s14(400.0)).color(d.secondary))
+                .child(
+                    text(if en { "+ Add model provider" } else { "+ 添加模型提供商" })
+                        .font(type_s14(400.0))
+                        .color(d.secondary),
+                )
                 .on_press(|s: &mut State| s.settings_ui.custom_provider_open = true),
         );
     } else {
@@ -1879,6 +2489,8 @@ fn render_models_section(
             .fill(d.module_platform);
 
         let is_third = s.settings_ui.custom_add_tab != "custom";
+        let tp_tab_lbl = crate::i18n::tr(&s.locale, "第三方模型提供商", "Third-party provider");
+        let cust_tab_lbl = crate::i18n::tr(&s.locale, "自定义模型 API", "Custom model API");
         let seg = row()
             .w_full()
             .px(4.0)
@@ -1890,28 +2502,28 @@ fn render_models_section(
                 row()
                     .key("mdl-add-tab-3p")
                     .role("button")
-                    .label("第三方模型提供商")
+                    .label(tp_tab_lbl)
                     .focusable(true)
                     .grow(1.0)
                     .h(28.0)
                     .radius(8.0)
                     .center()
                     .fill(if is_third { d.layer_1 } else { Color::TRANSPARENT })
-                    .child(text("第三方模型提供商").font(type_xs13(500.0)).color(d.text))
+                    .child(text(tp_tab_lbl).font(type_xs13(500.0)).color(d.text))
                     .on_press(|s: &mut State| s.settings_ui.custom_add_tab = "third-party".to_string()),
             )
             .child(
                 row()
                     .key("mdl-add-tab-custom")
                     .role("button")
-                    .label("自定义模型 API")
+                    .label(cust_tab_lbl)
                     .focusable(true)
                     .grow(1.0)
                     .h(28.0)
                     .radius(8.0)
                     .center()
                     .fill(if !is_third { d.layer_1 } else { Color::TRANSPARENT })
-                    .child(text("自定义模型 API").font(type_xs13(500.0)).color(d.text))
+                    .child(text(cust_tab_lbl).font(type_xs13(500.0)).color(d.text))
                     .on_press(|s: &mut State| s.settings_ui.custom_add_tab = "custom".to_string()),
             );
         add_card = add_card.child(seg);
@@ -1932,7 +2544,7 @@ fn render_models_section(
                 .unwrap_or_else(|| s.settings_ui.custom_third_party_provider.clone());
             let tp_sel = selector_pill_menu(
                 "mdl-add-tp-menu",
-                "选择第三方提供商",
+                if en { "Select 3rd-party provider" } else { "选择第三方提供商" },
                 cur_tp_lbl,
                 third_parties,
                 s.settings_ui.custom_third_party_provider.clone(),
@@ -1942,12 +2554,13 @@ fn render_models_section(
                 kit,
                 popups,
             );
+            let tp_key_lbl = crate::i18n::tr(&s.locale, "API 密钥", "API key");
             add_card = add_card
                 .child(
                     row()
                         .w_full()
                         .center_y()
-                        .child(text("提供商").font(type_xs13(500.0)).color(d.secondary))
+                        .child(text(if en { "Provider" } else { "提供商" }).font(type_xs13(500.0)).color(d.secondary))
                         .child(spacer())
                         .child(tp_sel),
                 )
@@ -1963,9 +2576,12 @@ fn render_models_section(
                         .child(
                             text_input(&s.settings_ui.custom_key_edit, type_xs13(400.0))
                                 .key("mdl-3p-key")
-                                .label("API 密钥")
+                                .label(tp_key_lbl)
                                 .color(d.text)
-                                .placeholder("输入 API 密钥", d.caption)
+                                .placeholder(
+                                    if en { "Enter API key" } else { "输入 API 密钥" },
+                                    d.caption,
+                                )
                                 .grow(1.0)
                                 .min_w(0.0)
                                 .on_edit(|s: &mut State| &mut s.settings_ui.custom_key_edit),
@@ -1977,16 +2593,19 @@ fn render_models_section(
                         .gap(8.0)
                         .child(spacer())
                         .child(
-                            btn_md("mdl-add-cancel".into(), "取消", false, d)
+                            btn_md("mdl-add-cancel".into(), if en { "Cancel" } else { "取消" }, false, d)
                                 .on_press(|s: &mut State| s.settings_ui.custom_provider_open = false),
                         )
                         .child(
-                            btn_md("mdl-3p-save".into(), "保存密钥", true, d).on_press(
+                            btn_md("mdl-3p-save".into(), if en { "Save key" } else { "保存密钥" }, true, d).on_press(
                                 |s: &mut State| {
                                     let pid = s.settings_ui.custom_third_party_provider.clone();
                                     let key = s.settings_ui.custom_key_edit.text.trim().to_string();
                                     if key.is_empty() {
-                                        s.settings_ui.status_notice = Some("请输入 API 密钥".to_string());
+                                        s.settings_ui.status_notice = Some(
+                                            crate::i18n::tr(&s.locale, "请输入 API 密钥", "Enter an API key")
+                                                .to_string(),
+                                        );
                                         return;
                                     }
                                     let cred_ref = resolve_provider_cred_ref(
@@ -2010,7 +2629,7 @@ fn render_models_section(
             };
             let api_menu = selector_pill_menu(
                 "mdl-custom-api-menu",
-                "API 协议",
+                if en { "API protocol" } else { "API 协议" },
                 api_label.to_string(),
                 vec![
                     ("openai-completions".into(), "OpenAI Chat Completions".into()),
@@ -2043,7 +2662,10 @@ fn render_models_section(
                                         .key("mdl-custom-id")
                                         .label("Provider ID")
                                         .color(d.text)
-                                        .placeholder("Provider ID（如 my-proxy）", d.caption)
+                                        .placeholder(
+                                            crate::i18n::tr(&s.locale, "Provider ID（如 my-proxy）", "Provider ID (e.g. my-proxy)"),
+                                            d.caption,
+                                        )
                                         .grow(1.0)
                                         .min_w(0.0)
                                         .on_edit(|s: &mut State| &mut s.settings_ui.custom_id_edit),
@@ -2061,9 +2683,9 @@ fn render_models_section(
                                 .child(
                                     text_input(&s.settings_ui.custom_name_edit, type_xs13(400.0))
                                         .key("mdl-custom-name")
-                                        .label("显示名称")
+                                        .label(crate::i18n::tr(&s.locale, "显示名称", "Display name"))
                                         .color(d.text)
-                                        .placeholder("显示名称", d.caption)
+                                        .placeholder(crate::i18n::tr(&s.locale, "显示名称", "Display name"), d.caption)
                                         .grow(1.0)
                                         .min_w(0.0)
                                         .on_edit(|s: &mut State| &mut s.settings_ui.custom_name_edit),
@@ -2082,7 +2704,7 @@ fn render_models_section(
                         .child(
                             text_input(&s.settings_ui.custom_url_edit, type_xs13(400.0))
                                 .key("mdl-custom-url")
-                                .label("API 地址")
+                                .label(crate::i18n::tr(&s.locale, "API 地址", "API base URL"))
                                 .color(d.text)
                                 .placeholder("https://api.example.com/v1", d.caption)
                                 .grow(1.0)
@@ -2108,34 +2730,57 @@ fn render_models_section(
                                 .child(
                                     text_input(&s.settings_ui.custom_key_edit, type_xs13(400.0))
                                         .key("mdl-custom-key")
-                                        .label("API Key（可选）")
+                                        .label(crate::i18n::tr(&s.locale, "API Key（可选）", "API Key (optional)"))
                                         .color(d.text)
-                                        .placeholder("API Key（可选）", d.caption)
+                                        .placeholder(crate::i18n::tr(&s.locale, "API Key（可选）", "API Key (optional)"), d.caption)
                                         .grow(1.0)
                                         .min_w(0.0)
                                         .on_edit(|s: &mut State| &mut s.settings_ui.custom_key_edit),
                                 ),
                         ),
                 )
-                .child(models_editor_block("mdl-custom-m", &s.settings_ui.custom_models, d, false))
+                .child(models_editor_block(
+                    "mdl-custom-m",
+                    &s.settings_ui.custom_models,
+                    &s.locale,
+                    d,
+                    false,
+                ))
                 .child(
                     row()
                         .w_full()
                         .gap(8.0)
                         .child(spacer())
                         .child(
-                            btn_md("mdl-custom-cancel".into(), "取消", false, d)
-                                .on_press(|s: &mut State| s.settings_ui.custom_provider_open = false),
+                            btn_md(
+                                "mdl-custom-cancel".into(),
+                                crate::i18n::tr(&s.locale, "取消", "Cancel"),
+                                false,
+                                d,
+                            )
+                            .on_press(|s: &mut State| s.settings_ui.custom_provider_open = false),
                         )
                         .child(
-                            btn_md("mdl-custom-save".into(), "创建提供商", true, d).on_press(
-                                |s: &mut State| {
-                                    let pid = s.settings_ui.custom_id_edit.text.trim().to_string();
-                                    let url = s.settings_ui.custom_url_edit.text.trim().to_string();
-                                    if pid.is_empty() || url.is_empty() {
-                                        s.settings_ui.status_notice = Some("请填写 Provider ID 和 API 地址".to_string());
-                                        return;
-                                    }
+                            btn_md(
+                                "mdl-custom-save".into(),
+                                crate::i18n::tr(&s.locale, "创建提供商", "Create provider"),
+                                true,
+                                d,
+                            )
+                            .on_press(|s: &mut State| {
+                                let pid = s.settings_ui.custom_id_edit.text.trim().to_string();
+                                let url = s.settings_ui.custom_url_edit.text.trim().to_string();
+                                if pid.is_empty() || url.is_empty() {
+                                    s.settings_ui.status_notice = Some(
+                                        crate::i18n::tr(
+                                            &s.locale,
+                                            "请填写 Provider ID 和 API 地址",
+                                            "Enter Provider ID and API base URL",
+                                        )
+                                        .to_string(),
+                                    );
+                                    return;
+                                }
                                     let disp = if s.settings_ui.custom_name_edit.text.trim().is_empty() {
                                         pid.clone()
                                     } else {
@@ -2151,9 +2796,10 @@ fn render_models_section(
                                             "path": ["providers", pid.clone()],
                                             "value": {
                                                 "displayName": disp,
-                                                "baseUrl": url,
+                                                "baseURL": url,
                                                 "api": api,
                                                 "apiKeyEnv": env_ref,
+                                                "declared": false,
                                                 "models": models
                                             }
                                         }]),
@@ -2198,6 +2844,7 @@ struct InventoryCardModel {
 fn render_inventory_grid(
     cards: &[InventoryCardModel],
     expanded_set: &HashSet<String>,
+    locale: &str,
     d: Dsw,
 ) -> El {
     let mut grid = col().w_full().gap(10.0);
@@ -2295,10 +2942,10 @@ fn render_inventory_grid(
                     .fill(d.module_platform)
                     .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l2);
                 for (k, v) in [
-                    ("完整名称", item.module_name.as_str()),
-                    ("来自", item.source_desc.as_str()),
-                    ("配置状态", item.config_state.as_str()),
-                    ("运行状态", item.run_state.as_str()),
+                    (crate::i18n::tr(locale, "完整名称", "Module name"), item.module_name.as_str()),
+                    (crate::i18n::tr(locale, "来自", "Source"), item.source_desc.as_str()),
+                    (crate::i18n::tr(locale, "配置状态", "Config"), item.config_state.as_str()),
+                    (crate::i18n::tr(locale, "运行状态", "Runtime"), item.run_state.as_str()),
                 ] {
                     if !v.is_empty() {
                         details = details.child(
@@ -2329,17 +2976,27 @@ fn render_plugins_settings_section(
     kit: &rune_kit::Kit,
     popups: &mut Vec<El>,
 ) -> El {
+    let en = crate::i18n::is_en(&s.locale);
     let mut c = col().w_full().max_w(760.0).gap(12.0);
-    c = c.child(text("内置插件").font(type_s16(600.0)).color(d.text));
     c = c.child(
-        text("查看内置部署的插件列表")
-            .font(type_xs13(400.0))
-            .color(d.tertiary),
+        text(if en { "Built-in plugins" } else { "内置插件" })
+            .font(type_s16(600.0))
+            .color(d.text),
+    );
+    c = c.child(
+        text(if en {
+            "View the list of built-in deployed plugins"
+        } else {
+            "查看内置部署的插件列表"
+        })
+        .font(type_xs13(400.0))
+        .color(d.tertiary),
     );
 
     // Search input
     let q_raw = s.settings_ui.inventory_search_edit.text.trim().to_string();
     let q = q_raw.to_lowercase();
+    let search_ph = crate::i18n::tr(&s.locale, "搜索插件", "Search plugins");
     c = c.child(
         row()
             .w_full()
@@ -2354,9 +3011,9 @@ fn render_plugins_settings_section(
             .child(
                 text_input(&s.settings_ui.inventory_search_edit, type_xs13(400.0))
                     .key("inv-search-input")
-                    .label("搜索插件")
+                    .label(search_ph)
                     .color(d.text)
-                    .placeholder("搜索插件", d.caption)
+                    .placeholder(search_ph, d.caption)
                     .grow(1.0)
                     .min_w(0.0)
                     .on_edit(|s: &mut State| &mut s.settings_ui.inventory_search_edit),
@@ -2365,7 +3022,7 @@ fn render_plugins_settings_section(
                 row()
                     .key("inv-search-clear")
                     .role("button")
-                    .label("清除插件搜索")
+                    .label(if en { "Clear plugin search" } else { "清除插件搜索" })
                     .focusable(true)
                     .w(20.0)
                     .h(20.0)
@@ -2381,7 +3038,16 @@ fn render_plugins_settings_section(
     );
 
     let Some(inv) = &s.plugins_ui.inventory else {
-        c = c.child(text("正在加载内置插件清单…").font(type_xs13(400.0)).color(d.tertiary).py(12.0));
+        c = c.child(
+            text(if en {
+                "Loading built-in plugins…"
+            } else {
+                "正在加载内置插件清单…"
+            })
+            .font(type_xs13(400.0))
+            .color(d.tertiary)
+            .py(12.0),
+        );
         return c.into();
     };
 
@@ -2405,8 +3071,16 @@ fn render_plugins_settings_section(
             .agent_presets
             .iter()
             .map(|p| {
-                let (zh, _) = preset_display(&p.id, &p.name);
-                let lbl = if p.is_default { format!("{zh}（默认）") } else { zh };
+                let (p_title, _) = preset_display_in(&p.id, &p.name, &s.locale);
+                let lbl = if p.is_default {
+                    if en {
+                        format!("{p_title} (default)")
+                    } else {
+                        format!("{p_title}（默认）")
+                    }
+                } else {
+                    p_title
+                };
                 (p.id.clone(), lbl)
             })
             .collect();
@@ -2417,7 +3091,7 @@ fn render_plugins_settings_section(
             .unwrap_or_else(|| sel_pid.clone());
         preset_switcher = selector_pill_menu(
             "inv-preset-menu",
-            "选择会话预设",
+            if en { "Select session preset" } else { "选择会话预设" },
             cur_preset_lbl,
             preset_opts,
             sel_pid.clone(),
@@ -2429,7 +3103,7 @@ fn render_plugins_settings_section(
         );
 
         if let Some(active_p) = inv.agent_presets.iter().find(|p| p.id == sel_pid) {
-            let (zh_p, _) = preset_display(&active_p.id, &active_p.name);
+            let (p_title, _) = preset_display_in(&active_p.id, &active_p.name, &s.locale);
             for (idx, r) in active_p.rows.iter().enumerate() {
                 let raw_title = r.title.trim();
                 let title = if !raw_title.is_empty() && raw_title != r.module_name {
@@ -2445,11 +3119,11 @@ fn render_plugins_settings_section(
                     continue;
                 }
                 let status_pill = if r.error.is_some() {
-                    Some(("启动失败".into(), d.error_bg, d.error))
+                    Some((if en { "Failed" } else { "启动失败" }.into(), d.error_bg, d.error))
                 } else if r.enabled == "false" {
-                    Some(("已停用".into(), d.module_platform, d.secondary))
+                    Some((if en { "Disabled" } else { "已停用" }.into(), d.module_platform, d.secondary))
                 } else if r.condition.is_some() {
-                    Some(("条件启用".into(), d.warn_bg, d.warn_label))
+                    Some((if en { "Conditional" } else { "条件启用" }.into(), d.warn_bg, d.warn_label))
                 } else {
                     None
                 };
@@ -2460,9 +3134,15 @@ fn render_plugins_settings_section(
                     module_name: r.module_name.clone(),
                     entry_id: r.entry_id.clone().unwrap_or_default(),
                     status_pill,
-                    source_desc: zh_p.clone(),
-                    config_state: if r.enabled == "false" { "已停用".into() } else { "已启用".into() },
-                    run_state: r.fiber_phase.clone().unwrap_or_else(|| "运行中".into()),
+                    source_desc: p_title.clone(),
+                    config_state: if r.enabled == "false" {
+                        if en { "Disabled" } else { "已停用" }.into()
+                    } else {
+                        if en { "Enabled" } else { "已启用" }.into()
+                    },
+                    run_state: r.fiber_phase.clone().unwrap_or_else(|| {
+                        if en { "Running" } else { "运行中" }.into()
+                    }),
                 });
             }
         }
@@ -2483,7 +3163,7 @@ fn render_plugins_settings_section(
             row()
                 .key("inv-group-session")
                 .role("button")
-                .label("展开或收起会话插件")
+                .label(if en { "Toggle session plugins" } else { "展开或收起会话插件" })
                 .focusable(true)
                 .gap(8.0)
                 .center_y()
@@ -2498,7 +3178,11 @@ fn render_plugins_settings_section(
                     )
                     .color(d.secondary),
                 )
-                .child(text("会话插件").font(type_s14(500.0)).color(d.text))
+                .child(
+                    text(if en { "Session plugins" } else { "会话插件" })
+                        .font(type_s14(500.0))
+                        .color(d.text),
+                )
                 .on_press(|s: &mut State| {
                     s.settings_ui.session_plugins_open = !s.settings_ui.session_plugins_open;
                 }),
@@ -2506,15 +3190,20 @@ fn render_plugins_settings_section(
         .child(spacer())
         .child(preset_switcher);
     sess_block = sess_block.child(sess_hdr).child(
-        text(format!("由 Agent 预设按会话组成 · {sess_count} 个"))
-            .font(type_xxs12(400.0))
-            .color(d.tertiary)
-            .pl(20.0),
+        text(if en {
+            format!("Scoped per chat by Agent preset · {sess_count}")
+        } else {
+            format!("由 Agent 预设按会话组成 · {sess_count} 个")
+        })
+        .font(type_xxs12(400.0))
+        .color(d.tertiary)
+        .pl(20.0),
     );
     if sess_open && sess_count > 0 {
         sess_block = sess_block.child(render_inventory_grid(
             &session_cards,
             &s.settings_ui.expanded_inventory_cards,
+            &s.locale,
             d,
         ));
     }
@@ -2542,9 +3231,9 @@ fn render_plugins_settings_section(
             fail_count += 1;
         }
         let status_pill = if p.error.is_some() {
-            Some(("启动失败".into(), d.error_bg, d.error))
+            Some((if en { "Failed" } else { "启动失败" }.into(), d.error_bg, d.error))
         } else if !p.enabled {
-            Some(("已停用".into(), d.module_platform, d.secondary))
+            Some((if en { "Disabled" } else { "已停用" }.into(), d.module_platform, d.secondary))
         } else {
             None
         };
@@ -2555,16 +3244,20 @@ fn render_plugins_settings_section(
             module_name: p.module_name.clone(),
             entry_id: p.entry_id.clone(),
             status_pill,
-            source_desc: "全局清单".into(),
-            config_state: if p.enabled { "已启用".into() } else { "已停用".into() },
+            source_desc: if en { "Global inventory" } else { "全局清单" }.into(),
+            config_state: if p.enabled {
+                if en { "Enabled" } else { "已启用" }.into()
+            } else {
+                if en { "Disabled" } else { "已停用" }.into()
+            },
             run_state: if let Some(err) = &p.error {
                 err.clone()
             } else if p.fiber_phase.is_some() {
-                "运行中".into()
+                if en { "Running" } else { "运行中" }.into()
             } else if p.enabled {
-                "未运行".into()
+                if en { "Idle" } else { "未运行" }.into()
             } else {
-                "已停用".into()
+                if en { "Disabled" } else { "已停用" }.into()
             },
         });
     }
@@ -2580,7 +3273,7 @@ fn render_plugins_settings_section(
             row()
                 .key("inv-group-global")
                 .role("button")
-                .label("展开或收起全局插件")
+                .label(if en { "Toggle global plugins" } else { "展开或收起全局插件" })
                 .focusable(true)
                 .gap(8.0)
                 .center_y()
@@ -2595,14 +3288,28 @@ fn render_plugins_settings_section(
                     )
                     .color(d.secondary),
                 )
-                .child(text("全局插件").font(type_s14(500.0)).color(d.text))
+                .child(
+                    text(if en { "Global plugins" } else { "全局插件" })
+                        .font(type_s14(500.0))
+                        .color(d.text),
+                )
                 .on_press(|s: &mut State| {
                     s.settings_ui.global_plugins_open = !s.settings_ui.global_plugins_open;
                 }),
         )
         .child(
             text(if fail_count > 0 {
-                format!("系统与所有会话共用 · {} 个 · {} 个失败", global_cards.len(), fail_count)
+                if en {
+                    format!(
+                        "Shared across system & all chats · {} · {} failed",
+                        global_cards.len(),
+                        fail_count
+                    )
+                } else {
+                    format!("系统与所有会话共用 · {} 个 · {} 个失败", global_cards.len(), fail_count)
+                }
+            } else if en {
+                format!("Shared across system & all chats · {}", global_cards.len())
             } else {
                 format!("系统与所有会话共用 · {} 个", global_cards.len())
             })
@@ -2614,6 +3321,7 @@ fn render_plugins_settings_section(
         global_block = global_block.child(render_inventory_grid(
             &global_cards,
             &s.settings_ui.expanded_inventory_cards,
+            &s.locale,
             d,
         ));
     }
@@ -2631,12 +3339,13 @@ fn render_preset_cards_grid(
     s: &State,
     d: Dsw,
 ) -> El {
+    let en = crate::i18n::is_en(&s.locale);
     let mut grid = col().w_full().gap(12.0);
     for pair in items.chunks(2) {
         let mut r = row().w_full().gap(12.0);
         for (id, name, raw_desc, is_def) in pair {
-            let (title, zh_desc) = preset_display(id, name);
-            let desc = if !zh_desc.is_empty() { zh_desc } else { raw_desc.clone() };
+            let (title, loc_desc) = preset_display_in(id, name, &s.locale);
+            let desc = if !loc_desc.is_empty() { loc_desc } else { raw_desc.clone() };
             let effective_def = selected_default.map(|x| x == id.as_str()).unwrap_or(*is_def);
             let expanded = s.settings_ui.preset_expanded.as_deref() == Some(id.as_str());
             let id_def = id.clone();
@@ -2657,7 +3366,7 @@ fn render_preset_cards_grid(
 
             let top_main = col()
                 .role("button")
-                .label(format!("设为默认：{title}"))
+                .label(if en { format!("Set default: {title}") } else { format!("设为默认：{title}") })
                 .focusable(true)
                 .w_full()
                 .px(16.0)
@@ -2677,7 +3386,11 @@ fn render_preset_cards_grid(
                                 .py(2.0)
                                 .radius(10.0)
                                 .fill(d.brand_primary)
-                                .child(text("新任务默认").font(type_t11(500.0)).color(d.inverted_fg))
+                                .child(
+                                    text(if en { "Default for new tasks" } else { "新任务默认" })
+                                        .font(type_t11(500.0))
+                                        .color(d.inverted_fg),
+                                )
                         } else {
                             row()
                                 .px(8.0)
@@ -2685,19 +3398,30 @@ fn render_preset_cards_grid(
                                 .radius(10.0)
                                 .border(0.5, d.border_l4)
                                 .child(
-                                    text(if builtin { "内置" } else { "自定义" })
-                                        .font(type_t11(500.0))
-                                        .color(d.tertiary),
+                                    text(if builtin {
+                                        if en { "Built-in" } else { "内置" }
+                                    } else if en {
+                                        "Custom"
+                                    } else {
+                                        "自定义"
+                                    })
+                                    .font(type_t11(500.0))
+                                    .color(d.tertiary),
                                 )
                         })
                         .child(spacer())
                         .child(text(id.clone()).font(mono_style(11.0, 14.0)).color(d.tertiary)),
                 )
                 .child(
-                    text(if desc.is_empty() { "标准工具配置与运行规则".to_string() } else { desc })
-                        .font(type_xs13(400.0))
-                        .color(d.secondary)
-                        .wrap(),
+                    text(if desc.is_empty() {
+                        crate::i18n::tr(&s.locale, "标准工具配置与运行规则", "Standard tool configuration and rules")
+                            .to_string()
+                    } else {
+                        desc
+                    })
+                    .font(type_xs13(400.0))
+                    .color(d.secondary)
+                    .wrap(),
                 )
                 .on_press(move |s: &mut State| {
                     let rev = s
@@ -2713,6 +3437,7 @@ fn render_preset_cards_grid(
                     });
                 });
 
+            let guide_lbl = crate::i18n::tr(&s.locale, "模式说明", "Guide");
             card = card.child(top_main).child(
                 row()
                     .w_full()
@@ -2725,14 +3450,14 @@ fn render_preset_cards_grid(
                         row()
                             .key(format!("preset-guide-{id}"))
                             .role("button")
-                            .label("模式说明")
+                            .label(guide_lbl)
                             .focusable(true)
                             .h(28.0)
                             .px(8.0)
                             .radius(8.0)
                             .center()
                             .hover_fill(d.hover)
-                            .child(text("模式说明").font(type_xxs12(400.0)).color(d.tertiary))
+                            .child(text(guide_lbl).font(type_xxs12(400.0)).color(d.tertiary))
                             .on_press(move |s: &mut State| {
                                 s.settings_ui.preset_guide_open = if s.settings_ui.preset_guide_open.as_deref() == Some(id_guide.as_str()) {
                                     None
@@ -2746,7 +3471,7 @@ fn render_preset_cards_grid(
                         row()
                             .key(format!("preset-view-{id}"))
                             .role("button")
-                            .label("查看配置")
+                            .label(if en { "View config" } else { "查看配置" })
                             .focusable(true)
                             .w(28.0)
                             .h(28.0)
@@ -2774,19 +3499,25 @@ fn render_preset_cards_grid(
 
             if expanded {
                 let raw = if s.settings_ui.preset_loading.contains(id) {
-                    "加载配置中…".to_string()
+                    crate::i18n::tr(&s.locale, "加载配置中…", "Loading config…").to_string()
                 } else {
                     match s.settings_ui.preset_details.get(id) {
                         Some(Ok(content)) if !content.trim().is_empty() => content.clone(),
                         Some(Err(err)) => {
-                            if raw_desc.is_empty() {
-                                format!("读取预设配置失败：{err}")
+                            let prefix = if en {
+                                format!("Failed to load preset config: {err}")
                             } else {
-                                format!("读取预设配置失败：{err}\n\n{raw_desc}")
+                                format!("读取预设配置失败：{err}")
+                            };
+                            if raw_desc.is_empty() {
+                                prefix
+                            } else {
+                                format!("{prefix}\n\n{raw_desc}")
                             }
                         }
                         _ if !raw_desc.is_empty() => raw_desc.clone(),
-                        _ => "暂无详细配置数据。".to_string(),
+                        _ => crate::i18n::tr(&s.locale, "暂无详细配置数据。", "No detailed config available.")
+                            .to_string(),
                     }
                 };
                 card = card.child(
@@ -2800,11 +3531,31 @@ fn render_preset_cards_grid(
                 );
             } else if s.settings_ui.preset_guide_open.as_deref() == Some(id.as_str()) {
                 let guide = match id.as_str() {
-                    "standard" => "内置标准模式，提供文件读写、终端命令与网页检索工具。",
-                    "ptc" => "Programmatic Tool Calling，适合在隔离代码中批量组合调用工具。",
-                    "minimal" => "精简上下文占用，适合纯代码问答与快速文件查看。",
-                    "cordis" => "创造模式，启用插件脚手架、预设创建与扩展开发工具。",
-                    _ => "自定义模式配置，可在创建新会话时切换选用。",
+                    "standard" => crate::i18n::tr(
+                        &s.locale,
+                        "内置标准模式，提供文件读写、终端命令与网页检索工具。",
+                        "Built-in standard mode with file I/O, terminal, and web search tools.",
+                    ),
+                    "ptc" => crate::i18n::tr(
+                        &s.locale,
+                        "Programmatic Tool Calling，适合在隔离代码中批量组合调用工具。",
+                        "Programmatic Tool Calling for composing batch tool calls in isolated code.",
+                    ),
+                    "minimal" => crate::i18n::tr(
+                        &s.locale,
+                        "精简上下文占用，适合纯代码问答与快速文件查看。",
+                        "Minimal context footprint for quick Q&A and file inspection.",
+                    ),
+                    "cordis" => crate::i18n::tr(
+                        &s.locale,
+                        "创造模式，启用插件脚手架、预设创建与扩展开发工具。",
+                        "Creator mode with plugin scaffolding, preset builder, and extension tools.",
+                    ),
+                    _ => crate::i18n::tr(
+                        &s.locale,
+                        "自定义模式配置，可在创建新会话时切换选用。",
+                        "Custom preset configuration selectable when starting a new chat.",
+                    ),
                 };
                 card = card.child(
                     col()
@@ -2828,13 +3579,22 @@ fn render_preset_cards_grid(
 }
 
 fn render_agent_presets_section(s: &State, d: Dsw) -> El {
+    let en = crate::i18n::is_en(&s.locale);
     let mut c = col().w_full().max_w(720.0).gap(12.0);
-    c = c.child(text("Agent 预设").font(type_s16(600.0)).color(d.text));
     c = c.child(
-        text("选择 Agent 的工具和工作方式。日常任务用「标准模式」，扩展 DSH 的能力用「创造模式」。")
-            .font(type_xs13(400.0))
-            .color(d.tertiary)
-            .wrap(),
+        text(if en { "Agent presets" } else { "Agent 预设" })
+            .font(type_s16(600.0))
+            .color(d.text),
+    );
+    c = c.child(
+        text(if en {
+            "Choose the Agent's tools and workflow. Use Standard mode for daily tasks, or Creator mode to extend DSH."
+        } else {
+            "选择 Agent 的工具和工作方式。日常任务用「标准模式」，扩展 DSH 的能力用「创造模式」。"
+        })
+        .font(type_xs13(400.0))
+        .color(d.tertiary)
+        .wrap(),
     );
 
     let selected_default = s
@@ -2861,7 +3621,11 @@ fn render_agent_presets_section(s: &State, d: Dsw) -> El {
                 .w_full()
                 .pt(8.0)
                 .gap(10.0)
-                .child(text("内置").font(type_xxs12(600.0)).color(d.tertiary))
+                .child(
+                    text(if en { "Built-in" } else { "内置" })
+                        .font(type_xxs12(600.0))
+                        .color(d.tertiary),
+                )
                 .child(render_preset_cards_grid(&builtin_list, true, selected_default, s, d)),
         );
     }
@@ -2870,7 +3634,11 @@ fn render_agent_presets_section(s: &State, d: Dsw) -> El {
         .w_full()
         .pt(10.0)
         .gap(10.0)
-        .child(text("自定义").font(type_xxs12(600.0)).color(d.tertiary));
+        .child(
+            text(if en { "Custom" } else { "自定义" })
+                .font(type_xxs12(600.0))
+                .color(d.tertiary),
+        );
     if !custom_list.is_empty() {
         custom_sec = custom_sec.child(render_preset_cards_grid(&custom_list, false, selected_default, s, d));
     }
@@ -2878,7 +3646,7 @@ fn render_agent_presets_section(s: &State, d: Dsw) -> El {
         row()
             .key("preset-creator-draft")
             .role("button")
-            .label("让 Agent 帮我创建预设模式")
+            .label(if en { "Ask Agent to create preset" } else { "让 Agent 帮我创建预设模式" })
             .focusable(true)
             .w_full()
             .h(44.0)
@@ -2886,10 +3654,23 @@ fn render_agent_presets_section(s: &State, d: Dsw) -> El {
             .center()
             .border(1.0, d.border_l3)
             .hover_fill(d.hover)
-            .child(text("+ 让 Agent 帮我创建预设模式").font(type_s14(400.0)).color(d.secondary))
+            .child(
+                text(if en {
+                    "+ Ask Agent to create preset"
+                } else {
+                    "+ 让 Agent 帮我创建预设模式"
+                })
+                .font(type_s14(400.0))
+                .color(d.secondary),
+            )
             .on_press(|s: &mut State| {
                 s.settings_open = false;
-                s.input = text_edit_from("请帮我创建一个新的自定义 Agent 预设模式：");
+                let prompt = crate::i18n::tr(
+                    &s.locale,
+                    "请帮我创建一个新的自定义 Agent 预设模式：",
+                    "Please help me create a new custom Agent preset: ",
+                );
+                s.input = text_edit_from(prompt);
             }),
     );
     c = c.child(custom_sec);
@@ -2905,6 +3686,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
     }
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
+    let en = crate::i18n::is_en(&s.locale);
     let mut modal_popups = Vec::new();
 
     let signed_in = !s.account_name.is_empty()
@@ -2915,26 +3697,31 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
             .is_some_and(|st| st.status == "credential-stored")
         || s.settings_nav == "账号与余额";
 
-    let mut nav_items: Vec<(&str, &str, &'static rune::Icon)> = Vec::new();
+    let mut nav_items: Vec<(&str, &str, &str, &'static rune::Icon)> = Vec::new();
     if signed_in {
-        nav_items.push(("account", "账号与余额", &icons::USER));
+        nav_items.push((
+            "account",
+            "账号与余额",
+            if en { "Account & balance" } else { "账号与余额" },
+            &icons::USER,
+        ));
     }
     nav_items.extend([
-        ("general", "通用设置", &icons::SETTINGS_REGULAR),
-        ("models", "模型", &icons::SPARKLE),
-        ("plugins", "内置插件", &icons::PLUGIN_PINWHEEL),
-        ("presets", "Agent 预设", &icons::AGENT_PRESET),
+        ("general", "通用设置", if en { "General" } else { "通用设置" }, &icons::SETTINGS_REGULAR),
+        ("models", "模型", if en { "Models" } else { "模型" }, &icons::SPARKLE),
+        ("plugins", "内置插件", if en { "Built-in plugins" } else { "内置插件" }, &icons::PLUGIN_PINWHEEL),
+        ("presets", "Agent 预设", if en { "Agent presets" } else { "Agent 预设" }, &icons::AGENT_PRESET),
     ]);
 
     let mut nav_list = col().w_full().gap(4.0);
-    for (id, lbl, ic) in nav_items {
-        let on = s.settings_nav == lbl;
-        let lbl_owned = lbl.to_string();
+    for (id, nav_key, disp_lbl, ic) in nav_items {
+        let on = s.settings_nav == nav_key;
+        let key_owned = nav_key.to_string();
         nav_list = nav_list.child(
             row()
                 .key(format!("snav-{id}"))
                 .role("button")
-                .label(lbl)
+                .label(disp_lbl)
                 .focusable(true)
                 .w_full()
                 .h(40.0)
@@ -2946,9 +3733,9 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
                 .fill(if on { d.sidebar_nav_active } else { Color::TRANSPARENT })
                 .hover_fill(if on { d.sidebar_nav_active } else { d.sidebar_nav_hover })
                 .child(icon(ic, 16.0).color(d.text))
-                .child(text(lbl).font(type_s14(400.0)).color(d.text).truncate())
+                .child(text(disp_lbl).font(type_s14(400.0)).color(d.text).truncate())
                 .on_press(move |s: &mut State| {
-                    s.settings_nav = lbl_owned.clone();
+                    s.settings_nav = key_owned.clone();
                     s.settings_ui.status_notice = None;
                     s.settings_ui.open_menu = None;
                 }),
@@ -2963,7 +3750,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
         .pb(16.0)
         .gap(18.0)
         .child(
-            text("设置")
+            text(if en { "Settings" } else { "设置" })
                 .font(type_s16(500.0))
                 .color(d.text)
                 .px(12.0),
@@ -2983,15 +3770,20 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
         .child(spacer());
     if has_doc || s.settings_ui.snapshot.is_none() {
         right_header = right_header.child(
-            chip_btn("set-open-doc".into(), "打开配置文件".into(), false, d)
-                .on_press(|s: &mut State| s.send(Cmd::OpenSettingsDocument)),
+            chip_btn(
+                "set-open-doc".into(),
+                if en { "Open config file" } else { "打开配置文件" }.into(),
+                false,
+                d,
+            )
+            .on_press(|s: &mut State| s.send(Cmd::OpenSettingsDocument)),
         );
     }
     right_header = right_header.child(
         row()
             .key("settings-close")
             .role("button")
-            .label("关闭设置")
+            .label(if en { "Close settings" } else { "关闭设置" })
             .focusable(true)
             .w(28.0)
             .h(28.0)
@@ -3022,7 +3814,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
                     row()
                         .key("settings-notice-close")
                         .role("button")
-                        .label("关闭提示")
+                        .label(if en { "Dismiss notice" } else { "关闭提示" })
                         .focusable(true)
                         .w(20.0)
                         .h(20.0)
@@ -3052,7 +3844,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
         .child(
             col()
                 .key("settings-scroll")
-                .label("设置内容")
+                .label(if en { "Settings content" } else { "设置内容" })
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -3063,7 +3855,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
     let shell = row().w_full().h(640.0).min_h(0.0).child(left_nav).child(right_col);
     push_headless_modal(
         "settings",
-        "设置",
+        if en { "Settings" } else { "设置" },
         800.0,
         28.0,
         s.settings_ui.open_menu.is_none(),
@@ -3085,87 +3877,114 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
         return;
     }
     let d = dsw(s.dark);
+    let en = crate::i18n::is_en(&s.locale);
     let q = s.shortcuts_ui.search_edit.text.trim().to_lowercase();
+    let modified_count = s.custom_shortcuts.len();
 
+    let groups: [(&str, &[(&Option<&str>, &str, &[&str])]); 0] = [];
+    let _ = groups;
     let groups: [(&str, &[(Option<&str>, &str, &[&str])]); 4] = [
         (
             "",
             &[
-                (Some("new_session"), "新建会话", &["Ctrl", "N"]),
-                (Some("focus_search"), "搜索会话", &["Ctrl", "K"]),
-                (Some("find_in_chat"), "会话内搜索", &["Ctrl", "F"]),
-                (Some("toggle_sidebar"), "切换左侧栏", &["Ctrl", "B"]),
-                (Some("toggle_right_sidebar"), "切换右侧栏", &["Ctrl", "Shift", "B"]),
-                (Some("focus_guide"), "打开开始面板", &["Ctrl", "Alt", "G"]),
-                (Some("open_explorer"), "在资源管理器打开", &["Ctrl", "Alt", "O"]),
-                (Some("add_workspace"), "添加工作区", &["Ctrl", "O"]),
-                (Some("open_workspace_files"), "打开工作区文件", &["Ctrl", "Alt", "F"]),
-                (Some("new_terminal"), "新建终端标签", &["Ctrl", "`"]),
-                (Some("new_browser"), "新建浏览器标签", &["Ctrl", "T"]),
-                (Some("split_right_pane"), "分栏预览右侧栏", &["Ctrl", "\\"]),
-                (Some("toggle_right_fullscreen"), "右侧栏全屏切换", &["Ctrl", "Alt", "Enter"]),
-                (Some("close_right_tab"), "关闭右侧栏标签", &["Ctrl", "W"]),
-                (Some("refresh_right_tab"), "刷新右侧栏标签", &["Ctrl", "R"]),
-                (Some("toggle_settings"), "打开设置", &["Ctrl", ","]),
-                (Some("open_shortcuts"), "打开快捷键", &["Ctrl", "/"]),
+                (Some("new_session"), if en { "New chat" } else { "新建会话" }, &["Ctrl", "N"]),
+                (Some("focus_search"), if en { "Search chats" } else { "搜索会话" }, &["Ctrl", "K"]),
+                (Some("find_in_chat"), if en { "Find in chat" } else { "会话内搜索" }, &["Ctrl", "F"]),
+                (Some("rename_session"), if en { "Rename current chat" } else { "重命名当前会话" }, &["Ctrl", "Alt", "G"]),
+                (Some("fork_session"), if en { "Branch current chat" } else { "分叉当前会话" }, &["Ctrl", "Alt", "F"]),
+                (Some("archive_session"), if en { "Archive current chat" } else { "归档当前会话" }, &["Ctrl", "Shift", "A"]),
+                (Some("toggle_sidebar"), if en { "Toggle left sidebar" } else { "切换左侧栏" }, &["Ctrl", "B"]),
+                (Some("toggle_right_sidebar"), if en { "Toggle right sidebar" } else { "切换右侧栏" }, &["Ctrl", "Alt", "B"]),
+                (Some("focus_guide"), if en { "Open Start panel" } else { "打开开始面板" }, &["Ctrl", "Shift", "G"]),
+                (Some("open_explorer"), if en { "Open in file manager" } else { "在资源管理器打开" }, &["Ctrl", "Alt", "O"]),
+                (Some("add_workspace"), if en { "Add workspace" } else { "添加工作区" }, &["Ctrl", "O"]),
+                (Some("open_workspace_files"), if en { "Open workspace files" } else { "打开工作区文件" }, &["Ctrl", "P"]),
+                (Some("new_terminal"), if en { "New terminal tab" } else { "新建终端标签" }, &["Ctrl", "`"]),
+                (Some("new_browser"), if en { "New browser tab" } else { "新建浏览器标签" }, &["Ctrl", "T"]),
+                (Some("split_right_pane"), if en { "Split right sidebar" } else { "分栏预览右侧栏" }, &["Ctrl", "\\"]),
+                (Some("toggle_right_fullscreen"), if en { "Toggle right sidebar fullscreen" } else { "右侧栏全屏切换" }, &["Ctrl", "Alt", "Enter"]),
+                (Some("close_right_tab"), if en { "Close right sidebar tab" } else { "关闭右侧栏标签" }, &["Ctrl", "W"]),
+                (Some("refresh_right_tab"), if en { "Refresh right sidebar tab" } else { "刷新右侧栏标签" }, &["Ctrl", "R"]),
+                (Some("toggle_settings"), if en { "Open settings" } else { "打开设置" }, &["Ctrl", ","]),
+                (Some("open_shortcuts"), if en { "Open keyboard shortcuts" } else { "打开快捷键" }, &["Ctrl", "/"]),
             ],
         ),
         (
-            "消息输入",
+            if en { "Message input" } else { "消息输入" },
             &[
-                (None, "发送消息", &["Enter"]),
-                (None, "换行", &["Shift", "Enter"]),
-                (None, "繁忙时另一发送模式", &["Ctrl", "Enter"]),
-                (None, "停止当前生成（连按）", &["Esc", "Esc"]),
-                (None, "召回历史输入", &["↑", "↓"]),
+                (None, if en { "Send message" } else { "发送消息" }, &["Enter"]),
+                (None, if en { "New line" } else { "换行" }, &["Shift", "Enter"]),
+                (None, if en { "Alternate busy send mode" } else { "繁忙时另一发送模式" }, &["Ctrl", "Enter"]),
+                (None, if en { "Stop generating (double-press)" } else { "停止当前生成（连按）" }, &["Esc", "Esc"]),
+                (None, if en { "Recall input history" } else { "召回历史输入" }, &["↑", "↓"]),
             ],
         ),
         (
-            "菜单与弹层",
+            if en { "Menus & popovers" } else { "菜单与弹层" },
             &[
-                (None, "触发命令 / 技能菜单", &["/"]),
-                (None, "触发文件 / 会话引用", &["@"]),
-                (None, "菜单项导航", &["↑", "↓"]),
-                (None, "确认补全", &["Enter"]),
-                (None, "关闭菜单 / 弹窗", &["Esc"]),
+                (None, if en { "Open commands / skills menu" } else { "触发命令 / 技能菜单" }, &["/"]),
+                (None, if en { "Reference file / chat" } else { "触发文件 / 会话引用" }, &["@"]),
+                (None, if en { "Navigate menu items" } else { "菜单项导航" }, &["↑", "↓"]),
+                (None, if en { "Confirm completion" } else { "确认补全" }, &["Enter"]),
+                (None, if en { "Close menu / dialog" } else { "关闭菜单 / 弹窗" }, &["Esc"]),
             ],
         ),
         (
-            "审批区域",
+            if en { "Approval bar" } else { "审批区域" },
             &[
-                (None, "批准本次工具执行", &["Enter / Y"]),
-                (None, "拒绝当前请求", &["Esc / N"]),
-                (None, "切换待处理卡片", &["Tab"]),
+                (None, if en { "Approve tool execution (when focused)" } else { "批准本次工具执行（审批区聚焦时）" }, &["Enter"]),
+                (None, if en { "Deny current request (when focused)" } else { "拒绝当前请求（审批区聚焦时）" }, &["Esc"]),
             ],
         ),
     ];
 
-    let header = row()
+    let mut header = row()
         .w_full()
         .pt(22.0)
         .pl(24.0)
         .pr(14.0)
+        .gap(8.0)
         .center_y()
-        .child(text("快捷键").font(type_s16(500.0)).color(d.text))
-        .child(spacer())
-        .child(
+        .child(text(if en { "Keyboard shortcuts" } else { "快捷键" }).font(type_s16(500.0)).color(d.text));
+    if modified_count > 0 {
+        header = header.child(
             row()
-                .key("shortcuts-close")
-                .role("button")
-                .label("关闭快捷键")
-                .focusable(true)
-                .w(28.0)
-                .h(28.0)
-                .radius(14.0)
+                .h(20.0)
+                .px(8.0)
+                .radius(10.0)
                 .center()
-                .hover_fill(d.hover)
-                .child(icon(&icons::CLOSE, 14.0).color(d.text))
-                .on_press(|s: &mut State| {
-                    s.shortcuts_ui.recording_id = None;
-                    s.shortcuts_ui.open = false;
-                }),
+                .fill(d.blue_bg)
+                .child(
+                    text(if en {
+                        format!("{modified_count} modified")
+                    } else {
+                        format!("{modified_count} 项已修改")
+                    })
+                    .font(type_t11(500.0))
+                    .color(d.blue),
+                ),
         );
+    }
+    header = header.child(spacer()).child(
+        row()
+            .key("shortcuts-close")
+            .role("button")
+            .label(if en { "Close shortcuts" } else { "关闭快捷键" })
+            .focusable(true)
+            .w(28.0)
+            .h(28.0)
+            .radius(14.0)
+            .center()
+            .hover_fill(d.hover)
+            .child(icon(&icons::CLOSE, 14.0).color(d.text))
+            .on_press(|s: &mut State| {
+                s.shortcuts_ui.recording_id = None;
+                s.shortcuts_ui.conflict_msg = None;
+                s.shortcuts_ui.open = false;
+            }),
+    );
 
+    let search_ph = if en { "Search shortcuts" } else { "搜索快捷键" };
     let search_bar = row()
         .w_full()
         .px(20.0)
@@ -3185,9 +4004,9 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
                 .child(
                     text_input(&s.shortcuts_ui.search_edit, type_xs13(400.0))
                         .key("shortcuts-search-input")
-                        .label("搜索快捷键")
+                        .label(search_ph)
                         .color(d.text)
-                        .placeholder("搜索快捷键", d.caption)
+                        .placeholder(search_ph, d.caption)
                         .grow(1.0)
                         .min_w(0.0)
                         .on_edit(|s: &mut State| &mut s.shortcuts_ui.search_edit),
@@ -3196,7 +4015,7 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
                     row()
                         .key("shortcuts-search-clear")
                         .role("button")
-                        .label("清除搜索")
+                        .label(if en { "Clear search" } else { "清除搜索" })
                         .focusable(true)
                         .w(18.0)
                         .h(18.0)
@@ -3213,18 +4032,22 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
 
     let mut list = col().w_full().px(16.0).pb(16.0).gap(4.0);
     let mut total_hits = 0usize;
+    let unbound_kw = if en { "unbound" } else { "未绑定" };
     for (g_title, entries) in groups {
-        let mut matched: Vec<(Option<&str>, &str, Vec<String>)> = Vec::new();
+        let mut matched: Vec<(Option<&str>, &str, Vec<String>, bool, bool)> = Vec::new();
         for (act_id, lbl, def_keys) in entries {
-            let keys: Vec<String> = act_id
-                .and_then(|id| s.custom_shortcuts.get(id))
-                .map(|chord| chord.split('+').map(|p| p.trim().to_string()).collect())
-                .unwrap_or_else(|| def_keys.iter().map(|k| (*k).to_string()).collect());
-            if q.is_empty()
-                || lbl.to_lowercase().contains(&q)
-                || keys.iter().any(|k| k.to_lowercase().contains(&q))
-            {
-                matched.push((*act_id, *lbl, keys));
+            let custom_val = act_id.and_then(|id| s.custom_shortcuts.get(id)).map(String::as_str);
+            let is_modified = custom_val.is_some();
+            let is_unbound = custom_val.is_some_and(|v| v.eq_ignore_ascii_case("NONE") || v.trim().is_empty());
+            let keys: Vec<String> = match custom_val {
+                Some(_) if is_unbound => Vec::new(),
+                Some(v) => v.split('+').map(|p| p.trim().to_string()).collect(),
+                None => def_keys.iter().map(|k| (*k).to_string()).collect(),
+            };
+            let key_hit = keys.iter().any(|k| k.to_lowercase().contains(&q))
+                || (is_unbound && unbound_kw.contains(&q));
+            if q.is_empty() || lbl.to_lowercase().contains(&q) || key_hit {
+                matched.push((*act_id, *lbl, keys, is_modified, is_unbound));
             }
         }
         if matched.is_empty() {
@@ -3241,7 +4064,8 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
                     .pb(4.0),
             );
         }
-        for (act_id, lbl, keys) in matched {
+        let en = crate::i18n::is_en(&s.locale);
+        for (act_id, lbl, keys, is_modified, is_unbound) in matched {
             let is_rec = act_id.is_some_and(|id| s.shortcuts_ui.recording_id.as_deref() == Some(id));
             let caps: El = if is_rec {
                 row()
@@ -3251,7 +4075,16 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
                     .center()
                     .fill(d.blue.alpha(0.16))
                     .border(0.8, d.blue)
-                    .child(text("请按下快捷键…").font(type_xxs12(500.0)).color(d.blue))
+                    .child(text(if en { "Press shortcut…" } else { "请按下快捷键…" }).font(type_xxs12(500.0)).color(d.blue))
+                    .into()
+            } else if is_unbound {
+                row()
+                    .h(26.0)
+                    .px(10.0)
+                    .radius(10.0)
+                    .center()
+                    .fill(d.module_platform)
+                    .child(text(if en { "Unbound" } else { "未绑定" }).font(type_xxs12(400.0)).color(d.caption))
                     .into()
             } else {
                 let mut r_caps = row().gap(4.0).center_y();
@@ -3269,24 +4102,78 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
                 r_caps.into()
             };
             let right_el: El = if let Some(id) = act_id {
-                let id_owned = id.to_string();
-                row()
-                    .key(format!("shortcut-rec-{id}"))
-                    .role("button")
-                    .label(format!("自定义快捷键：{lbl}"))
-                    .focusable(true)
-                    .radius(10.0)
-                    .hover_fill(d.hover)
-                    .child(caps)
-                    .on_press(move |s: &mut State| {
-                        s.shortcuts_ui.recording_id =
-                            if s.shortcuts_ui.recording_id.as_deref() == Some(id_owned.as_str()) {
-                                None
-                            } else {
-                                Some(id_owned.clone())
-                            };
-                    })
-                    .into()
+                let id_rec = id.to_string();
+                let mut ctrls = row().gap(4.0).center_y();
+                if is_modified {
+                    let id_rst = id.to_string();
+                    ctrls = ctrls.child(
+                        row()
+                            .key(format!("shortcut-reset-{id}"))
+                            .role("button")
+                            .label(if en { format!("Reset default: {lbl}") } else { format!("恢复默认：{lbl}") })
+                            .focusable(true)
+                            .w(22.0)
+                            .h(22.0)
+                            .radius(6.0)
+                            .center()
+                            .hover_fill(d.hover)
+                            .help(if en { "Reset default" } else { "恢复默认" })
+                            .child(icon(&icons::REFRESH, 11.0).color(d.tertiary))
+                            .on_press(move |s: &mut State| {
+                                s.custom_shortcuts.remove(&id_rst);
+                                s.shortcuts_ui.conflict_msg = None;
+                                if s.shortcuts_ui.recording_id.as_deref() == Some(id_rst.as_str()) {
+                                    s.shortcuts_ui.recording_id = None;
+                                }
+                                crate::save_settings(s);
+                            }),
+                    );
+                }
+                if !is_unbound {
+                    let id_rem = id.to_string();
+                    ctrls = ctrls.child(
+                        row()
+                            .key(format!("shortcut-remove-{id}"))
+                            .role("button")
+                            .label(if en { format!("Unbind shortcut: {lbl}") } else { format!("移除快捷键：{lbl}") })
+                            .focusable(true)
+                            .w(22.0)
+                            .h(22.0)
+                            .radius(6.0)
+                            .center()
+                            .hover_fill(d.hover)
+                            .help(if en { "Unbind" } else { "移除绑定" })
+                            .child(icon(&icons::CLOSE, 10.0).color(d.tertiary))
+                            .on_press(move |s: &mut State| {
+                                s.custom_shortcuts.insert(id_rem.clone(), "NONE".to_string());
+                                s.shortcuts_ui.conflict_msg = None;
+                                if s.shortcuts_ui.recording_id.as_deref() == Some(id_rem.as_str()) {
+                                    s.shortcuts_ui.recording_id = None;
+                                }
+                                crate::save_settings(s);
+                            }),
+                    );
+                }
+                ctrls = ctrls.child(
+                    row()
+                        .key(format!("shortcut-rec-{id}"))
+                        .role("button")
+                        .label(if en { format!("Customize shortcut: {lbl}") } else { format!("自定义快捷键：{lbl}") })
+                        .focusable(true)
+                        .radius(10.0)
+                        .hover_fill(d.hover)
+                        .child(caps)
+                        .on_press(move |s: &mut State| {
+                            s.shortcuts_ui.conflict_msg = None;
+                            s.shortcuts_ui.recording_id =
+                                if s.shortcuts_ui.recording_id.as_deref() == Some(id_rec.as_str()) {
+                                    None
+                                } else {
+                                    Some(id_rec.clone())
+                                };
+                        }),
+                );
+                ctrls.into()
             } else {
                 caps
             };
@@ -3305,14 +4192,39 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
             );
         }
     }
+    let en = crate::i18n::is_en(&s.locale);
     if total_hits == 0 {
         list = list.child(
             col()
                 .w_full()
                 .py(48.0)
                 .center()
-                .child(text("没有匹配的快捷键").font(type_xs13(400.0)).color(d.tertiary)),
+                .child(text(if en { "No matching shortcuts" } else { "没有匹配的快捷键" }).font(type_xs13(400.0)).color(d.tertiary)),
         );
+    }
+
+    let reset_all_lbl = if en { "Reset all defaults" } else { "恢复全部默认" };
+    let mut reset_btn = row()
+        .key("shortcuts-reset-hint")
+        .role("button")
+        .label(reset_all_lbl)
+        .focusable(modified_count > 0)
+        .h(28.0)
+        .px(8.0)
+        .gap(6.0)
+        .radius(8.0)
+        .center_y()
+        .child(icon(&icons::REFRESH, 12.0).color(if modified_count > 0 { d.secondary } else { d.dimmed }))
+        .child(text(reset_all_lbl).font(type_xxs12(400.0)).color(if modified_count > 0 { d.secondary } else { d.dimmed }));
+    if modified_count > 0 {
+        reset_btn = reset_btn.hover_fill(d.hover).on_press(|s: &mut State| {
+            s.custom_shortcuts.clear();
+            s.shortcuts_ui.recording_id = None;
+            s.shortcuts_ui.conflict_msg = None;
+            crate::save_settings(s);
+            let msg = crate::i18n::tr(&s.locale, "已恢复全部默认快捷键", "All shortcuts reset to defaults");
+            crate::show_toast(s, msg);
+        });
     }
 
     let footer = row()
@@ -3321,36 +4233,37 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
         .px(24.0)
         .center_y()
         .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l2)
-        .child(
-            row()
-                .key("shortcuts-reset-hint")
-                .role("button")
-                .label("恢复全部默认")
-                .focusable(true)
-                .h(28.0)
-                .px(8.0)
-                .gap(6.0)
-                .radius(8.0)
-                .center_y()
-                .hover_fill(d.hover)
-                .child(icon(&icons::REFRESH, 12.0).color(d.secondary))
-                .child(text("恢复全部默认").font(type_xxs12(400.0)).color(d.secondary))
-                .on_press(|s: &mut State| {
-                    s.custom_shortcuts.clear();
-                    s.shortcuts_ui.recording_id = None;
-                    crate::save_settings(s);
-                    crate::show_toast(s, "已恢复全部默认快捷键");
-                }),
-        )
+        .child(reset_btn)
         .child(spacer())
-        .child(text("点击键位可录制自定义快捷键").font(type_xxs12(400.0)).color(d.caption));
+        .child(text(if en { "Click a shortcut badge to record custom binding" } else { "点击键位可录制自定义快捷键" }).font(type_xxs12(400.0)).color(d.caption));
 
-    let body = col()
+    let mut body = col()
         .w_full()
         .h(600.0)
         .min_h(0.0)
         .child(header)
-        .child(search_bar)
+        .child(search_bar);
+    if let Some(msg) = &s.shortcuts_ui.conflict_msg {
+        body = body.child(
+            row()
+                .w_full()
+                .px(20.0)
+                .pb(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .px(10.0)
+                        .py(6.0)
+                        .gap(6.0)
+                        .radius(8.0)
+                        .center_y()
+                        .fill(d.error_bg)
+                        .child(icon(&icons::WARNING_TRIANGLE, 12.0).color(d.error))
+                        .child(text(msg.clone()).font(type_xxs12(400.0)).color(d.error).wrap().grow(1.0).min_w(0.0)),
+                ),
+        );
+    }
+    let body = body
         .child(
             col()
                 .key("shortcuts-scroll")
@@ -3364,12 +4277,16 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
 
     push_headless_modal(
         "shortcuts",
-        "快捷键",
+        if en { "Keyboard shortcuts" } else { "快捷键" },
         480.0,
         24.0,
         true,
         body.into(),
-        |s: &mut State| s.shortcuts_ui.open = false,
+        |s: &mut State| {
+            s.shortcuts_ui.recording_id = None;
+            s.shortcuts_ui.conflict_msg = None;
+            s.shortcuts_ui.open = false;
+        },
         s.dark,
         layers,
     );
@@ -3383,6 +4300,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
     }
     let d = dsw(s.dark);
     let dp = &s.dir_picker;
+    let en = crate::i18n::is_en(&s.locale);
 
     let mut header = col()
         .w_full()
@@ -3391,7 +4309,11 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
         .pb(10.0)
         .gap(8.0)
         .border_sides([0.0, 0.0, 0.5, 0.0], d.border_l3)
-        .child(text("选择工作区目录").font(type_s16(500.0)).color(d.text));
+        .child(
+            text(if en { "Choose workspace directory" } else { "选择工作区目录" })
+                .font(type_s16(500.0))
+                .color(d.text),
+        );
 
     if dp.editing_path {
         header = header.child(
@@ -3407,9 +4329,12 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                 .child(
                     text_input(&dp.path_edit, type_xs13(500.0))
                         .key("dp-path-input")
-                        .label("输入目录路径")
+                        .label(if en { "Directory path" } else { "输入目录路径" })
                         .color(d.text)
-                        .placeholder("输入路径并回车前往…", d.caption)
+                        .placeholder(
+                            if en { "Enter path and press Enter…" } else { "输入路径并回车前往…" },
+                            d.caption,
+                        )
                         .grow(1.0)
                         .min_w(0.0)
                         .on_edit(|s: &mut State| &mut s.dir_picker.path_edit)
@@ -3423,7 +4348,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                         }),
                 )
                 .child(
-                    chip_btn("dp-path-go".into(), "前往".into(), true, d).on_press(
+                    chip_btn("dp-path-go".into(), if en { "Go" } else { "前往" }.into(), true, d).on_press(
                         |s: &mut State| {
                             let p = s.dir_picker.path_edit.text.trim().to_string();
                             if !p.is_empty() {
@@ -3447,18 +4372,19 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
             .hover_fill(d.hover);
         if let Some(listing) = &dp.listing {
             let home_p = listing.home.clone();
+            let home_lbl = if en { "Home" } else { "主目录" };
             crumb_bar = crumb_bar.child(
                 row()
                     .key("dp-home-btn")
                     .role("button")
-                    .label("主目录")
+                    .label(home_lbl)
                     .focusable(true)
                     .px(6.0)
                     .h(22.0)
                     .radius(6.0)
                     .center_y()
                     .hover_fill(d.hover)
-                    .child(text("主目录").font(type_xs13(500.0)).color(d.tertiary))
+                    .child(text(home_lbl).font(type_xs13(500.0)).color(d.tertiary))
                     .on_press(move |s: &mut State| {
                         s.dir_picker.loading = true;
                         s.dir_picker.preview_children = None;
@@ -3498,7 +4424,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
             row()
                 .key("dp-edit-path")
                 .role("button")
-                .label("编辑路径")
+                .label(if en { "Edit path" } else { "编辑路径" })
                 .focusable(true)
                 .w(24.0)
                 .h(24.0)
@@ -3541,9 +4467,9 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                         .child(
                             text_input(&dp.new_folder_edit, type_xs13(400.0))
                                 .key("dp-new-folder-input")
-                                .label("新文件夹名称")
+                                .label(if en { "New folder name" } else { "新文件夹名称" })
                                 .color(d.text)
-                                .placeholder("新文件夹名称", d.caption)
+                                .placeholder(if en { "New folder name" } else { "新文件夹名称" }, d.caption)
                                 .grow(1.0)
                                 .min_w(0.0)
                                 .on_edit(|s: &mut State| &mut s.dir_picker.new_folder_edit)
@@ -3559,7 +4485,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                         ),
                 )
                 .child(
-                    chip_btn("dp-mkdir-confirm".into(), "创建".into(), true, d).on_press(
+                    chip_btn("dp-mkdir-confirm".into(), if en { "Create" } else { "创建" }.into(), true, d).on_press(
                         move |s: &mut State| {
                             let n = s.dir_picker.new_folder_edit.text.trim().to_string();
                             if !n.is_empty() && !parent_mkdir.is_empty() {
@@ -3592,9 +4518,14 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                 .w_full()
                 .grow(1.0)
                 .center()
-                .child(text("正在读取目录…").font(type_xs13(400.0)).color(d.tertiary)),
+                .child(
+                    text(crate::i18n::tr(&s.locale, "正在读取目录…", "Loading folder…"))
+                        .font(type_xs13(400.0))
+                        .color(d.tertiary),
+                ),
         );
     } else if let Some(listing) = &dp.listing {
+        let en = crate::i18n::is_en(&s.locale);
         let mut left_list = col().w_full().gap(2.0);
         let mut shown = 0usize;
         for (ei, entry) in listing.entries.iter().enumerate() {
@@ -3663,12 +4594,16 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                     .w_full()
                     .py(36.0)
                     .center()
-                    .child(text("此目录没有子文件夹").font(type_xs13(400.0)).color(d.tertiary)),
+                    .child(
+                        text(if en { "No subfolders in this directory" } else { "此目录没有子文件夹" })
+                            .font(type_xs13(400.0))
+                            .color(d.tertiary),
+                    ),
             );
         }
         if listing.truncated {
             left_list = left_list.child(
-                text("目录条目过多，仅显示部分结果")
+                text(if en { "Too many entries; showing partial results" } else { "目录条目过多，仅显示部分结果" })
                     .font(type_t11(400.0))
                     .color(d.caption)
                     .px(8.0)
@@ -3693,7 +4628,11 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                         .w_full()
                         .py(36.0)
                         .center()
-                        .child(text("此目录没有子文件夹").font(type_xs13(400.0)).color(d.tertiary)),
+                        .child(
+                            text(if en { "No subfolders in this directory" } else { "此目录没有子文件夹" })
+                                .font(type_xs13(400.0))
+                                .color(d.tertiary),
+                        ),
                 );
             } else {
                 for (ci, child_name) in child_names.iter().enumerate() {
@@ -3738,7 +4677,15 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                     .w_full()
                     .py(36.0)
                     .center()
-                    .child(text("选择左侧文件夹可预览子目录，再次点击进入").font(type_t11(400.0)).color(d.tertiary)),
+                    .child(
+                        text(if en {
+                            "Select a folder on the left to preview, click again to enter"
+                        } else {
+                            "选择左侧文件夹可预览子目录，再次点击进入"
+                        })
+                            .font(type_t11(400.0))
+                            .color(d.tertiary),
+                    ),
             );
         }
         let col2 = col()
@@ -3766,6 +4713,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
     };
     let target = dp.target;
 
+    let en = crate::i18n::is_en(&s.locale);
     let footer = row()
         .w_full()
         .px(24.0)
@@ -3774,18 +4722,27 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
         .center_y()
         .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l3)
         .child(
-            btn_md("dp-new-folder".into(), "+ 新建文件夹", false, d).on_press(
-                |s: &mut State| {
-                    s.dir_picker.creating_folder = !s.dir_picker.creating_folder;
-                    s.dir_picker.new_folder_edit = text_edit_from("未命名文件夹");
-                },
-            ),
+            btn_md(
+                "dp-new-folder".into(),
+                if en { "+ New folder" } else { "+ 新建文件夹" },
+                false,
+                d,
+            )
+            .on_press(|s: &mut State| {
+                s.dir_picker.creating_folder = !s.dir_picker.creating_folder;
+                let def_name = if crate::i18n::is_en(&s.locale) {
+                    "Untitled folder"
+                } else {
+                    "未命名文件夹"
+                };
+                s.dir_picker.new_folder_edit = text_edit_from(def_name);
+            }),
         )
         .child(
             row()
                 .key("dp-toggle-hidden")
                 .role("button")
-                .label("显示隐藏文件")
+                .label(if en { "Show hidden files" } else { "显示隐藏文件" })
                 .focusable(true)
                 .h(36.0)
                 .px(10.0)
@@ -3795,24 +4752,37 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                 .fill(if dp.show_hidden { d.hover } else { Color::TRANSPARENT })
                 .hover_fill(d.hover)
                 .child(icon(&icons::EYE, 14.0).color(if dp.show_hidden { d.blue } else { d.secondary }))
-                .child(text("显示隐藏文件").font(type_xs13(400.0)).color(d.secondary))
+                .child(
+                    text(if en { "Show hidden files" } else { "显示隐藏文件" })
+                        .font(type_xs13(400.0))
+                        .color(d.secondary),
+                )
                 .on_press(|s: &mut State| s.dir_picker.show_hidden = !s.dir_picker.show_hidden),
         )
         .child(
             row()
                 .key("dp-native-fallback")
                 .role("button")
-                .label("系统弹窗")
+                .label(if en { "System dialog" } else { "系统弹窗" })
                 .focusable(true)
                 .h(36.0)
                 .px(10.0)
                 .radius(10.0)
                 .center_y()
                 .hover_fill(d.hover)
-                .child(text("系统弹窗").font(type_xs13(400.0)).color(d.tertiary))
-                .on_press_tx(move |_s: &mut State, tx| {
+                .child(
+                    text(if en { "System dialog" } else { "系统弹窗" })
+                        .font(type_xs13(400.0))
+                        .color(d.tertiary),
+                )
+                .on_press_tx(move |s: &mut State, tx| {
                     let options = rune::FileDialogOptions {
-                        title: "选择工作区目录".into(),
+                        title: if crate::i18n::is_en(&s.locale) {
+                            "Choose workspace directory"
+                        } else {
+                            "选择工作区目录"
+                        }
+                        .into(),
                         ..Default::default()
                     };
                     tx.open_folder(options, move |s: &mut State, res, _| {
@@ -3829,11 +4799,11 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
         )
         .child(spacer())
         .child(
-            btn_md("dp-cancel".into(), "取消", false, d)
+            btn_md("dp-cancel".into(), if en { "Cancel" } else { "取消" }, false, d)
                 .on_press(|s: &mut State| s.dir_picker.open = false),
         )
         .child(
-            btn_md("dp-confirm-open".into(), "打开", true, d).on_press(
+            btn_md("dp-confirm-open".into(), if en { "Open" } else { "打开" }, true, d).on_press(
                 move |s: &mut State| {
                     if cur_open.is_empty() {
                         return;
@@ -3857,7 +4827,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
 
     push_headless_modal(
         "dir-picker",
-        "选择工作区目录",
+        if en { "Choose workspace directory" } else { "选择工作区目录" },
         680.0,
         28.0,
         true,

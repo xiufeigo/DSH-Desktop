@@ -153,12 +153,13 @@ pub fn cached_png_icon(key: &str, png: &[u8]) -> Option<rune::Pixels> {
     Some(p)
 }
 
-/// /open-in-app 支持应用的官方中文展示名称（dsh-client-ui-open-in-app 词典全集）。
-pub fn open_in_app_label(id: &str) -> &str {
+/// /open-in-app 支持应用的展示名称（dsh-client-ui-open-in-app 词典全集，按 locale 本地化）。
+pub fn open_in_app_label_for<'a>(id: &'a str, locale: &str) -> &'a str {
+    let en = crate::i18n::is_en(locale);
     match id {
-        "finder" => "访达",
-        "explorer" => "文件资源管理器",
-        "filemanager" => "文件管理器",
+        "finder" => if en { "Finder" } else { "访达" },
+        "explorer" => if en { "File Explorer" } else { "文件资源管理器" },
+        "filemanager" => if en { "File Manager" } else { "文件管理器" },
         "cursor" => "Cursor",
         "vscode" => "VS Code",
         "vscodeinsiders" => "VS Code Insiders",
@@ -185,13 +186,18 @@ pub fn open_in_app_label(id: &str) -> &str {
         "warp" => "Warp",
         "iterm" => "iTerm2",
         "kitty" => "Kitty",
-        "terminal" => "终端",
-        "windowsterminal" => "Windows 终端",
+        "terminal" => if en { "Terminal" } else { "终端" },
+        "windowsterminal" => if en { "Windows Terminal" } else { "Windows 终端" },
         "gitbash" => "Git Bash",
         "gnometerminal" => "GNOME Terminal",
         "konsole" => "Konsole",
         other => other,
     }
+}
+
+/// /open-in-app 支持应用的官方中文展示名称（dsh-client-ui-open-in-app 词典全集）。
+pub fn open_in_app_label(id: &str) -> &str {
+    open_in_app_label_for(id, "zh")
 }
 
 pub static COMPASS: Icon = Icon::svg(

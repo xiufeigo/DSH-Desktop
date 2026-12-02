@@ -35,7 +35,10 @@ pub(crate) enum BrowserCmd {
     Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: u32 },
     Key { down: bool, key: String, text: Option<String>, mods: u32 },
     InsertText(String),
+    ImePreedit(String),
     SetSandbox(bool),
+    SetColorScheme(bool),
+    SetZoom(f32),
     Close,
 }
 
@@ -56,6 +59,10 @@ pub(crate) enum BrowserEvent {
         tab_id: u64,
         url: String,
     },
+    PopupRequested {
+        tab_id: u64,
+        url: String,
+    },
     Error {
         tab_id: u64,
         message: String,
@@ -66,6 +73,7 @@ struct ChromiumProc {
     child: Child,
     port: u16,
     browser_ws: String,
+    profile_dir: PathBuf,
 }
 
 impl ChromiumProc {
@@ -76,6 +84,7 @@ impl ChromiumProc {
     fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.profile_dir);
     }
 }
 
@@ -197,6 +206,14 @@ impl BrowserEngine {
         }
     }
 
+    pub(crate) fn broadcast(&self, cmd: BrowserCmd) {
+        if let Ok(guard) = self.inner.lock() {
+            for tx in guard.tabs.values() {
+                let _ = tx.send(cmd.clone());
+            }
+        }
+    }
+
     pub(crate) fn close_tab(&self, tab_id: u64) {
         if let Ok(mut guard) = self.inner.lock()
             && let Some(tx) = guard.tabs.remove(&tab_id)
@@ -290,6 +307,7 @@ fn ensure_chromium(inner: &Arc<Mutex<EngineInner>>) -> Result<(u16, String), Str
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&profile_dir);
             return Err("等待 Chromium DevTools 端口超时。".to_string());
         }
     };
@@ -314,6 +332,7 @@ fn ensure_chromium(inner: &Arc<Mutex<EngineInner>>) -> Result<(u16, String), Str
             child,
             port,
             browser_ws: browser_ws.clone(),
+            profile_dir,
         });
     }
     Ok((port, browser_ws))
@@ -562,6 +581,10 @@ fn run_tab_worker(
                 BrowserCmd::Key { down, key, text, mods } => {
                     let ty = if down { "keyDown" } else { "keyUp" };
                     let mut p = json!({"type": ty, "key": key, "modifiers": mods});
+                    if let Some(vk) = cdp_virtual_key_code(&key) {
+                        p["windowsVirtualKeyCode"] = json!(vk);
+                        p["nativeVirtualKeyCode"] = json!(vk);
+                    }
                     if down && let Some(t) = text {
                         p["text"] = json!(t);
                         p["unmodifiedText"] = json!(t);
@@ -571,12 +594,40 @@ fn run_tab_worker(
                 BrowserCmd::InsertText(t) => {
                     send_cdp(&mut ws, "Input.insertText", json!({"text": t}));
                 }
+                BrowserCmd::ImePreedit(t) => {
+                    let pos = t.chars().count();
+                    send_cdp(
+                        &mut ws,
+                        "Input.imeSetComposition",
+                        json!({"text": t, "selectionStart": pos, "selectionEnd": pos}),
+                    );
+                }
                 BrowserCmd::SetSandbox(on) => {
                     sandbox = on;
                     send_cdp(
                         &mut ws,
                         "Page.setDownloadBehavior",
                         json!({"behavior": if sandbox { "deny" } else { "default" }}),
+                    );
+                }
+                BrowserCmd::SetColorScheme(dark) => {
+                    send_cdp(
+                        &mut ws,
+                        "Emulation.setEmulatedMedia",
+                        json!({
+                            "features": [{
+                                "name": "prefers-color-scheme",
+                                "value": if dark { "dark" } else { "light" }
+                            }]
+                        }),
+                    );
+                }
+                BrowserCmd::SetZoom(z) => {
+                    let clamped = z.clamp(0.5, 2.0);
+                    send_cdp(
+                        &mut ws,
+                        "Runtime.evaluate",
+                        json!({"expression": format!("document.documentElement.style.zoom = '{clamped:.2}'")}),
                     );
                 }
             }
@@ -597,9 +648,13 @@ fn run_tab_worker(
                             if let Some(arr) = entries
                                 && !arr.is_empty()
                             {
+                                let first_real = arr
+                                    .iter()
+                                    .position(|e| e.get("url").and_then(Value::as_str) != Some("about:blank"))
+                                    .unwrap_or(0);
                                 match act {
                                     PendingHistAction::Back => {
-                                        if idx > 0
+                                        if idx > first_real
                                             && let Some(eid) = arr[idx - 1].get("id").and_then(Value::as_i64)
                                         {
                                             send_cdp(&mut ws, "Page.navigateToHistoryEntry", json!({"entryId": eid}));
@@ -625,7 +680,7 @@ fn run_tab_worker(
                                             tab_id,
                                             url,
                                             title,
-                                            can_go_back: idx > 0,
+                                            can_go_back: idx > first_real,
                                             can_go_forward: idx + 1 < arr.len(),
                                         },
                                     );
@@ -673,17 +728,25 @@ fn run_tab_worker(
                                     .get("frame")
                                     .and_then(|f| f.get("parentId"))
                                     .is_none();
+                            let nav_url = params
+                                .get("frame")
+                                .and_then(|f| f.get("url"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
                             if is_top {
                                 if method == "Page.loadEventFired" {
                                     emit(&event_tx, &waker, BrowserEvent::Loading { tab_id, loading: false });
                                 }
-                                let id = send_cdp(&mut ws, "Page.getNavigationHistory", json!({}));
-                                hist_reqs.insert(id, PendingHistAction::UpdateOnly);
+                                if method != "Page.frameNavigated" || (nav_url != "about:blank" && !nav_url.is_empty()) {
+                                    let id = send_cdp(&mut ws, "Page.getNavigationHistory", json!({}));
+                                    hist_reqs.insert(id, PendingHistAction::UpdateOnly);
+                                }
                             }
                         }
                         "Page.javascriptDialogOpening" => {
+                            // Always dismiss JS dialogs in headless engine to prevent CDP deadlock
+                            send_cdp(&mut ws, "Page.handleJavaScriptDialog", json!({"accept": false}));
                             if sandbox {
-                                send_cdp(&mut ws, "Page.handleJavaScriptDialog", json!({"accept": false}));
                                 let msg = params.get("message").and_then(Value::as_str).unwrap_or("对话框");
                                 emit(
                                     &event_tx,
@@ -696,15 +759,18 @@ fn run_tab_worker(
                             }
                         }
                         "Target.targetCreated" => {
-                            if sandbox
-                                && let Some(ti) = params.get("targetInfo")
+                            if let Some(ti) = params.get("targetInfo")
                                 && ti.get("openerId").and_then(Value::as_str) == Some(target_id.as_str())
                             {
                                 let pop_url = ti.get("url").and_then(Value::as_str).unwrap_or("").to_string();
                                 if let Some(tid) = ti.get("targetId").and_then(Value::as_str) {
                                     send_cdp(&mut ws, "Target.closeTarget", json!({"targetId": tid}));
                                 }
-                                emit(&event_tx, &waker, BrowserEvent::PopupBlocked { tab_id, url: pop_url });
+                                if sandbox {
+                                    emit(&event_tx, &waker, BrowserEvent::PopupBlocked { tab_id, url: pop_url });
+                                } else if !pop_url.is_empty() && pop_url != "about:blank" {
+                                    emit(&event_tx, &waker, BrowserEvent::PopupRequested { tab_id, url: pop_url });
+                                }
                             }
                         }
                         _ => {}
@@ -719,6 +785,52 @@ fn run_tab_worker(
                 Err(_) => return,
             }
         }
+    }
+}
+
+fn cdp_virtual_key_code(key: &str) -> Option<u32> {
+    match key {
+        "Backspace" => Some(8),
+        "Tab" => Some(9),
+        "Enter" => Some(13),
+        "Escape" => Some(27),
+        "PageUp" => Some(33),
+        "PageDown" => Some(34),
+        "End" => Some(35),
+        "Home" => Some(36),
+        "ArrowLeft" => Some(37),
+        "ArrowUp" => Some(38),
+        "ArrowRight" => Some(39),
+        "ArrowDown" => Some(40),
+        "Insert" => Some(45),
+        "Delete" => Some(46),
+        _ if key.starts_with('F') => key[1..]
+            .parse::<u32>()
+            .ok()
+            .and_then(|n| (1..=12).contains(&n).then_some(111 + n)),
+        _ if key.len() == 1 => {
+            let b = key.as_bytes()[0];
+            if b.is_ascii_alphanumeric() {
+                Some(b.to_ascii_uppercase() as u32)
+            } else {
+                match b {
+                    b' ' => Some(32),
+                    b';' => Some(186),
+                    b'=' => Some(187),
+                    b',' => Some(188),
+                    b'-' => Some(189),
+                    b'.' => Some(190),
+                    b'/' => Some(191),
+                    b'`' => Some(192),
+                    b'[' => Some(219),
+                    b'\\' => Some(220),
+                    b']' => Some(221),
+                    b'\'' => Some(222),
+                    _ => None,
+                }
+            }
+        }
+        _ => None,
     }
 }
 

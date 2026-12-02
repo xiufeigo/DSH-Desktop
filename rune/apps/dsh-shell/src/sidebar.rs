@@ -7,7 +7,7 @@ use crate::theme::{
 };
 use crate::{
     ArchivedFilter, Conn, SessionOrderBy, State, WorkspaceGroupBy, commit_rename,
-    commit_ws_rename, rel_time_compact, save_settings,
+    commit_ws_rename, rel_time_compact_in, save_settings,
 };
 use rune::{Color, El, LoopSpec, ScrollSpec, TextEdit, col, el, icon, row, spacer, text, text_input};
 use rune_kit::{Menu, MenuItem, Placement};
@@ -75,19 +75,19 @@ fn state_dot_el(dot: DotState, dark: bool) -> El {
     }
 }
 
-fn display_title(info: &SessionInfo) -> String {
+fn display_title_for(info: &SessionInfo, locale: &str) -> String {
     if info.blank {
-        "新会话".to_string()
+        crate::i18n::tr(locale, "新会话", "New Chat").to_string()
     } else if info.title.is_empty() {
-        "未命名".to_string()
+        crate::i18n::tr(locale, "未命名", "Untitled").to_string()
     } else {
         info.title.clone()
     }
 }
 
-fn display_ws_title(ws: &net::WorkspaceInfo) -> String {
+fn display_ws_title_for(ws: &net::WorkspaceInfo, locale: &str) -> String {
     if ws.title == "default-workspace" {
-        "默认工作区".to_string()
+        crate::i18n::tr(locale, "默认工作区", "Default Workspace").to_string()
     } else {
         ws.title.clone()
     }
@@ -174,7 +174,7 @@ fn session_row(
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
     let on = s.selected.as_deref() == Some(info.id.as_str());
-    let title = display_title(info);
+    let title = display_title_for(info, &s.locale);
 
     // 运行中会话归档二段确认（无 modal 退化 path——后续 Wave 2 可升 Modal）。
     if s.archive_armed.as_deref() == Some(info.id.as_str()) {
@@ -189,20 +189,20 @@ fn session_row(
             .radius(12.0)
             .center_y()
             .fill(d.error_bg)
-            .child(text("归档？").font(type_xxs12(500.0)).color(d.error))
+            .child(text(crate::i18n::tr(&s.locale, "归档？", "Archive?")).font(type_xxs12(500.0)).color(d.error))
             .child(spacer())
             .child(
                 row()
                     .key(format!("arch-yes-{index}"))
                     .role("button")
-                    .label("确认归档")
+                    .label(crate::i18n::tr(&s.locale, "确认归档", "Confirm archive"))
                     .focusable(true)
                     .h(22.0)
                     .px(8.0)
                     .radius(6.0)
                     .center_y()
                     .fill(d.error)
-                    .child(text("归档").font(type_xxs12(500.0)).color(Color::WHITE))
+                    .child(text(crate::i18n::tr(&s.locale, "归档", "Archive")).font(type_xxs12(500.0)).color(Color::WHITE))
                     .on_press(move |s: &mut State| {
                         s.archive_armed = None;
                         s.pending_archive_toast = Some(id_yes.clone());
@@ -216,7 +216,7 @@ fn session_row(
                 row()
                     .key(format!("arch-no-{index}"))
                     .role("button")
-                    .label("取消归档")
+                    .label(crate::i18n::tr(&s.locale, "取消归档", "Cancel archive"))
                     .focusable(true)
                     .h(22.0)
                     .px(6.0)
@@ -235,12 +235,20 @@ fn session_row(
         let id_commit2 = info.id.clone();
         let field = text_input(&s.rename_edit, type_s14_row(400.0))
             .key(format!("rename-input-{index}"))
-            .label("重命名会话")
+            .label(crate::i18n::tr(&s.locale, "重命名会话", "Rename chat"))
             .single_line()
             .grow(1.0)
             .min_w(0.0)
             .color(d.text)
             .on_edit(|s: &mut State| &mut s.rename_edit)
+            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx| {
+                if matches!(ev.key, rune::Key::Escape) {
+                    s.renaming = None;
+                    s.rename_edit = TextEdit::default();
+                    return true;
+                }
+                false
+            })
             .on_submit(move |s: &mut State, _tx| {
                 commit_rename(s, &id_commit);
             });
@@ -260,7 +268,7 @@ fn session_row(
                 row()
                     .key(format!("rename-yes-{index}"))
                     .role("button")
-                    .label("确认重命名")
+                    .label(crate::i18n::tr(&s.locale, "确认重命名", "Confirm rename"))
                     .focusable(true)
                     .w(20.0)
                     .h(20.0)
@@ -274,7 +282,7 @@ fn session_row(
                 row()
                     .key(format!("rename-no-{index}"))
                     .role("button")
-                    .label("取消重命名")
+                    .label(crate::i18n::tr(&s.locale, "取消重命名", "Cancel rename"))
                     .focusable(true)
                     .w(20.0)
                     .h(20.0)
@@ -360,9 +368,9 @@ fn session_row(
     // 静止态右侧：时间戳 / 待审批标签 + 非交互 pinned 指示图标
     if !actions_visible {
         let (trailing_text, trailing_color) = match dot {
-            DotState::WarningApproval => ("待审批".to_string(), d.warn_label),
-            DotState::WarningQuestion => ("待回答".to_string(), d.warn_label),
-            _ => (rel_time_compact(info.updated_at), d.tertiary),
+            DotState::WarningApproval => (crate::i18n::tr(&s.locale, "待审批", "Approval").to_string(), d.warn_label),
+            DotState::WarningQuestion => (crate::i18n::tr(&s.locale, "待回答", "Question").to_string(), d.warn_label),
+            _ => (rel_time_compact_in(info.updated_at, &s.locale), d.tertiary),
         };
         if !trailing_text.is_empty() {
             r = r.child(
@@ -405,15 +413,24 @@ fn session_row(
     let id_ren_menu = info.id.clone();
     let id_fork_menu = info.id.clone();
     let id_arch_menu = info.id.clone();
+    let menu_a11y = if crate::i18n::is_en(&s.locale) {
+        format!("Actions for chat “{title}”")
+    } else {
+        format!("会话“{title}”的操作")
+    };
     let mut menu = Menu::new(format!("session-menu-{index}"))
-        .label(format!("会话“{title}”的操作"))
+        .label(menu_a11y.clone())
         .trigger(menu_trigger)
         .open(menu_open)
         .placement(Placement::BottomEnd)
         .min_width(172.0);
     if !is_archived {
         menu = menu.item(
-            MenuItem::new(if is_pinned { "取消置顶" } else { "置顶会话" })
+            MenuItem::new(if is_pinned {
+                crate::i18n::tr(&s.locale, "取消置顶", "Unpin chat")
+            } else {
+                crate::i18n::tr(&s.locale, "置顶会话", "Pin chat")
+            })
                 .key(format!("pin-item-{index}"))
                 .lead(
                     icon(
@@ -442,7 +459,7 @@ fn session_row(
     }
     menu = menu
         .item(
-            MenuItem::new("重命名")
+            MenuItem::new(crate::i18n::tr(&s.locale, "重命名", "Rename"))
                 .key(format!("rename-item-{index}"))
                 .lead(icon(&icons::EDIT, 14.0).color(d.menu_icon))
                 .on_select(move |s: &mut State| {
@@ -455,10 +472,11 @@ fn session_row(
                     let len = edit.text.len();
                     edit.set_selection(0, len);
                     s.rename_edit = edit;
+                    s.pending_focus_key = Some(format!("rename-input-{index}"));
                 }),
         )
         .item(
-            MenuItem::new("分叉会话")
+            MenuItem::new(crate::i18n::tr(&s.locale, "分叉会话", "Fork chat"))
                 .key(format!("fork-item-{index}"))
                 .lead(icon(&icons::BRANCH, 14.0).color(d.menu_icon))
                 .on_select(move |s: &mut State| {
@@ -470,7 +488,11 @@ fn session_row(
                 }),
         )
         .item(
-            MenuItem::new(if is_archived { "取消归档" } else { "归档会话" })
+            MenuItem::new(if is_archived {
+                crate::i18n::tr(&s.locale, "取消归档", "Unarchive")
+            } else {
+                crate::i18n::tr(&s.locale, "归档会话", "Archive chat")
+            })
                 .key(format!("archive-item-{index}"))
                 .lead(
                     icon(
@@ -505,7 +527,7 @@ fn session_row(
         .on_close(|s: &mut State| s.session_menu_open = None)
         .build(&kit, layers)
         .role("button")
-        .label(format!("会话“{title}”的操作"))
+        .label(menu_a11y)
         .focusable(actions_visible)
         .on_press(move |s: &mut State| {
             if s.session_menu_open.as_deref() == Some(id_menu.as_str()) {
@@ -520,7 +542,11 @@ fn session_row(
         row()
             .key(format!("arch-arm-{index}"))
             .role("button")
-            .label(if is_archived { "取消归档" } else { "归档会话" })
+            .label(if is_archived {
+                crate::i18n::tr(&s.locale, "取消归档", "Unarchive")
+            } else {
+                crate::i18n::tr(&s.locale, "归档会话", "Archive chat")
+            })
             .focusable(true)
             .w(20.0)
             .h(20.0)
@@ -562,7 +588,11 @@ fn session_row(
         row()
             .key(format!("pin-arm-{index}"))
             .role("button")
-            .label(if is_pinned { "取消置顶会话" } else { "置顶会话" })
+            .label(if is_pinned {
+                crate::i18n::tr(&s.locale, "取消置顶会话", "Unpin chat")
+            } else {
+                crate::i18n::tr(&s.locale, "置顶会话", "Pin chat")
+            })
             .focusable(true)
             .w(20.0)
             .h(20.0)
@@ -598,6 +628,7 @@ fn session_row(
     let mut actions_row = row().center_y().gap(if actions_visible { 10.0 } else { 0.0 });
     actions_row = actions_row.child(menu_el).child(arch_quick_el).child(pin_quick_el);
 
+    let title_dbl = info.title.clone();
     r.child(actions_row)
         .on_hover_change(move |s: &mut State, inside, _tx| {
             if inside {
@@ -607,7 +638,26 @@ fn session_row(
             }
         })
         .on_press(move |s: &mut State| {
-            if !is_archived {
+            if is_archived {
+                return;
+            }
+            let now = std::time::Instant::now();
+            let double_click = s.last_session_click.as_ref().is_some_and(|(prev, t0)| {
+                prev == &id_sel && now.duration_since(*t0) <= std::time::Duration::from_millis(400)
+            });
+            if double_click {
+                s.last_session_click = None;
+                s.renaming = Some(id_sel.clone());
+                s.renaming_ws = None;
+                s.archive_armed = None;
+                let mut edit = TextEdit::default();
+                edit.insert(&title_dbl);
+                let len = edit.text.len();
+                edit.set_selection(0, len);
+                s.rename_edit = edit;
+                s.pending_focus_key = Some(format!("rename-input-{index}"));
+            } else {
+                s.last_session_click = Some((id_sel.clone(), now));
                 s.select_session(id_sel.clone());
             }
         })
@@ -696,15 +746,15 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .center_y()
                 .hover_fill(d.hover)
                 .child(icon(&icons::SETTINGS_MEDIUM, 16.0).color(d.text))
-                .child(text("设置").font(type_s14_row(400.0)).color(d.text))
+                .child(text(crate::i18n::tr(&s.locale, "设置", "Settings")).font(type_s14_row(400.0)).color(d.text))
         };
 
         let conn_pill = match &s.conn {
             Conn::Reconnecting(_) | Conn::Failed(_) => {
                 let label = if matches!(s.conn, Conn::Reconnecting(_)) {
-                    "重连中"
+                    crate::i18n::tr(&s.locale, "重连中", "Reconnecting")
                 } else {
-                    "未连接"
+                    crate::i18n::tr(&s.locale, "未连接", "Offline")
                 };
                 Some(
                     row()
@@ -721,13 +771,13 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
 
         let footer_btn: El = if signed_in {
             Menu::new("account-menu")
-                .label(format!("账号 {display}"))
+                .label(format!("{}{display}", crate::i18n::tr(&s.locale, "账号 ", "Account ")))
                 .trigger(trigger)
                 .open(s.account_menu_open)
                 .placement(Placement::TopStart)
                 .min_width(184.0)
                 .item(
-                    MenuItem::new("设置")
+                    MenuItem::new(crate::i18n::tr(&s.locale, "设置", "Settings"))
                         .key("account-menu-settings")
                         .lead(icon(&icons::SETTINGS_REGULAR, 16.0).color(d.menu_icon))
                         .shortcut("Ctrl+,")
@@ -737,7 +787,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         }),
                 )
                 .item(
-                    MenuItem::new("账号与余额")
+                    MenuItem::new(crate::i18n::tr(&s.locale, "账号与余额", "Account & Balance"))
                         .key("account-menu-account")
                         .lead(icon(&icons::USER, 16.0).color(d.menu_icon))
                         .on_select(|s: &mut State| {
@@ -746,7 +796,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         }),
                 )
                 .item(
-                    MenuItem::new("意见反馈")
+                    MenuItem::new(crate::i18n::tr(&s.locale, "意见反馈", "Feedback"))
                         .key("account-menu-feedback")
                         .lead(icon(&icons::RIGHT_UP, 16.0).color(d.menu_icon))
                         .on_select(|s: &mut State| {
@@ -755,25 +805,25 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         }),
                 )
                 .item(
-                    MenuItem::new("退出登录")
+                    MenuItem::new(crate::i18n::tr(&s.locale, "退出登录", "Sign out"))
                         .key("account-menu-signout")
                         .lead(icon(&icons::POWER, 16.0).color(d.error))
                         .on_select(|s: &mut State| {
                             s.account_menu_open = false;
-                            s.sign_out_dialog_open = true;
+                            s.open_sign_out_dialog();
                         }),
                 )
                 .on_close(|s: &mut State| s.account_menu_open = false)
                 .build(&kit, layers)
                 .role("button")
-                .label(format!("账号 {display}"))
+                .label(format!("{}{display}", crate::i18n::tr(&s.locale, "账号 ", "Account ")))
                 .focusable(true)
                 .on_press(|s: &mut State| s.account_menu_open = !s.account_menu_open)
                 .into()
         } else {
             trigger
                 .role("button")
-                .label("设置")
+                .label(crate::i18n::tr(&s.locale, "设置", "Settings"))
                 .focusable(true)
                 .on_press(|s: &mut State| {
                     s.open_settings("通用设置");
@@ -805,7 +855,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     row()
                         .key("rail-brand")
                         .role("button")
-                        .label("打开侧边栏")
+                        .label(crate::i18n::tr(&s.locale, "打开侧边栏", "Open sidebar"))
                         .focusable(true)
                         .w(36.0)
                         .h(36.0)
@@ -828,7 +878,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     row()
                         .key("rail-new-session")
                         .role("button")
-                        .label("新会话")
+                        .label(crate::i18n::tr(&s.locale, "新会话", "New Chat"))
                         .focusable(true)
                         .w(36.0)
                         .h(36.0)
@@ -838,7 +888,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .child(icon(&icons::NEW_CHAT_REGULAR, 18.0).color(d.text))
                         .on_press(|s: &mut State| {
                             let cwd = s.new_session_cwd.text.trim().to_string();
-                            s.send(Cmd::CreateSession { cwd });
+                            s.create_or_reuse_blank_session(cwd);
                         }),
                 ),
             )
@@ -852,7 +902,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         row()
                             .key("rail-plugins")
                             .role("button")
-                            .label("插件")
+                            .label(crate::i18n::tr(&s.locale, "插件", "Plugins"))
                             .focusable(true)
                             .w(36.0)
                             .h(36.0)
@@ -873,7 +923,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         row()
                             .key("rail-schedules")
                             .role("button")
-                            .label("自动化任务")
+                            .label(crate::i18n::tr(&s.locale, "自动化任务", "Automations"))
                             .focusable(true)
                             .w(36.0)
                             .h(36.0)
@@ -896,7 +946,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     row()
                         .key("rail-add-workspace")
                         .role("button")
-                        .label("添加工作区")
+                        .label(crate::i18n::tr(&s.locale, "添加工作区", "Add workspace"))
                         .focusable(true)
                         .w(36.0)
                         .h(36.0)
@@ -914,7 +964,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     row()
                         .key("rail-search")
                         .role("button")
-                        .label("搜索会话")
+                        .label(crate::i18n::tr(&s.locale, "搜索会话", "Search chats"))
                         .focusable(true)
                         .w(36.0)
                         .h(36.0)
@@ -956,7 +1006,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     w.session_ids.iter().any(|id| id == sid)
                         || (!pid.is_empty() && w.session_ids.iter().any(|id| id == pid))
                 })
-                .map(display_ws_title)
+                .map(|w| display_ws_title_for(w, &s.locale))
                 .unwrap_or_default()
         };
 
@@ -974,7 +1024,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
             if info.blank {
                 continue;
             }
-            let title = display_title(info);
+            let title = display_title_for(info, &s.locale);
             let ws_name = ws_title_of(&info.id);
             if !q_lower.is_empty()
                 && (title.to_lowercase().contains(&q_lower)
@@ -998,7 +1048,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
             visible += 1;
             let info_opt = s.sessions.iter().find(|x| &x.id == sid);
             let title = info_opt
-                .map(display_title)
+                .map(|info| display_title_for(info, &s.locale))
                 .unwrap_or_else(|| sid.clone());
             let ws_name = ws_title_of(sid);
             let is_archived = s.archived.contains(sid);
@@ -1028,7 +1078,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     row()
                         .key(format!("search-unarch-{row_i}"))
                         .role("button")
-                        .label("取消归档")
+                        .label(crate::i18n::tr(&s.locale, "取消归档", "Unarchive"))
                         .focusable(true)
                         .w(20.0)
                         .h(20.0)
@@ -1044,10 +1094,15 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 );
             }
 
+            let res_a11y = if crate::i18n::is_en(&s.locale) {
+                format!("Open search result {sid}")
+            } else {
+                format!("打开搜索结果 {sid}")
+            };
             let mut item_col = col()
                 .key(format!("search-{row_i}"))
                 .role("button")
-                .label(format!("打开搜索结果 {sid}"))
+                .label(res_a11y)
                 .focusable(true)
                 .w_full()
                 .min_h(48.0)
@@ -1094,7 +1149,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     .w_full()
                     .pt(60.0)
                     .center()
-                    .child(text("无匹配会话").font(type_xs13(400.0)).color(d.tertiary)),
+                    .child(text(crate::i18n::tr(&s.locale, "无匹配会话", "No matching chats")).font(type_xs13(400.0)).color(d.tertiary)),
             );
         }
     } else {
@@ -1356,9 +1411,9 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 };
 
                 let label = if gk.is_empty() {
-                    "未分组".to_string()
+                    crate::i18n::tr(&s.locale, "未分组", "Ungrouped").to_string()
                 } else if let Some(ws) = ws_for(s, gk) {
-                    display_ws_title(ws)
+                    display_ws_title_for(ws, &s.locale)
                 } else {
                     let norm = gk.replace('\\', "/");
                     norm.rsplit('/').find(|x| !x.is_empty()).unwrap_or(&norm).to_string()
@@ -1372,7 +1427,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     let id_commit2 = ws_id.clone();
                     let field = text_input(&s.rename_edit, type_s14_row(400.0))
                         .key(format!("wsrename-input-{gk}"))
-                        .label("重命名工作区")
+                        .label(crate::i18n::tr(&s.locale, "重命名工作区", "Rename workspace"))
                         .single_line()
                         .grow(1.0)
                         .min_w(0.0)
@@ -1399,7 +1454,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                                 row()
                                     .key(format!("wsrename-yes-{gk}"))
                                     .role("button")
-                                    .label("确认重命名工作区")
+                                    .label(crate::i18n::tr(&s.locale, "确认重命名工作区", "Confirm workspace rename"))
                                     .focusable(true)
                                     .w(20.0)
                                     .h(20.0)
@@ -1413,7 +1468,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                                 row()
                                     .key(format!("wsrename-no-{gk}"))
                                     .role("button")
-                                    .label("取消重命名工作区")
+                                    .label(crate::i18n::tr(&s.locale, "取消重命名工作区", "Cancel workspace rename"))
                                     .focusable(true)
                                     .w(20.0)
                                     .h(20.0)
@@ -1503,15 +1558,20 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         let ren_seed = ws_title.clone();
                         let del_id = ws_id.clone();
                         let del_title = ws_title.clone();
+                        let ws_menu_aria = if crate::i18n::is_en(&s.locale) {
+                            format!("Actions for workspace “{ws_title}”")
+                        } else {
+                            format!("工作区“{ws_title}”的操作")
+                        };
                         hdr = hdr.child(
                             Menu::new(format!("ws-menu-{gk}"))
-                                .label(format!("工作区“{ws_title}”的操作"))
+                                .label(ws_menu_aria.clone())
                                 .trigger(trigger)
                                 .open(menu_open)
                                 .placement(Placement::BottomEnd)
                                 .min_width(156.0)
                                 .item(
-                                    MenuItem::new("重命名")
+                                    MenuItem::new(crate::i18n::tr(&s.locale, "重命名", "Rename"))
                                         .key(format!("wsrename-item-{gk}"))
                                         .lead(icon(&icons::EDIT, 14.0).color(d.menu_icon))
                                         .on_select(move |s: &mut State| {
@@ -1526,7 +1586,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                                         }),
                                 )
                                 .item(
-                                    MenuItem::new("删除工作区")
+                                    MenuItem::new(crate::i18n::tr(&s.locale, "删除工作区", "Remove workspace"))
                                         .key(format!("wsdelete-item-{gk}"))
                                         .danger(true)
                                         .lead(icon(&icons::TRASH, 14.0).color(d.error))
@@ -1541,7 +1601,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                                 .on_close(|s: &mut State| s.workspace_menu_open = None)
                                 .build(&kit, layers)
                                 .role("button")
-                                .label(format!("工作区“{ws_title}”的操作"))
+                                .label(ws_menu_aria)
                                 .focusable(actions_visible)
                                 .on_press(move |s: &mut State| {
                                     if s.workspace_menu_open.as_deref() == Some(ws_menu_id.as_str()) {
@@ -1553,7 +1613,11 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         );
                         if actions_visible {
                             let create_ws = ws_id.clone();
-                            let aria = format!("在工作区“{ws_title}”中新建会话");
+                            let aria = if crate::i18n::is_en(&s.locale) {
+                                format!("New chat in workspace “{ws_title}”")
+                            } else {
+                                format!("在工作区“{ws_title}”中新建会话")
+                            };
                             hdr = hdr.child(
                                 row()
                                     .key(format!("ws-new-session-{gk}"))
@@ -1567,9 +1631,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                                     .hover_fill(d.hover)
                                     .child(icon(&icons::NEW_CHAT_REGULAR, 16.0).color(d.tertiary))
                                     .on_press(move |s: &mut State| {
-                                        s.send(Cmd::CreateSessionInWorkspace {
-                                            workspace_id: create_ws.clone(),
-                                        });
+                                        s.create_or_reuse_blank_in_workspace(&create_ws);
                                     }),
                             );
                         } else {
@@ -1663,7 +1725,9 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         let fully_expanded = hidden_count == 0;
                         let gk_e = gk.to_string();
                         let label_text = if fully_expanded {
-                            "收起".to_string()
+                            crate::i18n::tr(&s.locale, "收起", "Show less").to_string()
+                        } else if crate::i18n::is_en(&s.locale) {
+                            format!("Show {hidden_count} more")
                         } else {
                             format!("展开其余 {hidden_count} 个会话")
                         };
@@ -1728,7 +1792,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
         if visible == 0 {
             if !matches!(s.conn, Conn::Ready(_)) {
                 list = list.child(
-                    text("加载中…")
+                    text(crate::i18n::tr(&s.locale, "加载中…", "Loading…"))
                         .font(type_xs13(400.0))
                         .color(d.tertiary)
                         .px(12.0)
@@ -1755,9 +1819,9 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     )
                     .child(
                         text(if archived_only {
-                            "暂无已归档会话"
+                            crate::i18n::tr(&s.locale, "暂无已归档会话", "No archived chats")
                         } else {
-                            "暂无会话"
+                            crate::i18n::tr(&s.locale, "暂无会话", "No chats yet")
                         })
                         .font(type_xs13(400.0))
                         .color(d.tertiary),
@@ -1767,13 +1831,13 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         row()
                             .key("leave-archived-only")
                             .role("button")
-                            .label("查看其他会话")
+                            .label(crate::i18n::tr(&s.locale, "查看其他会话", "View active chats"))
                             .focusable(true)
                             .h(20.0)
                             .px(2.0)
                             .center()
                             .child(
-                                text("查看其他会话")
+                                text(crate::i18n::tr(&s.locale, "查看其他会话", "View active chats"))
                                     .font(type_xs13(400.0))
                                     .color(d.blue),
                             )
@@ -1797,14 +1861,14 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
         .hover_fill(d.hover)
         .child(icon(&icons::SLIDERS_TWO, 16.0).color(d.secondary));
     let view_menu = Menu::new("workspace-view-options")
-        .label("视图选项")
+        .label(crate::i18n::tr(&s.locale, "视图选项", "View options"))
         .trigger(view_trigger)
         .open(s.view_options_open)
         .placement(Placement::BottomEnd)
         .min_width(200.0)
-        .group_label("分组方式")
+        .group_label(crate::i18n::tr(&s.locale, "分组方式", "Group by"))
         .item(
-            MenuItem::new("按工作区")
+            MenuItem::new(crate::i18n::tr(&s.locale, "按工作区", "Workspace"))
                 .key("group-by-workspace")
                 .lead(icon(&icons::FOLDER_CLOSE, 14.0).color(d.menu_icon))
                 .checked(s.group_by == WorkspaceGroupBy::Workspace)
@@ -1815,7 +1879,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("按工作区树")
+            MenuItem::new(crate::i18n::tr(&s.locale, "按工作区树", "Workspace tree"))
                 .key("group-by-workspace-tree")
                 .lead(icon(&icons::WORKSPACE_TREE, 14.0).color(d.menu_icon))
                 .checked(s.group_by == WorkspaceGroupBy::WorkspaceTree)
@@ -1826,7 +1890,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("单列表")
+            MenuItem::new(crate::i18n::tr(&s.locale, "单列表", "Flat list"))
                 .key("group-by-flat")
                 .lead(icon(&icons::FLAT_LIST, 14.0).color(d.menu_icon))
                 .checked(s.group_by == WorkspaceGroupBy::Flat)
@@ -1837,9 +1901,9 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 }),
         )
         .separator_keyed("order-by-separator")
-        .group_label("排序方式")
+        .group_label(crate::i18n::tr(&s.locale, "排序方式", "Order by"))
         .item(
-            MenuItem::new("手动排序")
+            MenuItem::new(crate::i18n::tr(&s.locale, "手动排序", "Manual"))
                 .key("order-by-manual")
                 .lead(icon(&icons::CHEVRONS_UP_DOWN, 14.0).color(d.menu_icon))
                 .checked(s.order_by == SessionOrderBy::Manual)
@@ -1850,7 +1914,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("最近更新")
+            MenuItem::new(crate::i18n::tr(&s.locale, "最近更新", "Updated"))
                 .key("order-by-updated")
                 .lead(icon(&icons::CLOCK, 14.0).color(d.menu_icon))
                 .checked(s.order_by == SessionOrderBy::Updated)
@@ -1861,9 +1925,9 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 }),
         )
         .separator_keyed("archived-filter-separator")
-        .group_label("筛选会话")
+        .group_label(crate::i18n::tr(&s.locale, "筛选会话", "Filter chats"))
         .item(
-            MenuItem::new("隐藏已归档")
+            MenuItem::new(crate::i18n::tr(&s.locale, "隐藏已归档", "Hide archived"))
                 .key("filter-hide-archived")
                 .lead(icon(&icons::ARCHIVE_OFF, 14.0).color(d.menu_icon))
                 .checked(s.archived_filter == ArchivedFilter::Default)
@@ -1874,7 +1938,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("全部对话（显示已归档）")
+            MenuItem::new(crate::i18n::tr(&s.locale, "全部对话（显示已归档）", "All chats (show archived)"))
                 .key("filter-show-archived")
                 .lead(icon(&icons::QUEUE, 14.0).color(d.menu_icon))
                 .checked(s.archived_filter == ArchivedFilter::Show)
@@ -1885,7 +1949,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("仅显示已归档")
+            MenuItem::new(crate::i18n::tr(&s.locale, "仅显示已归档", "Archived only"))
                 .key("filter-only-archived")
                 .lead(icon(&icons::ARCHIVE_CHECK, 14.0).color(d.menu_icon))
                 .checked(s.archived_filter == ArchivedFilter::Only)
@@ -1898,7 +1962,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
         .on_close(|s: &mut State| s.view_options_open = false)
         .build(&kit, layers)
         .role("button")
-        .label("视图选项")
+        .label(crate::i18n::tr(&s.locale, "视图选项", "View options"))
         .focusable(true)
         .on_press(|s: &mut State| s.view_options_open = !s.view_options_open);
 
@@ -1924,12 +1988,12 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     .child(
                         text_input(&s.search_edit, type_xs13(400.0))
                             .key("session-search")
-                            .label("搜索会话名称")
+                            .label(crate::i18n::tr(&s.locale, "搜索会话名称", "Search chats"))
                             .single_line()
                             .grow(1.0)
                             .min_w(0.0)
                             .color(d.text)
-                            .placeholder("搜索会话名称", d.caption)
+                            .placeholder(crate::i18n::tr(&s.locale, "搜索会话名称", "Search chats"), d.caption)
                             .on_edit(|s: &mut State| &mut s.search_edit)
                             .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx| {
                                 if ev.key == rune::Key::Escape {
@@ -1963,7 +2027,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         row()
                             .key("clear-search")
                             .role("button")
-                            .label("清除搜索")
+                            .label(crate::i18n::tr(&s.locale, "清除搜索", "Clear search"))
                             .focusable(true)
                             .w(24.0)
                             .h(24.0)
@@ -1982,9 +2046,9 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
             .into()
     } else {
         let section_title = if s.group_by == WorkspaceGroupBy::Flat {
-            "会话"
+            crate::i18n::tr(&s.locale, "会话", "Chats")
         } else {
-            "工作区"
+            crate::i18n::tr(&s.locale, "工作区", "Workspaces")
         };
         row()
             .w_full()
@@ -2005,7 +2069,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 row()
                     .key("focus-search")
                     .role("button")
-                    .label("搜索会话")
+                    .label(crate::i18n::tr(&s.locale, "搜索会话", "Search chats"))
                     .focusable(true)
                     .w(28.0)
                     .h(28.0)
@@ -2023,7 +2087,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 row()
                     .key("add-workspace")
                     .role("button")
-                    .label("添加工作区")
+                    .label(crate::i18n::tr(&s.locale, "添加工作区", "Add workspace"))
                     .focusable(true)
                     .w(28.0)
                     .h(28.0)
@@ -2067,7 +2131,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .child(el().w(130.0).h(20.0).pixels(&icons::deepseek_wordmark(s.dark)))
                         .on_press(|s: &mut State| {
                             let cwd = s.new_session_cwd.text.trim().to_string();
-                            s.send(Cmd::CreateSession { cwd });
+                            s.create_or_reuse_blank_session(cwd);
                         }),
                 )
                 .child(spacer())
@@ -2075,7 +2139,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     row()
                         .key("collapse-sidebar")
                         .role("button")
-                        .label("收起侧边栏")
+                        .label(crate::i18n::tr(&s.locale, "收起侧边栏", "Collapse sidebar"))
                         .focusable(true)
                         .w(28.0)
                         .h(28.0)
@@ -2091,7 +2155,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 row()
                     .key("new-session")
                     .role("button")
-                    .label("新会话")
+                    .label(crate::i18n::tr(&s.locale, "新会话", "New chat"))
                     .focusable(true)
                     .w_full()
                     .h(38.0)
@@ -2108,7 +2172,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                             .center()
                             .gap(6.0)
                             .child(icon(&icons::NEW_CHAT_MEDIUM, 16.0).color(d.text))
-                            .child(text("新会话").font(type_s14(500.0)).color(d.text)),
+                            .child(text(crate::i18n::tr(&s.locale, "新会话", "New chat")).font(type_s14(500.0)).color(d.text)),
                     )
                     .child(if s.new_session_hovered {
                         text("Ctrl+N").font(type_xxs12(400.0)).color(d.tertiary).into()
@@ -2120,7 +2184,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     })
                     .on_press(|s: &mut State| {
                         let cwd = s.new_session_cwd.text.trim().to_string();
-                        s.send(Cmd::CreateSession { cwd });
+                        s.create_or_reuse_blank_session(cwd);
                     }),
             ),
         )
@@ -2134,7 +2198,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     row()
                         .key("nav-plugins")
                         .role("button")
-                        .label("插件")
+                        .label(crate::i18n::tr(&s.locale, "插件", "Plugins"))
                         .focusable(true)
                         .w_full()
                         .h(36.0)
@@ -2149,7 +2213,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         })
                         .hover_fill(d.hover)
                         .child(icon(&icons::PLUGIN_PINWHEEL, 16.0).color(d.text))
-                        .child(text("插件").font(type_s14(400.0)).color(d.text))
+                        .child(text(crate::i18n::tr(&s.locale, "插件", "Plugins")).font(type_s14(400.0)).color(d.text))
                         .on_press(|s: &mut State| {
                             if s.view_plugins {
                                 s.view_plugins = false;
@@ -2162,7 +2226,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     row()
                         .key("nav-schedules")
                         .role("button")
-                        .label("自动化任务")
+                        .label(crate::i18n::tr(&s.locale, "自动化任务", "Automations"))
                         .focusable(true)
                         .w_full()
                         .h(36.0)
@@ -2177,7 +2241,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         })
                         .hover_fill(d.hover)
                         .child(icon(&icons::CLOCK, 16.0).color(d.text))
-                        .child(text("自动化任务").font(type_s14(400.0)).color(d.text))
+                        .child(text(crate::i18n::tr(&s.locale, "自动化任务", "Automations")).font(type_s14(400.0)).color(d.text))
                         .on_press(|s: &mut State| {
                             if s.view_schedules {
                                 s.view_schedules = false;

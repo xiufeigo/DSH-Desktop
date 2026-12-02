@@ -2,7 +2,7 @@
 //! 变更文件摘要/Diff、交付物网格、单回合页脚 & 用量 Popover、TurnNavigator、消息差评弹窗。
 
 use crate::net::{ChangesDiff, Cmd};
-use crate::theme::{dsw, dsw_kit, hexrgb, scaled_text, type_s14, type_t11, type_xs13, type_xxs12};
+use crate::theme::{dsw, dsw_kit, hexrgb, scaled_text, type_t11, type_xs13, type_xxs12};
 use crate::{State, abs_time, close_all_popovers, fmt_tokens, icons, open_in_browser, tools, waterfall_for};
 use dsh_session::reduce::{ApprovalInfo, Row, RowKind, TurnBoundaryInfo};
 use rune::tok::{self, TextStyle};
@@ -23,6 +23,7 @@ const FEEDBACK_CATEGORIES: [(&str, &str); 7] = [
 pub(crate) fn md_style_scaled(dark: bool, font_size: f32) -> MarkdownStyle {
     let d = dsw(dark);
     let kit = dsw_kit(dark);
+    let scale = (font_size / 14.0).clamp(10.0 / 14.0, 22.0 / 14.0);
     MarkdownStyle::from_kit(&kit)
         .text(d.text)
         .muted(d.secondary)
@@ -32,6 +33,11 @@ pub(crate) fn md_style_scaled(dark: bool, font_size: f32) -> MarkdownStyle {
         .code_block(d.code_bg, d.border_l2)
         .code_block_radius(8.0)
         .body_font(scaled_text(14.0, 400.0, 22.0, font_size))
+        .heading_font(1, scaled_text(22.0, 600.0, 30.0, font_size))
+        .heading_font(2, scaled_text(18.0, 600.0, 26.0, font_size))
+        .heading_font(3, scaled_text(16.0, 600.0, 24.0, font_size))
+        .heading_font(4, scaled_text(14.5, 600.0, 22.0, font_size))
+        .code_block_font(crate::theme::mono_style((12.5 * scale * 2.0).round() / 2.0, (18.5 * scale * 2.0).round() / 2.0))
         .text_width(724.0)
         .diagram_surface(d.layer_1, d.border_l2, d.layer_2)
 }
@@ -47,11 +53,33 @@ pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -
     let copied_key_match = s.copied_feedback.as_ref().map(|(k, _)| k.clone());
     let wrapped_set = s.wrapped_code_blocks.clone();
     let wrapped_for_frame = wrapped_set.clone();
+    let find_highlights = if s.chat_find_open {
+        let q = s.chat_find_edit.text.trim();
+        if q.is_empty() {
+            Vec::new()
+        } else {
+            rune_kit::markdown::find(src, q, rune_kit::Case::Insensitive)
+        }
+    } else {
+        Vec::new()
+    };
+
+    let wrap_off_lbl = crate::i18n::tr(&s.locale, "取消代码换行", "Disable word wrap");
+    let wrap_on_lbl = crate::i18n::tr(&s.locale, "代码自动换行", "Wrap code lines");
+    let unwrap_txt = crate::i18n::tr(&s.locale, "不换行", "No wrap");
+    let wrap_txt = crate::i18n::tr(&s.locale, "换行", "Wrap");
+    let copy_code_lbl = crate::i18n::tr(&s.locale, "复制代码块", "Copy code block");
+    let copy_diff_lbl = crate::i18n::tr(&s.locale, "复制 Diff", "Copy diff");
+    let copy_diag_lbl = crate::i18n::tr(&s.locale, "复制图表源码", "Copy diagram source");
+    let copied_txt = crate::i18n::tr(&s.locale, "已复制", "Copied");
+    let copy_txt = crate::i18n::tr(&s.locale, "复制", "Copy");
+    let src_txt = crate::i18n::tr(&s.locale, "源码", "Source");
 
     Markdown::new(src)
         .streaming(streaming)
         .selectable(true)
         .scroll_wide(true)
+        .highlights(find_highlights)
         .code_wrap(move |block_idx, _| wrapped_set.contains(&(key_id, block_idx)))
         .code_frame(move |card, c| {
             let lang = c.language.unwrap_or("code").to_string();
@@ -78,7 +106,7 @@ pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -
                     row()
                         .key(format!("wrap-code-{key_id}-{block_idx}"))
                         .role("button")
-                        .label(if is_wrapped { "取消代码换行" } else { "代码自动换行" })
+                        .label(if is_wrapped { wrap_off_lbl } else { wrap_on_lbl })
                         .focusable(true)
                         .h(22.0)
                         .px(6.0)
@@ -90,7 +118,7 @@ pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -
                             icon(if is_wrapped { &icons::NOWRAP_FILL } else { &icons::WRAP_FILL }, 11.5)
                                 .color(d.tertiary),
                         )
-                        .child(text(if is_wrapped { "不换行" } else { "换行" }).font(type_t11(500.0)).color(d.tertiary))
+                        .child(text(if is_wrapped { unwrap_txt } else { wrap_txt }).font(type_t11(500.0)).color(d.tertiary))
                         .on_press(move |s: &mut State| {
                             if !s.wrapped_code_blocks.remove(&(key_id, block_idx)) {
                                 s.wrapped_code_blocks.insert((key_id, block_idx));
@@ -103,7 +131,7 @@ pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -
                 row()
                     .key(format!("btn-{copy_key}"))
                     .role("button")
-                    .label("复制代码块")
+                    .label(copy_code_lbl)
                     .focusable(true)
                     .h(22.0)
                     .px(6.0)
@@ -116,7 +144,7 @@ pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -
                             .color(if is_copied { d.success } else { d.tertiary }),
                     )
                     .child(
-                        text(if is_copied { "已复制" } else { "复制" })
+                        text(if is_copied { copied_txt } else { copy_txt })
                             .font(type_t11(500.0))
                             .color(if is_copied { d.success } else { d.tertiary }),
                     )
@@ -164,7 +192,7 @@ pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -
                                 row()
                                     .key(format!("btn-{copy_key}"))
                                     .role("button")
-                                    .label("复制 Diff")
+                                    .label(copy_diff_lbl)
                                     .focusable(true)
                                     .h(22.0)
                                     .px(6.0)
@@ -173,7 +201,7 @@ pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -
                                     .center_y()
                                     .hover_fill(d.hover)
                                     .child(icon(if is_copied { &icons::CHECK } else { &icons::COPY }, 11.5).color(if is_copied { d.success } else { d.tertiary }))
-                                    .child(text(if is_copied { "已复制" } else { "复制" }).font(type_t11(500.0)).color(if is_copied { d.success } else { d.tertiary }))
+                                    .child(text(if is_copied { copied_txt } else { copy_txt }).font(type_t11(500.0)).color(if is_copied { d.success } else { d.tertiary }))
                                     .on_press_tx(move |s: &mut State, tx| {
                                         tx.copy(patch_owned.clone());
                                         s.copied_feedback = Some((copy_key.clone(), s.last_clock + 1.5));
@@ -211,7 +239,7 @@ pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -
                                 row()
                                     .key(format!("btn-{copy_key}"))
                                     .role("button")
-                                    .label("复制图表源码")
+                                    .label(copy_diag_lbl)
                                     .focusable(true)
                                     .h(22.0)
                                     .px(6.0)
@@ -220,7 +248,7 @@ pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -
                                     .center_y()
                                     .hover_fill(d.hover)
                                     .child(icon(if is_copied { &icons::CHECK } else { &icons::COPY }, 11.5).color(if is_copied { d.success } else { d.tertiary }))
-                                    .child(text(if is_copied { "已复制" } else { "源码" }).font(type_t11(500.0)).color(if is_copied { d.success } else { d.tertiary }))
+                                    .child(text(if is_copied { copied_txt } else { src_txt }).font(type_t11(500.0)).color(if is_copied { d.success } else { d.tertiary }))
                                     .on_press_tx(move |s: &mut State, tx| {
                                         tx.copy(src_owned.clone());
                                         s.copied_feedback = Some((copy_key.clone(), s.last_clock + 1.5));
@@ -231,14 +259,75 @@ pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -
                     .into()
             }
         })
+        .images({
+            let md_imgs = s.md_image_cache.clone();
+            move |src| md_imgs.get(src).cloned()
+        })
+        .image_frame(|el, frame| {
+            let src_s = frame.src.to_string();
+            let alt_s = frame.alt.to_string();
+            el.on_press(move |s: &mut State| {
+                s.open_md_image(&src_s, &alt_s);
+            })
+        })
         .on_link(|s: &mut State, url| {
-            if s.link_opening == "sidebar" {
+            if let Some((local_path, line)) = parse_local_file_link(url) {
+                s.open_doc_preview_at_line(&local_path, line);
+            } else if s.link_opening == "sidebar" {
                 s.open_browser_tab(Some(url.to_string()));
             } else {
                 open_in_browser(url);
             }
         })
         .render(&style)
+}
+
+pub(crate) fn parse_local_file_link(url: &str) -> Option<(String, Option<usize>)> {
+    let raw = url.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with('#')
+    {
+        return None;
+    }
+    let stripped = if let Some(rest) = raw.strip_prefix("file:///") {
+        // On Windows `file:///C:/foo` -> `C:/foo`; on Unix keep leading `/` if not `X:/`.
+        if rest.as_bytes().get(1) == Some(&b':') {
+            rest
+        } else {
+            &raw[7..]
+        }
+    } else if let Some(rest) = raw.strip_prefix("file://") {
+        rest
+    } else {
+        raw
+    };
+    let (base, line) = if let Some((b, frag)) = stripped.split_once('#') {
+        let lnum = frag
+            .strip_prefix('L')
+            .or_else(|| frag.strip_prefix('l'))
+            .and_then(|s| s.split(['-', ',']).next())
+            .and_then(|s| s.parse::<usize>().ok());
+        (b, lnum)
+    } else if let Some((b, suffix)) = stripped.rsplit_once(':')
+        && !b.is_empty()
+        && suffix.chars().all(|c| c.is_ascii_digit())
+        && suffix.len() <= 7
+    {
+        (b, suffix.parse::<usize>().ok())
+    } else {
+        (stripped, None)
+    };
+    let clean = base.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    Some((clean.to_string(), line))
 }
 
 fn format_date_time(epoch_ms: u64) -> String {
@@ -269,20 +358,20 @@ fn approval_card(s: &State, r: &Row, info: &ApprovalInfo) -> El {
     let d = dsw(s.dark);
     let wf = waterfall_for(s, info);
     let (accent, bg, status_label) = match info.outcome.as_deref() {
-        Some("allowed-once") => (d.success, d.success_bg, "已允许".to_string()),
-        Some("rejected") => (d.error, d.error_bg, "已拒绝".to_string()),
-        Some("cancelled") => (d.tertiary, d.layer_1, "已取消".to_string()),
-        Some("unavailable") => (d.warn, d.warn_bg, "审批通道不可用".to_string()),
+        Some("allowed-once") => (d.success, d.success_bg, crate::i18n::tr(&s.locale, "已允许", "Allowed").to_string()),
+        Some("rejected") => (d.error, d.error_bg, crate::i18n::tr(&s.locale, "已拒绝", "Denied").to_string()),
+        Some("cancelled") => (d.tertiary, d.layer_1, crate::i18n::tr(&s.locale, "已取消", "Cancelled").to_string()),
+        Some("unavailable") => (d.warn, d.warn_bg, crate::i18n::tr(&s.locale, "审批通道不可用", "Approval unavailable").to_string()),
         Some(other) => (d.tertiary, d.layer_1, other.to_string()),
         None => {
             if let Some(w) = wf {
                 match w.answered {
-                    Some(true) => (d.blue, d.blue_bg, "已发送允许…".to_string()),
-                    Some(false) => (d.error, d.error_bg, "已发送拒绝…".to_string()),
-                    None => (d.warn, d.warn_bg, "需要确认".to_string()),
+                    Some(true) => (d.blue, d.blue_bg, crate::i18n::tr(&s.locale, "已发送允许…", "Allowing…").to_string()),
+                    Some(false) => (d.error, d.error_bg, crate::i18n::tr(&s.locale, "已发送拒绝…", "Denying…").to_string()),
+                    None => (d.warn, d.warn_bg, crate::i18n::tr(&s.locale, "需要确认", "Needs approval").to_string()),
                 }
             } else {
-                (d.tertiary, d.layer_1, "等待确认（只读）".to_string())
+                (d.tertiary, d.layer_1, crate::i18n::tr(&s.locale, "等待确认（只读）", "Pending (read-only)").to_string())
             }
         }
     };
@@ -301,6 +390,11 @@ fn approval_card(s: &State, r: &Row, info: &ApprovalInfo) -> El {
         && info.outcome.is_none()
         && pending_pos.is_some_and(|p| p == active_idx);
 
+    let req_hdr = if crate::i18n::is_en(&s.locale) {
+        format!("Permission · {}", info.tool_name)
+    } else {
+        format!("权限请求 · {}", info.tool_name)
+    };
     let mut card = col()
         .key(format!("approval-card-{}", r.id))
         .w_full()
@@ -319,7 +413,7 @@ fn approval_card(s: &State, r: &Row, info: &ApprovalInfo) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(icon(&icons::SHIELD, 14.0).color(accent))
-                .child(text(format!("权限请求 · {}", info.tool_name)).font(type_xs13(600.0)).color(d.text))
+                .child(text(req_hdr).font(type_xs13(600.0)).color(d.text))
                 .child(spacer())
                 .child(
                     row()
@@ -345,55 +439,111 @@ fn approval_card(s: &State, r: &Row, info: &ApprovalInfo) -> El {
         && info.outcome.is_none()
         && w.answered.is_none()
     {
-        let eid1 = w.event_id.clone();
-        let eid2 = w.event_id.clone();
         card = card.child(
             row()
                 .w_full()
-                .gap(8.0)
-                .pt(2.0)
+                .px(10.0)
+                .py(6.0)
+                .gap(6.0)
+                .radius(8.0)
+                .center_y()
+                .fill(d.warn_bg)
+                .child(el().w(6.0).h(6.0).radius(3.0).fill(d.warn))
                 .child(
-                    row()
-                        .key(format!("approve-{}", w.event_id))
-                        .role("button")
-                        .label("允许执行")
-                        .focusable(true)
-                        .h(28.0)
-                        .px(12.0)
-                        .radius(7.0)
-                        .center_y()
-                        .fill(d.blue)
-                        .child(text("允许").font(type_xxs12(500.0)).color(d.inverted_fg))
-                        .on_press(move |s: &mut State| s.answer_waterfall(&eid1, true)),
-                )
-                .child(
-                    row()
-                        .key(format!("deny-{}", w.event_id))
-                        .role("button")
-                        .label("拒绝执行")
-                        .focusable(true)
-                        .h(28.0)
-                        .px(12.0)
-                        .radius(7.0)
-                        .center_y()
-                        .fill(d.layer_2)
-                        .border(0.8, d.border_l2)
-                        .child(text("拒绝").font(type_xxs12(500.0)).color(d.text))
-                        .on_press(move |s: &mut State| s.answer_waterfall(&eid2, false)),
+                    text(crate::i18n::tr(&s.locale, "请在下方输入框区域确认此审批", "Confirm this request in the composer below"))
+                        .font(type_t11(500.0))
+                        .color(d.warn_label),
                 ),
         );
     }
     if let Some(w) = wf
         && let Some(err) = &w.answer_error
     {
-        card = card.child(text(format!("应答失败: {err}")).font(type_t11(400.0)).color(d.error).wrap());
+        let err_msg = if crate::i18n::is_en(&s.locale) {
+            format!("Failed to respond: {err}")
+        } else {
+            format!("应答失败: {err}")
+        };
+        card = card.child(text(err_msg).font(type_t11(400.0)).color(d.error).wrap());
     }
     card.into()
 }
 
+#[derive(Clone)]
+struct ParsedQaPair {
+    question: String,
+    answer: String,
+}
+
+fn parse_user_question_reply(raw: &str, locale: &str) -> Option<Vec<ParsedQaPair>> {
+    let v = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let answers = v.get("answers")?.as_array()?;
+    let mut q_map = std::collections::HashMap::<String, String>::new();
+    let mut q_list = Vec::<String>::new();
+    let en = crate::i18n::is_en(locale);
+    if let Some(qs) = v.get("questions").and_then(|x| x.as_array()) {
+        for q in qs {
+            let id = q.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let title = q
+                .get("question")
+                .or_else(|| q.get("header"))
+                .and_then(|x| x.as_str())
+                .unwrap_or(&id)
+                .to_string();
+            if !id.is_empty() {
+                q_map.insert(id, title.clone());
+            }
+            q_list.push(title);
+        }
+    }
+    let mut out = Vec::with_capacity(answers.len());
+    for (idx, a) in answers.iter().enumerate() {
+        let id = a.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        let question = if let Some(q_title) = q_map.get(id) {
+            q_title.clone()
+        } else if let Some(q_title) = q_list.get(idx) {
+            q_title.clone()
+        } else if !id.is_empty() {
+            id.to_string()
+        } else if en {
+            format!("Question {}", idx + 1)
+        } else {
+            format!("问题 {}", idx + 1)
+        };
+        let mut parts: Vec<String> = a
+            .get("selected")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.as_str().map(|s| State::parse_recommended_label(s).0.to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(custom) = a.get("custom").and_then(|x| x.as_str()).map(str::trim)
+            && !custom.is_empty()
+        {
+            parts.push(custom.to_string());
+        }
+        let answer = if parts.is_empty() {
+            if en { "Skipped".to_string() } else { "已跳过".to_string() }
+        } else {
+            parts.join(if en { ", " } else { "、" })
+        };
+        out.push(ParsedQaPair { question, answer });
+    }
+    Some(out)
+}
+
 fn user_bubble(s: &State, r: &Row) -> El {
     let d = dsw(s.dark);
+    let en = crate::i18n::is_en(&s.locale);
     let is_reply = r.source_kind == "user-question-reply";
+    let parsed_reply = if is_reply {
+        parse_user_question_reply(&r.text, &s.locale)
+    } else {
+        None
+    };
     let copy_key = format!("copy-user-{}", r.id);
     let copied = s.copied_feedback.as_ref().is_some_and(|(k, _)| *k == copy_key);
     let body_copy = r.text.clone();
@@ -410,18 +560,73 @@ fn user_bubble(s: &State, r: &Row) -> El {
         .gap(6.0);
 
     if is_reply {
-        bubble = bubble.child(
-            row()
-                .gap(4.0)
-                .center_y()
-                .child(icon(&icons::QUESTION, 12.0).color(d.blue))
-                .child(text("问答回复").font(type_t11(500.0)).color(d.blue)),
-        );
+        let mut hdr = row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(icon(&icons::QUESTION, 12.0).color(d.blue))
+            .child(
+                text(if en { "Q&A reply" } else { "问答回复" })
+                    .font(type_t11(500.0))
+                    .color(d.blue),
+            );
+        if let Some(pairs) = &parsed_reply {
+            let rid = r.id;
+            let expanded = s.expanded_replies.contains(&rid);
+            hdr = hdr.child(
+                text(if en {
+                    let unit = if pairs.len() == 1 { "item" } else { "items" };
+                    format!("· {} {unit}", pairs.len())
+                } else {
+                    format!("· {} 项", pairs.len())
+                })
+                    .font(type_t11(400.0))
+                    .color(d.tertiary),
+            );
+            if pairs.len() > 2 {
+                hdr = hdr.child(spacer()).child(
+                    row()
+                        .key(format!("reply-toggle-{rid}"))
+                        .role("button")
+                        .label(if expanded {
+                            if en { "Collapse details" } else { "收起详情" }
+                        } else if en {
+                            "Expand all"
+                        } else {
+                            "展开全部"
+                        })
+                        .focusable(true)
+                        .px(6.0)
+                        .h(20.0)
+                        .radius(5.0)
+                        .center_y()
+                        .hover_fill(d.hover)
+                        .child(
+                            text(if expanded {
+                                if en { "Collapse" } else { "收起" }
+                            } else if en {
+                                "Expand"
+                            } else {
+                                "展开"
+                            })
+                                .font(type_t11(500.0))
+                                .color(d.secondary),
+                        )
+                        .on_press(move |s: &mut State| {
+                            if !s.expanded_replies.remove(&rid) {
+                                s.expanded_replies.insert(rid);
+                            }
+                        }),
+                );
+            }
+        }
+        bubble = bubble.child(hdr);
     }
 
+    let mut att_strip: Option<El> = None;
     if !r.attachments.is_empty() {
         let sid = s.selected.as_deref().unwrap_or("");
-        let mut chips = row().gap(6.0).flex_wrap();
+        let mut chips = row().gap(6.0).flex_wrap().justify_end();
         for (att_idx, att) in r.attachments.iter().enumerate() {
             let att_key = att
                 .attachment_id
@@ -439,7 +644,7 @@ fn user_bubble(s: &State, r: &Row) -> El {
                 let th = (fh * scale).max(36.0);
                 let k_open = key.clone();
                 let n_open = if att.name.is_empty() {
-                    "图片附件".to_string()
+                    if en { "Image attachment".to_string() } else { "图片附件".to_string() }
                 } else {
                     att.name.clone()
                 };
@@ -447,7 +652,11 @@ fn user_bubble(s: &State, r: &Row) -> El {
                     row()
                         .key(format!("user-att-img-{}-{att_idx}", r.id))
                         .role("button")
-                        .label(format!("预览图片：{n_open}"))
+                        .label(if en {
+                            format!("Preview image: {n_open}")
+                        } else {
+                            format!("预览图片：{n_open}")
+                        })
                         .focusable(true)
                         .radius(8.0)
                         .border(0.8, d.border_l2)
@@ -478,16 +687,49 @@ fn user_bubble(s: &State, r: &Row) -> El {
                     .child(text(format!("{}{}", att.name, sz)).font(type_t11(500.0)).color(d.secondary)),
             );
         }
-        bubble = bubble.child(chips);
+        att_strip = Some(row().w_full().max_w(580.0).justify_end().child(chips).into());
     }
 
-    bubble = bubble.child(
-        text(r.text.clone())
-            .font(type_s14(400.0))
-            .color(d.text)
-            .wrap()
-            .selectable(true),
-    );
+    if let Some(pairs) = parsed_reply {
+        let expanded = s.expanded_replies.contains(&r.id);
+        let limit = if expanded || pairs.len() <= 2 { pairs.len() } else { 2 };
+        let mut qa_list = col().w_full().gap(6.0);
+        for p in pairs.iter().take(limit) {
+            qa_list = qa_list.child(
+                col()
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(2.0)
+                    .radius(8.0)
+                    .fill(d.layer_1)
+                    .border(0.5, d.border_l1)
+                    .child(text(p.question.clone()).font(scaled_text(12.0, 400.0, 18.0, s.font_size)).color(d.secondary).wrap())
+                    .child(text(p.answer.clone()).font(scaled_text(13.0, 500.0, 20.0, s.font_size)).color(d.text).wrap().selectable(true)),
+            );
+        }
+        if limit < pairs.len() {
+            let more_n = pairs.len() - limit;
+            qa_list = qa_list.child(
+                text(if en {
+                    format!("{more_n} more answers — click \"Expand\" above")
+                } else {
+                    format!("另有 {more_n} 项回答，点击上方“展开”查看")
+                })
+                    .font(type_t11(400.0))
+                    .color(d.tertiary),
+            );
+        }
+        bubble = bubble.child(qa_list);
+    } else {
+        bubble = bubble.child(
+            text(r.text.clone())
+                .font(scaled_text(14.0, 400.0, 22.0, s.font_size))
+                .color(d.text)
+                .wrap()
+                .selectable(true),
+        );
+    }
 
     let meta = row()
         .w_full()
@@ -503,7 +745,7 @@ fn user_bubble(s: &State, r: &Row) -> El {
             row()
                 .key(copy_key.clone())
                 .role("button")
-                .label("复制用户消息")
+                .label(if en { "Copy message" } else { "复制用户消息" })
                 .focusable(true)
                 .h(20.0)
                 .px(5.0)
@@ -518,26 +760,27 @@ fn user_bubble(s: &State, r: &Row) -> El {
                 }),
         );
 
-    col()
-        .w_full()
-        .items_end()
-        .gap(3.0)
-        .child(bubble)
-        .child(meta)
-        .into()
+    let mut root_col = col().w_full().items_end().gap(6.0);
+    if let Some(att_el) = att_strip {
+        root_col = root_col.child(att_el);
+    }
+    if is_reply || !r.text.is_empty() {
+        root_col = root_col.child(bubble);
+    }
+    root_col.child(meta).into()
 }
 
 fn trigger_node(s: &State, r: &Row) -> El {
     let d = dsw(s.dark);
     let badge = match r.source_kind.as_str() {
-        "schedule" => "定时任务触发",
-        "goal" => "自主目标推进",
-        "webhook" => "Webhook 触发",
-        "github" => "GitHub 事件",
-        "subagent" => "子智能体委派",
-        "job" => "后台任务",
-        "plugin" => "插件事件",
-        "team" => "团队协同",
+        "schedule" => crate::i18n::tr(&s.locale, "定时任务触发", "Scheduled trigger"),
+        "goal" => crate::i18n::tr(&s.locale, "自主目标推进", "Goal progression"),
+        "webhook" => crate::i18n::tr(&s.locale, "Webhook 触发", "Webhook trigger"),
+        "github" => crate::i18n::tr(&s.locale, "GitHub 事件", "GitHub event"),
+        "subagent" => crate::i18n::tr(&s.locale, "子智能体委派", "Subagent delegation"),
+        "job" => crate::i18n::tr(&s.locale, "后台任务", "Background job"),
+        "plugin" => crate::i18n::tr(&s.locale, "插件事件", "Plugin event"),
+        "team" => crate::i18n::tr(&s.locale, "团队协同", "Teamwork"),
         other => other,
     };
     row()
@@ -576,11 +819,25 @@ fn reasoning_row(s: &State, r: &Row) -> El {
     let expanded = s.is_tool_expanded(rid);
     let chars = r.text.chars().count();
     let preview = r.text.lines().next().unwrap_or("").trim();
+    let policy = transcript_policy(&s.transcript_view);
+    let is_streaming = s.timeline.working.is_some();
+    let show_preview = !expanded && !preview.is_empty() && (is_streaming || policy.settled_reasoning_preview);
+    let en = crate::i18n::is_en(&s.locale);
+    let reason_aria = if en {
+        format!("Thinking ({chars} chars)")
+    } else {
+        format!("思考过程（{chars} 字）")
+    };
+    let chars_lbl = if en {
+        format!("· {chars} chars")
+    } else {
+        format!("· {chars} 字")
+    };
 
     let hdr = row()
         .key(format!("reasoning-hdr-{rid}"))
         .role("button")
-        .label(format!("思考过程（{chars} 字）"))
+        .label(reason_aria)
         .focusable(true)
         .w_full()
         .h(26.0)
@@ -590,9 +847,9 @@ fn reasoning_row(s: &State, r: &Row) -> El {
         .center_y()
         .hover_fill(d.hover)
         .child(icon(&icons::THINK, 12.5).color(d.tertiary))
-        .child(text("思考过程").font(type_xxs12(500.0)).color(d.tertiary))
-        .child(text(format!("· {chars} 字")).font(type_t11(400.0)).color(d.caption))
-        .child(if !expanded && !preview.is_empty() {
+        .child(text(crate::i18n::tr(&s.locale, "思考过程", "Thinking")).font(scaled_text(12.0, 500.0, 18.0, s.font_size)).color(d.tertiary))
+        .child(text(chars_lbl).font(type_t11(400.0)).color(d.caption))
+        .child(if show_preview {
             text(preview).font(type_t11(400.0)).color(d.caption).truncate().grow(1.0).min_w(0.0).into()
         } else {
             spacer().into()
@@ -611,13 +868,7 @@ fn reasoning_row(s: &State, r: &Row) -> El {
                 .pl(10.0)
                 .py(4.0)
                 .border_sides([0.0, 0.0, 0.0, 1.5], d.border_l2)
-                .child(
-                    text(r.text.clone())
-                        .font(type_xxs12(400.0))
-                        .color(d.tertiary)
-                        .wrap()
-                        .selectable(true),
-                ),
+                .child(assistant_md(s, rid ^ 0x5245_4153_0000_0000, &r.text, false)),
         );
     }
     box_el.into()
@@ -628,9 +879,16 @@ fn compaction_item(s: &State, r: &Row) -> El {
     let rid = r.id;
     let expanded = s.is_tool_expanded(rid);
     let cmp = r.compaction.as_ref();
+    let en = crate::i18n::is_en(&s.locale);
     let label = if let Some(c) = cmp {
         if c.shadowed_items > 0 {
-            format!("上下文已压缩：{} 条内容 · {} tokens 折叠为摘要", c.shadowed_items, fmt_tokens(c.shadowed_tokens))
+            if en {
+                format!("Context compacted: {} items · {} tokens summarized", c.shadowed_items, fmt_tokens(c.shadowed_tokens))
+            } else {
+                format!("上下文已压缩：{} 条内容 · {} tokens 折叠为摘要", c.shadowed_items, fmt_tokens(c.shadowed_tokens))
+            }
+        } else if en {
+            format!("Context compacted: {} tokens summarized", fmt_tokens(c.shadowed_tokens))
         } else {
             format!("上下文已压缩：{} tokens 折叠为摘要", fmt_tokens(c.shadowed_tokens))
         }
@@ -669,7 +927,7 @@ fn compaction_item(s: &State, r: &Row) -> El {
                 .border(0.8, d.border_l1)
                 .px(12.0)
                 .py(8.0)
-                .child(text(c.summary.clone()).font(type_xxs12(400.0)).color(d.secondary).wrap().selectable(true)),
+                .child(assistant_md(s, rid ^ 0x434f_4d50_0000_0000, &c.summary, false)),
         );
     }
     out.into()
@@ -677,16 +935,29 @@ fn compaction_item(s: &State, r: &Row) -> El {
 
 fn retry_item(s: &State, r: &Row) -> El {
     let d = dsw(s.dark);
+    let en = crate::i18n::is_en(&s.locale);
     let label = if let Some(ri) = &r.retry {
         let max_s = ri.max_attempts.map(|m| format!("/{m}")).unwrap_or_default();
         let delay = if ri.delay_ms >= 1000 {
-            format!(" · 等待 {:.1}s", ri.delay_ms as f64 / 1000.0)
+            if en {
+                format!(" · wait {:.1}s", ri.delay_ms as f64 / 1000.0)
+            } else {
+                format!(" · 等待 {:.1}s", ri.delay_ms as f64 / 1000.0)
+            }
         } else if ri.delay_ms > 0 {
-            format!(" · 等待 {}ms", ri.delay_ms)
+            if en {
+                format!(" · wait {}ms", ri.delay_ms)
+            } else {
+                format!(" · 等待 {}ms", ri.delay_ms)
+            }
         } else {
             String::new()
         };
-        format!("模型请求重试 #{}{}{} — {}", ri.attempt, max_s, delay, ri.error)
+        if en {
+            format!("Model retry #{}{}{} — {}", ri.attempt, max_s, delay, ri.error)
+        } else {
+            format!("模型请求重试 #{}{}{} — {}", ri.attempt, max_s, delay, ri.error)
+        }
     } else {
         r.text.clone()
     };
@@ -705,16 +976,54 @@ fn retry_item(s: &State, r: &Row) -> El {
         .into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TranscriptPolicy {
+    pub(crate) fold_completed_turns: bool,
+    pub(crate) step_grouping: &'static str,
+    pub(crate) live_process_detail: bool,
+    pub(crate) settled_reasoning_preview: bool,
+}
+
+pub(crate) fn transcript_policy(mode: &str) -> TranscriptPolicy {
+    match mode {
+        "compact" => TranscriptPolicy {
+            fold_completed_turns: true,
+            step_grouping: "collapsed",
+            live_process_detail: false,
+            settled_reasoning_preview: false,
+        },
+        "detailed" | "normal" | "expanded" => TranscriptPolicy {
+            fold_completed_turns: true,
+            step_grouping: "history",
+            live_process_detail: true,
+            settled_reasoning_preview: true,
+        },
+        "verbose" => TranscriptPolicy {
+            fold_completed_turns: false,
+            step_grouping: "none",
+            live_process_detail: false,
+            settled_reasoning_preview: true,
+        },
+        _ => TranscriptPolicy {
+            fold_completed_turns: true,
+            step_grouping: "collapsed",
+            live_process_detail: true,
+            settled_reasoning_preview: true,
+        },
+    }
+}
+
 fn workflow_panel(s: &State, r: &Row) -> El {
     let d = dsw(s.dark);
     let Some(wf) = &r.workflow else {
         return el();
     };
+    let en = crate::i18n::is_en(&s.locale);
     let (st_label, st_col) = match wf.status.as_str() {
-        "running" => ("执行中", d.blue),
-        "error" | "failed" => ("失败", d.error),
-        "aborted" | "cancelled" => ("已中止", d.warn_label),
-        _ => ("已完成", d.success),
+        "running" => (if en { "Running" } else { "执行中" }, d.blue),
+        "error" | "failed" => (if en { "Failed" } else { "失败" }, d.error),
+        "aborted" | "cancelled" => (if en { "Aborted" } else { "已中止" }, d.warn_label),
+        _ => (if en { "Completed" } else { "已完成" }, d.success),
     };
     let mut card = col()
         .key(format!("workflow-{}", r.id))
@@ -731,7 +1040,15 @@ fn workflow_panel(s: &State, r: &Row) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(icon(&icons::AGENT_PRESET, 14.0).color(st_col))
-                .child(text(format!("工作流 · {}", wf.name)).font(type_xs13(600.0)).color(d.text))
+                .child(
+                    text(if en {
+                        format!("Workflow · {}", wf.name)
+                    } else {
+                        format!("工作流 · {}", wf.name)
+                    })
+                    .font(scaled_text(13.0, 600.0, 18.0, s.font_size))
+                    .color(d.text),
+                )
                 .child(spacer())
                 .child(
                     row()
@@ -742,23 +1059,76 @@ fn workflow_panel(s: &State, r: &Row) -> El {
                         .child(text(st_label).font(type_t11(500.0)).color(st_col)),
                 ),
         );
+    // Group members by phase preserving first-seen phase order.
+    let mut phases: Vec<(String, Vec<&dsh_session::reduce::WorkflowMember>)> = Vec::new();
     for m in &wf.members {
-        let (mc, mg) = match m.status.as_str() {
-            "running" => (d.blue, "◉"),
-            "error" | "failed" => (d.error, "✗"),
-            _ => (d.success, "✓"),
-        };
-        let phase_s = m.phase.as_deref().map(|p| format!(" ({p})")).unwrap_or_default();
-        card = card.child(
-            row()
+        let pname = m.phase.clone().unwrap_or_default();
+        if let Some((_, group)) = phases.iter_mut().find(|(p, _)| *p == pname) {
+            group.push(m);
+        } else {
+            phases.push((pname, vec![m]));
+        }
+    }
+    let show_phase_headers = phases.len() > 1 || phases.first().is_some_and(|(p, _)| !p.is_empty());
+    for (pname, members) in phases {
+        if show_phase_headers && !pname.is_empty() {
+            card = card.child(
+                row()
+                    .w_full()
+                    .pt(2.0)
+                    .pl(2.0)
+                    .child(
+                        row()
+                            .px(6.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(d.layer_2)
+                            .child(text(pname).font(type_t11(500.0)).color(d.tertiary)),
+                    ),
+            );
+        }
+        for m in members {
+            let (mc, mg) = match m.status.as_str() {
+                "running" => (d.blue, "◉"),
+                "error" | "failed" => (d.error, "✗"),
+                _ => (d.success, "✓"),
+            };
+            let mut mrow = row()
                 .w_full()
                 .gap(7.0)
+                .px(4.0)
+                .py(2.0)
+                .radius(5.0)
                 .center_y()
-                .pl(4.0)
                 .child(text(mg).font(type_t11(600.0)).color(mc).w(12.0))
-                .child(text(format!("{}{}", m.label, phase_s)).font(type_xxs12(400.0)).color(d.secondary).grow(1.0).min_w(0.0).truncate())
-                .child(text(m.status.clone()).font(type_t11(400.0)).color(mc)),
-        );
+                .child(
+                    text(m.label.clone())
+                        .font(scaled_text(12.0, 400.0, 18.0, s.font_size))
+                        .color(d.secondary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(text(m.status.clone()).font(type_t11(400.0)).color(mc));
+            if !m.child_id.is_empty() {
+                let cid = m.child_id.clone();
+                let clbl = m.label.clone();
+                mrow = mrow
+                    .role("button")
+                    .label(if en {
+                        format!("Inspect subagent {clbl}")
+                    } else {
+                        format!("查看子智能体 {clbl}")
+                    })
+                    .focusable(true)
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::RIGHT_UP, 11.0).color(d.blue))
+                    .on_press(move |s: &mut State| {
+                        s.open_subagent_tab(cid.clone(), clbl.clone(), "continuable".to_string());
+                    });
+            }
+            card = card.child(mrow);
+        }
     }
     card.into()
 }
@@ -815,30 +1185,30 @@ fn render_diff_view(s: &State, diff: &ChangesDiff) -> El {
         return box_el
             .px(10.0)
             .py(8.0)
-            .child(text("二进制文件，暂不支持文本 Diff").font(type_t11(400.0)).color(d.tertiary))
+            .child(text(crate::i18n::tr(&s.locale, "二进制文件，暂不支持文本 Diff", "Binary file — text diff unavailable")).font(type_t11(400.0)).color(d.tertiary))
             .into();
     }
     if diff.kind == "oversized" {
         return box_el
             .px(10.0)
             .py(8.0)
-            .child(text("文件过大，请点击「打开」查看全文").font(type_t11(400.0)).color(d.tertiary))
+            .child(text(crate::i18n::tr(&s.locale, "文件过大，请点击「打开」查看全文", "File too large — click Open to view full content")).font(type_t11(400.0)).color(d.tertiary))
             .into();
     }
     if diff.hunks.is_empty() {
         return box_el
             .px(10.0)
             .py(8.0)
-            .child(text("无文本差异 hunks").font(type_t11(400.0)).color(d.tertiary))
+            .child(text(crate::i18n::tr(&s.locale, "无文本差异 hunks", "No diff hunks")).font(type_t11(400.0)).color(d.tertiary))
             .into();
     }
     let mono = TextStyle::new(11.5, 400.0).mono().lh(16.0);
     let badge = if !diff.before && diff.after {
-        Some(("新增文件", d.success))
+        Some((crate::i18n::tr(&s.locale, "新增文件", "Added"), d.success))
     } else if diff.before && !diff.after {
-        Some(("已删除", d.error))
+        Some((crate::i18n::tr(&s.locale, "已删除", "Deleted"), d.error))
     } else if diff.coarse {
-        Some(("粗略对比", d.warn_label))
+        Some((crate::i18n::tr(&s.locale, "粗略对比", "Coarse diff"), d.warn_label))
     } else {
         None
     };
@@ -904,13 +1274,23 @@ fn render_diff_view(s: &State, diff: &ChangesDiff) -> El {
 
 fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El {
     let d = dsw(s.dark);
+    let en = crate::i18n::is_en(&s.locale);
     let expanded = s.expanded_change_cards.contains(&seq);
     let summary = s.changes_summaries.get(&seq);
     let loading = s.changes_loading.contains(&seq);
     let header_title = match summary {
-        Some(Ok(sum)) => format!("{} 个文件已变更 (+{} -{})", sum.total.max(sum.files.len() as u64), sum.added, sum.deleted),
+        Some(Ok(sum)) => {
+            let n = sum.total.max(sum.files.len() as u64);
+            if en {
+                format!("{n} files changed (+{} -{})", sum.added, sum.deleted)
+            } else {
+                format!("{n} 个文件已变更 (+{} -{})", sum.added, sum.deleted)
+            }
+        }
         _ => fallback_text.to_string(),
     };
+    let turn_badge = if en { format!("Turn {turn}") } else { format!("回合 {turn}") };
+    let side_lbl = crate::i18n::tr(&s.locale, "在侧边栏查看", "View in sidebar");
 
     let hdr = row()
         .w_full()
@@ -934,7 +1314,7 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
                 .hover_fill(d.hover)
                 .child(icon(&icons::EDIT, 13.5).color(d.blue))
                 .child(text(header_title).font(type_xxs12(500.0)).color(d.text))
-                .child(text(format!("回合 {turn}")).font(type_t11(400.0)).color(d.caption))
+                .child(text(turn_badge).font(type_t11(400.0)).color(d.caption))
                 .child(spacer())
                 .child(icon(if expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 12.0).color(d.tertiary))
                 .on_press(move |s: &mut State| {
@@ -955,7 +1335,7 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
             row()
                 .key(format!("changes-card-side-{seq}"))
                 .role("button")
-                .label("在侧边栏查看")
+                .label(side_lbl)
                 .focusable(true)
                 .h(24.0)
                 .px(8.0)
@@ -964,7 +1344,7 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
                 .center_y()
                 .hover_fill(d.hover)
                 .child(icon(&icons::PANEL_RIGHT, 12.0).color(d.secondary))
-                .child(text("在侧边栏查看").font(type_t11(500.0)).color(d.secondary))
+                .child(text(side_lbl).font(type_t11(500.0)).color(d.secondary))
                 .on_press(move |s: &mut State| {
                     s.open_changes_review_tab(seq, turn, 0);
                 }),
@@ -982,28 +1362,43 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
         let mut body = col().w_full().px(12.0).pb(10.0).gap(6.0);
         match summary {
             None if loading => {
-                body = body.child(text("正在加载变更文件列表…").font(type_xxs12(400.0)).color(d.tertiary));
+                body = body.child(text(crate::i18n::tr(&s.locale, "正在加载变更文件列表…", "Loading changed files…")).font(type_xxs12(400.0)).color(d.tertiary));
             }
             None => {
-                body = body.child(text("等待加载变更摘要…").font(type_xxs12(400.0)).color(d.tertiary));
+                body = body.child(text(crate::i18n::tr(&s.locale, "等待加载变更摘要…", "Waiting for changes summary…")).font(type_xxs12(400.0)).color(d.tertiary));
             }
             Some(Err(err)) => {
-                body = body.child(text(format!("加载变更失败: {err}")).font(type_xxs12(400.0)).color(d.error).wrap());
+                let msg = if en {
+                    format!("Failed to load changes: {err}")
+                } else {
+                    format!("加载变更失败: {err}")
+                };
+                body = body.child(text(msg).font(type_xxs12(400.0)).color(d.error).wrap());
             }
             Some(Ok(sum)) => {
                 for (idx, f) in sum.files.iter().enumerate() {
                     let file_open = s.expanded_change_files.contains(&(seq, idx));
                     let tag = if f.binary {
-                        Some("二进制")
+                        Some(crate::i18n::tr(&s.locale, "二进制", "Binary"))
                     } else if f.oversized {
-                        Some("过大")
+                        Some(crate::i18n::tr(&s.locale, "过大", "Large"))
                     } else {
                         None
+                    };
+                    let exp_lbl = if en {
+                        format!("Expand diff for {}", f.display)
+                    } else {
+                        format!("展开变更文件 {}", f.display)
+                    };
+                    let open_lbl = if en {
+                        format!("Open {} in editor", f.display)
+                    } else {
+                        format!("在编辑器打开 {}", f.display)
                     };
                     let mut f_row = row()
                         .key(format!("chg-file-{seq}-{idx}"))
                         .role("button")
-                        .label(format!("展开变更文件 {}", f.display))
+                        .label(exp_lbl)
                         .focusable(true)
                         .w_full()
                         .h(28.0)
@@ -1024,14 +1419,14 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
                             row()
                                 .key(format!("chg-open-{seq}-{idx}"))
                                 .role("button")
-                                .label(format!("在编辑器打开 {}", f.display))
+                                .label(open_lbl)
                                 .focusable(true)
                                 .h(20.0)
                                 .px(6.0)
                                 .radius(4.0)
                                 .center_y()
                                 .hover_fill(d.active)
-                                .child(text("打开").font(type_t11(500.0)).color(d.blue))
+                                .child(text(crate::i18n::tr(&s.locale, "打开", "Open")).font(type_t11(500.0)).color(d.blue))
                                 .on_press(move |s: &mut State| {
                                     if let Some(sid) = s.selected.clone() {
                                         s.send(Cmd::OpenChangedFile { session_id: sid, seq, index: idx });
@@ -1055,11 +1450,16 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
                             match res {
                                 Ok(diff) => body = body.child(render_diff_view(s, diff)),
                                 Err(e) => {
-                                    body = body.child(text(format!("加载 Diff 失败: {e}")).font(type_t11(400.0)).color(d.error));
+                                    let emsg = if en {
+                                        format!("Failed to load diff: {e}")
+                                    } else {
+                                        format!("加载 Diff 失败: {e}")
+                                    };
+                                    body = body.child(text(emsg).font(type_t11(400.0)).color(d.error));
                                 }
                             }
                         } else {
-                            body = body.child(text("正在加载 Diff…").font(type_t11(400.0)).color(d.tertiary).px(8.0));
+                            body = body.child(text(crate::i18n::tr(&s.locale, "正在加载 Diff…", "Loading diff…")).font(type_t11(400.0)).color(d.tertiary).px(8.0));
                         }
                     }
                 }
@@ -1071,18 +1471,23 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
     card.into()
 }
 
-fn deliverables_grid(s: &State) -> El {
+fn deliverables_grid_for(s: &State, items: &[(String, String)], key_prefix: &str) -> El {
     let d = dsw(s.dark);
-    if s.timeline.deliverables.is_empty() {
+    if items.is_empty() {
         return el();
     }
+    let en = crate::i18n::is_en(&s.locale);
     let make_card = |i: usize, path: &String, desc: &String| -> El {
         let p_click = path.clone();
         let name = path.replace('\\', "/").rsplit('/').next().unwrap_or(path).to_string();
         row()
-            .key(format!("deliverable-card-{i}"))
+            .key(format!("{key_prefix}-{i}"))
             .role("button")
-            .label(format!("交付物 {name}"))
+            .label(if en {
+                format!("Deliverable {name}")
+            } else {
+                format!("交付物 {name}")
+            })
             .focusable(true)
             .grow(1.0)
             .min_w(0.0)
@@ -1115,7 +1520,7 @@ fn deliverables_grid(s: &State) -> El {
             .into()
     };
     let mut grid = col().w_full().gap(8.0);
-    for (pair_idx, pair) in s.timeline.deliverables.chunks(2).enumerate() {
+    for (pair_idx, pair) in items.chunks(2).enumerate() {
         let mut r = row().w_full().gap(8.0);
         for (j, (path, desc)) in pair.iter().enumerate() {
             r = r.child(make_card(pair_idx * 2 + j, path, desc));
@@ -1125,7 +1530,21 @@ fn deliverables_grid(s: &State) -> El {
         }
         grid = grid.child(r);
     }
-    col().w_full().gap(4.0).child(text("交付物").font(type_t11(600.0)).color(d.tertiary)).child(grid).into()
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            text(if en { "Deliverables" } else { "交付物" })
+                .font(type_t11(600.0))
+                .color(d.tertiary),
+        )
+        .child(grid)
+        .into()
+}
+
+#[allow(dead_code)]
+fn deliverables_grid(s: &State) -> El {
+    deliverables_grid_for(s, &s.timeline.deliverables, "deliverable-card")
 }
 
 fn turn_footer(
@@ -1144,6 +1563,7 @@ fn turn_footer(
     let copy_key = format!("copy-turn-{turn_key}");
     let copied = s.copied_feedback.as_ref().is_some_and(|(k, _)| *k == copy_key);
 
+    let en = crate::i18n::is_en(&s.locale);
     let mut bar = row().w_full().pt(4.0).gap(4.0).center_y();
 
     if !copy_text.is_empty() {
@@ -1152,7 +1572,7 @@ fn turn_footer(
             row()
                 .key(copy_key.clone())
                 .role("button")
-                .label("复制助手回答")
+                .label(if en { "Copy assistant reply" } else { "复制助手回答" })
                 .focusable(true)
                 .h(24.0)
                 .px(6.0)
@@ -1161,7 +1581,14 @@ fn turn_footer(
                 .center_y()
                 .hover_fill(d.hover)
                 .child(icon(if copied { &icons::CHECK } else { &icons::COPY }, 12.5).color(if copied { d.success } else { d.tertiary }))
-                .child(if copied { text("已复制").font(type_t11(500.0)).color(d.success).into() } else { el() })
+                .child(if copied {
+                    text(if en { "Copied" } else { "已复制" })
+                        .font(type_t11(500.0))
+                        .color(d.success)
+                        .into()
+                } else {
+                    el()
+                })
                 .on_press_tx(move |s: &mut State, tx| {
                     tx.copy(payload.clone());
                     s.copied_feedback = Some((copy_key.clone(), s.last_clock + 1.5));
@@ -1180,7 +1607,13 @@ fn turn_footer(
             row()
                 .key(format!("like-msg-{mid}"))
                 .role("button")
-                .label(if like_on { "取消赞" } else { "赞此回复" })
+                .label(if like_on {
+                    if en { "Remove upvote" } else { "取消赞" }
+                } else if en {
+                    "Like this reply"
+                } else {
+                    "赞此回复"
+                })
                 .focusable(true)
                 .w(24.0)
                 .h(24.0)
@@ -1195,7 +1628,13 @@ fn turn_footer(
             row()
                 .key(format!("dislike-msg-{mid}"))
                 .role("button")
-                .label(if dislike_on { "取消踩" } else { "反馈问题" })
+                .label(if dislike_on {
+                    if en { "Remove downvote" } else { "取消踩" }
+                } else if en {
+                    "Report issue"
+                } else {
+                    "反馈问题"
+                })
                 .focusable(true)
                 .w(24.0)
                 .h(24.0)
@@ -1223,7 +1662,7 @@ fn turn_footer(
             row()
                 .key(format!("fork-turn-{turn_key}"))
                 .role("button")
-                .label("从此分支新建会话")
+                .label(if en { "Branch new chat from here" } else { "从此分支新建会话" })
                 .focusable(true)
                 .h(24.0)
                 .px(6.0)
@@ -1232,7 +1671,7 @@ fn turn_footer(
                 .center_y()
                 .hover_fill(d.hover)
                 .child(icon(&icons::BRANCH, 12.5).color(d.tertiary))
-                .child(text("分支").font(type_t11(400.0)).color(d.tertiary))
+                .child(text(if en { "Branch" } else { "分支" }).font(type_t11(400.0)).color(d.tertiary))
                 .on_press(move |s: &mut State| {
                     if let Some(sid) = s.selected.clone() {
                         s.send(Cmd::ForkSession { session_id: sid, at_seq: Some(at_seq) });
@@ -1254,7 +1693,13 @@ fn turn_footer(
         };
         let dur_s = if bi.duration_ms > 0 {
             let secs = bi.duration_ms / 1000;
-            if secs >= 60 {
+            if en {
+                if secs >= 60 {
+                    format!("{}m {}s", secs / 60, secs % 60)
+                } else {
+                    format!("{}s", secs.max(1))
+                }
+            } else if secs >= 60 {
                 format!("{}分{}秒", secs / 60, secs % 60)
             } else {
                 format!("{}秒", secs.max(1))
@@ -1268,6 +1713,8 @@ fn turn_footer(
             && !bt.is_empty()
         {
             bt.to_string()
+        } else if en {
+            "Turn stats".to_string()
         } else {
             "本轮统计".to_string()
         };
@@ -1284,15 +1731,27 @@ fn turn_footer(
             .px(12.0)
             .py(10.0)
             .gap(6.0)
-            .child(text(format!("回合 {} 用量统计", bi.turn)).font(type_xxs12(600.0)).color(d.text))
-            .child(stat_kv("耗时", if dur_s.is_empty() { "—" } else { &dur_s }, d))
-            .child(stat_kv("未缓存输入", &fmt_tokens(bi.input_tokens), d))
-            .child(stat_kv("缓存读取", &fmt_tokens(bi.cache_read), d))
-            .child(stat_kv("缓存写入", &fmt_tokens(bi.cache_write), d))
-            .child(stat_kv("输出", &fmt_tokens(bi.output_tokens), d))
-            .child(stat_kv("推理思考", &fmt_tokens(bi.reasoning_tokens), d))
-            .child(stat_kv("缓存命中率", &hit_pct, d))
-            .child(if ts.is_empty() { el() } else { stat_kv("完成时刻", &ts, d) });
+            .child(
+                text(if en {
+                    format!("Turn {} usage stats", bi.turn)
+                } else {
+                    format!("回合 {} 用量统计", bi.turn)
+                })
+                .font(type_xxs12(600.0))
+                .color(d.text),
+            )
+            .child(stat_kv(if en { "Duration" } else { "耗时" }, if dur_s.is_empty() { "—" } else { &dur_s }, d))
+            .child(stat_kv(if en { "Uncached input" } else { "未缓存输入" }, &fmt_tokens(bi.input_tokens), d))
+            .child(stat_kv(if en { "Cache read" } else { "缓存读取" }, &fmt_tokens(bi.cache_read), d))
+            .child(stat_kv(if en { "Cache write" } else { "缓存写入" }, &fmt_tokens(bi.cache_write), d))
+            .child(stat_kv(if en { "Output" } else { "输出" }, &fmt_tokens(bi.output_tokens), d))
+            .child(stat_kv(if en { "Reasoning" } else { "推理思考" }, &fmt_tokens(bi.reasoning_tokens), d))
+            .child(stat_kv(if en { "Cache hit rate" } else { "缓存命中率" }, &hit_pct, d))
+            .child(if ts.is_empty() {
+                el()
+            } else {
+                stat_kv(if en { "Completed at" } else { "完成时刻" }, &ts, d)
+            });
 
         let trigger = row()
             .h(22.0)
@@ -1306,7 +1765,7 @@ fn turn_footer(
 
         bar = bar.child(
             Popover::new(format!("turn-usage-pop-{turn_key}"))
-                .label("本轮统计详情")
+                .label(if en { "Turn usage details" } else { "本轮统计详情" })
                 .trigger(trigger)
                 .open(open)
                 .placement(Placement::TopEnd)
@@ -1402,7 +1861,11 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
     let mut column = col().w_full().max_w(748.0).px(16.0).py(16.0).gap(14.0);
 
     if s.timeline.has_more {
-        let label = if s.page_loading { "加载更早消息中…" } else { "↑ 加载更早消息" };
+        let label = if s.page_loading {
+            crate::i18n::tr(&s.locale, "加载更早消息中…", "Loading earlier messages…")
+        } else {
+            crate::i18n::tr(&s.locale, "↑ 加载更早消息", "↑ Load earlier messages")
+        };
         let mut btn = row()
             .key("load-older")
             .role("button")
@@ -1442,15 +1905,26 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             .copied()
             .find(|&idx| s.timeline.rows[idx].kind == RowKind::Assistant);
 
-        // 对标上游 transcriptView（compact/standard/detailed/verbose）与 turnProcessAlwaysOpen：
-        // detailed/verbose 展开过程抽屉；compact 已完结且非失败自动折叠；standard（默认）仅在已完结、非中止/失败且存在最终正文回答时自动折叠。
-        let auto_fold = match s.transcript_view.as_str() {
-            "detailed" | "verbose" => false,
-            "compact" => completed && !matches!(reason_kind, Some("error")),
-            _ => completed
-                && closing_asst_idx.is_some()
-                && !matches!(reason_kind, Some("aborted" | "interrupted" | "error")),
+        // 对标上游 transcriptView POLICIES：
+        // compact / standard / detailed / verbose 四档行为由 `transcript_policy` 统一裁剪。
+        let policy = transcript_policy(&s.transcript_view);
+        let has_interleaved = seg
+            .indices
+            .iter()
+            .filter(|&&idx| s.timeline.rows[idx].kind == RowKind::User)
+            .count()
+            > 1;
+        let force_open = has_interleaved || matches!(reason_kind, Some("aborted" | "interrupted" | "error"));
+        let grouped = match policy.step_grouping {
+            "collapsed" => true,
+            "history" => completed,
+            _ => false,
         };
+        let auto_fold = grouped
+            && policy.fold_completed_turns
+            && completed
+            && !force_open
+            && closing_asst_idx.is_some();
 
         // 提取第一句用户输入标题供 TurnNavigator 使用。
         let disp_turn = seg.turn_num.unwrap_or((seg_idx + 1) as u64);
@@ -1463,14 +1937,24 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
         if let Some(uidx) = seg.indices.iter().copied().find(|&idx| matches!(s.timeline.rows[idx].kind, RowKind::User | RowKind::Trigger)) {
             let preview = s.timeline.rows[uidx].text.lines().next().unwrap_or("").trim();
             let short: String = preview.chars().take(28).collect();
+            let fallback = if crate::i18n::is_en(&s.locale) {
+                format!("Turn {disp_turn}")
+            } else {
+                format!("第 {disp_turn} 轮")
+            };
             nav_items.push((
                 seg.turn_num,
                 first_seq,
                 turn_key,
-                if short.is_empty() { format!("第 {disp_turn} 轮") } else { short },
+                if short.is_empty() { fallback } else { short },
             ));
         } else {
-            nav_items.push((seg.turn_num, first_seq, turn_key, format!("第 {disp_turn} 轮")));
+            let fallback = if crate::i18n::is_en(&s.locale) {
+                format!("Turn {disp_turn}")
+            } else {
+                format!("第 {disp_turn} 轮")
+            };
+            nav_items.push((seg.turn_num, first_seq, turn_key, fallback));
         }
 
         let mut process_indices: Vec<usize> = Vec::new();
@@ -1502,7 +1986,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             let streaming = open_range.is_some_and(|(st, en)| idx >= st && idx < en);
 
             if Some(idx) == closing_asst_idx {
-                if !process_indices.is_empty() && !process_rendered {
+                if grouped && !process_indices.is_empty() && !process_rendered {
                     turn_col = turn_col.child(render_process_drawer(s, turn_key, auto_fold, reason_kind, &process_indices, open_range, seg.boundary_row.and_then(|(_, br)| br.turn_dur)));
                     process_rendered = true;
                 }
@@ -1516,7 +2000,11 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                             .radius(5.0)
                             .fill(d.layer_1)
                             .border(0.8, d.border_l2)
-                            .child(text("已停止").font(type_t11(500.0)).color(d.tertiary)),
+                            .child(
+                                text(crate::i18n::tr(&s.locale, "已停止", "Stopped"))
+                                    .font(type_t11(500.0))
+                                    .color(d.tertiary),
+                            ),
                     );
                 }
                 turn_col = turn_col.child(wrap_tl_row(s, r.id, msg_col.into()));
@@ -1524,9 +2012,13 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             }
 
             if process_indices.contains(&idx) {
-                if !process_rendered {
-                    turn_col = turn_col.child(render_process_drawer(s, turn_key, auto_fold, reason_kind, &process_indices, open_range, seg.boundary_row.and_then(|(_, br)| br.turn_dur)));
-                    process_rendered = true;
+                if grouped {
+                    if !process_rendered {
+                        turn_col = turn_col.child(render_process_drawer(s, turn_key, auto_fold, reason_kind, &process_indices, open_range, seg.boundary_row.and_then(|(_, br)| br.turn_dur)));
+                        process_rendered = true;
+                    }
+                } else {
+                    turn_col = turn_col.child(wrap_tl_row(s, r.id, render_process_item(s, r, streaming)));
                 }
                 continue;
             }
@@ -1585,7 +2077,10 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
         if let Some((_, br)) = seg.boundary_row {
             if let Some(bi) = &br.boundary {
                 if bi.reason_kind == "error" {
-                    let msg = bi.error_message.as_deref().unwrap_or("回合因错误终止");
+                    let msg = bi
+                        .error_message
+                        .as_deref()
+                        .unwrap_or(crate::i18n::tr(&s.locale, "回合因错误终止", "Turn failed"));
                     turn_col = turn_col.child(
                         row()
                             .w_full()
@@ -1609,13 +2104,34 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                             .fill(d.warn_bg)
                             .border(0.8, d.warn.alpha(0.32))
                             .child(icon(&icons::WARNING_TRIANGLE, 13.5).color(d.warn_label))
-                            .child(text("已达到单回合最大输出限制").font(type_xxs12(500.0)).color(d.warn_label)),
+                            .child(
+                                text(crate::i18n::tr(
+                                    &s.locale,
+                                    "已达到单回合最大输出限制",
+                                    "Reached maximum output limit for this turn",
+                                ))
+                                .font(type_xxs12(500.0))
+                                .color(d.warn_label),
+                            ),
                     );
                 }
             }
         }
 
-        if is_last_seg && !s.timeline.deliverables.is_empty() {
+        let turn_deliv = seg
+            .turn_num
+            .and_then(|t| s.timeline.turn_deliverables.get(&t))
+            .filter(|list| !list.is_empty());
+        if let Some(list) = turn_deliv {
+            turn_col = turn_col.child(deliverables_grid_for(
+                s,
+                list,
+                &format!("turn-deliv-{turn_key}"),
+            ));
+        } else if is_last_seg
+            && s.timeline.turn_deliverables.is_empty()
+            && !s.timeline.deliverables.is_empty()
+        {
             turn_col = turn_col.child(deliverables_grid(s));
         }
 
@@ -1646,10 +2162,22 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
     }
 
     if let Some(ref working) = s.timeline.working {
+        let en = crate::i18n::is_en(&s.locale);
         let label = if s.timeline.compaction_active.is_some() {
-            "正在压缩上下文…".to_string()
+            crate::i18n::tr(&s.locale, "正在压缩上下文…", "Compacting context…").to_string()
         } else {
-            working.label()
+            match working {
+                dsh_session::reduce::Working::Generating { .. } => {
+                    crate::i18n::tr(&s.locale, "正在思考", "Thinking").to_string()
+                }
+                dsh_session::reduce::Working::Tool { name, .. } => {
+                    if en {
+                        format!("Running {name}")
+                    } else {
+                        format!("正在执行 {name}")
+                    }
+                }
+            }
         };
         let elapsed = s
             .timeline
@@ -1693,7 +2221,11 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(icon(&icons::COMPACT, 13.0).color(d.blue))
-                .child(text("正在压缩上下文摘要…").font(type_xxs12(500.0)).color(d.secondary)),
+                .child(
+                    text(crate::i18n::tr(&s.locale, "正在压缩上下文摘要…", "Summarizing context…"))
+                        .font(type_xxs12(500.0))
+                        .color(d.secondary),
+                ),
         );
     }
 
@@ -1703,7 +2235,11 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 .w_full()
                 .pt(80.0)
                 .center()
-                .child(text("本会话尚无消息").font(type_xs13(400.0)).color(d.tertiary)),
+                .child(
+                    text(crate::i18n::tr(&s.locale, "本会话尚无消息", "No messages in this session"))
+                        .font(type_xs13(400.0))
+                        .color(d.tertiary),
+                ),
         );
     }
 
@@ -1733,7 +2269,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 .key("scroll-bottom-fab")
                 .pin(None, None, Some(20.0), Some(14.0))
                 .role("button")
-                .label("回到底部")
+                .label(crate::i18n::tr(&s.locale, "回到底部", "Scroll to bottom"))
                 .focusable(true)
                 .w(34.0)
                 .h(34.0)
@@ -1748,14 +2284,15 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
         );
     }
 
-    // TurnNavigator（多轮对话右上角快速定位条，由 turn_outline 与已加载段落共同驱动）
+    // TurnNavigator（融合 turn_outline 与 live nav_items，生成右侧竖向刻度尺 + 悬停预览卡 + 跳转弹层）
+    let loc = &s.locale;
     let mut outline_entries: Vec<(u64, u64, String, Option<u64>)> = Vec::new();
     if !s.timeline.turn_outline.is_empty() {
         for o in &s.timeline.turn_outline {
             let first_line = o.prompt.lines().next().unwrap_or("").trim();
             let short: String = first_line.chars().take(28).collect();
             let label = if short.is_empty() {
-                format!("第 {} 轮", o.turn)
+                format!("{}{}", crate::i18n::tr(loc, "第 ", "Turn "), o.turn)
             } else {
                 short
             };
@@ -1772,6 +2309,17 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 });
             outline_entries.push((o.turn, o.seq, label, loaded_key));
         }
+        // 追加尚未写入 turn_outline 投影的实时最新轮次。
+        for (idx, (tn, seq, tk, summary)) in nav_items.iter().enumerate() {
+            let tnum = tn.unwrap_or((idx + 1) as u64);
+            let tseq = seq.unwrap_or(0);
+            if !outline_entries
+                .iter()
+                .any(|(et, es, _, _)| *et == tnum || (tseq > 0 && *es == tseq))
+            {
+                outline_entries.push((tnum, tseq, summary.clone(), Some(*tk)));
+            }
+        }
     } else {
         for (idx, (tn, seq, tk, summary)) in nav_items.iter().enumerate() {
             outline_entries.push((
@@ -1786,10 +2334,12 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
     let has_turn_nav = outline_entries.len() >= 2;
     if has_turn_nav {
         let open_nav = s.turn_nav_open;
+        let is_busy = s.timeline.working.is_some();
+        let total_turns = outline_entries.len();
         let nav_trigger = row()
             .key("turn-nav-pill")
             .role("button")
-            .label("对话轮次导航")
+            .label(crate::i18n::tr(loc, "对话轮次导航", "Turn navigator"))
             .focusable(true)
             .h(26.0)
             .px(9.0)
@@ -1801,10 +2351,125 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             .border(0.8, d.border_l2)
             .shadow(4.0, 12.0, hexrgb(0x000000, if s.dark { 0.30 } else { 0.10 }))
             .child(icon(&icons::FLAT_LIST, 11.5).color(d.secondary))
-            .child(text(format!("{} 轮", outline_entries.len())).font(type_t11(500.0)).color(d.secondary))
+            .child(
+                text(format!(
+                    "{total_turns}{}",
+                    crate::i18n::tr(loc, " 轮", " turns")
+                ))
+                .font(type_t11(500.0))
+                .color(d.secondary),
+            )
             .on_press(|s: &mut State| {
                 s.turn_nav_open = !s.turn_nav_open;
             });
+
+        // 右侧竖向刻度尺：最多展示 32 枚轮次刻度，活跃/悬停/未加载/运行态区分颜色与长度。
+        let tick_start = total_turns.saturating_sub(32);
+        let mut tick_rail = col()
+            .key("turn-nav-rail")
+            .py(6.0)
+            .px(4.0)
+            .gap(4.0)
+            .radius(10.0)
+            .items_end()
+            .fill(d.elevated_fill.alpha(0.72))
+            .border(0.6, d.border_l1);
+        for (idx, (tturn, tseq, _summary, loaded_key)) in outline_entries.iter().enumerate().skip(tick_start) {
+            let is_last = idx + 1 == total_turns;
+            let is_hovered = s.turn_nav_hovered == Some(idx);
+            let tick_w = if is_hovered {
+                20.0
+            } else if is_last {
+                16.0
+            } else if loaded_key.is_some() {
+                12.0
+            } else {
+                8.0
+            };
+            let tick_col = if is_last && is_busy {
+                d.warn_label
+            } else if is_hovered || is_last {
+                d.blue
+            } else if loaded_key.is_some() {
+                d.tertiary
+            } else {
+                d.caption.alpha(0.55)
+            };
+            let mut tick_btn = row()
+                .key(format!("turn-tick-{tturn}-{idx}"))
+                .role("button")
+                .label(format!("{}{}", crate::i18n::tr(loc, "第 ", "Turn "), tturn))
+                .focusable(true)
+                .w(24.0)
+                .h(10.0)
+                .items_end()
+                .justify_end()
+                .center_y()
+                .child(el().w(tick_w).h(2.5).radius(1.5).fill(tick_col))
+                .on_hover_change(move |s: &mut State, inside, _tx| {
+                    if inside {
+                        s.turn_nav_hovered = Some(idx);
+                    } else if s.turn_nav_hovered == Some(idx) {
+                        s.turn_nav_hovered = None;
+                    }
+                });
+            if let Some(tkey) = loaded_key {
+                let tk_v = *tkey;
+                let is_seg = nav_items.iter().any(|(_, _, k, _)| *k == tk_v);
+                let target_id = if is_seg {
+                    format!("turn-sec-{tk_v}")
+                } else {
+                    format!("tl-{tk_v}")
+                };
+                tick_btn = tick_btn.on_press_tx(move |s: &mut State, tx| {
+                    s.turn_nav_open = false;
+                    tx.scroll_into_view(target_id.clone());
+                });
+            } else {
+                let tn = *tturn;
+                let ts = *tseq;
+                tick_btn = tick_btn.on_press(move |s: &mut State| {
+                    s.turn_nav_open = false;
+                    s.load_older_through(tn, ts);
+                });
+            }
+            tick_rail = tick_rail.child(tick_btn);
+        }
+
+        let hovered_card: Option<El> = if !open_nav
+            && let Some(hidx) = s.turn_nav_hovered
+            && let Some((hturn, _hseq, hsum, hloaded)) = outline_entries.get(hidx)
+        {
+            Some(
+                col()
+                    .key("turn-nav-hover-preview")
+                    .w(208.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(3.0)
+                    .radius(10.0)
+                    .fill(d.layer_2)
+                    .border(0.8, d.border_l2)
+                    .shadow(6.0, 14.0, hexrgb(0x000000, if s.dark { 0.35 } else { 0.14 }))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(text(format!("#{hturn}")).font(type_t11(600.0)).color(d.blue))
+                            .child(spacer())
+                            .child(if hloaded.is_none() {
+                                text(crate::i18n::tr(loc, "点击加载", "Click to load")).font(type_t11(400.0)).color(d.caption).into()
+                            } else {
+                                el()
+                            }),
+                    )
+                    .child(text(hsum.clone()).font(type_xxs12(400.0)).color(d.text).wrap())
+                    .into(),
+            )
+        } else {
+            None
+        };
 
         let mut nav_wrap = col().pin(None, Some(10.0), Some(14.0), None).items_end().gap(6.0).child(nav_trigger);
         if open_nav {
@@ -1823,7 +2488,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 let mut item_row = row()
                     .key(format!("turn-nav-jump-{tturn}-{idx}"))
                     .role("button")
-                    .label(format!("跳转到第 {tturn} 轮"))
+                    .label(format!("{}{tturn}", crate::i18n::tr(loc, "跳转到第 ", "Jump to turn ")))
                     .focusable(true)
                     .w_full()
                     .h(26.0)
@@ -1847,7 +2512,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                     });
                 } else {
                     item_row = item_row
-                        .child(text("更早").font(type_t11(400.0)).color(d.caption))
+                        .child(text(crate::i18n::tr(loc, "更早", "Older")).font(type_t11(400.0)).color(d.caption))
                         .on_press(move |s: &mut State| {
                             s.turn_nav_open = false;
                             s.load_older_through(tturn, tseq);
@@ -1856,6 +2521,13 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 list = list.child(item_row);
             }
             nav_wrap = nav_wrap.child(list);
+        } else {
+            let mut rail_row = row().gap(8.0).center_y();
+            if let Some(hc) = hovered_card {
+                rail_row = rail_row.child(hc);
+            }
+            rail_row = rail_row.child(tick_rail);
+            nav_wrap = nav_wrap.child(rail_row);
         }
         container = container.child(nav_wrap);
     }
@@ -1872,7 +2544,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
         let prev_btn = row()
             .key("chat-find-prev")
             .role("button")
-            .label("上一匹配")
+            .label(crate::i18n::tr(loc, "上一匹配", "Previous match"))
             .focusable(true)
             .w(22.0)
             .h(22.0)
@@ -1883,14 +2555,14 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             .on_press(|s: &mut State| {
                 let n = s.chat_find_matches.len();
                 if n > 0 {
-                    s.chat_find_idx = if s.chat_find_idx == 0 { n - 1 } else { s.chat_find_idx - 1 };
-                    s.pending_scroll_row = s.chat_find_matches.get(s.chat_find_idx).copied();
+                    let next = if s.chat_find_idx == 0 { n - 1 } else { s.chat_find_idx - 1 };
+                    s.focus_chat_find_match(next);
                 }
             });
         let next_btn = row()
             .key("chat-find-next")
             .role("button")
-            .label("下一匹配")
+            .label(crate::i18n::tr(loc, "下一匹配", "Next match"))
             .focusable(true)
             .w(22.0)
             .h(22.0)
@@ -1901,14 +2573,14 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             .on_press(|s: &mut State| {
                 let n = s.chat_find_matches.len();
                 if n > 0 {
-                    s.chat_find_idx = (s.chat_find_idx + 1) % n;
-                    s.pending_scroll_row = s.chat_find_matches.get(s.chat_find_idx).copied();
+                    let next = (s.chat_find_idx + 1) % n;
+                    s.focus_chat_find_match(next);
                 }
             });
         let close_btn = row()
             .key("chat-find-close")
             .role("button")
-            .label("关闭会话内搜索")
+            .label(crate::i18n::tr(loc, "关闭会话内搜索", "Close find"))
             .focusable(true)
             .w(22.0)
             .h(22.0)
@@ -1937,16 +2609,16 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 .child(
                     text_input(&s.chat_find_edit, type_xxs12(400.0))
                         .key("chat-find-input")
-                        .label("在当前对话中搜索")
+                        .label(crate::i18n::tr(loc, "在当前对话中搜索", "Find in chat"))
                         .color(d.text)
-                        .placeholder("搜索对话内容…", d.caption)
+                        .placeholder(crate::i18n::tr(loc, "搜索对话内容…", "Search messages…"), d.caption)
                         .w(164.0)
                         .on_edit(|s: &mut State| &mut s.chat_find_edit)
                         .on_submit(|s: &mut State, _| {
                             let n = s.chat_find_matches.len();
                             if n > 0 {
-                                s.chat_find_idx = (s.chat_find_idx + 1) % n;
-                                s.pending_scroll_row = s.chat_find_matches.get(s.chat_find_idx).copied();
+                                let next = (s.chat_find_idx + 1) % n;
+                                s.focus_chat_find_match(next);
                             }
                         }),
                 )
@@ -1999,21 +2671,60 @@ fn render_process_drawer(
         !s.collapsed_chat_turns.contains(&turn_key)
     };
     let step_count = process_indices.len();
+    let policy = transcript_policy(&s.transcript_view);
+    let live_detail = if reason_kind.is_none() && policy.live_process_detail {
+        process_indices
+            .iter()
+            .rev()
+            .filter_map(|&idx| s.timeline.rows.get(idx))
+            .find_map(|r| {
+                if let Some(ti) = &r.tool {
+                    Some(ti.name.clone())
+                } else if r.kind == RowKind::Reasoning && !r.text.trim().is_empty() {
+                    let s0 = r.text.lines().next().unwrap_or("").trim();
+                    let short: String = s0.chars().take(36).collect();
+                    (!short.is_empty()).then_some(short)
+                } else {
+                    None
+                }
+            })
+            .map(|d| format!(" · {d}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let en = crate::i18n::is_en(&s.locale);
     let dur_suffix = turn_dur
         .map(|ms| {
             let secs = ms / 1000;
-            if secs >= 60 {
+            if en {
+                if secs >= 60 {
+                    format!(" ({}m {}s)", secs / 60, secs % 60)
+                } else {
+                    format!(" ({}s)", secs.max(1))
+                }
+            } else if secs >= 60 {
                 format!("（用时 {} 分 {} 秒）", secs / 60, secs % 60)
             } else {
                 format!("（用时 {} 秒）", secs.max(1))
             }
         })
         .unwrap_or_default();
-    let hdr_label = match reason_kind {
-        Some("aborted" | "interrupted") => format!("已停止 · {step_count} 个过程步骤{dur_suffix}"),
-        Some("error") => format!("执行失败 · {step_count} 个过程步骤{dur_suffix}"),
-        None => format!("正在执行过程步骤（{step_count}）"),
-        Some(_) => format!("已完成 {step_count} 个过程步骤{dur_suffix}"),
+    let hdr_label = if en {
+        let unit = if step_count == 1 { "step" } else { "steps" };
+        match reason_kind {
+            Some("aborted" | "interrupted") => format!("Stopped · {step_count} {unit}{dur_suffix}"),
+            Some("error") => format!("Failed · {step_count} {unit}{dur_suffix}"),
+            None => format!("Running steps ({step_count}){live_detail}"),
+            Some(_) => format!("Completed {step_count} {unit}{dur_suffix}"),
+        }
+    } else {
+        match reason_kind {
+            Some("aborted" | "interrupted") => format!("已停止 · {step_count} 个过程步骤{dur_suffix}"),
+            Some("error") => format!("执行失败 · {step_count} 个过程步骤{dur_suffix}"),
+            None => format!("正在执行过程步骤（{step_count}）{live_detail}"),
+            Some(_) => format!("已完成 {step_count} 个过程步骤{dur_suffix}"),
+        }
     };
 
     let hdr = row()
@@ -2060,20 +2771,39 @@ fn render_process_drawer(
 pub(crate) fn message_feedback_dialog(s: &State, layers: &mut Vec<El>) {
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
+    let en = crate::i18n::is_en(&s.locale);
+    let dlg_title = if en { "Help us improve" } else { "帮助我们改进" };
     if s.msg_feedback_target.is_none() {
-        Dialog::new("msg-feedback-dialog", "帮助我们改进").open(false).build(&kit, layers);
+        Dialog::new("msg-feedback-dialog", dlg_title).open(false).build(&kit, layers);
         return;
     }
 
     let mut cats = row().w_full().gap(6.0).flex_wrap().center_y();
-    for (val, label) in FEEDBACK_CATEGORIES {
+    for (val, label_zh) in FEEDBACK_CATEGORIES {
+        let label = if en {
+            match val {
+                "task-result" => "Task result",
+                "instruction-following" => "Instruction following",
+                "product-interaction" => "Product & UX",
+                "service-stability" => "Stability & speed",
+                "resource-cost" => "Usage & cost",
+                "security-privacy-permission" => "Security & permissions",
+                _ => "Other",
+            }
+        } else {
+            label_zh
+        };
         let on = s.msg_feedback_category == val;
         let val_s = val.to_string();
         cats = cats.child(
             row()
                 .key(format!("msg-fb-cat-{val}"))
                 .role("button")
-                .label(format!("反馈分类 {label}"))
+                .label(if en {
+                    format!("Feedback category {label}")
+                } else {
+                    format!("反馈分类 {label}")
+                })
                 .focusable(true)
                 .h(28.0)
                 .px(10.0)
@@ -2106,11 +2836,18 @@ pub(crate) fn message_feedback_dialog(s: &State, layers: &mut Vec<El>) {
         .child(
             text_input(&s.msg_feedback_edit, type_xs13(400.0))
                 .key("msg-feedback-input")
-                .label("补充说明")
+                .label(if en { "Additional details" } else { "补充说明" })
                 .w_full()
                 .min_h(116.0)
                 .color(d.text)
-                .placeholder("请告诉我们哪里出了问题（可选）…", d.caption)
+                .placeholder(
+                    if en {
+                        "Tell us what went wrong (optional)…"
+                    } else {
+                        "请告诉我们哪里出了问题（可选）…"
+                    },
+                    d.caption,
+                )
                 .on_edit(|s: &mut State| &mut s.msg_feedback_edit),
         );
 
@@ -2122,7 +2859,7 @@ pub(crate) fn message_feedback_dialog(s: &State, layers: &mut Vec<El>) {
             row()
                 .key("msg-feedback-cancel")
                 .role("button")
-                .label("取消反馈")
+                .label(if en { "Cancel feedback" } else { "取消反馈" })
                 .focusable(true)
                 .h(32.0)
                 .px(14.0)
@@ -2130,7 +2867,7 @@ pub(crate) fn message_feedback_dialog(s: &State, layers: &mut Vec<El>) {
                 .center_y()
                 .hover_fill(d.hover)
                 .border(0.8, d.border_l2)
-                .child(text("取消").font(type_xs13(500.0)).color(d.text))
+                .child(text(if en { "Cancel" } else { "取消" }).font(type_xs13(500.0)).color(d.text))
                 .on_press(|s: &mut State| {
                     s.msg_feedback_target = None;
                 }),
@@ -2139,14 +2876,18 @@ pub(crate) fn message_feedback_dialog(s: &State, layers: &mut Vec<El>) {
             row()
                 .key("msg-feedback-submit")
                 .role("button")
-                .label("提交差评反馈")
+                .label(if en { "Submit negative feedback" } else { "提交差评反馈" })
                 .focusable(true)
                 .h(32.0)
                 .px(16.0)
                 .radius(8.0)
                 .center_y()
                 .fill(d.blue)
-                .child(text("提交").font(type_xs13(500.0)).color(d.inverted_fg))
+                .child(
+                    text(if en { "Submit" } else { "提交" })
+                        .font(type_xs13(500.0))
+                        .color(d.inverted_fg),
+                )
                 .on_press(|s: &mut State| {
                     let Some(mid) = s.msg_feedback_target.take() else {
                         return;
@@ -2184,19 +2925,79 @@ pub(crate) fn message_feedback_dialog(s: &State, layers: &mut Vec<El>) {
         .px(20.0)
         .pb(20.0)
         .gap(12.0)
-        .child(text("选择问题类别").font(type_xxs12(500.0)).color(d.secondary))
+        .child(
+            text(if en { "Choose a category" } else { "选择问题类别" })
+                .font(type_xxs12(500.0))
+                .color(d.secondary),
+        )
         .child(cats)
         .child(input_box)
         .child(actions);
 
-    Dialog::new("msg-feedback-dialog", "帮助我们改进")
+    Dialog::new("msg-feedback-dialog", dlg_title)
         .open(true)
         .fit()
         .width(488.0)
-        .close_label("关闭反馈对话框")
+        .close_label(if en { "Close feedback dialog" } else { "关闭反馈对话框" })
         .on_close(|s: &mut State| {
             s.msg_feedback_target = None;
         })
         .child(body)
         .build(&kit, layers);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_policy_matches_all_upstream_modes() {
+        let c = transcript_policy("compact");
+        assert!(c.fold_completed_turns);
+        assert_eq!(c.step_grouping, "collapsed");
+        assert!(!c.live_process_detail);
+        assert!(!c.settled_reasoning_preview);
+
+        let s = transcript_policy("standard");
+        assert!(s.fold_completed_turns);
+        assert_eq!(s.step_grouping, "collapsed");
+        assert!(s.live_process_detail);
+        assert!(s.settled_reasoning_preview);
+
+        let d = transcript_policy("detailed");
+        assert!(d.fold_completed_turns);
+        assert_eq!(d.step_grouping, "history");
+        assert!(d.live_process_detail);
+        assert!(d.settled_reasoning_preview);
+        assert_eq!(transcript_policy("normal"), d);
+        assert_eq!(transcript_policy("expanded"), d);
+
+        let v = transcript_policy("verbose");
+        assert!(!v.fold_completed_turns);
+        assert_eq!(v.step_grouping, "none");
+        assert!(!v.live_process_detail);
+        assert!(v.settled_reasoning_preview);
+    }
+
+    #[test]
+    fn parse_local_file_link_extracts_paths_and_line_anchors() {
+        assert_eq!(
+            parse_local_file_link("src/main.rs#L42"),
+            Some(("src/main.rs".into(), Some(42)))
+        );
+        assert_eq!(
+            parse_local_file_link("rune/apps/dsh-shell/src/timeline.rs#L12-L30"),
+            Some(("rune/apps/dsh-shell/src/timeline.rs".into(), Some(12)))
+        );
+        assert_eq!(
+            parse_local_file_link("src/lib.rs:88"),
+            Some(("src/lib.rs".into(), Some(88)))
+        );
+        assert_eq!(
+            parse_local_file_link("file:///C:/repo/README.md#L5"),
+            Some(("C:/repo/README.md".into(), Some(5)))
+        );
+        assert_eq!(parse_local_file_link("https://example.com#L10"), None);
+        assert_eq!(parse_local_file_link("#heading"), None);
+    }
 }

@@ -12,20 +12,20 @@ fn mono(size: f32, lh: f32) -> TextStyle {
     TextStyle::new(size, 400.0).mono().lh(lh)
 }
 
-fn kind_badge(kind: TrajKind, is_error: bool, dark: bool) -> (&'static str, Color) {
+fn kind_badge(kind: TrajKind, is_error: bool, dark: bool, loc: &str) -> (&'static str, Color) {
     let d = dsw(dark);
     if is_error {
-        return ("失败", d.error);
+        return (crate::i18n::tr(loc, "失败", "Error"), d.error);
     }
     match kind {
-        TrajKind::Request => ("请求", d.blue),
-        TrajKind::System => ("系统", d.tertiary),
-        TrajKind::User => ("用户", d.blue),
-        TrajKind::Context => ("上下文", d.caption),
-        TrajKind::Compacted => ("压缩", d.warn_label),
-        TrajKind::Assistant => ("助手", d.secondary),
-        TrajKind::Tool => ("工具", d.success),
-        TrajKind::Subtool => ("子调用", d.blue),
+        TrajKind::Request => (crate::i18n::tr(loc, "请求", "Req"), d.blue),
+        TrajKind::System => (crate::i18n::tr(loc, "系统", "Sys"), d.tertiary),
+        TrajKind::User => (crate::i18n::tr(loc, "用户", "User"), d.blue),
+        TrajKind::Context => (crate::i18n::tr(loc, "上下文", "Ctx"), d.caption),
+        TrajKind::Compacted => (crate::i18n::tr(loc, "压缩", "Comp"), d.warn_label),
+        TrajKind::Assistant => (crate::i18n::tr(loc, "助手", "Asst"), d.secondary),
+        TrajKind::Tool => (crate::i18n::tr(loc, "工具", "Tool"), d.success),
+        TrajKind::Subtool => (crate::i18n::tr(loc, "子调用", "Sub"), d.blue),
     }
 }
 
@@ -101,6 +101,7 @@ fn trajectory_toolbar(s: &State, visible_turns: &[u64]) -> El {
             })
     };
 
+    let loc = &s.locale;
     let mut search_box = row()
         .w(200.0)
         .min_w(200.0)
@@ -115,11 +116,11 @@ fn trajectory_toolbar(s: &State, visible_turns: &[u64]) -> El {
         .child(
             text_input(&s.traj_search_edit, type_xxs12(400.0))
                 .key("traj-search")
-                .label("搜索轨迹")
+                .label(crate::i18n::tr(loc, "搜索轨迹", "Search trajectory"))
                 .grow(1.0)
                 .min_w(0.0)
                 .color(d.text)
-                .placeholder("过滤步骤/参数…", d.caption)
+                .placeholder(crate::i18n::tr(loc, "过滤步骤/参数…", "Filter steps/args…"), d.caption)
                 .on_edit(|s: &mut State| &mut s.traj_search_edit),
         );
     if !s.traj_search_edit.text.is_empty() {
@@ -127,7 +128,7 @@ fn trajectory_toolbar(s: &State, visible_turns: &[u64]) -> El {
             row()
                 .key("traj-search-clear")
                 .role("button")
-                .label("清除搜索")
+                .label(crate::i18n::tr(loc, "清除搜索", "Clear search"))
                 .focusable(true)
                 .w(18.0)
                 .h(18.0)
@@ -141,7 +142,7 @@ fn trajectory_toolbar(s: &State, visible_turns: &[u64]) -> El {
         );
     }
 
-    row()
+    let mut tb = row()
         .key("traj-toolbar")
         .w_full()
         .min_h(36.0)
@@ -160,14 +161,18 @@ fn trajectory_toolbar(s: &State, visible_turns: &[u64]) -> El {
                 .radius(7.0)
                 .fill(d.layer_1)
                 .border(0.8, d.border_l1)
-                .child(mode_btn("traj-mode-dur", "耗时", !seq_mode, false))
-                .child(mode_btn("traj-mode-seq", "序次", seq_mode, true)),
+                .child(mode_btn("traj-mode-dur", crate::i18n::tr(loc, "耗时", "Duration"), !seq_mode, false))
+                .child(mode_btn("traj-mode-seq", crate::i18n::tr(loc, "序次", "Sequence"), seq_mode, true)),
         )
         .child(
             row()
                 .key("traj-toggle-turns")
                 .role("button")
-                .label(if all_collapsed { "展开全部回合" } else { "折叠全部回合" })
+                .label(if all_collapsed {
+                    crate::i18n::tr(loc, "展开全部回合", "Expand all turns")
+                } else {
+                    crate::i18n::tr(loc, "折叠全部回合", "Collapse all turns")
+                })
                 .focusable(true)
                 .h(26.0)
                 .px(8.0)
@@ -177,7 +182,15 @@ fn trajectory_toolbar(s: &State, visible_turns: &[u64]) -> El {
                 .hover_fill(d.hover)
                 .border(0.8, d.border_l1)
                 .child(icon(&icons::CHEVRONS_UP_DOWN, 11.5).color(d.secondary))
-                .child(text(if all_collapsed { "展开回合" } else { "折叠回合" }).font(type_t11(500.0)).color(d.secondary))
+                .child(
+                    text(if all_collapsed {
+                        crate::i18n::tr(loc, "展开回合", "Expand turns")
+                    } else {
+                        crate::i18n::tr(loc, "折叠回合", "Collapse turns")
+                    })
+                    .font(type_t11(500.0))
+                    .color(d.secondary),
+                )
                 .on_press(move |s: &mut State| {
                     if all_collapsed {
                         s.collapsed_turns.clear();
@@ -192,7 +205,11 @@ fn trajectory_toolbar(s: &State, visible_turns: &[u64]) -> El {
             row()
                 .key("traj-toggle-details")
                 .role("button")
-                .label(if s.traj_calls_collapsed { "展开行内摘要" } else { "收起行内摘要" })
+                .label(if s.traj_calls_collapsed {
+                    crate::i18n::tr(loc, "展开调用", "Expand calls")
+                } else {
+                    crate::i18n::tr(loc, "折叠调用", "Collapse calls")
+                })
                 .focusable(true)
                 .h(26.0)
                 .px(8.0)
@@ -201,9 +218,13 @@ fn trajectory_toolbar(s: &State, visible_turns: &[u64]) -> El {
                 .hover_fill(d.hover)
                 .border(0.8, d.border_l1)
                 .child(
-                    text(if s.traj_calls_collapsed { "显示详情" } else { "精简行" })
-                        .font(type_t11(500.0))
-                        .color(d.secondary),
+                    text(if s.traj_calls_collapsed {
+                        crate::i18n::tr(loc, "展开调用", "Expand calls")
+                    } else {
+                        crate::i18n::tr(loc, "折叠调用", "Collapse calls")
+                    })
+                    .font(type_t11(500.0))
+                    .color(d.secondary),
                 )
                 .on_press(|s: &mut State| {
                     s.traj_calls_collapsed = !s.traj_calls_collapsed;
@@ -222,7 +243,7 @@ fn trajectory_toolbar(s: &State, visible_turns: &[u64]) -> El {
                     row()
                         .key("traj-zoom-out")
                         .role("button")
-                        .label("缩小时间轴")
+                        .label(crate::i18n::tr(loc, "缩小时间轴", "Zoom out timeline"))
                         .focusable(true)
                         .w(20.0)
                         .h(20.0)
@@ -238,7 +259,7 @@ fn trajectory_toolbar(s: &State, visible_turns: &[u64]) -> El {
                     row()
                         .key("traj-zoom-reset")
                         .role("button")
-                        .label("重置缩放")
+                        .label(crate::i18n::tr(loc, "重置缩放", "Reset zoom"))
                         .focusable(true)
                         .h(20.0)
                         .px(5.0)
@@ -254,7 +275,7 @@ fn trajectory_toolbar(s: &State, visible_turns: &[u64]) -> El {
                     row()
                         .key("traj-zoom-in")
                         .role("button")
-                        .label("放大时间轴")
+                        .label(crate::i18n::tr(loc, "放大时间轴", "Zoom in timeline"))
                         .focusable(true)
                         .w(20.0)
                         .h(20.0)
@@ -266,27 +287,78 @@ fn trajectory_toolbar(s: &State, visible_turns: &[u64]) -> El {
                             s.traj_zoom = (s.traj_zoom * 1.5).min(8.0);
                         }),
                 ),
-        )
-        .child(search_box)
-        .into()
+        );
+    if s.traj_brush.is_some() {
+        tb = tb.child(
+            row()
+                .key("traj-brush-reset")
+                .role("button")
+                .label(crate::i18n::tr(loc, "重置范围", "Reset range"))
+                .focusable(true)
+                .h(26.0)
+                .px(8.0)
+                .radius(6.0)
+                .center_y()
+                .fill(d.blue.alpha(0.14))
+                .border(0.8, d.blue.alpha(0.35))
+                .hover_fill(d.blue.alpha(0.22))
+                .child(text(crate::i18n::tr(loc, "重置范围", "Reset range")).font(type_t11(500.0)).color(d.blue))
+                .on_press(|s: &mut State| {
+                    s.traj_brush = None;
+                }),
+        );
+    }
+    tb.child(search_box).into()
 }
 
 fn three_lane_timeline(s: &State, entries: &[&TrajectoryEntry]) -> El {
     let d = dsw(s.dark);
+    let loc = &s.locale;
     let mut box_el = col()
         .key("traj-timeline-bar")
         .w_full()
-        .h(50.0)
+        .min_h(50.0)
         .px(12.0)
-        .py(2.0)
-        .gap(1.0)
+        .py(3.0)
+        .gap(2.0)
         .fill(d.layer_1)
-        .border_sides([0.0, 0.0, 0.8, 0.0], d.border_l2);
+        .border_sides([0.0, 0.0, 0.8, 0.0], d.border_l2)
+        .on_layout(|s: &mut State, rect| {
+            let w = rect[2];
+            if w > 40.0 {
+                s.traj_timeline_w = w;
+            }
+        })
+        .on_drag(|s: &mut State, drag: &mut Drag, _tx| {
+            let w = s.traj_timeline_w.max(200.0);
+            let frac = |x: f32| ((x - 42.0) / (w - 54.0).max(80.0)).clamp(0.0, 1.0);
+            match drag.phase {
+                Phase::Down => {
+                    s.traj_brush_anchor = Some(frac(drag.x));
+                }
+                Phase::Move => {
+                    if let Some(a0) = s.traj_brush_anchor {
+                        let b = frac(drag.x);
+                        if (b - a0).abs() > 0.02 {
+                            s.traj_brush = Some((a0.min(b), a0.max(b)));
+                        }
+                    }
+                }
+                Phase::Up => {
+                    if let Some(a0) = s.traj_brush_anchor.take() {
+                        let b = frac(drag.x);
+                        if (b - a0).abs() > 0.02 {
+                            s.traj_brush = Some((a0.min(b), a0.max(b)));
+                        }
+                    }
+                }
+            }
+        });
 
     if entries.is_empty() {
         return box_el
             .center()
-            .child(text("无时间轴跨度数据").font(type_t10(400.0)).color(d.caption))
+            .child(text(crate::i18n::tr(loc, "无时间轴跨度数据", "No timeline span data")).font(type_t10(400.0)).color(d.caption))
             .into();
     }
 
@@ -330,7 +402,11 @@ fn three_lane_timeline(s: &State, entries: &[&TrajectoryEntry]) -> El {
     let win_s = (center - win_len * 0.5).clamp(0.0, 1.0 - win_len);
     let win_e = win_s + win_len;
 
-    let lane_names = ["输入", "模型", "工具"];
+    let lane_names = [
+        crate::i18n::tr(loc, "输入", "Input"),
+        crate::i18n::tr(loc, "模型", "Model"),
+        crate::i18n::tr(loc, "工具", "Tools"),
+    ];
     for (lane_idx, lane_name) in lane_names.iter().enumerate() {
         let mut spans: Vec<(f32, f32, &TrajectoryEntry)> = Vec::new();
         for (i, &e) in entries.iter().enumerate() {
@@ -385,6 +461,13 @@ fn three_lane_timeline(s: &State, entries: &[&TrajectoryEntry]) -> El {
                         .border(if selected { 1.2 } else { 0.0 }, d.text)
                         .child(el().grow(tf * 100.0).h_full().fill(d.blue.alpha(if selected { 0.55 } else { 0.35 })))
                         .child(el().grow((1.0 - tf) * 100.0).h_full().fill(d.blue.alpha(if selected { 1.0 } else { 0.85 })))
+                        .on_hover_change(move |s: &mut State, inside, _tx| {
+                            if inside {
+                                s.traj_hover_entry = Some(eid);
+                            } else if s.traj_hover_entry == Some(eid) {
+                                s.traj_hover_entry = None;
+                            }
+                        })
                         .on_press(move |s: &mut State| {
                             s.traj_selected = Some(eid);
                             s.traj_inspector_tab = 0;
@@ -402,6 +485,13 @@ fn three_lane_timeline(s: &State, entries: &[&TrajectoryEntry]) -> El {
                         .radius(2.5)
                         .fill(d.blue.alpha(if selected { 1.0 } else { 0.78 }))
                         .border(if selected { 1.2 } else { 0.0 }, d.text)
+                        .on_hover_change(move |s: &mut State, inside, _tx| {
+                            if inside {
+                                s.traj_hover_entry = Some(eid);
+                            } else if s.traj_hover_entry == Some(eid) {
+                                s.traj_hover_entry = None;
+                            }
+                        })
                         .on_press(move |s: &mut State| {
                             s.traj_selected = Some(eid);
                             s.traj_inspector_tab = 0;
@@ -420,9 +510,9 @@ fn three_lane_timeline(s: &State, entries: &[&TrajectoryEntry]) -> El {
                         if e.is_error {
                             d.error
                         } else if e.kind == TrajKind::Subtool {
-                            d.blue.alpha(0.82)
+                            d.warn_label.alpha(0.75)
                         } else {
-                            d.success.alpha(0.78)
+                            d.warn_label
                         }
                     }
                 };
@@ -437,6 +527,13 @@ fn three_lane_timeline(s: &State, entries: &[&TrajectoryEntry]) -> El {
                     .radius(2.5)
                     .fill(if selected { colr } else { colr.alpha(0.85) })
                     .border(if selected { 1.2 } else { 0.0 }, d.text)
+                    .on_hover_change(move |s: &mut State, inside, _tx| {
+                        if inside {
+                            s.traj_hover_entry = Some(eid);
+                        } else if s.traj_hover_entry == Some(eid) {
+                            s.traj_hover_entry = None;
+                        }
+                    })
                     .on_press(move |s: &mut State| {
                         s.traj_selected = Some(eid);
                         s.traj_inspector_tab = 0;
@@ -456,8 +553,40 @@ fn three_lane_timeline(s: &State, entries: &[&TrajectoryEntry]) -> El {
                 .h(15.0)
                 .gap(8.0)
                 .center_y()
-                .child(text(*lane_name).font(type_t10(500.0)).color(d.caption).w(26.0))
+                .child(text(*lane_name).font(type_t10(500.0)).color(d.caption).w(34.0))
                 .child(track),
+        );
+    }
+
+    if let Some(hid) = s.traj_hover_entry
+        && let Some(he) = entries.iter().find(|e| e.id == hid)
+    {
+        let (klabel, kcol) = kind_badge(he.kind, he.is_error, s.dark, loc);
+        let dur_s = fmt_ms_dur(he.start_ms, he.end_ms);
+        let ttft_s = he
+            .ttft_ms
+            .map(|m| format!(" · TTFT {m}ms"))
+            .unwrap_or_default();
+        box_el = box_el.child(
+            row()
+                .w_full()
+                .pt(2.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    row()
+                        .px(5.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .fill(kcol.alpha(0.14))
+                        .child(text(klabel).font(type_t10(600.0)).color(kcol)),
+                )
+                .child(text(he.label.clone()).font(type_t11(500.0)).color(d.text))
+                .child(
+                    text(format!("{dur_s}{ttft_s}"))
+                        .font(type_t10(400.0))
+                        .color(d.tertiary),
+                ),
         );
     }
 
@@ -466,12 +595,30 @@ fn three_lane_timeline(s: &State, entries: &[&TrajectoryEntry]) -> El {
 
 fn render_inspector_drawer(s: &State, entry: &TrajectoryEntry) -> El {
     let d = dsw(s.dark);
-    let (klabel, kcol) = kind_badge(entry.kind, entry.is_error, s.dark);
+    let loc = &s.locale;
+    let (klabel, kcol) = kind_badge(entry.kind, entry.is_error, s.dark, loc);
     let dur_s = fmt_ms_dur(entry.start_ms, entry.end_ms);
     let tabs: Vec<(&'static str, usize)> = match entry.kind {
-        TrajKind::Tool | TrajKind::Subtool => vec![("参数", 0), ("结果", 1), ("原始 JSON", 2)],
-        TrajKind::Assistant => vec![("正文", 0), ("推理", 1), ("用量", 2)],
-        _ => vec![("内容", 0), ("原始 JSON", 1)],
+        TrajKind::Tool | TrajKind::Subtool => vec![
+            (crate::i18n::tr(loc, "参数", "Args"), 0),
+            (crate::i18n::tr(loc, "结果", "Result"), 1),
+            (crate::i18n::tr(loc, "原始 JSON", "Raw JSON"), 2),
+        ],
+        TrajKind::Assistant => vec![
+            (crate::i18n::tr(loc, "正文", "Body"), 0),
+            (crate::i18n::tr(loc, "推理", "Thinking"), 1),
+            (crate::i18n::tr(loc, "用量", "Usage"), 2),
+        ],
+        TrajKind::Request => vec![
+            (crate::i18n::tr(loc, "概览", "Overview"), 0),
+            (crate::i18n::tr(loc, "消息", "Messages"), 1),
+            (crate::i18n::tr(loc, "工具", "Tools"), 2),
+            (crate::i18n::tr(loc, "原始 JSON", "Raw JSON"), 3),
+        ],
+        _ => vec![
+            (crate::i18n::tr(loc, "内容", "Content"), 0),
+            (crate::i18n::tr(loc, "原始 JSON", "Raw JSON"), 1),
+        ],
     };
     let active_tab = tabs.iter().find(|(_, id)| *id == s.traj_inspector_tab).map(|(_, id)| *id).unwrap_or(0);
 
@@ -506,19 +653,35 @@ fn render_inspector_drawer(s: &State, entry: &TrajectoryEntry) -> El {
 
     let body_content: El = match (entry.kind, active_tab) {
         (TrajKind::Tool | TrajKind::Subtool, 0) => {
-            let txt = if entry.args_json.is_empty() { "（无参数）" } else { &entry.args_json };
+            let txt = if entry.args_json.is_empty() {
+                crate::i18n::tr(loc, "（无参数）", "(no arguments)")
+            } else {
+                &entry.args_json
+            };
             inspector_copy_text(s, entry.id, active_tab, txt, true)
         }
         (TrajKind::Tool | TrajKind::Subtool, 1) => {
-            let txt = if entry.result_text.is_empty() { "（尚无结果）" } else { &entry.result_text };
+            let txt = if entry.result_text.is_empty() {
+                crate::i18n::tr(loc, "（尚无结果）", "(no result yet)")
+            } else {
+                &entry.result_text
+            };
             inspector_copy_text(s, entry.id, active_tab, txt, true)
         }
         (TrajKind::Assistant, 0) => {
-            let txt = if entry.raw_json.is_empty() { "（仅含推理或工具调用）" } else { &entry.raw_json };
+            let txt = if entry.raw_json.is_empty() {
+                crate::i18n::tr(loc, "（仅含推理或工具调用）", "(reasoning or tool calls only)")
+            } else {
+                &entry.raw_json
+            };
             inspector_copy_text(s, entry.id, active_tab, txt, false)
         }
         (TrajKind::Assistant, 1) => {
-            let txt = if entry.reasoning_text.is_empty() { "（无推理文本）" } else { &entry.reasoning_text };
+            let txt = if entry.reasoning_text.is_empty() {
+                crate::i18n::tr(loc, "（无推理文本）", "(no reasoning text)")
+            } else {
+                &entry.reasoning_text
+            };
             inspector_copy_text(s, entry.id, active_tab, txt, false)
         }
         (TrajKind::Assistant, 2) => {
@@ -529,13 +692,49 @@ fn render_inspector_drawer(s: &State, entry: &TrajectoryEntry) -> El {
                 .px(12.0)
                 .py(12.0)
                 .gap(8.0)
-                .child(insp_kv("TTFT 首字延迟", &ttft_s, d))
-                .child(insp_kv("Step 总耗时", &total_s, d))
-                .child(insp_kv("输入 Tokens", &fmt_tokens(entry.input_tokens), d))
-                .child(insp_kv("缓存读取", &fmt_tokens(entry.cache_read), d))
-                .child(insp_kv("缓存写入", &fmt_tokens(entry.cache_write), d))
-                .child(insp_kv("输出 Tokens", &fmt_tokens(entry.output_tokens), d))
+                .child(insp_kv(crate::i18n::tr(loc, "TTFT 首字延迟", "TTFT"), &ttft_s, d))
+                .child(insp_kv(crate::i18n::tr(loc, "Step 总耗时", "Step Duration"), &total_s, d))
+                .child(insp_kv(crate::i18n::tr(loc, "输入 Tokens", "Input Tokens"), &fmt_tokens(entry.input_tokens), d))
+                .child(insp_kv(crate::i18n::tr(loc, "缓存读取", "Cache Read"), &fmt_tokens(entry.cache_read), d))
+                .child(insp_kv(crate::i18n::tr(loc, "缓存写入", "Cache Write"), &fmt_tokens(entry.cache_write), d))
+                .child(insp_kv(crate::i18n::tr(loc, "输出 Tokens", "Output Tokens"), &fmt_tokens(entry.output_tokens), d))
                 .into()
+        }
+        (TrajKind::Request, 0) => {
+            let prov = if entry.provider.is_empty() { "—" } else { &entry.provider };
+            let mdl = if entry.model.is_empty() { "—" } else { &entry.model };
+            let ts = abs_time(entry.start_ms);
+            col()
+                .w_full()
+                .px(12.0)
+                .py(12.0)
+                .gap(8.0)
+                .child(insp_kv(crate::i18n::tr(loc, "请求序号", "Request #"), &entry.request_num.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), d))
+                .child(insp_kv(crate::i18n::tr(loc, "Provider", "Provider"), prov, d))
+                .child(insp_kv(crate::i18n::tr(loc, "模型", "Model"), mdl, d))
+                .child(insp_kv(crate::i18n::tr(loc, "触发时刻", "Timestamp"), if ts.is_empty() { "—" } else { &ts }, d))
+                .child(insp_kv("Seq", &entry.seq.to_string(), d))
+                .into()
+        }
+        (TrajKind::Request, 1) => {
+            let txt = if entry.messages_json.is_empty() {
+                crate::i18n::tr(loc, "（未记录请求消息体）", "(no request messages recorded)")
+            } else {
+                &entry.messages_json
+            };
+            inspector_copy_text(s, entry.id, active_tab, txt, true)
+        }
+        (TrajKind::Request, 2) => {
+            let txt = if entry.tools_json.is_empty() {
+                crate::i18n::tr(loc, "（未声明工具定义）", "(no tool definitions declared)")
+            } else {
+                &entry.tools_json
+            };
+            inspector_copy_text(s, entry.id, active_tab, txt, true)
+        }
+        (TrajKind::Request, 3) => {
+            let txt = if entry.raw_json.is_empty() { &entry.preview } else { &entry.raw_json };
+            inspector_copy_text(s, entry.id, active_tab, txt, true)
         }
         (_, 1) => {
             let txt = if entry.raw_json.is_empty() { &entry.preview } else { &entry.raw_json };
@@ -575,7 +774,7 @@ fn render_inspector_drawer(s: &State, entry: &TrajectoryEntry) -> El {
                     row()
                         .key("traj-insp-close")
                         .role("button")
-                        .label("关闭检查器")
+                        .label(crate::i18n::tr(&s.locale, "关闭检查器", "Close inspector"))
                         .focusable(true)
                         .w(24.0)
                         .h(24.0)
@@ -648,7 +847,7 @@ fn inspector_copy_text(s: &State, entry_id: u64, tab: usize, txt: &str, monospac
                     row()
                         .key(ckey.clone())
                         .role("button")
-                        .label("复制内容")
+                        .label(crate::i18n::tr(&s.locale, "复制内容", "Copy content"))
                         .focusable(true)
                         .h(22.0)
                         .px(7.0)
@@ -658,7 +857,7 @@ fn inspector_copy_text(s: &State, entry_id: u64, tab: usize, txt: &str, monospac
                         .hover_fill(d.hover)
                         .border(0.8, d.border_l1)
                         .child(icon(if copied { &icons::CHECK } else { &icons::COPY }, 11.5).color(if copied { d.success } else { d.tertiary }))
-                        .child(text(if copied { "已复制" } else { "复制" }).font(type_t11(500.0)).color(if copied { d.success } else { d.tertiary }))
+                        .child(text(crate::i18n::tr(&s.locale, if copied { "已复制" } else { "复制" }, if copied { "Copied" } else { "Copy" })).font(type_t11(500.0)).color(if copied { d.success } else { d.tertiary }))
                         .on_press_tx(move |s: &mut State, tx| {
                             tx.copy(payload.clone());
                             s.copied_feedback = Some((ckey.clone(), s.last_clock + 1.5));
@@ -671,13 +870,36 @@ fn inspector_copy_text(s: &State, entry_id: u64, tab: usize, txt: &str, monospac
 
 pub(crate) fn trajectory_view(s: &State, _layers: &mut Vec<El>) -> El {
     let d = dsw(s.dark);
+    let loc = &s.locale;
     let q = s.traj_search_edit.text.trim().to_ascii_lowercase();
-    let filtered: Vec<&TrajectoryEntry> = s
+    let queried: Vec<&TrajectoryEntry> = s
         .timeline
         .trajectory
         .iter()
         .filter(|e| matches_query(e, &q))
         .collect();
+    let filtered: Vec<&TrajectoryEntry> = if let Some((ba, bb)) = s.traj_brush {
+        let n = queried.len();
+        let has_ts = !s.traj_mode_sequence && queried.iter().any(|e| e.start_ms > 0);
+        let min_t = queried.iter().filter(|e| e.start_ms > 0).map(|e| e.start_ms).min().unwrap_or(0);
+        let max_t = queried.iter().map(|e| e.end_ms.max(e.start_ms)).max().unwrap_or(min_t + 1);
+        let span = max_t.saturating_sub(min_t).max(1) as f32;
+        queried
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| {
+                let pos = if has_ts && e.start_ms > 0 {
+                    e.start_ms.saturating_sub(min_t) as f32 / span
+                } else {
+                    (*i as f32 + 0.5) / n.max(1) as f32
+                };
+                pos >= ba && pos <= bb
+            })
+            .map(|(_, e)| *e)
+            .collect()
+    } else {
+        queried
+    };
     let turn_keys = collect_turn_keys(&filtered);
 
     // 按 turn 分组（保持时间正序）。
@@ -687,6 +909,35 @@ pub(crate) fn trajectory_view(s: &State, _layers: &mut Vec<El>) -> El {
     }
 
     let mut table = col().w_full().px(12.0).py(8.0).gap(3.0);
+    if s.timeline.has_more {
+        let busy = s.page_loading;
+        let can_page = s.timeline.oldest_seq.is_some();
+        let lbl = if busy {
+            crate::i18n::tr(loc, "正在加载更早轨迹…", "Loading older trajectory…")
+        } else {
+            crate::i18n::tr(loc, "加载更早", "Load older")
+        };
+        table = table.child(
+            row().w_full().pb(6.0).center().child(
+                row()
+                    .key("traj-load-older")
+                    .role("button")
+                    .label(lbl)
+                    .focusable(!busy && can_page)
+                    .h(26.0)
+                    .px(12.0)
+                    .radius(13.0)
+                    .center_y()
+                    .fill(d.layer_1)
+                    .hover_fill(d.hover)
+                    .border(0.8, d.border_l2)
+                    .child(text(lbl).font(type_t11(500.0)).color(if busy { d.caption } else { d.secondary }))
+                    .on_press(|s: &mut State| {
+                        s.load_older();
+                    }),
+            ),
+        );
+    }
     for tkey in &turn_keys {
         let Some(members) = grouped.get(tkey) else {
             continue;
@@ -694,15 +945,16 @@ pub(crate) fn trajectory_view(s: &State, _layers: &mut Vec<El>) -> El {
         let collapsed = s.collapsed_turns.contains(tkey);
         let arrow = if collapsed { &icons::TRIANGLE_RIGHT } else { &icons::TRIANGLE_DOWN };
         let title = if *tkey == 0 {
-            "会话引导 / 系统上下文".to_string()
+            crate::i18n::tr(loc, "会话引导 / 系统上下文", "Session bootstrap / context").to_string()
         } else {
-            format!("回合 {tkey}")
+            format!("{}{tkey}", crate::i18n::tr(loc, "回合 ", "Turn "))
         };
         let total_tok: u64 = members.iter().map(|m| m.input_tokens + m.output_tokens).sum();
+        let steps_unit = crate::i18n::tr(loc, " 步", " steps");
         let meta_s = if total_tok > 0 {
-            format!("{} 步 · {} tok", members.len(), fmt_tokens(total_tok))
+            format!("{}{steps_unit} · {} tok", members.len(), fmt_tokens(total_tok))
         } else {
-            format!("{} 步", members.len())
+            format!("{}{steps_unit}", members.len())
         };
         let tk = *tkey;
 
@@ -741,6 +993,9 @@ pub(crate) fn trajectory_view(s: &State, _layers: &mut Vec<El>) -> El {
         }
 
         for e in members {
+            if s.traj_calls_collapsed && e.kind == TrajKind::Subtool {
+                continue;
+            }
             let eid = e.id;
             let selected = s.traj_selected == Some(eid);
             let ts = abs_time(e.start_ms);
@@ -772,7 +1027,7 @@ pub(crate) fn trajectory_view(s: &State, _layers: &mut Vec<El>) -> El {
                 continue;
             }
 
-            let (klabel, kcol) = kind_badge(e.kind, e.is_error, s.dark);
+            let (klabel, kcol) = kind_badge(e.kind, e.is_error, s.dark, loc);
             let indent = if e.kind == TrajKind::Subtool { 16.0 } else { 0.0 };
             let mut left_col = row()
                 .w(210.0)
@@ -793,9 +1048,25 @@ pub(crate) fn trajectory_view(s: &State, _layers: &mut Vec<El>) -> El {
             if e.is_error {
                 left_col = left_col.child(icon(&icons::CLOSE_CIRCLE_FILL, 11.0).color(d.error));
             }
+            if s.traj_calls_collapsed && e.kind == TrajKind::Tool && let Some(cid) = &e.call_id {
+                let child_n = members
+                    .iter()
+                    .filter(|m| m.kind == TrajKind::Subtool && m.parent_call_id.as_deref() == Some(cid.as_str()))
+                    .count();
+                if child_n > 0 {
+                    left_col = left_col.child(
+                        row()
+                            .px(4.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(d.hover)
+                            .child(text(format!("+{child_n}")).font(type_t10(500.0)).color(d.tertiary)),
+                    );
+                }
+            }
 
             let right_preview = if s.traj_calls_collapsed {
-                e.label.clone()
+                String::new()
             } else if !e.inline_result.is_empty() && !e.preview.is_empty() {
                 format!("{}  →  {}", e.preview, e.inline_result)
             } else if !e.preview.is_empty() {
@@ -855,9 +1126,9 @@ pub(crate) fn trajectory_view(s: &State, _layers: &mut Vec<El>) -> El {
                 .center()
                 .child(
                     text(if s.timeline.trajectory.is_empty() {
-                        "本会话暂无 Trajectory 记录"
+                        crate::i18n::tr(loc, "本会话暂无 Trajectory 记录", "No trajectory entries in this session")
                     } else {
-                        "没有匹配的轨迹条目"
+                        crate::i18n::tr(loc, "没有匹配的轨迹条目", "No matching trajectory entries")
                     })
                     .font(type_xs13(400.0))
                     .color(d.tertiary),

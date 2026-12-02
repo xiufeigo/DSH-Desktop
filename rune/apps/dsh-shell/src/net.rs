@@ -146,6 +146,16 @@ pub struct OpenInAppInfo {
     pub icon_png: Option<Vec<u8>>,
 }
 
+/// session/workspacePathApplications 返回项（针对文件/目录的具体关联应用）。
+#[derive(Debug, Clone)]
+pub struct WorkspacePathApp {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    #[allow(dead_code)]
+    pub icon_data_url: Option<String>,
+}
+
 /// sessionReferenceResolver/candidates 候选。
 #[derive(Debug, Clone)]
 pub struct SessionRefCandidate {
@@ -238,6 +248,8 @@ pub enum Cmd {
     InitializeDefaultWorkspace,
     FetchOpenInApps,
     OpenInApp { app_id: String, path: String },
+    FetchPathApps { path: String },
+    OpenWorkspacePath { path: String, application: Option<String>, reveal: bool },
     UploadFileBinary { session_id: String, local_id: u64, name: String, bytes: Vec<u8> },
     SessionRefCandidates { session_id: String, query: String },
     SteerQueued { session_id: String, item_id: String },
@@ -326,6 +338,9 @@ pub enum Cmd {
     ReadAgentPreset { preset_id: String },
     FetchLlmProviders,
     ReadSessionAttachment { session_id: String, attachment_id: String },
+    CheckRunningAccountTasks,
+    RefreshCatalog,
+    SetLocale(String),
     Shutdown,
 }
 
@@ -440,6 +455,8 @@ pub enum NetEvent {
     PermissionCatalog(PermissionCatalog),
     OpenInApps(Vec<OpenInAppInfo>),
     OpenInAppResult { app_id: String, result: Result<(), String> },
+    PathAppsLoaded { path: String, apps: Vec<WorkspacePathApp> },
+    OpenWorkspacePathResult { result: Result<(), String> },
     FileUploadDone { session_id: String, local_id: u64, result: Result<String, String> },
     SessionRefCandidates { query: String, candidates: Vec<SessionRefCandidate> },
     GoalActivation { session_id: String, active: bool },
@@ -493,6 +510,8 @@ pub enum NetEvent {
     AgentPresetDetail { preset_id: String, result: Result<String, String> },
     LlmProvidersLoaded(Result<Vec<(String, String)>, String>),
     SessionAttachmentLoaded { session_id: String, attachment_id: String, result: Result<(String, Vec<u8>), String> },
+    RunningAccountTasks(bool),
+    ModelCatalogError(String),
     Error(String),
     /// mux 死亡（终止事件或 channel 断开），net 进入自动重连——UI 转降级态，
     /// 待决 waterfall 句柄随连接作废应清除。reason 是诊断串（close code/io error）。
@@ -1263,6 +1282,49 @@ fn open_in_app(port: u16, cookie: &str, app_id: &str, path: &str) -> Result<(), 
     }
 }
 
+fn fetch_workspace_path_apps(port: u16, cookie: &str, path: &str) -> Vec<WorkspacePathApp> {
+    let Ok(v) = rpc(
+        port,
+        cookie,
+        "session/workspacePathApplications",
+        json!({"args": {"request": {"path": path}}}),
+    ) else {
+        return Vec::new();
+    };
+    v.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let id = a.get("id").and_then(Value::as_str)?.to_string();
+                    let name = a.get("name").and_then(Value::as_str).unwrap_or(&id).to_string();
+                    let is_default = a.get("default").and_then(Value::as_bool).unwrap_or(false);
+                    let icon_data_url = a.get("icon").and_then(Value::as_str).map(str::to_string);
+                    Some(WorkspacePathApp { id, name, is_default, icon_data_url })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn open_workspace_path(
+    port: u16,
+    cookie: &str,
+    path: &str,
+    application: Option<&str>,
+    reveal: bool,
+) -> Result<(), String> {
+    let mut req = json!({"path": path});
+    if reveal {
+        req["action"] = json!("reveal");
+    }
+    if let Some(app) = application.filter(|s| !s.is_empty()) {
+        req["application"] = json!(app);
+    }
+    rpc(port, cookie, "session/openWorkspacePath", json!({"args": {"request": req}}))
+        .map(|_| ())
+        .map_err(|e| format!("session/openWorkspacePath: {e}"))
+}
+
 fn upload_file_binary(port: u16, cookie: &str, session_id: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
     let path = format!(
         "/api/session/uploadFileBinary?sessionId={}&name={}",
@@ -1962,6 +2024,13 @@ pub struct DiscoveredModel {
 }
 
 #[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountWalletDto {
+    pub currency: String,
+    pub balance: String,
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct AccountStateDto {
     pub status: String,
@@ -1972,6 +2041,8 @@ pub struct AccountStateDto {
     pub authorize_url: Option<String>,
     pub error_code: Option<String>,
     pub bonus_balance: String,
+    pub wallets: Vec<AccountWalletDto>,
+    pub bonus_wallets: Vec<AccountWalletDto>,
 }
 
 #[allow(dead_code)]
@@ -2123,14 +2194,20 @@ pub struct DirPickerListing {
     pub truncated: bool,
 }
 
-pub fn resolve_localized_text(v: Option<&Value>) -> String {
+pub fn resolve_localized_text_for(v: Option<&Value>, locale: &str) -> String {
     let Some(val) = v else { return String::new() };
     if let Some(s) = val.as_str() {
         return s.to_string();
     }
     if let Some(obj) = val.as_object() {
-        for key in ["zh-CN", "zh", "zh_CN", "en"] {
-            if let Some(s) = obj.get(key).and_then(Value::as_str)
+        let is_en = crate::i18n::is_en(locale);
+        let keys: &[&str] = if is_en {
+            &["en-US", "en", "en_US", "zh-CN", "zh", "zh_CN"]
+        } else {
+            &["zh-CN", "zh", "zh_CN", "en", "en-US"]
+        };
+        for key in keys {
+            if let Some(s) = obj.get(*key).and_then(Value::as_str)
                 && !s.is_empty()
             {
                 return s.to_string();
@@ -2145,6 +2222,10 @@ pub fn resolve_localized_text(v: Option<&Value>) -> String {
         }
     }
     String::new()
+}
+
+pub fn resolve_localized_text(v: Option<&Value>) -> String {
+    resolve_localized_text_for(v, "zh-CN")
 }
 
 fn parse_settings_ns(v: &Value) -> Option<SettingsNamespaceView> {
@@ -2352,9 +2433,38 @@ fn discover_models(
         .unwrap_or_default())
 }
 
-fn parse_account_view(v: &Value, bonus_balance: String) -> AccountStateDto {
+fn parse_account_wallets(arr: Option<&Vec<Value>>) -> Vec<AccountWalletDto> {
+    arr.map(|items| {
+        items
+            .iter()
+            .filter_map(|w| {
+                let bal = w.get("balance").and_then(Value::as_str)?;
+                let currency = w
+                    .get("currency")
+                    .and_then(Value::as_str)
+                    .unwrap_or("CNY")
+                    .to_string();
+                Some(AccountWalletDto {
+                    currency,
+                    balance: short_decimal(bal),
+                })
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn parse_account_view(
+    v: &Value,
+    wallets: Vec<AccountWalletDto>,
+    bonus_wallets: Vec<AccountWalletDto>,
+) -> AccountStateDto {
     let links = v.get("links");
     let attempt = v.get("attempt").filter(|a| !a.is_null());
+    let bonus_balance = bonus_wallets
+        .first()
+        .map(|w| w.balance.clone())
+        .unwrap_or_default();
     AccountStateDto {
         status: v.get("status").and_then(Value::as_str).unwrap_or("signed-out").to_string(),
         usage_url: links.and_then(|l| l.get("usageUrl")).and_then(Value::as_str).unwrap_or("").to_string(),
@@ -2364,6 +2474,8 @@ fn parse_account_view(v: &Value, bonus_balance: String) -> AccountStateDto {
         authorize_url: attempt.and_then(|a| a.get("authorizeUrl")).and_then(Value::as_str).map(str::to_string),
         error_code: attempt.and_then(|a| a.get("errorCode")).and_then(Value::as_str).map(str::to_string),
         bonus_balance,
+        wallets,
+        bonus_wallets,
     }
 }
 
@@ -2373,33 +2485,33 @@ fn short_decimal(bal: &str) -> String {
         .unwrap_or_else(|| bal.to_string())
 }
 
-fn query_bonus_balance(port: u16, cookie: &str) -> String {
-    let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": "zh-CN", "timezoneOffsetSeconds": 28800});
+fn query_account_wallets(
+    port: u16,
+    cookie: &str,
+    locale: &str,
+) -> (Vec<AccountWalletDto>, Vec<AccountWalletDto>) {
+    let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": locale, "timezoneOffsetSeconds": 28800});
     let Ok(bv) = rpc(port, cookie, "account/getBalance", json!({"args": {"client": client}})) else {
-        return String::new();
+        return (Vec::new(), Vec::new());
     };
-    bv.get("bonusWallets")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|w| w.get("balance"))
-        .and_then(Value::as_str)
-        .map(short_decimal)
-        .unwrap_or_default()
+    let wallets = parse_account_wallets(bv.get("value").and_then(Value::as_array));
+    let bonus = parse_account_wallets(bv.get("bonusWallets").and_then(Value::as_array));
+    (wallets, bonus)
 }
 
-fn fetch_account_state(port: u16, cookie: &str) -> Result<AccountStateDto, String> {
+fn fetch_account_state(port: u16, cookie: &str, locale: &str) -> Result<AccountStateDto, String> {
     let v = rpc(port, cookie, "account/getState", json!({"args":{}}))
         .map_err(|e| format!("account/getState: {e}"))?;
-    let bonus = query_bonus_balance(port, cookie);
-    Ok(parse_account_view(&v, bonus))
+    let (wallets, bonus_wallets) = query_account_wallets(port, cookie, locale);
+    Ok(parse_account_view(&v, wallets, bonus_wallets))
 }
 
-fn parse_plugin_entry(v: &Value) -> Option<PluginEntryDto> {
+fn parse_plugin_entry(v: &Value, locale: &str) -> Option<PluginEntryDto> {
     let entry_id = v.get("entryId").and_then(Value::as_str)?.to_string();
     let module_name = v.get("moduleName").and_then(Value::as_str).unwrap_or("").to_string();
     let meta = v.get("meta");
-    let title = resolve_localized_text(meta.and_then(|m| m.get("title")));
-    let description = resolve_localized_text(meta.and_then(|m| m.get("description")));
+    let title = resolve_localized_text_for(meta.and_then(|m| m.get("title")), locale);
+    let description = resolve_localized_text_for(meta.and_then(|m| m.get("description")), locale);
     let error = meta.and_then(|m| m.get("error")).and_then(Value::as_str).map(str::to_string);
     Some(PluginEntryDto {
         entry_id,
@@ -2414,7 +2526,7 @@ fn parse_plugin_entry(v: &Value) -> Option<PluginEntryDto> {
     })
 }
 
-fn fetch_plugin_bundles(port: u16, cookie: &str) -> Result<Vec<BundleInfoDto>, String> {
+fn fetch_plugin_bundles(port: u16, cookie: &str, locale: &str) -> Result<Vec<BundleInfoDto>, String> {
     let v = rpc(port, cookie, "pluginManager/listBundles", json!({"args":{}}))
         .map_err(|e| format!("pluginManager/listBundles: {e}"))?;
     let Some(arr) = v.as_array() else {
@@ -2425,9 +2537,9 @@ fn fetch_plugin_bundles(port: u16, cookie: &str) -> Result<Vec<BundleInfoDto>, S
         .filter_map(|b| {
             let name = b.get("name").and_then(Value::as_str)?.to_string();
             let meta = b.get("meta");
-            let meta_title = resolve_localized_text(meta.and_then(|m| m.get("title")));
+            let meta_title = resolve_localized_text_for(meta.and_then(|m| m.get("title")), locale);
             let title = if meta_title.is_empty() { name.clone() } else { meta_title };
-            let meta_desc = resolve_localized_text(meta.and_then(|m| m.get("description")));
+            let meta_desc = resolve_localized_text_for(meta.and_then(|m| m.get("description")), locale);
             let description = if meta_desc.is_empty() {
                 b.get("description").and_then(Value::as_str).unwrap_or("").to_string()
             } else {
@@ -2445,8 +2557,8 @@ fn fetch_plugin_bundles(port: u16, cookie: &str) -> Result<Vec<BundleInfoDto>, S
                             Some(BundleRowDto {
                                 row_id,
                                 module_name,
-                                title: resolve_localized_text(rmeta.and_then(|m| m.get("title"))),
-                                description: resolve_localized_text(rmeta.and_then(|m| m.get("description"))),
+                                title: resolve_localized_text_for(rmeta.and_then(|m| m.get("title")), locale),
+                                description: resolve_localized_text_for(rmeta.and_then(|m| m.get("description")), locale),
                                 error: rmeta.and_then(|m| m.get("error")).and_then(Value::as_str).map(str::to_string),
                                 entry_id: r.get("entryId").and_then(Value::as_str).map(str::to_string),
                             })
@@ -2480,22 +2592,22 @@ fn fetch_plugin_bundles(port: u16, cookie: &str) -> Result<Vec<BundleInfoDto>, S
         .collect())
 }
 
-fn fetch_plugin_list(port: u16, cookie: &str) -> Result<Vec<PluginEntryDto>, String> {
+fn fetch_plugin_list(port: u16, cookie: &str, locale: &str) -> Result<Vec<PluginEntryDto>, String> {
     let v = rpc(port, cookie, "pluginManager/listPlugins", json!({"args":{}}))
         .map_err(|e| format!("pluginManager/listPlugins: {e}"))?;
     Ok(v.as_array()
-        .map(|a| a.iter().filter_map(parse_plugin_entry).collect())
+        .map(|a| a.iter().filter_map(|p| parse_plugin_entry(p, locale)).collect())
         .unwrap_or_default())
 }
 
-fn fetch_plugin_inventory(port: u16, cookie: &str) -> Result<PluginInventorySnapshotDto, String> {
+fn fetch_plugin_inventory(port: u16, cookie: &str, locale: &str) -> Result<PluginInventorySnapshotDto, String> {
     let v = rpc(port, cookie, "pluginInventory/list", json!({"args":{}}))
         .map_err(|e| format!("pluginInventory/list: {e}"))?;
     let management_available = v.get("managementAvailable").and_then(Value::as_bool).unwrap_or(false);
     let entries = v
         .get("entries")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(parse_plugin_entry).collect())
+        .map(|a| a.iter().filter_map(|p| parse_plugin_entry(p, locale)).collect())
         .unwrap_or_default();
     let agent_presets = v
         .get("agentPresets")
@@ -2523,8 +2635,8 @@ fn fetch_plugin_inventory(port: u16, cookie: &str) -> Result<PluginInventorySnap
                                     Some(InventoryPresetRowDto {
                                         entry_id: r.get("entryId").and_then(Value::as_str).map(str::to_string),
                                         module_name,
-                                        title: resolve_localized_text(rmeta.and_then(|m| m.get("title"))),
-                                        description: resolve_localized_text(rmeta.and_then(|m| m.get("description"))),
+                                        title: resolve_localized_text_for(rmeta.and_then(|m| m.get("title")), locale),
+                                        description: resolve_localized_text_for(rmeta.and_then(|m| m.get("description")), locale),
                                         error: rmeta.and_then(|m| m.get("error")).and_then(Value::as_str).map(str::to_string),
                                         enabled,
                                         condition: r.get("condition").and_then(Value::as_str).map(str::to_string),
@@ -2786,8 +2898,8 @@ fn dir_picker_create_rpc_or_local(port: u16, cookie: &str, path: &str, name: &st
 /// client metadata 形状 {version,locale,timezoneOffsetSeconds}；
 /// 响应 {status:"ready",value:{…}} 二层解包。东八区硬编码的替代：时区偏移
 /// 对 profile/balance 内容无影响（server 用它本地化文案，数值不变）。
-fn query_account(port: u16, cookie: &str) -> Result<(String, String, String), String> {
-    let client = serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "locale": "zh-CN", "timezoneOffsetSeconds": 28800});
+fn query_account(port: u16, cookie: &str, locale: &str) -> Result<(String, String, String), String> {
+    let client = serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "locale": locale, "timezoneOffsetSeconds": 28800});
     let pv = rpc(port, cookie, "account/getProfile", serde_json::json!({"args": {"client": client}}))
         .map_err(|e| format!("account/getProfile: {e}"))?;
     let inner = pv.get("value").cloned().unwrap_or(Value::Null);
@@ -3037,14 +3149,20 @@ pub fn run(
                     eprintln!("[dsh-shell] catalog: {} groups, default {:?}", c.groups.len(), c.default_spec);
                     send(&ui_bg, &waker_bg, NetEvent::ModelCatalog(c));
                 }
-                Err(e) => eprintln!("[dsh-shell] catalog: query FAILED: {e}"),
+                Err(e) => {
+                    eprintln!("[dsh-shell] catalog: query FAILED: {e}");
+                    send(&ui_bg, &waker_bg, NetEvent::ModelCatalogError(e));
+                }
             }
-            match query_account(port, &cookie_bg) {
+            match query_account(port, &cookie_bg, "zh-CN") {
                 Ok((name, contact, balance)) => {
                     eprintln!("[dsh-shell] account: {name} balance ¥{balance}");
                     send(&ui_bg, &waker_bg, NetEvent::AccountProfile { name, contact, balance });
                 }
                 Err(e) => eprintln!("[dsh-shell] account: query FAILED: {e}"),
+            }
+            if let Ok(st) = fetch_account_state(port, &cookie_bg, "zh-CN") {
+                send(&ui_bg, &waker_bg, NetEvent::AccountStateUpdated(Ok(st)));
             }
             match fetch_permission_catalog(port, &cookie_bg) {
                 Ok(cat) => send(&ui_bg, &waker_bg, NetEvent::PermissionCatalog(cat)),
@@ -3074,6 +3192,7 @@ pub fn run(
     let mut follow_parent: Option<String> = None;
     // $events ready 帧的 clientId——waterfall 应答的必填键。按连接有效：重连后清空等新 ready。
     let mut client_id = String::new();
+    let mut rpc_loc = "zh-CN".to_string();
     let mut force_respawn = false;
     // smoke 的 turn/end 扫描只在「我们的 prompt 已被接受」后激活——follow-mode 与
     // smoke 同时设定时，历史会话快照里的旧 turn/end 不能误判成本次结果。
@@ -3362,7 +3481,10 @@ pub fn run(
                     send(&ui, &waker, NetEvent::MuxReady);
                     match query_catalog(port, &cookie) {
                         Ok(c) => send(&ui, &waker, NetEvent::ModelCatalog(c)),
-                        Err(e) => eprintln!("[dsh-shell] catalog: requery FAILED: {e}"),
+                        Err(e) => {
+                            eprintln!("[dsh-shell] catalog: requery FAILED: {e}");
+                            send(&ui, &waker, NetEvent::ModelCatalogError(e));
+                        }
                     }
                 }
                 Err(e) => {
@@ -3489,6 +3611,25 @@ pub fn run(
                 Cmd::OpenInApp { app_id, path } => {
                     let result = open_in_app(port, &cookie, &app_id, &path);
                     send(&ui, &waker, NetEvent::OpenInAppResult { app_id, result });
+                }
+                Cmd::FetchPathApps { path } => {
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    std::thread::spawn(move || {
+                        let apps = fetch_workspace_path_apps(port, &cookie_bg, &path);
+                        send(&ui_bg, &waker_bg, NetEvent::PathAppsLoaded { path, apps });
+                    });
+                }
+                Cmd::OpenWorkspacePath { path, application, reveal } => {
+                    let result = open_workspace_path(
+                        port,
+                        &cookie,
+                        &path,
+                        application.as_deref(),
+                        reveal,
+                    );
+                    send(&ui, &waker, NetEvent::OpenWorkspacePathResult { result });
                 }
                 Cmd::UploadFileBinary { session_id, local_id, name, bytes } => {
                     let result = upload_file_binary(port, &cookie, &session_id, &name, &bytes);
@@ -4009,18 +4150,31 @@ pub fn run(
                     send(&ui, &waker, NetEvent::ModelsDiscovered { settings_ns, result });
                 }
                 Cmd::FetchAccountState => {
-                    let result = fetch_account_state(port, &cookie);
+                    let result = fetch_account_state(port, &cookie, &rpc_loc);
                     send(&ui, &waker, NetEvent::AccountStateUpdated(result));
                 }
+                Cmd::CheckRunningAccountTasks => {
+                    let has = rpc(port, &cookie, "account/hasRunningAccountTasks", json!({"args":{}}))
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    send(&ui, &waker, NetEvent::RunningAccountTasks(has));
+                }
+                Cmd::RefreshCatalog => {
+                    match query_catalog(port, &cookie) {
+                        Ok(c) => send(&ui, &waker, NetEvent::ModelCatalog(c)),
+                        Err(e) => send(&ui, &waker, NetEvent::ModelCatalogError(e)),
+                    }
+                }
                 Cmd::AccountStartSignIn { callback_origin } => {
-                    let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": "zh-CN", "timezoneOffsetSeconds": 28800});
+                    let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": &rpc_loc, "timezoneOffsetSeconds": 28800});
                     let result = rpc(
                         port,
                         &cookie,
                         "account/startSignIn",
                         json!({"args": {"client": client, "callbackOrigin": callback_origin, "loginSource": "desktop"}}),
                     )
-                    .map(|v| parse_account_view(&v, String::new()))
+                    .map(|v| parse_account_view(&v, Vec::new(), Vec::new()))
                     .map_err(|e| format!("account/startSignIn: {e}"));
                     send(&ui, &waker, NetEvent::AccountStateUpdated(result));
                 }
@@ -4031,21 +4185,21 @@ pub fn run(
                         "account/cancelSignIn",
                         json!({"args": {"attemptId": attempt_id}}),
                     )
-                    .map(|v| parse_account_view(&v, String::new()))
+                    .map(|v| parse_account_view(&v, Vec::new(), Vec::new()))
                     .map_err(|e| format!("account/cancelSignIn: {e}"));
                     send(&ui, &waker, NetEvent::AccountStateUpdated(result));
                 }
                 Cmd::AccountSignOut => {
-                    let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": "zh-CN", "timezoneOffsetSeconds": 28800});
+                    let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": &rpc_loc, "timezoneOffsetSeconds": 28800});
                     let result = rpc(port, &cookie, "account/signOut", json!({"args": {"client": client}}))
-                        .map(|v| parse_account_view(&v, String::new()))
+                        .map(|v| parse_account_view(&v, Vec::new(), Vec::new()))
                         .map_err(|e| format!("account/signOut: {e}"));
                     send(&ui, &waker, NetEvent::AccountStateUpdated(result));
                 }
                 Cmd::FetchPluginsAll => {
-                    let bundles = fetch_plugin_bundles(port, &cookie);
-                    let plugins = fetch_plugin_list(port, &cookie);
-                    let inventory = fetch_plugin_inventory(port, &cookie);
+                    let bundles = fetch_plugin_bundles(port, &cookie, &rpc_loc);
+                    let plugins = fetch_plugin_list(port, &cookie, &rpc_loc);
+                    let inventory = fetch_plugin_inventory(port, &cookie, &rpc_loc);
                     let registries = fetch_plugin_registries(port, &cookie);
                     send(&ui, &waker, NetEvent::PluginsLoaded { bundles, plugins, inventory, registries });
                 }
@@ -4088,14 +4242,19 @@ pub fn run(
                     if let Some(builds) = approved_builds.filter(|b| !b.is_empty()) {
                         opts["approvedBuilds"] = json!(builds);
                     }
-                    let res = rpc(
-                        port,
-                        &cookie,
-                        "pluginManager/installBundle",
-                        json!({"args": {"spec": spec, "options": opts}}),
-                    )
-                    .map_err(|e| format!("pluginManager/installBundle: {e}"));
-                    send(&ui, &waker, NetEvent::PluginInstallFinished(res));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    std::thread::spawn(move || {
+                        let res = rpc(
+                            port,
+                            &cookie_bg,
+                            "pluginManager/installBundle",
+                            json!({"args": {"spec": spec, "options": opts}}),
+                        )
+                        .map_err(|e| format!("pluginManager/installBundle: {e}"));
+                        send(&ui_bg, &waker_bg, NetEvent::PluginInstallFinished(res));
+                    });
                 }
                 Cmd::CancelPluginInstall { request_id } => {
                     let message = rpc(
@@ -4204,6 +4363,9 @@ pub fn run(
                 Cmd::ReadSessionAttachment { session_id, attachment_id } => {
                     let result = read_session_attachment(port, &cookie, &session_id, &attachment_id);
                     send(&ui, &waker, NetEvent::SessionAttachmentLoaded { session_id, attachment_id, result });
+                }
+                Cmd::SetLocale(loc) => {
+                    rpc_loc = crate::i18n::rpc_locale(&loc).to_string();
                 }
             }
         }
@@ -4762,6 +4924,14 @@ mod tests {
         assert_eq!(resolve_localized_text(Some(&json!({"en": "Hello", "zh": "你好"}))), "你好");
         assert_eq!(resolve_localized_text(Some(&json!({"en": "Fallback", "zh-CN": "简体"}))), "简体");
         assert_eq!(resolve_localized_text(Some(&json!({"en": "OnlyEn"}))), "OnlyEn");
+        assert_eq!(
+            resolve_localized_text_for(Some(&json!({"en": "Hello", "zh": "你好"})), "en-US"),
+            "Hello"
+        );
+        assert_eq!(
+            resolve_localized_text_for(Some(&json!({"zh-CN": "仅中文"})), "en-US"),
+            "仅中文"
+        );
         assert_eq!(resolve_localized_text(None), "");
     }
 
@@ -4840,5 +5010,21 @@ mod tests {
         assert!(stripped.get("sessionId").is_none());
         assert!(stripped.get("status").is_none());
         assert!(stripped.get("lastDelivery").is_none());
+    }
+
+    #[test]
+    fn parse_account_wallets_parses_all_currencies() {
+        let raw = json!([
+            {"currency": "CNY", "balance": "57.749"},
+            {"currency": "USD", "balance": "12.500"}
+        ]);
+        let wallets = parse_account_wallets(raw.as_array());
+        assert_eq!(
+            wallets,
+            vec![
+                AccountWalletDto { currency: "CNY".into(), balance: "57.74".into() },
+                AccountWalletDto { currency: "USD".into(), balance: "12.50".into() },
+            ]
+        );
     }
 }

@@ -88,15 +88,27 @@ def composer_value():
     try: return c.iface_value.CurrentValue if c else None
     except Exception: return None
 
+def session_rows():
+    try:
+        return [
+            d for d in win.descendants(control_type='Button')
+            if (d.element_info.automation_id or '').startswith('session-')
+            and (d.element_info.automation_id or '').removeprefix('session-').isdigit()
+        ]
+    except Exception:
+        return []
+
+def group_headers():
+    try:
+        return [d for d in win.descendants(control_type='Button') if (d.element_info.automation_id or '').startswith('group-')]
+    except Exception:
+        return []
+
 # ============ A. 会话面 ============
 # Wave 1 侧栏可能以工作区或未分组渲染，直接用 automation_id session-<n> 识别会话行。
-all_buttons = win.descendants(control_type='Button')
-rows = [
-    d for d in all_buttons
-    if (d.element_info.automation_id or '').startswith('session-')
-    and (d.element_info.automation_id or '').removeprefix('session-').isdigit()
-]
+rows = session_rows()
 step('A1 sidebar sessions render', len(rows) >= 1, f'{len(rows)} rows')
+first_row_name = (rows[0].element_info.name or '') if rows else ''
 if rows:
     try:
         invoke(rows[0]); time.sleep(2.5)
@@ -104,10 +116,75 @@ if rows:
         print('row nav err', e, flush=True)
     step('A2 timeline loads on select', len(texts(lambda n: len(n) > 30)) >= 2)
 
+def find_slash_commands(initial_name):
+    """若当前选中会话被外部 DSH 占用（session/writer-held），切换到首个未锁会话再测交互。"""
+    type_composer('/', settle=3.0)   # 触发懒拉取并等目录
+    type_composer('/per', settle=1.5)
+    cmds = buttons(lambda n: (n or '').startswith('补全 /'))
+    if cmds:
+        return cmds
+
+    tried_names = {initial_name} if initial_name else set()
+
+    def try_visible_rows(max_tries=4):
+        attempts = 0
+        while attempts < max_tries:
+            refresh()
+            cand = None
+            for r in session_rows():
+                rname = r.element_info.name or ''
+                if rname not in tried_names:
+                    cand = (r, rname)
+                    break
+            if cand is None:
+                return []
+            row_el, rname = cand
+            tried_names.add(rname)
+            attempts += 1
+            type_composer('', settle=0.3)
+            refresh()
+            # Re-fetch right before Invoke to avoid stale COM handle after clearing composer
+            cur = [r for r in session_rows() if (r.element_info.name or '') == rname]
+            if not cur or not invoke(cur[0]):
+                continue
+            time.sleep(2.0)
+            refresh()
+            type_composer('/', settle=2.5)
+            type_composer('/per', settle=1.2)
+            found = buttons(lambda n: (n or '').startswith('补全 /'))
+            if found:
+                return found
+        return []
+
+    cmds = try_visible_rows(max_tries=4)
+    if cmds:
+        return cmds
+
+    tried_groups = set()
+    for _ in range(6):
+        type_composer('', settle=0.3)
+        refresh()
+        target_gid = None
+        for g in group_headers():
+            gid = g.element_info.automation_id or ''
+            if gid and gid not in tried_groups:
+                target_gid = gid
+                break
+        if target_gid is None:
+            break
+        tried_groups.add(target_gid)
+        g_cur = [g for g in group_headers() if (g.element_info.automation_id or '') == target_gid]
+        if not g_cur or not invoke(g_cur[0]):
+            continue
+        time.sleep(0.8)
+        refresh()
+        cmds = try_visible_rows(max_tries=3)
+        if cmds:
+            return cmds
+    return []
+
 # ============ B. 斜杠命令面（等目录充分到达）============
-type_composer('/', settle=3.0)   # 触发懒拉取并等目录
-type_composer('/per', settle=1.5)
-cmds = buttons(lambda n: (n or '').startswith('补全 /'))
+cmds = find_slash_commands(first_row_name)
 step('B1 slash command candidates', len(cmds) >= 1, [b.element_info.name[:34] for b in cmds[:3]] or 'none')
 if cmds:
     target = [b for b in cmds if 'permission' in (b.element_info.name or '')] or cmds
@@ -249,12 +326,6 @@ if clr:
 def view_item(name):
     try:
         return [d for d in win.descendants(control_type='CheckBox') if (d.element_info.name or '') == name]
-    except Exception:
-        return []
-
-def group_headers():
-    try:
-        return [d for d in win.descendants(control_type='Button') if (d.element_info.automation_id or '').startswith('group-')]
     except Exception:
         return []
 

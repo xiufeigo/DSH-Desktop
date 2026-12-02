@@ -575,3 +575,23 @@ composer（官方布局全选择器/附件/拖拽/粘贴/历史召回）、侧�
 - `python rune/scripts/uia-verify/run_batch.py`: **BATCH RESULT: 4/4** (`build`, `pin/archive roundtrip` 8/8, `@session reference`, `interact_full regression` 16/16).
 - Live smoke (`DSH_SHELL_SMOKE=1`, `DSH_SHELL_SMOKE_MODEL="stepfun/step-5"`): `SMOKE_RC=0`, `ICU4X=0`, `turn/end reason.kind=completed`.
 
+## Wave 7 — Complete 1:1 Desktop/Web Parity, Bilingual Localization (`zh`/`en`) & Lock Handling
+
+### Implemented Wave 7 Improvements
+- **Bilingual (`zh`/`en`) Localization Across Native Surfaces**:
+  - Added `rune/apps/dsh-shell/src/i18n.rs` (`is_en`, `tr`, `rpc_locale`, defaulting to `"zh"` while keeping canonical internal keys and `"zh"` UIA selectors intact).
+  - Wired bilingual chrome, popovers, panels, dialogs, settings (`settings_view.rs`), plugins/schedules pages (`pages.rs`), timeline/trajectory/tools (`timeline.rs`, `trajectory.rs`, `tools.rs`), composer (`composer.rs`), sidebar/header (`sidebar.rs`, `header.rs`), right dock (`right_sidebar.rs`, `files_panel.rs`, `terminal_panel.rs`, `browser_engine.rs`), and `dsh-session` reducer projections (`reduce.rs`), verified visually via `--scene en --theme light|dark` snapshots.
+- **1:1 `session/writer-held` Conflict Handling (`rune/apps/dsh-shell/src/main.rs`)**:
+  - Added `is_writer_held` and `session_in_use_msg` matching upstream `error.sessionInUse` across `NetEvent::PromptResult` (retaining `last_sent_draft` restore + toast), `NetEvent::ModelSelected`, and `NetEvent::CommandResult`, plus releasing `catalog_requested` on `session/writer-held` in `NetEvent::CommandCatalog` so `/` completion can recover once an external DSH lock clears.
+- **UIA Verification Resilience Under Concurrent Official Desktop App (`rune/scripts/uia-verify/interact_full.py`)**:
+  - Added `find_slash_commands` with PID-matched UIA element navigation (`session_rows` + `group_headers`, composer cleared before each sidebar click) to switch to the first unlocked writable session if the initial top session is writer-held by a concurrent official DSH instance, keeping all 16 UIA assertions strict.
+
+### Wave 7 Post-Final-Edit Verification
+- **`cargo test --manifest-path rune/Cargo.toml -p dsh-session -p dsh-shell`**: **`47 passed; 0 failed`** (`dsh-session`) + **`41 passed; 0 failed`** (`dsh-shell`), **0 compiler warnings**.
+- **`cargo build --manifest-path rune/Cargo.toml -p dsh-shell`**: succeeded with **0 compiler errors and 0 compiler warnings**; PE resource enumeration confirmed `RT_GROUP_ICON_IDS: [1]` (`PE types: [3, 14, 16]`).
+- **Headless `--snap` Visual Regression (`--settle --scale=1`)**:
+  - Pre-writer-held-toast full sweep covered all 26 scenes (34 PNGs, `TOTAL_ICU4X=0`) visually inspected; post-final-edit sanity `--snap` verified `demo-light`, `demo-dark`, `en-light`, `en-dark`, and `settings-light` (`rc=0`, `TOTAL_ICU4X=0`, visually verified via `read_file`).
+- **`python rune/scripts/uia-verify/run_batch.py`**: **`BATCH RESULT: 4/4`** (`PASS build`, `PASS pin/archive roundtrip` 8/8, `PASS @session reference` S1+S2, `PASS interact_full regression` 16/16 passed).
+- **Live Smoke (`DSH_SHELL_SMOKE=1`, `DSH_SHELL_SMOKE_MODEL="stepfun/step-5"`)**: `SMOKE_RC=0`, `ICU4X=0`, captured `session-a20101a3-ec67-4540-a75e-7f7f79ec88ca` reaching `turn/end` (`reason.kind="completed"`, 30 capture lines).
+
+

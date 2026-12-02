@@ -14,6 +14,7 @@ mod browser_engine;
 mod composer;
 mod files_panel;
 mod header;
+mod i18n;
 mod icons;
 mod net;
 mod pages;
@@ -100,6 +101,8 @@ pub(crate) struct QuestionCard {
     pub(crate) selections: Vec<Vec<String>>,
     /// 与 questions 同索引的自定义文本输入（"Other" 自由文本路径）。
     pub(crate) customs: Vec<TextEdit>,
+    /// 用户显式点“跳过”的题目下标，允许无选无填通过校验。
+    pub(crate) skipped: Vec<bool>,
     pub(crate) current_index: usize,
     pub(crate) minimized: bool,
     pub(crate) submitted: bool,
@@ -108,6 +111,7 @@ pub(crate) struct QuestionCard {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UploadStatus {
+    PendingLocal,
     Uploading,
     Ready(String),
     Failed(String),
@@ -483,6 +487,27 @@ pub(crate) struct State {
     pub(crate) attachment_loading: std::collections::HashSet<String>,
     pub(crate) attachment_errors: std::collections::HashSet<String>,
     pub(crate) lightbox_attachment: Option<(String, String)>,
+    pub(crate) window_width: f32,
+    pub(crate) center_width: f32,
+    pub(crate) pending_scroll_right_tab: Option<String>,
+    pub(crate) pending_focus_key: Option<String>,
+    pub(crate) model_highlight: usize,
+    pub(crate) slash_dismissed_text: Option<String>,
+    pub(crate) expanded_replies: std::collections::BTreeSet<u64>,
+    pub(crate) last_browser_dark: bool,
+    pub(crate) last_session_click: Option<(String, std::time::Instant)>,
+    pub(crate) path_apps: std::collections::HashMap<String, Vec<net::WorkspacePathApp>>,
+    pub(crate) catalog_error: Option<String>,
+    pub(crate) sign_out_has_running_tasks: Option<bool>,
+    pub(crate) md_image_cache: std::collections::HashMap<String, rune::Image>,
+    pub(crate) md_image_loading: std::collections::HashSet<String>,
+    pub(crate) md_image_errors: std::collections::HashSet<String>,
+    pub(crate) turn_nav_hovered: Option<usize>,
+    pub(crate) pending_traj_scroll: Option<u64>,
+    pub(crate) traj_hover_entry: Option<u64>,
+    pub(crate) traj_brush: Option<(f32, f32)>,
+    pub(crate) traj_brush_anchor: Option<f32>,
+    pub(crate) traj_timeline_w: f32,
 }
 
 fn smoke_enabled() -> bool {
@@ -726,6 +751,29 @@ impl State {
             attachment_loading: std::collections::HashSet::new(),
             attachment_errors: std::collections::HashSet::new(),
             lightbox_attachment: None,
+            window_width: 0.0,
+            center_width: 0.0,
+            pending_scroll_right_tab: None,
+            pending_focus_key: None,
+            model_highlight: 0,
+            slash_dismissed_text: None,
+            expanded_replies: std::collections::BTreeSet::new(),
+            last_browser_dark: cli_theme_override().unwrap_or_else(|| {
+                settings_view::resolve_dark_mode(&settings.theme_mode, detect_system_dark())
+            }),
+            last_session_click: None,
+            path_apps: std::collections::HashMap::new(),
+            catalog_error: None,
+            sign_out_has_running_tasks: None,
+            md_image_cache: std::collections::HashMap::new(),
+            md_image_loading: std::collections::HashSet::new(),
+            md_image_errors: std::collections::HashSet::new(),
+            turn_nav_hovered: None,
+            pending_traj_scroll: None,
+            traj_hover_entry: None,
+            traj_brush: None,
+            traj_brush_anchor: None,
+            traj_timeline_w: 0.0,
         }
     }
 
@@ -832,13 +880,50 @@ impl State {
         self.set_view_tab(ViewTab::Trajectory);
         self.traj_search_edit = TextEdit::default();
         self.traj_inspector_tab = 0;
+        self.traj_brush = None;
         if let Some(entry) = self
             .timeline
             .trajectory
             .iter()
             .find(|t| t.call_id.as_deref() == Some(call_id))
         {
-            self.traj_selected = Some(entry.id);
+            let eid = entry.id;
+            if let Some(tk) = entry.turn {
+                self.collapsed_turns.remove(&tk);
+            }
+            self.traj_selected = Some(eid);
+            self.pending_traj_scroll = Some(eid);
+        }
+    }
+
+    pub(crate) fn focus_chat_find_match(&mut self, idx: usize) {
+        let Some(&rid) = self.chat_find_matches.get(idx) else {
+            return;
+        };
+        self.chat_find_idx = idx;
+        self.pending_scroll_row = Some(rid);
+        self.expanded_tools.insert(rid);
+        self.collapsed_tools.remove(&rid);
+        // 同步展开包含该匹配行的已折叠回合过程抽屉（保证 scroll_into_view 目标可见）。
+        let mut active_turn_key: Option<u64> = None;
+        for r in &self.timeline.rows {
+            let starts_turn = matches!(r.kind, RowKind::User | RowKind::Trigger | RowKind::Compaction)
+                && active_turn_key.is_none();
+            if matches!(r.kind, RowKind::User | RowKind::Trigger) {
+                active_turn_key = Some(r.turn.unwrap_or(r.id));
+            } else if starts_turn {
+                active_turn_key = Some(r.id);
+            }
+            if r.id == rid {
+                if let Some(tk) = active_turn_key {
+                    self.expanded_chat_turns.insert(tk);
+                    self.collapsed_chat_turns.remove(&tk);
+                }
+                break;
+            }
+            if matches!(r.kind, RowKind::Boundary) {
+                active_turn_key = None;
+            }
         }
     }
 
@@ -864,12 +949,31 @@ impl State {
         if !restored.is_empty() {
             next_input.insert(&restored);
         }
+        let was_none = self.selected.is_none();
         self.input = next_input;
         self.at_token.clear();
         self.at_candidates.clear();
         self.session_ref_candidates.clear();
-        self.pending_images.clear();
-        self.pending_uploads.clear();
+        if was_none {
+            let mut to_upload = Vec::new();
+            for u in &mut self.pending_uploads {
+                if matches!(u.status, UploadStatus::PendingLocal) {
+                    u.status = UploadStatus::Uploading;
+                    to_upload.push((u.local_id, u.name.clone(), u.bytes.to_vec()));
+                }
+            }
+            for (local_id, name, bytes) in to_upload {
+                self.send(Cmd::UploadFileBinary {
+                    session_id: id.clone(),
+                    local_id,
+                    name,
+                    bytes,
+                });
+            }
+        } else {
+            self.pending_images.clear();
+            self.pending_uploads.clear();
+        }
         self.job_kill_armed = None;
         self.cleared_job_ids.clear();
         self.jobs_settled_open = None;
@@ -886,6 +990,11 @@ impl State {
         self.turn_nav_open = false;
         self.pending_scroll_turn = None;
         self.pending_scroll_row = None;
+        self.pending_scroll_right_tab = None;
+        self.pending_focus_key = None;
+        self.model_highlight = 0;
+        self.slash_dismissed_text = None;
+        self.expanded_replies.clear();
         self.chat_find_open = false;
         self.chat_find_edit = TextEdit::default();
         self.chat_find_last_query.clear();
@@ -901,6 +1010,14 @@ impl State {
         self.expanded_change_files.clear();
         self.traj_selected = None;
         self.traj_search_edit = TextEdit::default();
+        self.pending_traj_scroll = None;
+        self.traj_hover_entry = None;
+        self.traj_brush = None;
+        self.traj_brush_anchor = None;
+        self.turn_nav_hovered = None;
+        self.md_image_cache.clear();
+        self.md_image_loading.clear();
+        self.md_image_errors.clear();
 
         self.selected = Some(id.clone());
         expand_current_group_once(self);
@@ -932,6 +1049,70 @@ impl State {
             });
         }
         self.select_session(id.to_string());
+    }
+
+    pub(crate) fn open_sign_out_dialog(&mut self) {
+        self.sign_out_dialog_open = true;
+        self.sign_out_has_running_tasks = None;
+        self.send(Cmd::CheckRunningAccountTasks);
+    }
+
+    fn norm_cwd_key(p: &str) -> String {
+        p.trim()
+            .trim_end_matches(['/', '\\'])
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    }
+
+    pub(crate) fn create_or_reuse_blank_session(&mut self, cwd: String) {
+        let fallback_cwd = self.current_cwd();
+        let target = if cwd.trim().is_empty() {
+            fallback_cwd.as_str()
+        } else {
+            cwd.trim()
+        };
+        let target_norm = Self::norm_cwd_key(target);
+        if let Some(blank_id) = self
+            .sessions
+            .iter()
+            .filter(|x| !self.archived.contains(&x.id) && x.parent_id.is_empty())
+            .take(5)
+            .find(|x| x.blank && Self::norm_cwd_key(&x.cwd) == target_norm)
+            .map(|x| x.id.clone())
+        {
+            self.select_session(blank_id);
+            return;
+        }
+        self.send(Cmd::CreateSession { cwd });
+    }
+
+    pub(crate) fn create_or_reuse_blank_in_workspace(&mut self, workspace_id: &str) {
+        if let Some(ws) = self.workspaces.iter().find(|w| w.id == workspace_id)
+            && let Some(blank_id) = ws.session_ids.iter().take(5).find(|sid| {
+                !self.archived.contains(*sid)
+                    && self.sessions.iter().any(|x| &x.id == *sid && x.blank)
+            })
+        {
+            self.select_session(blank_id.clone());
+            return;
+        }
+        self.send(Cmd::CreateSessionInWorkspace {
+            workspace_id: workspace_id.to_string(),
+        });
+    }
+
+    pub(crate) fn open_md_image(&mut self, src: &str, _alt: &str) {
+        let trimmed = src.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            if self.link_opening == "sidebar" {
+                self.open_browser_tab(Some(trimmed.to_string()));
+            } else {
+                open_in_browser(trimmed);
+            }
+        } else if !lower.starts_with("data:") && !trimmed.is_empty() {
+            self.open_file_in_right_sidebar(trimmed);
+        }
     }
 
     pub(crate) fn submit_prompt(&mut self) {
@@ -981,6 +1162,29 @@ impl State {
         }
         if self.pending_uploads.iter().any(|u| matches!(u.status, UploadStatus::Uploading | UploadStatus::Failed(_))) {
             return;
+        }
+        if let Some(sid) = self.selected.clone() {
+            let mut started_pending = false;
+            let mut to_upload = Vec::new();
+            for u in &mut self.pending_uploads {
+                if matches!(u.status, UploadStatus::PendingLocal) {
+                    u.status = UploadStatus::Uploading;
+                    to_upload.push((u.local_id, u.name.clone(), u.bytes.to_vec()));
+                    started_pending = true;
+                }
+            }
+            for (local_id, name, bytes) in to_upload {
+                self.send(Cmd::UploadFileBinary {
+                    session_id: sid.clone(),
+                    local_id,
+                    name,
+                    bytes,
+                });
+            }
+            if started_pending {
+                show_toast(self, "正在上传附件，请稍候发送");
+                return;
+            }
         }
         let images: Vec<String> = self.pending_images.iter().map(|pi| base64_encode(&pi.png)).collect();
         let mut receipts = Vec::new();
@@ -1062,13 +1266,33 @@ impl State {
         self.send(Cmd::AnswerWaterfall { event_id: event_id.to_string(), value });
     }
 
-    /// 切换问题选项选中态。单选替换整个选中集，多选 toggle。
+    pub(crate) fn parse_recommended_label(raw: &str) -> (&str, bool) {
+        let trimmed = raw.trim_end();
+        for suf in ["(recommended)", "(推荐)", "（recommended）", "（推荐）"] {
+            let slen = suf.len();
+            if trimmed.len() >= slen {
+                let split_at = trimmed.len() - slen;
+                if trimmed.is_char_boundary(split_at)
+                    && trimmed[split_at..].eq_ignore_ascii_case(suf)
+                {
+                    return (trimmed[..split_at].trim_end(), true);
+                }
+            }
+        }
+        (raw, false)
+    }
+
+    /// 切换问题选项选中态。单选替换整个选中集并清自定义输入（多题时自动前进），多选 toggle。
     pub(crate) fn toggle_option(&mut self, event_id: &str, question_id: &str, label: &str) {
         let Some(card) = self.question_cards.iter_mut().find(|c| c.event_id == event_id) else { return };
         if card.submitted {
             return;
         }
         let Some(qi) = card.questions.iter().position(|q| q.id == question_id) else { return };
+        card.answer_error = None;
+        if qi < card.skipped.len() {
+            card.skipped[qi] = false;
+        }
         let sel = &mut card.selections[qi];
         if card.questions[qi].multi_select {
             if let Some(p) = sel.iter().position(|l| l == label) {
@@ -1078,6 +1302,12 @@ impl State {
             }
         } else {
             *sel = vec![label.to_string()];
+            if qi < card.customs.len() {
+                card.customs[qi].clear();
+            }
+            if card.questions.len() > 1 && qi + 1 < card.questions.len() {
+                card.current_index = qi + 1;
+            }
         }
     }
 
@@ -1086,7 +1316,14 @@ impl State {
             && !card.submitted
             && let Some(qi) = card.questions.iter().position(|q| q.id == question_id)
         {
+            card.answer_error = None;
+            if qi < card.skipped.len() {
+                card.skipped[qi] = false;
+            }
             card.selections[qi] = vec![label.to_string()];
+            if qi < card.customs.len() {
+                card.customs[qi].clear();
+            }
         }
         self.answer_questions(event_id);
     }
@@ -1096,8 +1333,12 @@ impl State {
             if card.submitted {
                 return;
             }
+            card.answer_error = None;
             card.selections[qi].clear();
             card.customs[qi].clear();
+            if qi < card.skipped.len() {
+                card.skipped[qi] = true;
+            }
             if qi + 1 < card.questions.len() {
                 card.current_index = qi + 1;
                 false
@@ -1136,10 +1377,19 @@ impl State {
     }
 
     /// 提交问题卡片回答：每题聚合 selected + custom 为 `{answers:[…]}` 批次
-    /// （host answerSchema 形状），与按钮处理器/smoke 自动应答共用同一入口。
+    /// （host answerSchema 形状），未跳过且无选无填则定位提示。
     pub(crate) fn answer_questions(&mut self, event_id: &str) {
         let Some(card) = self.question_cards.iter_mut().find(|c| c.event_id == event_id) else { return };
         if card.submitted {
+            return;
+        }
+        if let Some(missing) = (0..card.questions.len()).find(|&i| {
+            card.selections[i].is_empty()
+                && card.customs[i].text.trim().is_empty()
+                && !card.skipped.get(i).copied().unwrap_or(false)
+        }) {
+            card.current_index = missing;
+            card.answer_error = Some("请先完成这道问题。".to_string());
             return;
         }
         let answers: Vec<serde_json::Value> = card
@@ -1282,17 +1532,84 @@ fn parse_questions(v: &serde_json::Value) -> Option<QuestionCard> {
         questions.push(Question { id, question, header, detail, options, multi_select, intent });
     }
     let n = questions.len();
+    let selections = questions
+        .iter()
+        .map(|q| {
+            q.options
+                .iter()
+                .find(|(lbl, _)| State::parse_recommended_label(lbl).1)
+                .map(|(lbl, _)| vec![lbl.clone()])
+                .unwrap_or_default()
+        })
+        .collect();
     Some(QuestionCard {
         event_id,
         session_id,
         questions,
-        selections: vec![Vec::new(); n],
+        selections,
         customs: (0..n).map(|_| TextEdit::new("")).collect(),
+        skipped: vec![false; n],
         current_index: 0,
         minimized: false,
         submitted: false,
         answer_error: None,
     })
+}
+
+fn tool_matches_find(ti: &dsh_session::reduce::ToolRowInfo, q_lower: &str) -> bool {
+    if ti.name.to_lowercase().contains(q_lower)
+        || ti.args_full.to_lowercase().contains(q_lower)
+        || ti
+            .result_full
+            .as_ref()
+            .is_some_and(|(res, _)| res.to_lowercase().contains(q_lower))
+    {
+        return true;
+    }
+    ti.sub_calls.iter().any(|sub| tool_matches_find(sub, q_lower))
+}
+
+fn row_matches_find(r: &dsh_session::reduce::Row, q_lower: &str) -> bool {
+    if r.text.to_lowercase().contains(q_lower) {
+        return true;
+    }
+    if r.attachments
+        .iter()
+        .any(|a| a.name.to_lowercase().contains(q_lower))
+    {
+        return true;
+    }
+    if let Some(ti) = r.tool.as_ref()
+        && tool_matches_find(ti, q_lower)
+    {
+        return true;
+    }
+    if let Some(ap) = r.approval.as_ref()
+        && (ap.tool_name.to_lowercase().contains(q_lower)
+            || ap.reason.to_lowercase().contains(q_lower))
+    {
+        return true;
+    }
+    if let Some(cp) = r.compaction.as_ref()
+        && cp.summary.to_lowercase().contains(q_lower)
+    {
+        return true;
+    }
+    if let Some(rt) = r.retry.as_ref()
+        && rt.error.to_lowercase().contains(q_lower)
+    {
+        return true;
+    }
+    if let Some(wf) = r.workflow.as_ref()
+        && (wf.name.to_lowercase().contains(q_lower)
+            || wf.members.iter().any(|m| {
+                m.label.to_lowercase().contains(q_lower)
+                    || m.phase.as_deref().is_some_and(|p| p.to_lowercase().contains(q_lower))
+            }))
+    {
+        return true;
+    }
+    false
 }
 
 fn setup(s: &mut State, waker: Waker) {
@@ -1311,6 +1628,7 @@ fn setup(s: &mut State, waker: Waker) {
     let ui_tx = s.ui_tx.clone();
     let smoke = s.smoke;
     thread::spawn(move || net::run(ui_tx, cmd_rx, waker, smoke));
+    s.send(Cmd::SetLocale(s.locale.clone()));
 }
 
 /// 瀑布帧原文 → Waterfall 投影。形状实证见 net.rs 模块文档；
@@ -1343,6 +1661,11 @@ fn parse_waterfall(v: &serde_json::Value) -> Option<Waterfall> {
 fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     s.last_clock = clock;
     let mut changed = s.math.changed();
+    if s.dark != s.last_browser_dark {
+        s.last_browser_dark = s.dark;
+        s.browser_engine
+            .broadcast(browser_engine::BrowserCmd::SetColorScheme(s.dark));
+    }
     let dark = s.dark;
     let engine = s.browser_engine.clone();
     s.right_dock.for_each_terminal_mut(|_, t| t.sync_find_query());
@@ -1385,6 +1708,13 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     }
                 });
             }
+            browser_engine::BrowserEvent::PopupRequested { tab_id: _, url } => {
+                if s.link_opening == "browser" {
+                    open_in_browser(&url);
+                } else {
+                    s.open_browser_tab(Some(url));
+                }
+            }
             browser_engine::BrowserEvent::Error { tab_id, message } => {
                 s.right_dock.for_each_browser_mut(|b| {
                     if b.tab_id == tab_id {
@@ -1405,6 +1735,10 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.host = Some(host);
                 s.web_url = Some(web_url);
                 s.right_dock.host_origin = Some(format!("http://127.0.0.1:{port}"));
+                s.send(Cmd::SetLocale(s.locale.clone()));
+                if crate::i18n::is_en(&s.locale) {
+                    s.send(Cmd::FetchAccountState);
+                }
             }
             NetEvent::JobOutput { append, lossy } => {
                 s.job_output.push_str(&append);
@@ -1614,7 +1948,12 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                                 ed.insert(&draft);
                                 s.input = ed;
                             }
-                            s.timeline.push(RowKind::Error, format!("prompt 被拒: {e}"));
+                            if is_writer_held(&e) {
+                                let msg = session_in_use_msg(&s.locale);
+                                show_toast(s, msg);
+                            } else {
+                                s.timeline.push(RowKind::Error, format!("prompt 被拒: {e}"));
+                            }
                         }
                     }
                 }
@@ -1639,6 +1978,14 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             NetEvent::OpenInAppResult { app_id, result } => {
                 if let Err(e) = result {
                     s.toast_msg = Some((format!("打开 {app_id} 失败: {e}"), clock + 4.0));
+                }
+            }
+            NetEvent::PathAppsLoaded { path, apps } => {
+                s.path_apps.insert(path, apps);
+            }
+            NetEvent::OpenWorkspacePathResult { result } => {
+                if let Err(e) = result {
+                    show_toast(s, format!("打开路径失败：{e}"));
                 }
             }
             NetEvent::FileUploadDone { session_id, local_id, result } => {
@@ -1698,60 +2045,131 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
             }
             NetEvent::WorkspaceFilesRead { session_id, path, append, result } => {
-                s.right_dock.for_each_doc_mut(|doc_sid, doc| {
-                    if doc_sid != session_id || doc.path != path {
-                        return;
-                    }
-                    doc.loading = false;
-                    match &result {
-                        Ok(ft) => {
-                            doc.error = None;
-                            doc.disk_changed = false;
-                            doc.disk_absent = false;
-                            if append {
-                                if !doc.text_content.is_empty() && !doc.text_content.ends_with('\n') && !ft.text.is_empty() {
-                                    doc.text_content.push('\n');
+                let mut scroll_target: Option<String> = None;
+                let cur_sel = s.selected.clone();
+                if let Some(dock) = s.right_dock.sessions.get_mut(&session_id) {
+                    for (pi, pane) in dock.panes.iter_mut().enumerate() {
+                        for (ti, tab) in pane.tabs.iter_mut().enumerate() {
+                            if let right_sidebar::DockPanelKind::DocumentPreview(doc) = &mut tab.panel
+                                && doc.path == path
+                            {
+                                doc.loading = false;
+                                match &result {
+                                    Ok(ft) => {
+                                        doc.error = None;
+                                        doc.disk_changed = false;
+                                        doc.disk_absent = false;
+                                        if append {
+                                            if !doc.text_content.is_empty() && !doc.text_content.ends_with('\n') && !ft.text.is_empty() {
+                                                doc.text_content.push('\n');
+                                            }
+                                            doc.text_content.push_str(&ft.text);
+                                            doc.lines_loaded = doc.lines_loaded.saturating_add(ft.lines);
+                                        } else {
+                                            doc.text_content = ft.text.clone();
+                                            doc.lines_loaded = ft.lines;
+                                        }
+                                        doc.eof = ft.eof;
+                                        doc.absolute_path = ft.absolute_path.clone();
+                                        doc.version = ft.version.clone();
+                                        doc.total_bytes = ft.bytes;
+                                        if !append
+                                            && cur_sel.as_deref() == Some(session_id.as_str())
+                                            && let Some(ln) = doc.target_line
+                                        {
+                                            scroll_target = Some(format!("doc-line-{pi}-{ti}-{}", ln.saturating_sub(1)));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        doc.error = Some(e.clone());
+                                    }
                                 }
-                                doc.text_content.push_str(&ft.text);
-                                doc.lines_loaded = doc.lines_loaded.saturating_add(ft.lines);
-                            } else {
-                                doc.text_content = ft.text.clone();
-                                doc.lines_loaded = ft.lines;
                             }
-                            doc.eof = ft.eof;
-                            doc.absolute_path = ft.absolute_path.clone();
-                            doc.version = ft.version.clone();
-                            doc.total_bytes = ft.bytes;
-                        }
-                        Err(e) => {
-                            doc.error = Some(e.clone());
                         }
                     }
-                });
+                }
+                if let Some(st) = scroll_target {
+                    s.pending_scroll_right_tab = Some(st);
+                }
             }
             NetEvent::WorkspaceFilesBytesRead { session_id, path, result } => {
                 let cache = s.image_cache.as_ref();
-                s.right_dock.for_each_doc_mut(|doc_sid, doc| {
-                    if doc_sid != session_id || doc.path != path {
-                        return;
+                let is_svg = files_panel::is_svg_path(&path);
+                let mut md_loaded_img = None;
+                let mut scroll_target: Option<String> = None;
+                let cur_sel = s.selected.clone();
+                if cur_sel.as_deref() == Some(session_id.as_str()) {
+                    if let Some(dock) = s.right_dock.sessions.get_mut(&session_id) {
+                        for (pi, pane) in dock.panes.iter_mut().enumerate() {
+                            for (ti, tab) in pane.tabs.iter_mut().enumerate() {
+                                if let right_sidebar::DockPanelKind::DocumentPreview(doc) = &mut tab.panel
+                                    && doc.path == path
+                                {
+                                    doc.loading = false;
+                                    match &result {
+                                        Ok(fb) => {
+                                            doc.error = None;
+                                            doc.disk_changed = false;
+                                            doc.disk_absent = false;
+                                            doc.absolute_path = fb.absolute_path.clone();
+                                            doc.version = fb.version.clone();
+                                            doc.total_bytes = fb.bytes;
+                                            doc.image_bytes = Some(fb.data.clone());
+                                            if doc.viewer == files_panel::DocViewerKind::HtmlSource {
+                                                let txt = String::from_utf8_lossy(&fb.data).into_owned();
+                                                doc.lines_loaded = txt.lines().count() as u64;
+                                                doc.text_content = txt;
+                                                doc.eof = true;
+                                            } else if is_svg {
+                                                let txt = String::from_utf8_lossy(&fb.data).into_owned();
+                                                doc.lines_loaded = txt.lines().count() as u64;
+                                                doc.text_content = txt;
+                                                doc.eof = true;
+                                                doc.image = None;
+                                                if let Ok((w, h, rgba)) = rune::image::svg_rgba(&fb.data, 1024) {
+                                                    let px = rune::Pixels::new();
+                                                    px.set(w, h, rgba);
+                                                    doc.svg_pixels = Some((px, (w, h)));
+                                                }
+                                            } else {
+                                                doc.image = cache.map(|c| c.load(fb.data.clone()));
+                                            }
+                                            if let Some(ln) = doc.target_line {
+                                                scroll_target = Some(format!("doc-line-{pi}-{ti}-{}", ln.saturating_sub(1)));
+                                            }
+                                        }
+                                        Err(e) => {
+                                            doc.error = Some(e.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    doc.loading = false;
+                }
+                if let Some(st) = scroll_target {
+                    s.pending_scroll_right_tab = Some(st);
+                }
+                if s.md_image_loading.remove(&path) {
                     match &result {
                         Ok(fb) => {
-                            doc.error = None;
-                            doc.disk_changed = false;
-                            doc.disk_absent = false;
-                            doc.absolute_path = fb.absolute_path.clone();
-                            doc.version = fb.version.clone();
-                            doc.total_bytes = fb.bytes;
-                            doc.image = cache.map(|c| c.load(fb.data.clone()));
-                            doc.image_bytes = Some(fb.data.clone());
+                            if let Some(img) = s.image_cache.as_ref().map(|c| c.load(fb.data.clone())) {
+                                md_loaded_img = Some(img);
+                            }
                         }
-                        Err(e) => {
-                            doc.error = Some(e.clone());
+                        Err(_) => {
+                            s.md_image_errors.insert(path.clone());
                         }
                     }
-                });
+                } else if let Ok(fb) = &result
+                    && !is_svg
+                    && files_panel::detect_viewer(&path) == files_panel::DocViewerKind::Image
+                {
+                    md_loaded_img = s.image_cache.as_ref().map(|c| c.load(fb.data.clone()));
+                }
+                if let Some(img) = md_loaded_img {
+                    s.md_image_cache.insert(path, img);
+                }
             }
             NetEvent::WorkspaceFilesStated { session_id, path, result } => {
                 s.right_dock.for_each_doc_mut(|doc_sid, doc| {
@@ -1783,7 +2201,9 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 for (sid, dir) in relists {
                     s.send(Cmd::WorkspaceFilesList { session_id: sid, path: dir });
                 }
-                s.right_dock.for_each_doc_mut(|_, doc| {
+                let mut to_reload = Vec::new();
+                let cur_sel = s.selected.clone();
+                s.right_dock.for_each_doc_mut(|doc_sid, doc| {
                     let match_path = doc.path == path
                         || (!absolute_path.is_empty() && doc.absolute_path == absolute_path);
                     if !match_path {
@@ -1792,10 +2212,20 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     if absent {
                         doc.disk_absent = true;
                         doc.disk_changed = true;
-                    } else if version.as_deref().is_some_and(|v| v != doc.version.as_str()) {
+                    } else if version.is_none()
+                        || version.as_deref().is_some_and(|v| v != doc.version.as_str())
+                    {
                         doc.disk_changed = true;
+                        if cur_sel.as_deref() == Some(doc_sid) {
+                            to_reload.push(doc.path.clone());
+                        }
                     }
                 });
+                to_reload.sort();
+                to_reload.dedup();
+                for rp in to_reload {
+                    s.reload_doc_preview(&rp);
+                }
             }
             NetEvent::TerminalEnvLoaded { session_id, env, shells, terminals } => {
                 s.right_dock
@@ -1912,8 +2342,8 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 if s.selected.as_deref() == Some(session_id.as_str()) {
                     eprintln!("[dsh-shell] ui: page error: {error}");
                     s.page_loading = false;
-                    s.page_exhausted = true; // 错了就停自动重试，手动按钮仍会因 exhausted 挡住——保守
                     s.pending_scroll_turn = None;
+                    show_toast(s, format!("加载更早消息失败：{error}"));
                 }
             }
             NetEvent::Error(e) => {
@@ -1935,11 +2365,23 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
             NetEvent::ModelCatalog(c) => {
                 eprintln!("[dsh-shell] ui: catalog {} groups default {:?}", c.groups.len(), c.default_spec);
+                s.catalog_error = None;
                 s.catalog = Some(c);
+            }
+            NetEvent::ModelCatalogError(e) => {
+                s.catalog_error = Some(e);
+            }
+            NetEvent::RunningAccountTasks(has) => {
+                s.sign_out_has_running_tasks = Some(has);
             }
             NetEvent::ModelSelected { session_id, result } => {
                 if let Err(e) = result {
-                    s.timeline.push(RowKind::Error, format!("selectModel 失败（{session_id}）: {e}"));
+                    if is_writer_held(&e) {
+                        let msg = session_in_use_msg(&s.locale);
+                        show_toast(s, msg);
+                    } else {
+                        s.timeline.push(RowKind::Error, format!("selectModel 失败（{session_id}）: {e}"));
+                    }
                 }
                 // 成功无显式确认：selectModel 写 model/selection 事件进会话日志，
                 // follow 流折进 reducer（model_spec 更新 + Log 行）即被动确认。
@@ -2090,9 +2532,15 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         }
         NetEvent::CommandCatalog { session_id, result } => {
             // 失败静默（catalog 是增强而非必需——下次输入 `/` 不重复请求由
-            // catalog_requested 已纳入保证）；成功缓存供 composer 过滤建议。
-            if let Ok(cmds) = result {
-                s.command_catalogs.insert(session_id, cmds);
+            // catalog_requested 已纳入保证）；若仅因 writer-held 失败则允许外部释放后重试。
+            match result {
+                Ok(cmds) => {
+                    s.command_catalogs.insert(session_id, cmds);
+                }
+                Err(ref e) if is_writer_held(e) => {
+                    s.catalog_requested.remove(&session_id);
+                }
+                Err(_) => {}
             }
         }
         NetEvent::SkillCatalog { session_id, result } => {
@@ -2129,7 +2577,12 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                         s.send_as_prompt(session_id, line);
                     }
                     Err(e) => {
-                        s.timeline.push(RowKind::Error, format!("命令执行失败: {e}"));
+                        if is_writer_held(&e) {
+                            let msg = session_in_use_msg(&s.locale);
+                            show_toast(s, msg);
+                        } else {
+                            s.timeline.push(RowKind::Error, format!("命令执行失败: {e}"));
+                        }
                     }
                 }
             }
@@ -2521,43 +2974,120 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 attachment_id: aid,
             });
         }
+        // 自动预拉取本会话内有编辑的变更文件摘要，避免用户必须先点开才看到文件数与增删行数。
+        let cf_seqs: Vec<u64> = s
+            .timeline
+            .rows
+            .iter()
+            .filter(|r| r.kind == RowKind::ChangedFiles)
+            .filter_map(|r| r.changed_files.map(|cf| cf.seq))
+            .filter(|seq| !s.changes_summaries.contains_key(seq) && !s.changes_loading.contains(seq))
+            .collect();
+        for seq in cf_seqs {
+            s.changes_loading.insert(seq);
+            s.send(Cmd::FetchChangesSummary {
+                session_id: sid.clone(),
+                seq,
+            });
+        }
+        // 助手 Markdown 内嵌本地/data-URI 图片懒解码与加载。
+        let mut md_data_uris: Vec<(String, String)> = Vec::new();
+        let mut md_local_imgs: Vec<String> = Vec::new();
+        for r in &s.timeline.rows {
+            if r.kind != RowKind::Assistant && r.kind != RowKind::Reasoning {
+                continue;
+            }
+            for src in extract_md_image_srcs(&r.text) {
+                if s.md_image_cache.contains_key(&src)
+                    || s.md_image_loading.contains(&src)
+                    || s.md_image_errors.contains(&src)
+                {
+                    continue;
+                }
+                let lower = src.to_ascii_lowercase();
+                if lower.starts_with("data:image/") {
+                    if let Some((_, b64)) = src.split_once(";base64,") {
+                        let b64_owned = b64.to_string();
+                        md_data_uris.push((src, b64_owned));
+                    } else {
+                        s.md_image_errors.insert(src);
+                    }
+                } else if !lower.starts_with("http://") && !lower.starts_with("https://") {
+                    md_local_imgs.push(src);
+                }
+            }
+        }
+        for (src, b64) in md_data_uris {
+            if let Some(bytes) = base64_decode(&b64)
+                && let Some(img) = s.image_cache.as_ref().map(|c| c.load(bytes))
+            {
+                s.md_image_cache.insert(src, img);
+            } else {
+                s.md_image_errors.insert(src);
+            }
+        }
+        for path in md_local_imgs {
+            if s.md_image_loading.insert(path.clone()) {
+                s.send(Cmd::WorkspaceFilesReadBytes {
+                    session_id: sid.clone(),
+                    path,
+                });
+            }
+        }
     }
 
-    // 会话内 Ctrl+F 搜索同步与滚动跳转。
+    // 会话内 Ctrl+F 搜索同步、折叠自动展开与滚动跳转。
     if s.chat_find_open {
         let q = s.chat_find_edit.text.trim().to_lowercase();
-        let row_sig = format!("{}|{}", q, s.timeline.rows.len());
+        let text_bytes: usize = s
+            .timeline
+            .rows
+            .iter()
+            .map(|r| {
+                r.text.len()
+                    + r.tool.as_ref().map_or(0, |ti| {
+                        ti.args_full.len()
+                            + ti.result_full.as_ref().map_or(0, |(t, _)| t.len())
+                            + ti.sub_calls.len() * 16
+                    })
+            })
+            .sum();
+        let row_sig = format!("{}|{}|{}", q, s.timeline.rows.len(), text_bytes);
         if row_sig != s.chat_find_last_query {
             s.chat_find_last_query = row_sig;
             if q.is_empty() {
                 s.chat_find_matches.clear();
                 s.chat_find_idx = 0;
             } else {
-                s.chat_find_matches = s
+                let prev_rid = s.chat_find_matches.get(s.chat_find_idx).copied();
+                let matches: Vec<u64> = s
                     .timeline
                     .rows
                     .iter()
-                    .filter(|r| {
-                        matches!(
-                            r.kind,
-                            RowKind::User
-                                | RowKind::Assistant
-                                | RowKind::Error
-                                | RowKind::Compaction
-                                | RowKind::Trigger
-                                | RowKind::Approval
-                        ) && r.text.to_lowercase().contains(&q)
-                    })
+                    .filter(|r| row_matches_find(r, &q))
                     .map(|r| r.id)
                     .collect();
-                s.chat_find_idx = 0;
-                s.pending_scroll_row = s.chat_find_matches.first().copied();
+                s.chat_find_matches = matches;
+                if let Some(pr) = prev_rid
+                    && let Some(pos) = s.chat_find_matches.iter().position(|&id| id == pr)
+                {
+                    s.chat_find_idx = pos;
+                } else {
+                    s.chat_find_idx = 0;
+                    s.focus_chat_find_match(0);
+                }
             }
             changed = true;
         }
     }
     if let Some(rid) = s.pending_scroll_row.take() {
         tx.scroll_into_view(format!("tl-{rid}"));
+    }
+    if let Some(eid) = s.pending_traj_scroll.take() {
+        tx.scroll_into_view(format!("traj-row-{eid}"));
+    }
+    if let Some(fkey) = s.pending_focus_key.take() {
+        tx.focus(&fkey, true);
     }
 
     // 审批决议到达后清理 waterfall 投影：会话内已决的审批行对应的 waterfall 不再需要。
@@ -2589,17 +3119,6 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
         tx.wake_after(Duration::from_millis(340));
-    }
-
-    // 滚到顶自动分页：内容溢出（max>0）且接近顶部时触发；按钮路径见 load-older 行。
-    if !s.page_loading
-        && !s.page_exhausted
-        && s.timeline.has_more
-        && s.scroll_max.get() > 1.0
-        && s.scroll_off.get() < 80.0
-    {
-        s.load_older();
-        changed = true;
     }
 
     // smoke 自动翻页测试钩子（DSH_SHELL_SMOKE_PAGE=<n>）：快照落地后串链翻 n 页，
@@ -2722,7 +3241,7 @@ impl Default for AppSettings {
             locale: "zh".to_string(),
             transcript_view: "standard".to_string(),
             developer_tools: true,
-            link_opening: "browser".to_string(),
+            link_opening: "sidebar".to_string(),
             performance_usage: "detailed".to_string(),
             default_permission: "workspace-write".to_string(),
             custom_shortcuts: Default::default(),
@@ -2788,7 +3307,10 @@ fn parse_app_settings_json(v: &serde_json::Value) -> AppSettings {
             "standard",
         ),
         developer_tools: v.get("developer_tools").and_then(serde_json::Value::as_bool).unwrap_or(true),
-        link_opening: pick_enum("link_opening", &["browser", "sidebar"], "browser"),
+        link_opening: match v.get("link_opening").and_then(serde_json::Value::as_str) {
+            Some("browser") | Some("new-tab") => "browser".to_string(),
+            _ => "sidebar".to_string(),
+        },
         performance_usage: pick_enum("performance_usage", &["compact", "detailed"], "detailed"),
         default_permission: v
             .get("default_permission")
@@ -2870,11 +3392,38 @@ pub(crate) fn active_at_token(text: &str) -> Option<String> {
     if token.starts_with('@') && !token[1..].contains('@') { Some(token.to_string()) } else { None }
 }
 
-/// 附件入库共享逻辑（+ picker 与拖拽同路径）：20MB/文件防卫；选中有会话时立即 eager 二进制上传。
+/// 附件入库共享逻辑（+ picker 与拖拽同路径）：20MB/文件 & 上限防卫；选中有会话时立即 eager 二进制上传，未选中入 PendingLocal。
 pub(crate) fn attach_pending(s: &mut State, path: &std::path::Path) {
+    if path.is_dir() {
+        show_toast(s, "不支持附加文件夹，请选择具体文件");
+        return;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_image_ext = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp");
     if let Ok(bytes) = std::fs::read(path) {
         if bytes.len() > 20 * 1024 * 1024 {
-            s.timeline.push(RowKind::Error, format!("附件过大（>20MB）：{}", path.display()));
+            show_toast(s, format!("附件过大（>20MB）：{}", path.display()));
+            return;
+        }
+        if is_image_ext && let Ok(img) = image::load_from_memory(&bytes) {
+            let size = (img.width(), img.height());
+            if ext == "png" {
+                attach_image(s, bytes, size);
+                return;
+            }
+            let mut png_buf = Vec::new();
+            let mut cursor = std::io::Cursor::new(&mut png_buf);
+            if img.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
+                attach_image(s, png_buf, size);
+                return;
+            }
+        }
+        if s.pending_uploads.len() >= 10 {
+            show_toast(s, "单次最多附加 10 个文件");
             return;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file.bin".into());
@@ -2890,7 +3439,7 @@ pub(crate) fn attach_pending(s: &mut State, path: &std::path::Path) {
             });
             UploadStatus::Uploading
         } else {
-            UploadStatus::Ready(String::new())
+            UploadStatus::PendingLocal
         };
         s.pending_uploads.push(PendingUpload {
             local_id,
@@ -2902,6 +3451,14 @@ pub(crate) fn attach_pending(s: &mut State, path: &std::path::Path) {
 }
 
 pub(crate) fn attach_image(s: &mut State, png: Vec<u8>, size: (u32, u32)) {
+    if s.pending_images.len() >= 10 {
+        show_toast(s, "单次最多附加 10 张图片");
+        return;
+    }
+    if png.len() > 20 * 1024 * 1024 {
+        show_toast(s, "图片大小不能超过 20MB");
+        return;
+    }
     let png_arc: std::sync::Arc<[u8]> = png.into();
     let pixels = decode_thumb(&png_arc).unwrap_or_else(rune::Pixels::new);
     s.pending_images.push(PendingImage {
@@ -2983,6 +3540,74 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut buf = [0u8; 4];
+    let mut len = 0usize;
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            buf[len] = 64;
+            len += 1;
+        } else {
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            buf[len] = val;
+            len += 1;
+        }
+        if len == 4 {
+            if buf[0] >= 64 || buf[1] >= 64 {
+                return None;
+            }
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            if buf[2] < 64 {
+                out.push((buf[1] << 4) | (buf[2] >> 2));
+                if buf[3] < 64 {
+                    out.push((buf[2] << 6) | buf[3]);
+                }
+            }
+            len = 0;
+        }
+    }
+    Some(out)
+}
+
+fn extract_md_image_srcs(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b'!' && bytes[i + 1] == b'[' {
+            if let Some(close_br) = src[i + 2..].find("](") {
+                let url_start = i + 2 + close_br + 2;
+                if let Some(close_p) = src[url_start..].find(')') {
+                    let raw = src[url_start..url_start + close_p].trim();
+                    let url = if let Some(rest) = raw.strip_prefix('<') {
+                        rest.split('>').next().unwrap_or(rest).trim()
+                    } else {
+                        raw.split_whitespace().next().unwrap_or("")
+                    };
+                    if !url.is_empty() && !out.iter().any(|x| x == url) {
+                        out.push(url.to_string());
+                    }
+                    i = url_start + close_p + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// 待发送图片附件：clipboard 抓到的 PNG 字节 + 解码后的 Pixels 缩略图句柄。
 /// wire 形状实证（typert.host.js）：`{type:"image",mediaType:"image/png",data:base64,name?}`。
 pub(crate) struct PendingImage {
@@ -3001,6 +3626,18 @@ pub(crate) fn decode_thumb(png: &[u8]) -> Option<rune::Pixels> {
 
 pub(crate) fn show_toast(s: &mut State, msg: impl Into<String>) {
     s.toast_msg = Some((msg.into(), s.last_clock + 3.5));
+}
+
+fn is_writer_held(err: &str) -> bool {
+    err.contains("session/writer-held")
+}
+
+fn session_in_use_msg(locale: &str) -> &'static str {
+    crate::i18n::tr(
+        locale,
+        "当前会话已被占用，可能是其他正在运行的 DSH 导致的（如其他 dsh web、桌面端），请退出其他正在运行的 DSH 后重试。",
+        "This session is already in use, possibly by another running DSH instance (such as dsh web or the desktop app). Quit other running DSH instances and try again.",
+    )
 }
 
 pub(crate) fn open_reveal_path(path: &str) {
@@ -3068,10 +3705,16 @@ pub(crate) fn open_in_browser(url: &str) {
 
 pub(crate) fn conn_label(s: &State) -> String {
     match &s.conn {
-        Conn::Booting => "连接 host 中…".to_string(),
-        Conn::Ready(_) => "已连接".to_string(),
-        Conn::Reconnecting(_) => "连接中断 · 自动重连中…".to_string(),
-        Conn::Failed(e) => format!("连接失败: {e}"),
+        Conn::Booting => i18n::tr(&s.locale, "连接 host 中…", "Connecting to host…").to_string(),
+        Conn::Ready(_) => i18n::tr(&s.locale, "已连接", "Connected").to_string(),
+        Conn::Reconnecting(_) => i18n::tr(&s.locale, "连接中断 · 自动重连中…", "Disconnected · Reconnecting…").to_string(),
+        Conn::Failed(e) => {
+            if i18n::is_en(&s.locale) {
+                format!("Connection failed: {e}")
+            } else {
+                format!("连接失败: {e}")
+            }
+        }
     }
 }
 
@@ -3150,6 +3793,9 @@ pub(crate) enum Shortcut {
     NewSession,
     ToggleSidebar,
     ToggleRightSidebar,
+    RenameSession,
+    ForkSession,
+    ArchiveSession,
     FocusGuide,
     SplitRightPane,
     ToggleRightFullscreen,
@@ -3167,11 +3813,37 @@ pub(crate) enum Shortcut {
 }
 
 impl Shortcut {
+    pub(crate) const ALL: [Shortcut; 20] = [
+        Shortcut::NewSession,
+        Shortcut::FocusSearch,
+        Shortcut::FindInChat,
+        Shortcut::RenameSession,
+        Shortcut::ForkSession,
+        Shortcut::ArchiveSession,
+        Shortcut::ToggleSidebar,
+        Shortcut::ToggleRightSidebar,
+        Shortcut::FocusGuide,
+        Shortcut::OpenExplorer,
+        Shortcut::AddWorkspace,
+        Shortcut::OpenWorkspaceFiles,
+        Shortcut::NewTerminal,
+        Shortcut::NewBrowser,
+        Shortcut::SplitRightPane,
+        Shortcut::ToggleRightFullscreen,
+        Shortcut::CloseRightTab,
+        Shortcut::RefreshRightTab,
+        Shortcut::ToggleSettings,
+        Shortcut::OpenShortcuts,
+    ];
+
     pub(crate) fn id(self) -> &'static str {
         match self {
             Shortcut::NewSession => "new_session",
             Shortcut::ToggleSidebar => "toggle_sidebar",
             Shortcut::ToggleRightSidebar => "toggle_right_sidebar",
+            Shortcut::RenameSession => "rename_session",
+            Shortcut::ForkSession => "fork_session",
+            Shortcut::ArchiveSession => "archive_session",
             Shortcut::FocusGuide => "focus_guide",
             Shortcut::SplitRightPane => "split_right_pane",
             Shortcut::ToggleRightFullscreen => "toggle_right_fullscreen",
@@ -3189,11 +3861,64 @@ impl Shortcut {
         }
     }
 
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Shortcut::NewSession => "新建会话",
+            Shortcut::ToggleSidebar => "切换左侧栏",
+            Shortcut::ToggleRightSidebar => "切换右侧栏",
+            Shortcut::RenameSession => "重命名当前会话",
+            Shortcut::ForkSession => "分叉当前会话",
+            Shortcut::ArchiveSession => "归档当前会话",
+            Shortcut::FocusGuide => "打开开始面板",
+            Shortcut::SplitRightPane => "分栏预览右侧栏",
+            Shortcut::ToggleRightFullscreen => "右侧栏全屏切换",
+            Shortcut::CloseRightTab => "关闭右侧栏标签",
+            Shortcut::RefreshRightTab => "刷新右侧栏标签",
+            Shortcut::OpenWorkspaceFiles => "打开工作区文件",
+            Shortcut::NewTerminal => "新建终端标签",
+            Shortcut::NewBrowser => "新建浏览器标签",
+            Shortcut::FocusSearch => "搜索会话",
+            Shortcut::FindInChat => "会话内搜索",
+            Shortcut::AddWorkspace => "添加工作区",
+            Shortcut::ToggleSettings => "打开设置",
+            Shortcut::OpenExplorer => "在资源管理器打开",
+            Shortcut::OpenShortcuts => "打开快捷键",
+        }
+    }
+
+    pub(crate) fn default_chord(self) -> &'static str {
+        match self {
+            Shortcut::NewSession => "Ctrl+N",
+            Shortcut::ToggleSidebar => "Ctrl+B",
+            Shortcut::ToggleRightSidebar => "Ctrl+Alt+B",
+            Shortcut::RenameSession => "Ctrl+Alt+G",
+            Shortcut::ForkSession => "Ctrl+Alt+F",
+            Shortcut::ArchiveSession => "Ctrl+Shift+A",
+            Shortcut::FocusGuide => "Ctrl+Shift+G",
+            Shortcut::SplitRightPane => "Ctrl+\\",
+            Shortcut::ToggleRightFullscreen => "Ctrl+Alt+Enter",
+            Shortcut::CloseRightTab => "Ctrl+W",
+            Shortcut::RefreshRightTab => "Ctrl+R",
+            Shortcut::OpenWorkspaceFiles => "Ctrl+P",
+            Shortcut::NewTerminal => "Ctrl+`",
+            Shortcut::NewBrowser => "Ctrl+T",
+            Shortcut::FocusSearch => "Ctrl+K",
+            Shortcut::FindInChat => "Ctrl+F",
+            Shortcut::AddWorkspace => "Ctrl+O",
+            Shortcut::ToggleSettings => "Ctrl+,",
+            Shortcut::OpenExplorer => "Ctrl+Alt+O",
+            Shortcut::OpenShortcuts => "Ctrl+/",
+        }
+    }
+
     pub(crate) fn from_id(id: &str) -> Option<Self> {
         match id {
             "new_session" => Some(Shortcut::NewSession),
             "toggle_sidebar" => Some(Shortcut::ToggleSidebar),
             "toggle_right_sidebar" => Some(Shortcut::ToggleRightSidebar),
+            "rename_session" => Some(Shortcut::RenameSession),
+            "fork_session" => Some(Shortcut::ForkSession),
+            "archive_session" => Some(Shortcut::ArchiveSession),
             "focus_guide" => Some(Shortcut::FocusGuide),
             "split_right_pane" => Some(Shortcut::SplitRightPane),
             "toggle_right_fullscreen" => Some(Shortcut::ToggleRightFullscreen),
@@ -3276,33 +4001,37 @@ pub(crate) fn shortcut_of(ev: &rune::KeyEvent) -> Option<Shortcut> {
     let shift = ev.mods.shift;
     if ev.key == rune::Key::Enter && ev.mods.cmd && alt && !shift {
         Some(Shortcut::ToggleRightFullscreen)
-    } else if ev.is_command('b') && ((alt && !shift) || (!alt && shift)) {
+    } else if ev.is_command('b') && alt && !shift {
         Some(Shortcut::ToggleRightSidebar)
     } else if ev.is_command('b') && !alt && !shift {
         Some(Shortcut::ToggleSidebar)
     } else if ev.is_command('g') && alt && !shift {
+        Some(Shortcut::RenameSession)
+    } else if ev.is_command('g') && !alt && shift {
         Some(Shortcut::FocusGuide)
     } else if ev.is_command('f') && alt && !shift {
-        Some(Shortcut::OpenWorkspaceFiles)
+        Some(Shortcut::ForkSession)
     } else if ev.is_command('f') && !alt && !shift {
         Some(Shortcut::FindInChat)
+    } else if ev.is_command('a') && !alt && shift {
+        Some(Shortcut::ArchiveSession)
     } else if ev.is_command('\\') && !alt && !shift {
         Some(Shortcut::SplitRightPane)
-    } else if ev.is_command('w') && !shift {
+    } else if ev.is_command('w') && !alt && !shift {
         Some(Shortcut::CloseRightTab)
-    } else if ev.is_command('r') && !shift {
+    } else if ev.is_command('r') && !alt && !shift {
         Some(Shortcut::RefreshRightTab)
-    } else if ev.is_command('p') && !shift {
+    } else if ev.is_command('p') && !alt && !shift {
         Some(Shortcut::OpenWorkspaceFiles)
     } else if ev.is_command('`') && !alt && !shift {
         Some(Shortcut::NewTerminal)
-    } else if ev.is_command('t') && !shift {
+    } else if ev.is_command('t') && !alt && !shift {
         Some(Shortcut::NewBrowser)
-    } else if ev.is_command('n') && !shift {
+    } else if ev.is_command('n') && !alt && !shift {
         Some(Shortcut::NewSession)
-    } else if ev.is_command('k') && !shift {
+    } else if ev.is_command('k') && !alt && !shift {
         Some(Shortcut::FocusSearch)
-    } else if ev.is_command(',') && !shift {
+    } else if ev.is_command(',') && !alt && !shift {
         Some(Shortcut::ToggleSettings)
     } else if ev.is_command('o') && !alt && !shift {
         Some(Shortcut::AddWorkspace)
@@ -3323,7 +4052,9 @@ pub(crate) fn shortcut_of_with_overrides(
         && let Some(chord) = format_key_chord(ev)
     {
         for (id, custom) in overrides {
-            if custom.eq_ignore_ascii_case(&chord)
+            if !custom.trim().is_empty()
+                && !custom.eq_ignore_ascii_case("NONE")
+                && custom.eq_ignore_ascii_case(&chord)
                 && let Some(sc) = Shortcut::from_id(id)
             {
                 return Some(sc);
@@ -3433,6 +4164,34 @@ pub(crate) fn rel_time_compact(epoch_ms: u64) -> String {
         .replace(" 年前", "年")
 }
 
+pub(crate) fn rel_time_compact_in(epoch_ms: u64, locale: &str) -> String {
+    if !i18n::is_en(locale) {
+        return rel_time_compact(epoch_ms);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if epoch_ms == 0 || epoch_ms > now {
+        return String::new();
+    }
+    let mins = (now - epoch_ms) / 60_000;
+    let days = mins / (60 * 24);
+    if mins < 1 {
+        "now".to_string()
+    } else if mins < 60 {
+        format!("{mins}m")
+    } else if mins < 60 * 24 {
+        format!("{}h", mins / 60)
+    } else if days < 30 {
+        format!("{days}d")
+    } else if days < 365 {
+        format!("{}mo", days / 30)
+    } else {
+        format!("{}y", days / 365)
+    }
+}
+
 fn rel_time(epoch_ms: u64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3488,18 +4247,25 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
         return col()
             .grow(1.0)
             .h_full()
-            .min_w(340.0)
+            .min_w(400.0)
             .clip_rounded(0.0)
             .fill(d.base)
+            .on_layout(|s: &mut State, [_, _, w, _]| {
+                if w > 1.0 && (s.center_width - w).abs() > 1.0 {
+                    s.center_width = w;
+                }
+            })
             .child(header::hero_view(s, layers))
             .into();
     }
 
+    let full_page = s.view_schedules || s.view_plugins;
+    let is_traj = !full_page && s.developer_tools && s.view_tab() == ViewTab::Trajectory;
     let center: El = if s.view_schedules {
         pages::schedule_page(s, layers)
     } else if s.view_plugins {
         pages::plugins_page(s, layers)
-    } else if s.developer_tools && s.view_tab() == ViewTab::Trajectory {
+    } else if is_traj {
         trajectory::trajectory_view(s, layers)
     } else {
         timeline::conversation_view(s, layers)
@@ -3508,12 +4274,19 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     let mut root = col()
         .grow(1.0)
         .h_full()
-        .min_w(340.0)
+        .min_w(400.0)
         .clip_rounded(0.0)
         .fill(d.base)
-        .child(header::session_header(s, layers))
-        .child(center);
-    if !(s.view_schedules || s.view_plugins) {
+        .on_layout(|s: &mut State, [_, _, w, _]| {
+            if w > 1.0 && (s.center_width - w).abs() > 1.0 {
+                s.center_width = w;
+            }
+        });
+    if !full_page {
+        root = root.child(header::session_header(s, layers));
+    }
+    root = root.child(center);
+    if !full_page && !is_traj {
         root = root.child(composer::composer_area(s, layers, false));
     }
     root.into()
@@ -3646,46 +4419,22 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         || s.msg_feedback_target.is_some()
         || s.image_lightbox.is_some()
         || s.lightbox_attachment.is_some();
-    let focused_is_text_or_surface = |focused: Option<&str>| -> bool {
-        let Some(k) = focused else { return false };
-        k == "composer"
-            || k == "session-search"
-            || k == "chat-find-input"
-            || k == "traj-search"
-            || k == "feedback-input"
-            || k == "msg-feedback-input"
-            || k == "files-filter-input"
-            || k == "goal-objective-input"
-            || k == "model-menu-search"
-            || k == "inv-search-input"
-            || k == "shortcuts-search-input"
-            || k == "dp-path-input"
-            || k == "dp-new-folder-input"
-            || k.starts_with("term-grid-")
-            || k.starts_with("browser-surface-")
-            || k.starts_with("doc-find-input-")
-            || k.starts_with("rename-input-")
-            || k.starts_with("wsrename-input-")
-            || k.starts_with("qa-input-")
-            || k.starts_with("queue-edit-")
-            || k.starts_with("term-rename-input-")
-            || k.starts_with("term-find-input-")
-            || k.starts_with("browser-url-")
-            || k.starts_with("mdl-")
-            || k.starts_with("plug-")
-            || k.starts_with("install-")
-            || k.starts_with("sch-")
-            || k.contains("-input")
-            || k.contains("cwd")
-    };
     let base = col()
         .w_full()
         .h_full()
         .fill(d.base)
+        .on_layout(|s: &mut State, [_, _, w, _]| {
+            if w > 1.0 && (s.window_width - w).abs() > 1.0 {
+                s.window_width = w;
+            }
+        })
         // 拖拽附件（官方同形 UX）：文件拖入窗口任意处即入 pending_uploads——
         // 与 + picker 同 attach_pending 路径（20MB 防卫+host admission 兜底）。
         // 根容器挂载：innermost-first 语义下无更深接受者，全部落点归此。
-        .on_drop_files(|s: &mut State, paths, _tx| {
+        .on_drop_files(move |s: &mut State, paths, _tx| {
+            if modal_open {
+                return;
+            }
             for path in paths {
                 attach_pending(s, path);
             }
@@ -3700,9 +4449,33 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             {
                 if matches!(ev.key, rune::Key::Escape) {
                     s.shortcuts_ui.recording_id = None;
+                    s.shortcuts_ui.conflict_msg = None;
                     return true;
                 }
                 if let Some(chord) = format_key_chord(ev) {
+                    if let Some(conflict_lbl) = Shortcut::ALL.iter().find_map(|sc| {
+                        if sc.id() == rec_id {
+                            return None;
+                        }
+                        let active = s
+                            .custom_shortcuts
+                            .get(sc.id())
+                            .map(String::as_str)
+                            .unwrap_or(sc.default_chord());
+                        if !active.eq_ignore_ascii_case("NONE")
+                            && active.eq_ignore_ascii_case(&chord)
+                        {
+                            Some(sc.label())
+                        } else {
+                            None
+                        }
+                    }) {
+                        s.shortcuts_ui.conflict_msg = Some(format!(
+                            "快捷键 {chord} 与“{conflict_lbl}”冲突，请先移除原绑定或更换组合"
+                        ));
+                        return true;
+                    }
+                    s.shortcuts_ui.conflict_msg = None;
                     s.custom_shortcuts.insert(rec_id, chord.clone());
                     s.shortcuts_ui.recording_id = None;
                     save_settings(s);
@@ -3710,15 +4483,50 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 }
                 return true;
             }
+            if !matches!(ev.key, rune::Key::Escape) {
+                s.esc_stop_armed_at = None;
+            }
+            if let Some(sc) = shortcut_of_with_overrides(ev, &s.custom_shortcuts) {
+                match sc {
+                    Shortcut::ToggleSettings => {
+                        if s.settings_open {
+                            s.settings_open = false;
+                        } else {
+                            let nav = s.settings_nav.clone();
+                            s.open_settings(&nav);
+                        }
+                        return true;
+                    }
+                    Shortcut::OpenShortcuts => {
+                        s.shortcuts_ui.open = !s.shortcuts_ui.open;
+                        s.shortcuts_ui.recording_id = None;
+                        s.shortcuts_ui.conflict_msg = None;
+                        if s.shortcuts_ui.open {
+                            s.shortcuts_ui.search_edit = TextEdit::default();
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
             if modal_open {
                 return false;
             }
             if matches!(ev.key, rune::Key::Escape) {
+                if s.model_open {
+                    if s.model_menu_pane != ModelMenuPane::Root {
+                        s.model_menu_pane = ModelMenuPane::Root;
+                        s.model_search_edit = TextEdit::default();
+                        s.model_highlight = 0;
+                    } else {
+                        close_all_popovers(s);
+                    }
+                    return true;
+                }
                 if s.account_menu_open
                     || s.view_options_open
                     || s.session_menu_open.is_some()
                     || s.workspace_menu_open.is_some()
-                    || s.model_open
                     || s.perm_menu_open
                     || s.preset_menu_open
                     || s.hero_workspace_open
@@ -3755,24 +4563,30 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     s.goal_editing = false;
                     return true;
                 }
+                if s.renaming.is_some() || s.renaming_ws.is_some() || s.archive_armed.is_some() {
+                    s.renaming = None;
+                    s.renaming_ws = None;
+                    s.archive_armed = None;
+                    s.rename_edit = TextEdit::default();
+                    return true;
+                }
+                let slash_active = {
+                    let t = s.input.text.trim_start();
+                    t.starts_with('/')
+                        && !t.contains(char::is_whitespace)
+                        && s.slash_dismissed_text.as_deref() != Some(s.input.text.as_str())
+                };
+                if tx.focused() == Some("composer") && (!s.at_token.is_empty() || slash_active) {
+                    if slash_active {
+                        s.slash_dismissed_text = Some(s.input.text.clone());
+                    }
+                    s.at_token.clear();
+                    s.at_candidates.clear();
+                    s.session_ref_candidates.clear();
+                    return true;
+                }
                 if tx.focused().is_some_and(|k| k.starts_with("term-grid-") || k.starts_with("browser-surface-")) {
                     return false;
-                }
-                if !focused_is_text_or_surface(tx.focused()) {
-                    let sel_sid = s.selected.as_deref().unwrap_or("");
-                    let pending_eids: Vec<String> = s
-                        .waterfalls
-                        .iter()
-                        .filter(|w| w.session_id == sel_sid && w.answered.is_none())
-                        .map(|w| w.event_id.clone())
-                        .collect();
-                    if !pending_eids.is_empty() {
-                        let idx = s.active_approval_idx.min(pending_eids.len() - 1);
-                        let eid = pending_eids[idx].clone();
-                        s.answer_waterfall(&eid, false);
-                        s.active_approval_idx = 0;
-                        return true;
-                    }
                 }
                 if s.current_session_running() && let Some(sid) = s.selected.clone() {
                     if s.esc_stop_armed_at.is_some_and(|t0| s.last_clock - t0 <= 1.5) {
@@ -3782,50 +4596,16 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     } else {
                         s.esc_stop_armed_at = Some(s.last_clock);
                         s.toast_msg = Some(("再按一次 Esc 停止生成".into(), s.last_clock + 1.5));
+                        tx.wake_after(std::time::Duration::from_millis(1500));
                     }
                     return true;
                 }
                 return false;
             }
-            if !focused_is_text_or_surface(tx.focused())
-                && !s.chat_find_open
-                && !ev.mods.ctrl
-                && !ev.mods.cmd
-                && !ev.mods.alt
-                && !ev.mods.shift
-            {
-                let sel_sid = s.selected.as_deref().unwrap_or("");
-                let pending_eids: Vec<String> = s
-                    .waterfalls
-                    .iter()
-                    .filter(|w| w.session_id == sel_sid && w.answered.is_none())
-                    .map(|w| w.event_id.clone())
-                    .collect();
-                if !pending_eids.is_empty() {
-                    if matches!(ev.key, rune::Key::Tab) && pending_eids.len() > 1 {
-                        s.active_approval_idx = (s.active_approval_idx + 1) % pending_eids.len();
-                        return true;
-                    }
-                    let idx = s.active_approval_idx.min(pending_eids.len() - 1);
-                    let eid = pending_eids[idx].clone();
-                    if matches!(ev.key, rune::Key::Enter)
-                        || matches!(&ev.key, rune::Key::Text(t) if t.eq_ignore_ascii_case("y"))
-                    {
-                        s.answer_waterfall(&eid, true);
-                        s.active_approval_idx = 0;
-                        return true;
-                    }
-                    if matches!(&ev.key, rune::Key::Text(t) if t.eq_ignore_ascii_case("n")) {
-                        s.answer_waterfall(&eid, false);
-                        s.active_approval_idx = 0;
-                        return true;
-                    }
-                }
-            }
             match shortcut_of_with_overrides(ev, &s.custom_shortcuts) {
                 Some(Shortcut::NewSession) => {
                     let cwd = s.new_session_cwd.text.trim().to_string();
-                    s.send(Cmd::CreateSession { cwd });
+                    s.create_or_reuse_blank_session(cwd);
                     true
                 }
                 Some(Shortcut::ToggleSidebar) => {
@@ -3834,6 +4614,51 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 }
                 Some(Shortcut::ToggleRightSidebar) => {
                     s.toggle_right_sidebar();
+                    true
+                }
+                Some(Shortcut::RenameSession) => {
+                    let Some(sid) = s.selected.clone() else { return false };
+                    let Some(info) = s.sessions.iter().find(|x| x.id == sid && !x.blank) else { return false };
+                    if s.archived.contains(&sid) {
+                        return false;
+                    }
+                    let title = info.title.clone();
+                    if s.sidebar_collapsed {
+                        s.sidebar_collapsed = false;
+                    }
+                    s.renaming = Some(sid);
+                    s.renaming_ws = None;
+                    s.archive_armed = None;
+                    let mut edit = TextEdit::default();
+                    edit.insert(&title);
+                    let len = edit.text.len();
+                    edit.set_selection(0, len);
+                    s.rename_edit = edit;
+                    true
+                }
+                Some(Shortcut::ForkSession) => {
+                    let Some(sid) = s.selected.clone() else { return false };
+                    if s.sessions.iter().any(|x| x.id == sid && x.blank) {
+                        return false;
+                    }
+                    s.send(Cmd::ForkSession { session_id: sid, at_seq: None });
+                    true
+                }
+                Some(Shortcut::ArchiveSession) => {
+                    let Some(sid) = s.selected.clone() else { return false };
+                    let Some(info) = s.sessions.iter().find(|x| x.id == sid && !x.blank) else { return false };
+                    let running = info.running;
+                    if s.archived.contains(&sid) {
+                        s.send(Cmd::UnarchiveSession { session_id: sid });
+                    } else if running {
+                        if s.sidebar_collapsed {
+                            s.sidebar_collapsed = false;
+                        }
+                        s.archive_armed = Some(sid);
+                    } else {
+                        s.pending_archive_toast = Some(sid.clone());
+                        s.send(Cmd::ArchiveSession { session_id: sid, stop_activity: false });
+                    }
                     true
                 }
                 Some(Shortcut::FocusGuide) => {
@@ -3856,7 +4681,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     true
                 }
                 Some(Shortcut::RefreshRightTab) => {
-                    if !s.right_sidebar_expanded() {
+                    if tx.focused().is_some_and(|k| k.starts_with("term-grid-")) || !s.right_sidebar_expanded() {
                         return false;
                     }
                     s.refresh_active_right_tab();
@@ -3889,6 +4714,11 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     {
                         return false;
                     }
+                    let full_page = s.view_schedules || s.view_plugins;
+                    if !full_page && s.developer_tools && s.view_tab() == ViewTab::Trajectory {
+                        tx.focus("traj-search", false);
+                        return true;
+                    }
                     s.chat_find_open = true;
                     tx.focus("chat-find-input", false);
                     true
@@ -3897,15 +4727,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     s.open_dir_picker(settings_view::DirPickerTarget::AddWorkspace);
                     true
                 }
-                Some(Shortcut::ToggleSettings) => {
-                    if s.settings_open {
-                        s.settings_open = false;
-                    } else {
-                        let nav = s.settings_nav.clone();
-                        s.open_settings(&nav);
-                    }
-                    true
-                }
+                Some(Shortcut::ToggleSettings) | Some(Shortcut::OpenShortcuts) => false,
                 Some(Shortcut::OpenExplorer) => {
                     let cwd = s
                         .sessions
@@ -3927,14 +4749,6 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     header::launch_open_in_app(s, &choice, &cwd);
                     true
                 }
-                Some(Shortcut::OpenShortcuts) => {
-                    s.shortcuts_ui.open = !s.shortcuts_ui.open;
-                    s.shortcuts_ui.recording_id = None;
-                    if s.shortcuts_ui.open {
-                        s.shortcuts_ui.search_edit = TextEdit::default();
-                    }
-                    true
-                }
                 None => false,
             }
         });
@@ -3953,26 +4767,42 @@ fn workspace_delete_dialog(s: &State, layers: &mut Vec<El>) {
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
     let Some((ws_id, title)) = &s.delete_workspace else {
-        Dialog::new("workspace-delete-dialog", "删除工作区").open(false).build(&kit, layers);
+        Dialog::new("workspace-delete-dialog", i18n::tr(&s.locale, "删除工作区", "Remove workspace"))
+            .open(false)
+            .build(&kit, layers);
         return;
     };
     let confirm_id = ws_id.clone();
+    let msg = if i18n::is_en(&s.locale) {
+        format!("“{title}” will be removed from the workspaces list. Its folder and conversation history stay intact, and sessions will appear under Ungrouped.")
+    } else {
+        format!("将把“{title}”从工作区列表中移除。文件夹与会话记录会保留，其会话将显示在“未分组”下。")
+    };
     let body = col()
         .w_full()
         .px(20.0)
         .pb(20.0)
         .gap(12.0)
         .child(
-            text(format!("将把“{title}”从工作区列表中移除。文件夹与会话记录会保留，其会话将显示在“未分组”下。"))
+            text(msg)
                 .font(type_s14(400.0))
                 .color(d.secondary)
                 .w_full()
                 .wrap(),
         );
     let body = if s.delete_workspace_pending {
-        body.child(text("正在删除工作区…").font(type_xxs12(400.0)).color(d.tertiary))
+        body.child(
+            text(i18n::tr(&s.locale, "正在删除工作区…", "Removing workspace…"))
+                .font(type_xxs12(400.0))
+                .color(d.tertiary),
+        )
     } else if let Some(error) = &s.delete_workspace_error {
-        body.child(text(format!("删除失败：{error}")).font(type_xxs12(400.0)).color(d.error))
+        let err_msg = if i18n::is_en(&s.locale) {
+            format!("Removal failed: {error}")
+        } else {
+            format!("删除失败：{error}")
+        };
+        body.child(text(err_msg).font(type_xxs12(400.0)).color(d.error))
     } else {
         body
     };
@@ -3987,7 +4817,7 @@ fn workspace_delete_dialog(s: &State, layers: &mut Vec<El>) {
                     row()
                         .key("workspace-delete-cancel")
                         .role("button")
-                        .label("取消删除工作区")
+                        .label(i18n::tr(&s.locale, "取消删除工作区", "Cancel workspace removal"))
                         .focusable(!s.delete_workspace_pending)
                         .h(36.0)
                         .px(14.0)
@@ -3995,7 +4825,7 @@ fn workspace_delete_dialog(s: &State, layers: &mut Vec<El>) {
                         .center()
                         .border(0.8, d.border_l2)
                         .hover_fill(d.hover)
-                        .child(text("取消").font(type_xs13(500.0)).color(d.text))
+                        .child(text(i18n::tr(&s.locale, "取消", "Cancel")).font(type_xs13(500.0)).color(d.text))
                         .on_press(|s: &mut State| {
                             if !s.delete_workspace_pending {
                                 s.delete_workspace = None;
@@ -4007,7 +4837,7 @@ fn workspace_delete_dialog(s: &State, layers: &mut Vec<El>) {
                     row()
                         .key("workspace-delete-confirm")
                         .role("button")
-                        .label("确认删除工作区")
+                        .label(i18n::tr(&s.locale, "确认删除工作区", "Confirm remove workspace"))
                         .focusable(!s.delete_workspace_pending)
                         .h(36.0)
                         .px(14.0)
@@ -4016,9 +4846,13 @@ fn workspace_delete_dialog(s: &State, layers: &mut Vec<El>) {
                         .border(0.8, d.border_l2)
                         .hover_fill(d.hover_danger)
                         .child(
-                            text(if s.delete_workspace_pending { "删除中…" } else { "删除工作区" })
-                                .font(type_xs13(500.0))
-                                .color(if s.delete_workspace_pending { d.tertiary } else { d.error }),
+                            text(if s.delete_workspace_pending {
+                                i18n::tr(&s.locale, "删除中…", "Removing…")
+                            } else {
+                                i18n::tr(&s.locale, "删除工作区", "Remove workspace")
+                            })
+                            .font(type_xs13(500.0))
+                            .color(if s.delete_workspace_pending { d.tertiary } else { d.error }),
                         )
                         .on_press(move |s: &mut State| {
                             if !s.delete_workspace_pending {
@@ -4029,11 +4863,11 @@ fn workspace_delete_dialog(s: &State, layers: &mut Vec<El>) {
                         }),
                 ),
         );
-    Dialog::new("workspace-delete-dialog", "删除工作区")
+    Dialog::new("workspace-delete-dialog", i18n::tr(&s.locale, "删除工作区", "Remove workspace"))
         .open(true)
         .fit()
         .width(380.0)
-        .close_label("关闭工作区删除确认")
+        .close_label(i18n::tr(&s.locale, "关闭工作区删除确认", "Close workspace removal dialog"))
         .on_close(|s: &mut State| {
             if !s.delete_workspace_pending {
                 s.delete_workspace = None;
@@ -4103,6 +4937,12 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
     if !from_settings && line_opt.is_none() {
         return;
     }
+    let is_auto = line_opt
+        .as_deref()
+        .is_some_and(|l| l.ends_with(" auto") || l == "__default_auto__");
+    let from_default_preset = from_settings
+        || line_opt.as_deref() == Some("__default__")
+        || line_opt.as_deref() == Some("__default_auto__");
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
     let ack = s.perm_risk_ack;
@@ -4112,10 +4952,39 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
         .as_ref()
         .and_then(|sn| sn.namespaces.get("permission"))
         .map(|v| v.revision);
-    let body_copy = if from_settings && line_opt.is_none() {
-        "启用完全权限后，新会话将减少确认步骤，并且可以直接执行更多操作，包括敏感操作、文件修改或外部命令。仅建议在你信任后续任务时使用。"
+    let title_copy = if is_auto {
+        i18n::tr(&s.locale, "确认启用 Auto review（实验）？", "Enable Auto review (Experimental)?")
     } else {
-        "启用完全权限后，智能体将减少确认步骤，并且可以直接执行更多操作，包括敏感操作、文件修改或外部命令。仅建议在你信任当前任务时使用。"
+        i18n::tr(&s.locale, "确认启用完全权限？", "Enable Full access?")
+    };
+    let body_copy = if is_auto {
+        i18n::tr(
+            &s.locale,
+            "Auto review 不使用沙箱。每次原生工具调用和 PTC 内层调用前，都会由与当前 agent 相同的模型进行审查；审查拒绝的调用由你批准或拒绝。此功能仍属实验性，可能误放行或误拒绝，并会消耗额外 token。",
+            "Auto review runs without a sandbox. Every native tool call and nested PTC call is reviewed by the same model as the current agent; denied calls wait for your approval or rejection. This feature is experimental, may allow or deny inaccurately, and consumes extra tokens.",
+        )
+    } else if from_default_preset && matches!(line_opt.as_deref(), None | Some("__default__")) {
+        i18n::tr(
+            &s.locale,
+            "启用完全权限后，新会话将减少确认步骤，并且可以直接执行更多操作，包括敏感操作、文件修改或外部命令。仅建议在你信任后续任务时使用。",
+            "With Full access enabled, new sessions will require fewer confirmations and can directly perform sensitive operations, file edits, or external commands. Recommended only when you trust upcoming tasks.",
+        )
+    } else {
+        i18n::tr(
+            &s.locale,
+            "启用完全权限后，智能体将减少确认步骤，并且可以直接执行更多操作，包括敏感操作、文件修改或外部命令。仅建议在你信任当前任务时使用。",
+            "With Full access enabled, the agent will require fewer confirmations and can directly perform sensitive operations, file edits, or external commands. Recommended only when you trust the current task.",
+        )
+    };
+    let ack_copy = if is_auto {
+        i18n::tr(&s.locale, "我已了解这些风险，并愿意继续", "I understand these risks and want to proceed")
+    } else {
+        i18n::tr(&s.locale, "我已了解风险，并愿意继续", "I understand the risks and want to proceed")
+    };
+    let enable_copy = if is_auto {
+        i18n::tr(&s.locale, "启用 Auto review", "Enable Auto review")
+    } else {
+        i18n::tr(&s.locale, "启用完全权限", "Enable Full access")
     };
 
     let header = row()
@@ -4125,13 +4994,13 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
         .pb(12.0)
         .pl(24.0)
         .center_y()
-        .child(text("确认启用完全权限？").font(type_s16(500.0)).color(d.text))
+        .child(text(title_copy).font(type_s16(500.0)).color(d.text))
         .child(spacer())
         .child(
             row()
                 .key("perm-risk-close")
                 .role("button")
-                .label("关闭风险确认")
+                .label(i18n::tr(&s.locale, "关闭风险确认", "Close risk confirmation"))
                 .focusable(true)
                 .w(28.0)
                 .h(28.0)
@@ -4161,7 +5030,7 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
 
     let checkbox = row().w_full().pt(20.0).child(
         rune_kit::Checkbox::new(ack)
-            .label("我已了解风险，并愿意继续")
+            .label(ack_copy)
             .on_toggle(|s: &mut State| s.perm_risk_ack = !s.perm_risk_ack)
             .build(&kit),
     );
@@ -4179,7 +5048,7 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
             row()
                 .key("perm-risk-cancel")
                 .role("button")
-                .label("取消权限切换")
+                .label(i18n::tr(&s.locale, "取消权限切换", "Cancel permission change"))
                 .focusable(true)
                 .h(36.0)
                 .min_w(72.0)
@@ -4188,7 +5057,7 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
                 .center()
                 .border(0.5, d.border_l3)
                 .hover_fill(d.hover)
-                .child(text("取消").font(type_s14(400.0)).color(d.text))
+                .child(text(i18n::tr(&s.locale, "取消", "Cancel")).font(type_s14(400.0)).color(d.text))
                 .on_press(|s: &mut State| {
                     s.perm_risk_ack = false;
                     s.perm_risk_pending = None;
@@ -4199,7 +5068,11 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
             row()
                 .key("perm-risk-confirm")
                 .role("button")
-                .label("确认启用完全权限")
+                .label(if i18n::is_en(&s.locale) {
+                    format!("Confirm {enable_copy}")
+                } else {
+                    format!("确认{enable_copy}")
+                })
                 .focusable(ack)
                 .h(36.0)
                 .min_w(136.0)
@@ -4209,7 +5082,7 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
                 .fill(if ack { d.brand_primary } else { d.brand_primary.alpha(0.35) })
                 .hover_fill(if ack { d.brand_primary_hover } else { d.brand_primary.alpha(0.35) })
                 .child(
-                    text("启用完全权限")
+                    text(enable_copy)
                         .font(type_s14(500.0))
                         .color(d.inverted_fg),
                 )
@@ -4217,12 +5090,13 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
                     if !s.perm_risk_ack {
                         return;
                     }
-                    if from_settings && line_c.is_none() {
-                        s.default_permission = "danger-full-access".to_string();
+                    let target_preset = if is_auto { "auto" } else { "danger-full-access" };
+                    if from_default_preset && matches!(line_c.as_deref(), None | Some("__default__") | Some("__default_auto__")) {
+                        s.default_permission = target_preset.to_string();
                         save_settings(s);
                         s.send(Cmd::MutateSettings {
                             ns: "permission".into(),
-                            ops: json!([{"op": "set", "path": ["defaultPreset"], "value": "danger-full-access"}]),
+                            ops: json!([{"op": "set", "path": ["defaultPreset"], "value": target_preset}]),
                             expected_revision: perm_rev,
                         });
                     } else if let Some(line) = &line_c
@@ -4244,7 +5118,7 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
 
     push_headless_modal(
         "perm-risk",
-        "确认启用完全权限？",
+        title_copy,
         440.0,
         28.0,
         true,
@@ -4271,13 +5145,13 @@ fn sign_out_dialog(s: &State, layers: &mut Vec<El>) {
         .pb(12.0)
         .pl(24.0)
         .center_y()
-        .child(text("退出登录").font(type_s16(500.0)).color(d.text))
+        .child(text(i18n::tr(&s.locale, "退出登录", "Log out")).font(type_s16(500.0)).color(d.text))
         .child(spacer())
         .child(
             row()
                 .key("sign-out-close")
                 .role("button")
-                .label("关闭退出登录确认")
+                .label(i18n::tr(&s.locale, "关闭退出登录确认", "Close log out confirmation"))
                 .focusable(true)
                 .w(28.0)
                 .h(28.0)
@@ -4287,13 +5161,50 @@ fn sign_out_dialog(s: &State, layers: &mut Vec<El>) {
                 .child(icon(&icons::CLOSE, 14.0).color(d.secondary))
                 .on_press(|s: &mut State| s.sign_out_dialog_open = false),
         );
-    let body = col().w_full().px(24.0).pt(4.0).child(
-        text("退出登录不会丢失任何数据，你仍可以登录此账号。")
+    let mut body = col()
+        .w_full()
+        .px(24.0)
+        .pt(4.0)
+        .gap(10.0)
+        .child(
+            text(i18n::tr(
+                &s.locale,
+                "退出登录不会丢失任何数据，你仍可以登录此账号。",
+                "Logging out won't lose any data. You can always sign back into this account.",
+            ))
             .font(type_s14(400.0))
             .color(d.secondary)
             .w_full()
             .wrap(),
-    );
+        );
+    if s.sign_out_has_running_tasks == Some(true) {
+        body = body.child(
+            row()
+                .key("sign-out-running-warn")
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(10.0)
+                .center_y()
+                .fill(d.warn_bg)
+                .border(0.8, d.warn.alpha(0.35))
+                .child(icon(&icons::WARNING_TRIANGLE, 15.0).color(d.warn_label))
+                .child(
+                    text(i18n::tr(
+                        &s.locale,
+                        "当前仍有正在运行的任务在使用此 DeepSeek 账号，退出登录将导致这些任务中断或失败。",
+                        "Active tasks are still using this DeepSeek account. Logging out will interrupt or fail them.",
+                    ))
+                    .font(type_xxs12(500.0))
+                    .color(d.warn_label)
+                    .w_full()
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+                ),
+        );
+    }
     let footer = row()
         .w_full()
         .px(24.0)
@@ -4306,7 +5217,7 @@ fn sign_out_dialog(s: &State, layers: &mut Vec<El>) {
             row()
                 .key("sign-out-cancel")
                 .role("button")
-                .label("取消退出登录")
+                .label(i18n::tr(&s.locale, "取消退出登录", "Cancel log out"))
                 .focusable(true)
                 .h(36.0)
                 .min_w(72.0)
@@ -4315,14 +5226,14 @@ fn sign_out_dialog(s: &State, layers: &mut Vec<El>) {
                 .center()
                 .border(0.5, d.border_l3)
                 .hover_fill(d.hover)
-                .child(text("取消").font(type_s14(400.0)).color(d.text))
+                .child(text(i18n::tr(&s.locale, "取消", "Cancel")).font(type_s14(400.0)).color(d.text))
                 .on_press(|s: &mut State| s.sign_out_dialog_open = false),
         )
         .child(
             row()
                 .key("sign-out-confirm")
                 .role("button")
-                .label("确认退出登录")
+                .label(i18n::tr(&s.locale, "确认退出登录", "Confirm log out"))
                 .focusable(true)
                 .h(36.0)
                 .min_w(88.0)
@@ -4331,7 +5242,7 @@ fn sign_out_dialog(s: &State, layers: &mut Vec<El>) {
                 .center()
                 .fill(d.brand_primary)
                 .hover_fill(d.brand_primary_hover)
-                .child(text("退出登录").font(type_s14(500.0)).color(d.inverted_fg))
+                .child(text(i18n::tr(&s.locale, "退出登录", "Log out")).font(type_s14(500.0)).color(d.inverted_fg))
                 .on_press(|s: &mut State| {
                     s.sign_out_dialog_open = false;
                     s.send(Cmd::AccountSignOut);
@@ -4340,7 +5251,7 @@ fn sign_out_dialog(s: &State, layers: &mut Vec<El>) {
     let panel_content = col().w_full().child(header).child(body).child(footer);
     push_headless_modal(
         "sign-out",
-        "退出登录",
+        i18n::tr(&s.locale, "退出登录", "Log out"),
         380.0,
         28.0,
         true,
@@ -4354,24 +5265,31 @@ fn sign_out_dialog(s: &State, layers: &mut Vec<El>) {
 fn feedback_dialog(s: &State, layers: &mut Vec<El>) {
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
+    let dialog_title = i18n::tr(&s.locale, "提交反馈", "Submit feedback");
     if !s.feedback_dialog_open {
-        Dialog::new("feedback-dialog", "提交反馈").open(false).build(&kit, layers);
+        Dialog::new("feedback-dialog", dialog_title).open(false).build(&kit, layers);
         return;
     }
     let mut cats = row().w_full().gap(6.0).flex_wrap().center_y();
-    for (val, label) in [
-        ("task-result", "任务效果"),
-        ("tool-call", "工具调用"),
-        ("ui", "界面交互"),
-        ("other", "其他"),
+    for (val, zh, en) in [
+        ("task-result", "任务效果", "Task result"),
+        ("tool-call", "工具调用", "Tool call"),
+        ("ui", "界面交互", "UI & interaction"),
+        ("other", "其他", "Other"),
     ] {
+        let label = i18n::tr(&s.locale, zh, en);
         let on = s.feedback_category == val;
         let val_s = val.to_string();
+        let cat_a11y = if i18n::is_en(&s.locale) {
+            format!("Feedback category {label}")
+        } else {
+            format!("反馈分类 {label}")
+        };
         cats = cats.child(
             row()
                 .key(format!("feedback-cat-{val}"))
                 .role("button")
-                .label(format!("反馈分类 {label}"))
+                .label(cat_a11y)
                 .focusable(true)
                 .h(26.0)
                 .px(10.0)
@@ -4400,11 +5318,14 @@ fn feedback_dialog(s: &State, layers: &mut Vec<El>) {
         .child(
             text_input(&s.feedback_edit, type_xs13(400.0))
                 .key("feedback-input")
-                .label("反馈内容")
+                .label(i18n::tr(&s.locale, "反馈内容", "Feedback message"))
                 .w_full()
                 .min_h(88.0)
                 .color(d.text)
-                .placeholder("描述你遇到的问题或建议…", d.caption)
+                .placeholder(
+                    i18n::tr(&s.locale, "描述你遇到的问题或建议…", "Describe the issue or suggestion…"),
+                    d.caption,
+                )
                 .on_edit(|s: &mut State| &mut s.feedback_edit),
         );
 
@@ -4416,7 +5337,7 @@ fn feedback_dialog(s: &State, layers: &mut Vec<El>) {
             row()
                 .key("feedback-cancel")
                 .role("button")
-                .label("取消反馈")
+                .label(i18n::tr(&s.locale, "取消反馈", "Cancel feedback"))
                 .focusable(true)
                 .h(30.0)
                 .px(12.0)
@@ -4424,7 +5345,7 @@ fn feedback_dialog(s: &State, layers: &mut Vec<El>) {
                 .center_y()
                 .hover_fill(d.hover)
                 .border(0.8, d.border_l2)
-                .child(text("取消").font(type_xs13(500.0)).color(d.text))
+                .child(text(i18n::tr(&s.locale, "取消", "Cancel")).font(type_xs13(500.0)).color(d.text))
                 .on_press(|s: &mut State| {
                     s.feedback_dialog_open = false;
                 }),
@@ -4433,14 +5354,14 @@ fn feedback_dialog(s: &State, layers: &mut Vec<El>) {
             row()
                 .key("feedback-submit")
                 .role("button")
-                .label("提交反馈")
+                .label(dialog_title)
                 .focusable(true)
                 .h(30.0)
                 .px(14.0)
                 .radius(8.0)
                 .center_y()
                 .fill(d.blue)
-                .child(text("提交").font(type_xs13(500.0)).color(d.inverted_fg))
+                .child(text(i18n::tr(&s.locale, "提交", "Submit")).font(type_xs13(500.0)).color(d.inverted_fg))
                 .on_press(|s: &mut State| {
                     let trimmed = s.feedback_edit.text.trim().to_string();
                     let text_opt = if trimmed.is_empty() { None } else { Some(trimmed) };
@@ -4466,16 +5387,20 @@ fn feedback_dialog(s: &State, layers: &mut Vec<El>) {
         .px(20.0)
         .pb(20.0)
         .gap(12.0)
-        .child(text("帮助我们改进 DeepSeek Harness。").font(type_xs13(400.0)).color(d.secondary))
+        .child(
+            text(i18n::tr(&s.locale, "帮助我们改进 DeepSeek Harness。", "Help us improve DeepSeek Harness."))
+                .font(type_xs13(400.0))
+                .color(d.secondary),
+        )
         .child(cats)
         .child(input_box)
         .child(actions);
 
-    Dialog::new("feedback-dialog", "提交反馈")
+    Dialog::new("feedback-dialog", dialog_title)
         .open(true)
         .fit()
         .width(440.0)
-        .close_label("关闭反馈")
+        .close_label(i18n::tr(&s.locale, "关闭反馈", "Close feedback"))
         .on_close(|s: &mut State| s.feedback_dialog_open = false)
         .child(body)
         .build(&kit, layers);
@@ -4484,6 +5409,8 @@ fn feedback_dialog(s: &State, layers: &mut Vec<El>) {
 fn image_lightbox_dialog(s: &State, layers: &mut Vec<El>) {
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
+    let close_img_lbl = i18n::tr(&s.locale, "关闭图片预览", "Close image preview");
+    let img_title = i18n::tr(&s.locale, "图片预览", "Image preview");
     if let Some((key, att_name)) = s.lightbox_attachment.clone() {
         if let Some((px, size, byte_len)) = s.attachment_pixels.get(&key) {
             let (w, h) = if size.0 == 0 || size.1 == 0 {
@@ -4515,7 +5442,7 @@ fn image_lightbox_dialog(s: &State, layers: &mut Vec<El>) {
                 .open(true)
                 .fit()
                 .width(680.0)
-                .close_label("关闭图片预览")
+                .close_label(close_img_lbl)
                 .on_close(|s: &mut State| s.lightbox_attachment = None)
                 .child(body)
                 .build(&kit, layers);
@@ -4527,11 +5454,11 @@ fn image_lightbox_dialog(s: &State, layers: &mut Vec<El>) {
         return;
     }
     let Some(idx) = s.image_lightbox else {
-        Dialog::new("image-lightbox-dialog", "图片预览").open(false).build(&kit, layers);
+        Dialog::new("image-lightbox-dialog", img_title).open(false).build(&kit, layers);
         return;
     };
     let Some(pi) = s.pending_images.get(idx) else {
-        Dialog::new("image-lightbox-dialog", "图片预览").open(false).build(&kit, layers);
+        Dialog::new("image-lightbox-dialog", img_title).open(false).build(&kit, layers);
         return;
     };
     let (w, h) = if pi.size.0 == 0 || pi.size.1 == 0 {
@@ -4552,6 +5479,7 @@ fn image_lightbox_dialog(s: &State, layers: &mut Vec<El>) {
         pi.size.1,
         pi.png.len() as f64 / 1024.0
     );
+    let remove_lbl = i18n::tr(&s.locale, "移除图片", "Remove image");
     let body = col()
         .w_full()
         .px(20.0)
@@ -4569,7 +5497,7 @@ fn image_lightbox_dialog(s: &State, layers: &mut Vec<El>) {
                     row()
                         .key("lightbox-remove-image")
                         .role("button")
-                        .label("移除图片")
+                        .label(remove_lbl)
                         .focusable(true)
                         .h(28.0)
                         .px(12.0)
@@ -4577,7 +5505,7 @@ fn image_lightbox_dialog(s: &State, layers: &mut Vec<El>) {
                         .center_y()
                         .hover_fill(d.hover_danger)
                         .border(0.8, d.border_l2)
-                        .child(text("移除图片").font(type_xs13(500.0)).color(d.error))
+                        .child(text(remove_lbl).font(type_xs13(500.0)).color(d.error))
                         .on_press(move |s: &mut State| {
                             if idx < s.pending_images.len() {
                                 s.pending_images.remove(idx);
@@ -4586,11 +5514,11 @@ fn image_lightbox_dialog(s: &State, layers: &mut Vec<El>) {
                         }),
                 ),
         );
-    Dialog::new("image-lightbox-dialog", "图片预览")
+    Dialog::new("image-lightbox-dialog", img_title)
         .open(true)
         .fit()
         .width(680.0)
-        .close_label("关闭图片预览")
+        .close_label(close_img_lbl)
         .on_close(|s: &mut State| s.image_lightbox = None)
         .child(body)
         .build(&kit, layers);
@@ -4599,8 +5527,9 @@ fn image_lightbox_dialog(s: &State, layers: &mut Vec<El>) {
 fn preview_dialog(s: &State, layers: &mut Vec<El>) {
     let t = tok::theme(s.dark);
     let kit = dsw_kit(s.dark);
+    let pv_title = i18n::tr(&s.locale, "文件预览", "File preview");
     let Some((path, content, truncated)) = &s.preview else {
-        Dialog::new("preview-dialog", "文件预览").open(false).build(&kit, layers);
+        Dialog::new("preview-dialog", pv_title).open(false).build(&kit, layers);
         return;
     };
     let body_content = match content {
@@ -4617,13 +5546,22 @@ fn preview_dialog(s: &State, layers: &mut Vec<El>) {
                 .min_w(0.0);
             let mut c = col().w_full().child(rendered);
             if *truncated {
-                c = c.child(text("—— 512KB 截断，完整内容请在文件夹中打开 ——").font(type_::LABEL).color(tok::accent(3, s.dark)));
+                c = c.child(
+                    text(i18n::tr(
+                        &s.locale,
+                        "—— 512KB 截断，完整内容请在文件夹中打开 ——",
+                        "— Truncated at 512 KB. Open in folder to view full file —",
+                    ))
+                    .font(type_::LABEL)
+                    .color(tok::accent(3, s.dark)),
+                );
             }
             c
         }
         Err(msg) => col().w_full().child(text(msg.clone()).font(type_::BODY).color(tok::accent(2, s.dark))),
     };
     let path_c = path.clone();
+    let reveal_lbl = i18n::tr(&s.locale, "在文件夹中显示", "Reveal in folder");
     let body = col()
         .w_full()
         .px(20.0)
@@ -4639,14 +5577,14 @@ fn preview_dialog(s: &State, layers: &mut Vec<El>) {
                     row()
                         .key("preview-explorer")
                         .role("button")
-                        .label("在文件夹中显示")
+                        .label(reveal_lbl)
                         .focusable(true)
                         .h(22.0)
                         .px(8.0)
                         .radius(4.0)
                         .center_y()
                         .fill(t.control_off.alpha(0.5))
-                        .child(text("在文件夹中显示").font(type_::LABEL).color(t.text))
+                        .child(text(reveal_lbl).font(type_::LABEL).color(t.text))
                         .on_press(move |_s: &mut State| {
                             #[cfg(windows)]
                             {
@@ -4658,11 +5596,11 @@ fn preview_dialog(s: &State, layers: &mut Vec<El>) {
                 ),
         )
         .child(el().w_full().h(420.0).scroll(rune::ScrollSpec::default()).child(body_content));
-    Dialog::new("preview-dialog", "文件预览")
+    Dialog::new("preview-dialog", pv_title)
         .open(true)
         .fit()
         .width(680.0)
-        .close_label("关闭预览")
+        .close_label(i18n::tr(&s.locale, "关闭预览", "Close preview"))
         .on_close(|s: &mut State| s.preview = None)
         .child(body)
         .build(&kit, layers);
@@ -4747,11 +5685,18 @@ pub(crate) fn model_option_row(key: String, label: &str, checked: bool, dark: bo
 
 /// 回放 smoke 捕获的真实帧（%TEMP%/dsh-shell-capture.jsonl 里 follow 流的 item），
 /// 让 headless 快照渲染出与 live 完全一致的时间线，供端到端核对。
+fn demo_ago_ms(minutes: u64) -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_millis() as u64).saturating_sub(minutes.saturating_mul(60_000)))
+        .unwrap_or(0)
+}
+
 fn replay_scene(s: &mut State) {
     s.conn = Conn::Ready(65278);
     s.sessions = vec![
-        SessionInfo { id: "session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into(), title: "Count from 1 to 30".into(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
-        SessionInfo { id: "session-207516fa-99f6-44da-9b09-50c9d2864eb4".into(), title: "Ocean essay writing request".into(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
+        SessionInfo { id: "session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into(), title: "Count from 1 to 30".into(), running: false, blank: false, cwd: String::new(), updated_at: demo_ago_ms(12), parent_id: String::new() },
+        SessionInfo { id: "session-207516fa-99f6-44da-9b09-50c9d2864eb4".into(), title: "Ocean essay writing request".into(), running: false, blank: false, cwd: String::new(), updated_at: demo_ago_ms(45), parent_id: String::new() },
     ];
     s.selected = Some("session-82fa844f-dc88-45b5-a135-78a9eb08ffd3".into());
     let path = std::env::temp_dir().join("dsh-shell-capture.jsonl");
@@ -4783,11 +5728,11 @@ fn demo_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
     s.sessions = vec![
-        SessionInfo { id: "01JZX4A1demo0001".into(), title: "重构 wire 客户端".into(), running: true, blank: false, cwd: "C:/projects/dsh-desktop".into(), updated_at: 300 , parent_id: String::new() },
-        SessionInfo { id: "01JZX4A1demo0sub".into(), title: "探索代码库结构".into(), running: false, blank: false, cwd: String::new(), updated_at: 350, parent_id: "01JZX4A1demo0001".into() },
-        SessionInfo { id: "01JZX4A1demo0002".into(), title: "Rust 里怎么写状态机".into(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
-        SessionInfo { id: "01JZX4A1demo0003".into(), title: String::new(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
-        SessionInfo { id: "01JZX4A1demo0004".into(), title: "老标题：布线整理".into(), running: false, blank: false, cwd: String::new(), updated_at: 400 , parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0001".into(), title: "重构 wire 客户端".into(), running: true, blank: false, cwd: "C:/projects/dsh-desktop".into(), updated_at: demo_ago_ms(2), parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0sub".into(), title: "探索代码库结构".into(), running: false, blank: false, cwd: String::new(), updated_at: demo_ago_ms(1), parent_id: "01JZX4A1demo0001".into() },
+        SessionInfo { id: "01JZX4A1demo0002".into(), title: "Rust 里怎么写状态机".into(), running: false, blank: false, cwd: String::new(), updated_at: demo_ago_ms(35), parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0003".into(), title: String::new(), running: false, blank: false, cwd: String::new(), updated_at: demo_ago_ms(60 * 3), parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0004".into(), title: "老标题：布线整理".into(), running: false, blank: false, cwd: String::new(), updated_at: demo_ago_ms(60 * 26), parent_id: String::new() },
     ];
     s.selected = Some("01JZX4A1demo0001".into());
     let ev = |ety: &str, data: serde_json::Value| {
@@ -5345,8 +6290,8 @@ fn markdown_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
     s.sessions = vec![
-        SessionInfo { id: "01JZX4A1md000001".into(), title: "keep-alive 改造方案".into(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
-        SessionInfo { id: "01JZX4A1md000002".into(), title: "海洋长文".into(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1md000001".into(), title: "keep-alive 改造方案".into(), running: false, blank: false, cwd: String::new(), updated_at: demo_ago_ms(8), parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1md000002".into(), title: "海洋长文".into(), running: false, blank: false, cwd: String::new(), updated_at: demo_ago_ms(90), parent_id: String::new() },
     ];
     s.selected = Some("01JZX4A1md000001".into());
     let ev = |ety: &str, data: serde_json::Value| {
@@ -5472,7 +6417,7 @@ $$
 fn modelsel_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
-    s.sessions = vec![SessionInfo { id: "01JZX4A1ms000001".into(), title: "模型选择验证".into(), running: false, blank: false, cwd: String::new(), updated_at: 100 , parent_id: String::new() }];
+    s.sessions = vec![SessionInfo { id: "01JZX4A1ms000001".into(), title: "模型选择验证".into(), running: false, blank: false, cwd: String::new(), updated_at: demo_ago_ms(5), parent_id: String::new() }];
     s.selected = Some("01JZX4A1ms000001".into());
     s.catalog = Some(net::CatalogInfo {
         default_spec: Some("stepfun/step-5-preview".into()),
@@ -5572,7 +6517,7 @@ fn seed_non_hero_session(s: &mut State, title: &str) {
         running: false,
         blank: false,
         cwd: "C:/projects/dsh-desktop".into(),
-        updated_at: 1_760_000_000_000,
+        updated_at: demo_ago_ms(15),
         parent_id: String::new(),
     }];
     s.selected = Some("01JZX5WAVE500001".into());
@@ -5804,6 +6749,13 @@ fn settings_scene(s: &mut State) {
         authorize_url: None,
         error_code: None,
         bonus_balance: "10.00".into(),
+        wallets: vec![
+            net::AccountWalletDto { currency: "CNY".into(), balance: "128.50".into() },
+            net::AccountWalletDto { currency: "USD".into(), balance: "18.00".into() },
+        ],
+        bonus_wallets: vec![
+            net::AccountWalletDto { currency: "CNY".into(), balance: "10.00".into() },
+        ],
     });
 }
 
@@ -6126,6 +7078,176 @@ fn dirpicker_scene(s: &mut State) {
     });
 }
 
+fn en_scene(s: &mut State) {
+    seed_rightbar_common(s, 2, 0);
+    s.locale = "en".into();
+    s.right_dock.width = 380.0;
+    s.sessions = vec![
+        SessionInfo { id: "01JZX4A1demo0001".into(), title: "Refactor wire client".into(), running: true, blank: false, cwd: "C:/projects/dsh-desktop".into(), updated_at: demo_ago_ms(2), parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0sub".into(), title: "Explore codebase structure".into(), running: false, blank: false, cwd: String::new(), updated_at: demo_ago_ms(1), parent_id: "01JZX4A1demo0001".into() },
+        SessionInfo { id: "01JZX4A1demo0002".into(), title: "Rust state machine patterns".into(), running: false, blank: false, cwd: String::new(), updated_at: demo_ago_ms(35), parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0003".into(), title: String::new(), running: false, blank: false, cwd: String::new(), updated_at: demo_ago_ms(60 * 3), parent_id: String::new() },
+        SessionInfo { id: "01JZX4A1demo0004".into(), title: "Legacy: wire cleanup".into(), running: false, blank: false, cwd: String::new(), updated_at: demo_ago_ms(60 * 26), parent_id: String::new() },
+    ];
+    if let Some(sid) = s.selected.clone() {
+        let st = s.right_dock.get_or_insert(&sid);
+        st.panes.truncate(1);
+        st.active_pane = 0;
+        st.panes[0].active_tab = 2;
+    }
+}
+
+fn questions_scene(s: &mut State) {
+    use serde_json::json;
+    demo_scene(s);
+    s.timeline.fold(&json!({
+        "type": "event",
+        "event": {
+            "type": "user/message",
+            "seq": 30,
+            "time": demo_ago_ms(1),
+            "data": {
+                "content": [{ "type": "text", "text": "Q: 希望默认在哪类场景启用连接复用？ — 仅工作区内部服务" }],
+                "source": { "kind": "user-question-reply", "rpcId": "q0" },
+                "role": "user"
+            }
+        }
+    }));
+    let sid = s.selected.clone().unwrap_or_else(|| "01JZX4A1demo0001".into());
+    s.question_cards = vec![QuestionCard {
+        event_id: "q-evt-1".into(),
+        session_id: sid,
+        questions: vec![
+            Question {
+                id: "q-auth".into(),
+                question: "希望连接复用池支持哪类认证凭据？".into(),
+                header: Some("鉴权范围".into()),
+                detail: Some("默认仅缓存工作区级会话凭据。".into()),
+                options: vec![
+                    ("工作区凭据 (Recommended)".into(), Some("仅对当前项目生效".into())),
+                    ("全局凭据".into(), Some("跨所有工作区共享".into())),
+                    ("无认证直连".into(), None),
+                ],
+                multi_select: false,
+                intent: None,
+            },
+            Question {
+                id: "q-checks".into(),
+                question: "需要补充哪些自动化检查？".into(),
+                header: Some("验证项".into()),
+                detail: None,
+                options: vec![
+                    ("单元测试".into(), Some("覆盖连接复用与超时恢复".into())),
+                    ("集成冒烟".into(), Some("验证真实 Host 通信".into())),
+                ],
+                multi_select: true,
+                intent: None,
+            },
+        ],
+        selections: vec![
+            vec!["工作区凭据 (Recommended)".into()],
+            vec!["单元测试".into()],
+        ],
+        customs: vec![TextEdit::default(), TextEdit::default()],
+        skipped: vec![false, false],
+        current_index: 0,
+        minimized: false,
+        submitted: false,
+        answer_error: None,
+    }];
+}
+
+fn subagent_scene(s: &mut State) {
+    use serde_json::json;
+    demo_scene(s);
+    let ev = |seq: u64, time: u64, ety: &str, data: serde_json::Value| {
+        json!({"type":"event","event":{"type":ety,"seq":seq,"time":time,"data":data}})
+    };
+    s.timeline.fold(&ev(29, 1900, "turn/end", json!({"turn": 1, "durationMs": 900, "reason": {"kind": "completed"}})));
+    s.timeline.fold(&ev(30, 2000, "turn/start", json!({"turn": 2})));
+    s.timeline.fold(&ev(31, 2005, "user/message", json!({
+        "content": [{"type":"text","text":"请顺便梳理子代理并行调度与轨迹折叠逻辑"}],
+        "source": {"kind":"user","rpcId":"r2"},
+        "role": "user"
+    })));
+    s.timeline.fold(&ev(32, 2010, "step/start", json!({"turn": 2, "step": 1})));
+    s.timeline.fold(&ev(33, 2200, "assistant/message", json!({
+        "turn": 2, "step": 1,
+        "message": {"role": "assistant", "id": "demo-msg-turn2", "content": [
+            {"type":"text","text":"已补充子代理派发与状态折算逻辑的梳理说明。"}
+        ]}
+    })));
+    s.timeline.fold(&ev(34, 2210, "step/end", json!({"turn": 2, "step": 1})));
+    s.timeline.fold(&ev(35, 2220, "turn/end", json!({"turn": 2, "durationMs": 220, "reason": {"kind": "completed"}})));
+    s.timeline.fold(&ev(36, 2300, "turn/start", json!({"turn": 3})));
+    s.timeline.fold(&ev(37, 2305, "user/message", json!({
+        "content": [{"type":"text","text":"启动研究和实现两个子代理并行核对细节"}],
+        "source": {"kind":"user","rpcId":"r3"},
+        "role": "user"
+    })));
+    s.timeline.fold(&ev(38, 2310, "tool-workflow/run-start", json!({"runId":"wf-sub-1","name":"并行代码调研与实现"})));
+    s.timeline.fold(&ev(39, 2320, "tool-workflow/agent-start", json!({"runId":"wf-sub-1","seq":1,"label":"Explorer · 架构检索","phase":"research","childId":"child-sub-1"})));
+    s.timeline.fold(&ev(40, 2330, "tool-workflow/agent-start", json!({"runId":"wf-sub-1","seq":2,"label":"Coder · 实现补丁","phase":"implement","childId":"child-sub-2"})));
+    s.timeline.fold(&ev(41, 2400, "step/start", json!({"turn": 3, "step": 1})));
+    s.timeline.fold(&ev(42, 2550, "assistant/message", json!({
+        "turn": 3, "step": 1,
+        "message": {"role": "assistant", "id": "demo-msg-turn3", "content": [
+            {"type":"text","text":"正在等待两个并行子代理回传检索结果并交叉核对修改范围。"}
+        ]}
+    })));
+    s.timeline.fold(&ev(43, 2560, "step/end", json!({"turn": 3, "step": 1})));
+
+    let mut sub_tl = reduce::Timeline::default();
+    sub_tl.fold(&ev(1, 3000, "turn/start", json!({"turn": 1})));
+    sub_tl.fold(&ev(2, 3010, "user/message", json!({
+        "content": [{"type":"text","text":"分析 dsh-session 状态机与轨迹索引"}],
+        "source": {"kind":"user","rpcId":"rs1"},
+        "role": "user"
+    })));
+    sub_tl.fold(&ev(3, 3020, "step/start", json!({"turn": 1, "step": 1})));
+    sub_tl.fold(&ev(4, 3150, "assistant/message", json!({
+        "turn": 1, "step": 1,
+        "message": {"role": "assistant", "id": "sub-msg-1", "content": [
+            {"type":"reasoning","text":"已定位 reduce.rs 与 net.rs 的核心事件流，准备检查 turn_outline 生成位置。"},
+            {"type":"tool-call","id":"sub-call-1","name":"read","arguments":"{\"file_path\":\"crates/dsh-session/src/reduce.rs\"}"}
+        ]}
+    })));
+    sub_tl.fold(&ev(5, 3200, "tool/result", json!({
+        "callId": "sub-call-1",
+        "toolName": "read",
+        "result": "1..120 read ok",
+        "isError": false
+    })));
+    sub_tl.fold(&ev(6, 3210, "step/end", json!({"turn": 1, "step": 1})));
+    sub_tl.fold(&ev(7, 3250, "step/start", json!({"turn": 1, "step": 2})));
+    sub_tl.fold(&ev(8, 3260, "tool/call", json!({
+        "callId": "sub-call-2",
+        "name": "grep",
+        "arguments": {"pattern": "turn_outline", "path": "crates/dsh-session/src"}
+    })));
+
+    if let Some(sid) = s.selected.clone() {
+        let st = s.right_dock.get_or_insert(&sid);
+        st.expanded = true;
+        st.panes = vec![right_sidebar::DockPane {
+            tabs: vec![right_sidebar::DockTab {
+                id: 91,
+                panel: right_sidebar::DockPanelKind::Subagent(right_sidebar::SubagentPreviewState {
+                    child_id: "child-sub-1".into(),
+                    label: "Explorer · 架构检索".into(),
+                    mode: "read-only".into(),
+                    timeline: sub_tl,
+                    loading: false,
+                    error: None,
+                }),
+            }],
+            active_tab: 0,
+        }];
+        st.active_pane = 0;
+        s.right_dock.width = 440.0;
+    }
+}
+
 fn main() {
     env_logger_init();
     // 设置跨平台应用图标（Window / Taskbar / Alt+Tab），Windows 优先使用 build.rs 嵌入的资源 ID 1。
@@ -6160,6 +7282,9 @@ fn main() {
             ("schedules", schedules_scene),
             ("shortcuts", shortcuts_scene),
             ("dirpicker", dirpicker_scene),
+            ("en", en_scene),
+            ("questions", questions_scene),
+            ("subagent", subagent_scene),
         ],
         ..AppSpec::new("dsh — DeepSeek Harness", (1100.0, 760.0), State::new, view)
     };
@@ -6192,12 +7317,25 @@ fn app_ime_dispatch(s: &mut State, ime: &rune::Ime, tx: &mut Tx) -> bool {
         .focused()
         .and_then(|k| k.strip_prefix("browser-surface-"))
         .and_then(|num| num.parse::<u64>().ok())
-        && let rune::Ime::Commit(txt) = ime
-        && !txt.is_empty()
     {
-        s.browser_engine
-            .send(tid, browser_engine::BrowserCmd::InsertText(txt.clone()));
-        return true;
+        match ime {
+            rune::Ime::Preedit(txt, _, _) => {
+                s.browser_engine
+                    .send(tid, browser_engine::BrowserCmd::ImePreedit(txt.clone()));
+                return true;
+            }
+            rune::Ime::Commit(txt) if !txt.is_empty() => {
+                s.browser_engine
+                    .send(tid, browser_engine::BrowserCmd::InsertText(txt.clone()));
+                return true;
+            }
+            rune::Ime::Disabled => {
+                s.browser_engine
+                    .send(tid, browser_engine::BrowserCmd::ImePreedit(String::new()));
+                return true;
+            }
+            _ => {}
+        }
     }
     false
 }
@@ -6234,21 +7372,38 @@ mod tests {
 
     #[test]
     fn shortcut_chords_match_official_set() {
-        // 桌面默认 Ctrl+N/B/K/O/,// 与 Wave 4 右侧栏快捷键。
-        for alt in [false, true] {
-            let n = keyev(rune::Key::Command('n'), false, true, alt, true);
-            assert!(matches!(shortcut_of(&n), Some(Shortcut::NewSession)));
-            let k = keyev(rune::Key::Command('k'), false, true, alt, true);
-            assert!(matches!(shortcut_of(&k), Some(Shortcut::FocusSearch)));
-            let comma = keyev(rune::Key::Command(','), false, true, alt, true);
-            assert!(matches!(shortcut_of(&comma), Some(Shortcut::ToggleSettings)));
-        }
+        // Windows 桌面默认：Ctrl+N/B/K/O/,// 与右侧栏快捷键，严格隔离 !alt。
+        let n = keyev(rune::Key::Command('n'), false, true, false, true);
+        assert!(matches!(shortcut_of(&n), Some(Shortcut::NewSession)));
+        let alt_n = keyev(rune::Key::Command('n'), false, true, true, true);
+        assert!(shortcut_of(&alt_n).is_none());
+
+        let k = keyev(rune::Key::Command('k'), false, true, false, true);
+        assert!(matches!(shortcut_of(&k), Some(Shortcut::FocusSearch)));
+        let alt_k = keyev(rune::Key::Command('k'), false, true, true, true);
+        assert!(shortcut_of(&alt_k).is_none());
+
+        let comma = keyev(rune::Key::Command(','), false, true, false, true);
+        assert!(matches!(shortcut_of(&comma), Some(Shortcut::ToggleSettings)));
+        let alt_comma = keyev(rune::Key::Command(','), false, true, true, true);
+        assert!(shortcut_of(&alt_comma).is_none());
+
         let b_left = keyev(rune::Key::Command('b'), false, true, false, true);
         assert!(matches!(shortcut_of(&b_left), Some(Shortcut::ToggleSidebar)));
         let b_right_alt = keyev(rune::Key::Command('b'), false, true, true, true);
         assert!(matches!(shortcut_of(&b_right_alt), Some(Shortcut::ToggleRightSidebar)));
         let b_right_shift = keyev(rune::Key::Command('b'), true, true, false, true);
-        assert!(matches!(shortcut_of(&b_right_shift), Some(Shortcut::ToggleRightSidebar)));
+        assert!(shortcut_of(&b_right_shift).is_none());
+
+        let rename_g = keyev(rune::Key::Command('g'), false, true, true, true);
+        assert!(matches!(shortcut_of(&rename_g), Some(Shortcut::RenameSession)));
+        let fork_f = keyev(rune::Key::Command('f'), false, true, true, true);
+        assert!(matches!(shortcut_of(&fork_f), Some(Shortcut::ForkSession)));
+        let arch_a = keyev(rune::Key::Command('a'), true, true, false, true);
+        assert!(matches!(shortcut_of(&arch_a), Some(Shortcut::ArchiveSession)));
+        let guide_g = keyev(rune::Key::Command('g'), true, true, false, true);
+        assert!(matches!(shortcut_of(&guide_g), Some(Shortcut::FocusGuide)));
+
         let split = keyev(rune::Key::Command('\\'), false, true, false, true);
         assert!(matches!(shortcut_of(&split), Some(Shortcut::SplitRightPane)));
         let fs = keyev(rune::Key::Enter, false, true, true, true);
@@ -6382,9 +7537,13 @@ mod tests {
             }
         }));
         assert_eq!(detailed.transcript_view, "detailed");
+        assert_eq!(detailed.link_opening, "sidebar");
         assert_eq!(detailed.custom_shortcuts.get("focus_guide").map(String::as_str), Some("Ctrl+Shift+G"));
         assert_eq!(detailed.custom_shortcuts.get("find_in_chat").map(String::as_str), Some("Ctrl+Alt+S"));
         assert!(!detailed.custom_shortcuts.contains_key("empty_ignored"));
+
+        let new_tab_cfg = parse_app_settings_json(&json!({"link_opening": "new-tab"}));
+        assert_eq!(new_tab_cfg.link_opening, "browser");
 
         let fallback = parse_app_settings_json(&json!({
             "theme_mode": "neon",
@@ -6399,33 +7558,47 @@ mod tests {
         assert!((fallback.font_size - 10.0).abs() < f32::EPSILON);
         assert_eq!(fallback.locale, "zh");
         assert_eq!(fallback.transcript_view, "standard");
-        assert_eq!(fallback.link_opening, "browser");
+        assert_eq!(fallback.link_opening, "sidebar");
         assert_eq!(fallback.performance_usage, "detailed");
         assert_eq!(fallback.default_permission, "workspace-write");
     }
 
     #[test]
     fn shortcut_wave6_chords_and_custom_overrides() {
-        let guide = keyev(rune::Key::Command('g'), false, true, true, true);
-        assert_eq!(shortcut_of(&guide), Some(Shortcut::FocusGuide));
-        assert_eq!(format_key_chord(&guide).as_deref(), Some("Ctrl+Alt+G"));
+        let rename = keyev(rune::Key::Command('g'), false, true, true, true);
+        assert_eq!(shortcut_of(&rename), Some(Shortcut::RenameSession));
+        assert_eq!(format_key_chord(&rename).as_deref(), Some("Ctrl+Alt+G"));
 
-        let files_f = keyev(rune::Key::Command('f'), false, true, true, true);
-        assert_eq!(shortcut_of(&files_f), Some(Shortcut::OpenWorkspaceFiles));
+        let fork_f = keyev(rune::Key::Command('f'), false, true, true, true);
+        assert_eq!(shortcut_of(&fork_f), Some(Shortcut::ForkSession));
+
+        let files_p = keyev(rune::Key::Command('p'), false, true, false, true);
+        assert_eq!(shortcut_of(&files_p), Some(Shortcut::OpenWorkspaceFiles));
 
         let find_f = keyev(rune::Key::Command('f'), false, true, false, true);
         assert_eq!(shortcut_of(&find_f), Some(Shortcut::FindInChat));
         assert_eq!(format_key_chord(&find_f).as_deref(), Some("Ctrl+F"));
 
         let mut overrides = std::collections::HashMap::new();
-        overrides.insert("focus_guide".to_string(), "Ctrl+Shift+G".to_string());
+        overrides.insert("rename_session".to_string(), "Ctrl+Shift+R".to_string());
+        overrides.insert("find_in_chat".to_string(), "NONE".to_string());
         // Old default Ctrl+Alt+G is suppressed once rebound
-        assert_eq!(shortcut_of_with_overrides(&guide, &overrides), None);
-        // New Ctrl+Shift+G triggers FocusGuide
-        let custom_guide = keyev(rune::Key::Command('g'), true, true, false, true);
-        assert_eq!(shortcut_of_with_overrides(&custom_guide, &overrides), Some(Shortcut::FocusGuide));
+        assert_eq!(shortcut_of_with_overrides(&rename, &overrides), None);
+        // Unbound NONE suppresses FindInChat
+        assert_eq!(shortcut_of_with_overrides(&find_f, &overrides), None);
+        // New Ctrl+Shift+R triggers RenameSession
+        let custom_rename = keyev(rune::Key::Command('r'), true, true, false, true);
+        assert_eq!(shortcut_of_with_overrides(&custom_rename, &overrides), Some(Shortcut::RenameSession));
         // Unmodified defaults remain active
-        assert_eq!(shortcut_of_with_overrides(&find_f, &overrides), Some(Shortcut::FindInChat));
+        assert_eq!(shortcut_of_with_overrides(&files_p, &overrides), Some(Shortcut::OpenWorkspaceFiles));
+    }
+
+    #[test]
+    fn parse_recommended_label_strips_suffixes() {
+        assert_eq!(State::parse_recommended_label("Sonnet (Recommended)"), ("Sonnet", true));
+        assert_eq!(State::parse_recommended_label("使用默认（推荐）"), ("使用默认", true));
+        assert_eq!(State::parse_recommended_label("选项A (推荐) "), ("选项A", true));
+        assert_eq!(State::parse_recommended_label("普通选项"), ("普通选项", false));
     }
 
     #[test]
@@ -6434,6 +7607,14 @@ mod tests {
         assert!(!settings_view::resolve_dark_mode("light", true));
         assert!(settings_view::resolve_dark_mode("system", true));
         assert!(!settings_view::resolve_dark_mode("system", false));
+    }
+
+    #[test]
+    fn writer_held_detection_and_localized_toast() {
+        assert!(is_writer_held("rpc session/writer-held: session is already owned"));
+        assert!(!is_writer_held("session/not-found"));
+        assert!(session_in_use_msg("zh").contains("当前会话已被占用"));
+        assert!(session_in_use_msg("en").contains("This session is already in use"));
     }
 }
 

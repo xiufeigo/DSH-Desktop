@@ -58,6 +58,12 @@ pub struct Dsw {
     pub sidebar_nav_hover: Color,
     pub sidebar_nav_active: Color,
     pub selected_border: Color,
+    pub switch_thumb_off: Color,
+    pub doc_preview_bg: Color,
+    pub file_diff_add_bg: Color,
+    pub file_diff_del_bg: Color,
+    pub file_diff_add_text: Color,
+    pub file_diff_del_text: Color,
 }
 
 /// 精确 sRGB hex 解码（对应 CSS `#rrggbb` + alpha），确保与官方 Web 色彩逐通道一致。
@@ -126,6 +132,12 @@ pub fn dsw(dark: bool) -> Dsw {
             sidebar_nav_hover: hexrgb(0x2c2c2e, 1.0),
             sidebar_nav_active: hexrgb(0x43454a, 1.0),
             selected_border: hexrgb(0x64748b, 1.0),
+            switch_thumb_off: hexrgb(0xadb2b8, 1.0),
+            doc_preview_bg: hexrgb(0x1e1f22, 1.0),
+            file_diff_add_bg: hexrgb(0x22c55e, 0.14),
+            file_diff_del_bg: hexrgb(0xf25a5a, 0.14),
+            file_diff_add_text: hexrgb(0x4ade80, 1.0),
+            file_diff_del_text: hexrgb(0xf87171, 1.0),
         }
     } else {
         Dsw {
@@ -178,6 +190,12 @@ pub fn dsw(dark: bool) -> Dsw {
             sidebar_nav_hover: hexrgb(0xf1f3f5, 1.0),
             sidebar_nav_active: hexrgb(0xebeef2, 1.0),
             selected_border: hexrgb(0x94a3b8, 1.0),
+            switch_thumb_off: hexrgb(0xffffff, 1.0),
+            doc_preview_bg: hexrgb(0xffffff, 1.0),
+            file_diff_add_bg: hexrgb(0x22c55e, 0.11),
+            file_diff_del_bg: hexrgb(0xec1313, 0.10),
+            file_diff_add_text: hexrgb(0x15803d, 1.0),
+            file_diff_del_text: hexrgb(0xb91c1c, 1.0),
         }
     }
 }

@@ -14,6 +14,13 @@ fn session_title_for(s: &State, id: &str) -> String {
     if s.selected.as_deref() == Some(id) && !s.timeline.title.is_empty() {
         return s.timeline.title.clone();
     }
+    let short_id = |raw: &str| {
+        if crate::i18n::is_en(&s.locale) {
+            format!("Chat {}", &raw[..raw.len().min(8)])
+        } else {
+            format!("会话 {}", &raw[..raw.len().min(8)])
+        }
+    };
     s.sessions
         .iter()
         .find(|x| x.id == id)
@@ -21,10 +28,10 @@ fn session_title_for(s: &State, id: &str) -> String {
             if !x.title.is_empty() {
                 x.title.clone()
             } else {
-                format!("会话 {}", &x.id[..x.id.len().min(8)])
+                short_id(&x.id)
             }
         })
-        .unwrap_or_else(|| format!("会话 {}", &id[..id.len().min(8)]))
+        .unwrap_or_else(|| short_id(id))
 }
 
 fn ancestor_chain(s: &State, start_id: &str) -> Vec<(String, String)> {
@@ -50,7 +57,7 @@ fn ancestor_chain(s: &State, start_id: &str) -> Vec<(String, String)> {
     chain
 }
 
-fn workspace_display_name(w: &crate::net::WorkspaceInfo) -> String {
+fn workspace_display_name(w: &crate::net::WorkspaceInfo, locale: &str) -> String {
     if !w.title.trim().is_empty() {
         return w.title.clone();
     }
@@ -61,7 +68,7 @@ fn workspace_display_name(w: &crate::net::WorkspaceInfo) -> String {
         .next()
         .unwrap_or("");
     if tail.is_empty() {
-        "默认工作区".to_string()
+        crate::i18n::tr(locale, "默认工作区", "Default Workspace").to_string()
     } else {
         tail.to_string()
     }
@@ -74,7 +81,7 @@ fn hero_workspace_title(s: &State) -> String {
             .iter()
             .find(|w| w.session_ids.iter().any(|id| id == sid))
         {
-            return workspace_display_name(ws);
+            return workspace_display_name(ws, &s.locale);
         }
         let cwd = s
             .sessions
@@ -91,22 +98,12 @@ fn hero_workspace_title(s: &State) -> String {
             return tail.to_string();
         }
     }
-    "选择工作区".to_string()
+    crate::i18n::tr(&s.locale, "选择工作区", "Select workspace").to_string()
 }
 
 fn switch_to_workspace(s: &mut State, workspace_id: String) {
     s.hero_workspace_open = false;
-    // 官方复用逻辑：若工作区已有未开始（blank=true）且未归档会话，直接切换，不反复新建空会话。
-    if let Some(ws) = s.workspaces.iter().find(|w| w.id == workspace_id)
-        && let Some(blank_id) = ws.session_ids.iter().find(|sid| {
-            !s.archived.contains(*sid)
-                && s.sessions.iter().any(|x| &x.id == *sid && x.blank)
-        })
-    {
-        s.select_session(blank_id.clone());
-        return;
-    }
-    s.send(Cmd::CreateSessionInWorkspace { workspace_id });
+    s.create_or_reuse_blank_in_workspace(&workspace_id);
 }
 
 /// Blank / 新会话 Hero 视图（HeroShell + WorkspacePicker + AgentPresetSeat + ComposerBar）。
@@ -140,7 +137,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
     if s.workspaces.is_empty() {
         ws_menu = ws_menu.child(
             row().px(10.0).py(6.0).child(
-                text("暂无已注册工作区")
+                text(crate::i18n::tr(&s.locale, "暂无已注册工作区", "No registered workspaces"))
                     .font(type_xxs12(400.0))
                     .color(d.tertiary),
             ),
@@ -149,12 +146,17 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
         let mut ws_list = col().w_full().gap(1.0);
         for w in &s.workspaces {
             let wid = w.id.clone();
-            let title = workspace_display_name(w);
+            let title = workspace_display_name(w, &s.locale);
             let on = active_ws_id.as_deref() == Some(wid.as_str());
+            let switch_lbl = if crate::i18n::is_en(&s.locale) {
+                format!("Switch to workspace {title}")
+            } else {
+                format!("切换到工作区 {title}")
+            };
             let mut item = row()
                 .key(format!("hero-ws-opt-{wid}"))
                 .role("button")
-                .label(format!("切换到工作区 {title}"))
+                .label(switch_lbl)
                 .focusable(true)
                 .w_full()
                 .px(10.0)
@@ -187,7 +189,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
             row()
                 .key("hero-ws-init-default")
                 .role("button")
-                .label("打开默认工作区")
+                .label(crate::i18n::tr(&s.locale, "打开默认工作区", "Open default workspace"))
                 .focusable(true)
                 .w_full()
                 .h(28.0)
@@ -197,7 +199,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
                 .center_y()
                 .hover_fill(d.floating_hover)
                 .child(icon(&icons::FOLDER_OPEN, 14.0).color(d.secondary))
-                .child(text("使用默认工作区").font(type_xs13(400.0)).color(d.text))
+                .child(text(crate::i18n::tr(&s.locale, "使用默认工作区", "Use default workspace")).font(type_xs13(400.0)).color(d.text))
                 .on_press(|s: &mut State| {
                     s.hero_workspace_open = false;
                     s.send(Cmd::InitializeDefaultWorkspace);
@@ -207,7 +209,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
             row()
                 .key("hero-ws-add")
                 .role("button")
-                .label("添加工作区…")
+                .label(crate::i18n::tr(&s.locale, "添加工作区…", "Add workspace…"))
                 .focusable(true)
                 .w_full()
                 .h(28.0)
@@ -217,7 +219,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
                 .center_y()
                 .hover_fill(d.floating_hover)
                 .child(icon(&icons::PROJECT_ADD, 14.0).color(d.secondary))
-                .child(text("添加工作区…").font(type_xs13(400.0)).color(d.text))
+                .child(text(crate::i18n::tr(&s.locale, "添加工作区…", "Add workspace…")).font(type_xs13(400.0)).color(d.text))
                 .on_press(|s: &mut State| {
                     s.hero_workspace_open = false;
                     s.open_dir_picker(crate::settings_view::DirPickerTarget::SetNewSessionCwd);
@@ -225,7 +227,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
         );
 
     let ws_chip = Popover::new("hero-workspace-pop")
-        .label("选择工作区")
+        .label(crate::i18n::tr(&s.locale, "选择工作区", "Select workspace"))
         .trigger(ws_trigger)
         .open(s.hero_workspace_open)
         .placement(Placement::BottomStart)
@@ -235,7 +237,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
         .on_close(|s: &mut State| s.hero_workspace_open = false)
         .build(&kit, layers)
         .role("button")
-        .label("选择工作区")
+        .label(crate::i18n::tr(&s.locale, "选择工作区", "Select workspace"))
         .focusable(true)
         .focus_ring_radius(6.0)
         .on_press(|s: &mut State| {
@@ -283,17 +285,26 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
             row()
                 .px(10.0)
                 .py(6.0)
-                .child(text("预设目录加载中…").font(type_xs13(400.0)).color(d.secondary)),
+                .child(
+                    text(crate::i18n::tr(&s.locale, "预设目录加载中…", "Loading presets…"))
+                        .font(type_xs13(400.0))
+                        .color(d.secondary),
+                ),
         );
     } else {
         for (pid, pname, pdesc, is_default) in &s.agent_presets {
             let pid_c = pid.clone();
             let on = cur_preset == pid || (cur_preset.is_empty() && *is_default);
             let title = if pname.is_empty() { pid.clone() } else { pname.clone() };
+            let aria = if crate::i18n::is_en(&s.locale) {
+                format!("{title} (agent preset)")
+            } else {
+                format!("{title}（agent 预设）")
+            };
             let mut item = row()
                 .key(format!("hero-preset-opt-{pid}"))
                 .role("button")
-                .label(format!("{title}（agent 预设）"))
+                .label(aria)
                 .focusable(true)
                 .w_full()
                 .px(10.0)
@@ -329,7 +340,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
     }
 
     let preset_chip = Popover::new("hero-preset-pop")
-        .label("Agent 预设")
+        .label(crate::i18n::tr(&s.locale, "Agent 预设", "Agent preset"))
         .trigger(preset_trigger)
         .open(s.hero_preset_open)
         .placement(Placement::BottomStart)
@@ -376,7 +387,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
                 .center_y()
                 .child(el().w(34.0).h(25.0).pixels(&icons::deepseek_logo(s.dark)))
                 .child(
-                    text("探索未至之境")
+                    text(crate::i18n::tr(&s.locale, "探索未至之境", "Explore the Uncharted"))
                         .font(tok::TextStyle {
                             size: 26.0,
                             weight: 500.0,
@@ -393,7 +404,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
                         .center_y()
                         .fill(if s.dark { hexrgb(0x4d7cfe, 0.20) } else { hexrgb(0xe4edfd, 1.0) })
                         .child(
-                            text("预览版")
+                            text(crate::i18n::tr(&s.locale, "预览版", "Preview"))
                                 .font(type_xxs12(500.0))
                                 .color(if s.dark { hexrgb(0x93c5fd, 1.0) } else { hexrgb(0x0e3074, 1.0) }),
                         ),
@@ -422,7 +433,7 @@ fn open_app_trigger_view(s: &State) -> (String, String, Option<rune::Pixels>) {
     } else {
         "explorer".to_string()
     };
-    let label = icons::open_in_app_label(&cur_id).to_string();
+    let label = icons::open_in_app_label_for(&cur_id, &s.locale).to_string();
     let px = s
         .open_in_apps
         .iter()
@@ -451,12 +462,32 @@ pub(crate) fn launch_open_in_app(s: &mut State, app_id: &str, cwd: &str) {
 }
 
 fn format_job_duration(status: &str, detail: Option<&str>) -> String {
+    format_job_duration_in(status, detail, "zh")
+}
+
+fn format_job_duration_in(status: &str, detail: Option<&str>, locale: &str) -> String {
     match status {
-        "running" => "运行中".to_string(),
-        "stopping" => "正在停止".to_string(),
-        "completed" => detail.map(|d| format!("已完成 · {d}")).unwrap_or_else(|| "已完成".to_string()),
-        "killed" => "已取消".to_string(),
-        "failed" => detail.map(|d| format!("已失败 · {d}")).unwrap_or_else(|| "已失败".to_string()),
+        "running" => crate::i18n::tr(locale, "运行中", "Running").to_string(),
+        "stopping" => crate::i18n::tr(locale, "正在停止", "Stopping").to_string(),
+        "completed" => detail
+            .map(|d| {
+                if crate::i18n::is_en(locale) {
+                    format!("Completed · {d}")
+                } else {
+                    format!("已完成 · {d}")
+                }
+            })
+            .unwrap_or_else(|| crate::i18n::tr(locale, "已完成", "Completed").to_string()),
+        "killed" => crate::i18n::tr(locale, "已取消", "Cancelled").to_string(),
+        "failed" => detail
+            .map(|d| {
+                if crate::i18n::is_en(locale) {
+                    format!("Failed · {d}")
+                } else {
+                    format!("已失败 · {d}")
+                }
+            })
+            .unwrap_or_else(|| crate::i18n::tr(locale, "已失败", "Failed").to_string()),
         other => other.to_string(),
     }
 }
@@ -485,14 +516,23 @@ fn jobs_popover_action(s: &State, layers: &mut Vec<El>) -> El {
     }
 
     let right_open = s.right_sidebar_expanded();
+    let en = crate::i18n::is_en(&s.locale);
     let badge_text = if right_open {
         if !live_jobs.is_empty() {
-            format!("{} 任务", live_jobs.len())
+            if en { format!("{} jobs", live_jobs.len()) } else { format!("{} 任务", live_jobs.len()) }
+        } else if en {
+            format!("{visible_total} jobs")
         } else {
             format!("{visible_total} 任务")
         }
     } else if !live_jobs.is_empty() {
-        format!("{} 个后台任务运行中", live_jobs.len())
+        if en {
+            format!("{} background jobs running", live_jobs.len())
+        } else {
+            format!("{} 个后台任务运行中", live_jobs.len())
+        }
+    } else if en {
+        format!("{visible_total} background jobs")
     } else {
         format!("{visible_total} 个后台任务")
     };
@@ -519,7 +559,7 @@ fn jobs_popover_action(s: &State, layers: &mut Vec<El>) -> El {
                 .w_full()
                 .px(10.0)
                 .py(2.0)
-                .child(text("进行中").font(type_xxs12(500.0)).color(d.tertiary)),
+                .child(text(crate::i18n::tr(&s.locale, "进行中", "In progress")).font(type_xxs12(500.0)).color(d.tertiary)),
         );
         for j in &live_jobs {
             panel = panel.child(render_job_row(s, j));
@@ -527,6 +567,11 @@ fn jobs_popover_action(s: &State, layers: &mut Vec<El>) -> El {
     }
     if !settled_jobs.is_empty() {
         let settled_count = settled_jobs.len();
+        let settled_lbl = if en {
+            format!("Settled {settled_count}")
+        } else {
+            format!("已结束 {settled_count}")
+        };
         let settled_ids: Vec<String> = settled_jobs.iter().map(|j| j.id.clone()).collect();
         panel = panel.child(
             row()
@@ -539,7 +584,7 @@ fn jobs_popover_action(s: &State, layers: &mut Vec<El>) -> El {
                     row()
                         .key("jobs-settled-toggle")
                         .role("button")
-                        .label(format!("已结束 {settled_count}"))
+                        .label(settled_lbl.clone())
                         .focusable(true)
                         .gap(4.0)
                         .center_y()
@@ -547,7 +592,7 @@ fn jobs_popover_action(s: &State, layers: &mut Vec<El>) -> El {
                             if settled_expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT },
                             11.0,
                         ).color(d.tertiary))
-                        .child(text(format!("已结束 {settled_count}")).font(type_xxs12(500.0)).color(d.tertiary))
+                        .child(text(settled_lbl).font(type_xxs12(500.0)).color(d.tertiary))
                         .on_press(move |s: &mut State| {
                             let cur = s.jobs_settled_open.unwrap_or(live_jobs_empty(s));
                             s.jobs_settled_open = Some(!cur);
@@ -558,14 +603,14 @@ fn jobs_popover_action(s: &State, layers: &mut Vec<El>) -> El {
                     row()
                         .key("jobs-settled-clear")
                         .role("button")
-                        .label("清空已结束任务")
+                        .label(crate::i18n::tr(&s.locale, "清空已结束任务", "Clear settled jobs"))
                         .focusable(true)
                         .px(6.0)
                         .h(20.0)
                         .radius(4.0)
                         .center_y()
                         .hover_fill(d.hover)
-                        .child(text("清空").font(type_xxs12(400.0)).color(d.tertiary))
+                        .child(text(crate::i18n::tr(&s.locale, "清空", "Clear")).font(type_xxs12(400.0)).color(d.tertiary))
                         .on_press(move |s: &mut State| {
                             for id in &settled_ids {
                                 s.cleared_job_ids.insert(id.clone());
@@ -581,7 +626,7 @@ fn jobs_popover_action(s: &State, layers: &mut Vec<El>) -> El {
     }
 
     Popover::new("header-jobs-pop")
-        .label("后台任务")
+        .label(crate::i18n::tr(&s.locale, "后台任务", "Background jobs"))
         .trigger(trigger)
         .open(s.jobs_popover_open)
         .placement(Placement::BottomEnd)
@@ -607,6 +652,7 @@ fn live_jobs_empty(s: &State) -> bool {
 }
 
 fn render_job_row(s: &State, j: &crate::net::JobInfo) -> El {
+    let en = crate::i18n::is_en(&s.locale);
     let d = dsw(s.dark);
     let expanded = s.job_expanded.as_deref() == Some(j.id.as_str());
     let is_live = j.status == "running" || j.status == "stopping";
@@ -637,7 +683,13 @@ fn render_job_row(s: &State, j: &crate::net::JobInfo) -> El {
                 .key(format!("job-exp-{}", j.id))
                 .role("button")
                 .label(if expanded {
-                    format!("收起 {} 的实时输出", title)
+                    if en {
+                        format!("Collapse live output for {title}")
+                    } else {
+                        format!("收起 {} 的实时输出", title)
+                    }
+                } else if en {
+                    format!("Expand live output for {title}")
                 } else {
                     format!("展开 {} 的实时输出", title)
                 })
@@ -694,7 +746,9 @@ fn render_job_row(s: &State, j: &crate::net::JobInfo) -> El {
                 .key(format!("job-kill-{}", j.id))
                 .role("button")
                 .label(if armed {
-                    "确认停止".to_string()
+                    if en { "Confirm stop" } else { "确认停止" }.to_string()
+                } else if en {
+                    format!("Stop job {title}")
                 } else {
                     format!("停止任务 {title}")
                 })
@@ -705,7 +759,13 @@ fn render_job_row(s: &State, j: &crate::net::JobInfo) -> El {
                 .center_y()
                 .fill(if armed { d.error } else { d.hover_danger })
                 .child(
-                    text(if armed { "确认停止" } else { "停止" })
+                    text(if armed {
+                        if en { "Confirm stop" } else { "确认停止" }
+                    } else if en {
+                        "Stop"
+                    } else {
+                        "停止"
+                    })
                         .font(type_xxs12(500.0))
                         .color(if armed { d.toast_label } else { d.error }),
                 )
@@ -728,9 +788,19 @@ fn render_job_row(s: &State, j: &crate::net::JobInfo) -> El {
     let mut card = col().w_full().child(head);
     if expanded {
         let out_txt = if s.job_output.is_empty() {
-            if is_live { "等待输出…".to_string() } else { "（无输出）".to_string() }
+            if is_live {
+                if en { "Waiting for output…" } else { "等待输出…" }.to_string()
+            } else if en {
+                "(No output)".to_string()
+            } else {
+                "（无输出）".to_string()
+            }
         } else if s.job_output_lossy {
-            format!("……较早的输出已丢弃……\n{}", s.job_output)
+            if en {
+                format!("……Earlier output truncated……\n{}", s.job_output)
+            } else {
+                format!("……较早的输出已丢弃……\n{}", s.job_output)
+            }
         } else {
             s.job_output.clone()
         };
@@ -769,20 +839,30 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
     let title = if !s.timeline.title.is_empty() {
         s.timeline.title.clone()
     } else if let Some(id) = &s.selected {
-        format!("会话 {}", &id[..id.len().min(12)])
+        let short = &id[..id.len().min(12)];
+        if crate::i18n::is_en(&s.locale) {
+            format!("Chat {short}")
+        } else {
+            format!("会话 {short}")
+        }
     } else {
-        "未选择会话".to_string()
+        crate::i18n::tr(&s.locale, "未选择会话", "No chat selected").to_string()
     };
 
     // 1. 左侧：多级 subagent 面包屑 + 当前标题 + 子智能体数量徽标 + 只读 preset 标签
     let mut left = row().gap(8.0).center_y().grow(1.0).min_w(0.0).clip_rounded(0.0);
     if let Some(sid) = &s.selected {
         for (aid, atitle) in ancestor_chain(s, sid) {
+            let back_lbl = if crate::i18n::is_en(&s.locale) {
+                format!("Back to parent chat {atitle}")
+            } else {
+                format!("返回父会话 {atitle}")
+            };
             left = left.child(
                 row()
                     .key(format!("crumb-{aid}"))
                     .role("button")
-                    .label(format!("返回父会话 {atitle}"))
+                    .label(back_lbl)
                     .focusable(true)
                     .h(24.0)
                     .px(6.0)
@@ -807,10 +887,15 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
     // 子智能体数量徽标：优先用 timeline.subagents，补充 s.sessions 里的直属子会话
     if let Some(sid) = &s.selected {
         let mut child_rows: Vec<(String, String, String, bool)> = Vec::new();
+        let en = crate::i18n::is_en(&s.locale);
+        let fallback_sub_name = |raw: &str| {
+            let short = &raw[..raw.len().min(8)];
+            if en { format!("Subagent {short}") } else { format!("子智能体 {short}") }
+        };
         for e in &s.timeline.subagents {
             let running = s.sessions.iter().find(|x| x.id == e.id).is_some_and(|x| x.running);
             let lbl = if e.label.is_empty() {
-                format!("子智能体 {}", &e.id[..e.id.len().min(8)])
+                fallback_sub_name(&e.id)
             } else {
                 e.label.clone()
             };
@@ -819,7 +904,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
         for x in &s.sessions {
             if x.parent_id == *sid && !child_rows.iter().any(|c| c.0 == x.id) {
                 let lbl = if x.title.is_empty() {
-                    format!("子智能体 {}", &x.id[..x.id.len().min(8)])
+                    fallback_sub_name(&x.id)
                 } else {
                     x.title.clone()
                 };
@@ -829,8 +914,21 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
         if !child_rows.is_empty() {
             let any_running = child_rows.iter().any(|c| c.3);
             let count = child_rows.len();
-            let badge_label = if any_running {
+            let badge_label = if en {
+                if any_running {
+                    format!("{count} subagents running")
+                } else {
+                    format!("{count} subagents")
+                }
+            } else if any_running {
                 format!("{count} 个子智能体，正在运行")
+            } else {
+                format!("{count} 个子智能体")
+            };
+            let chip_lbl = if right_open {
+                if en { format!("{count} sub") } else { format!("子体 {count}") }
+            } else if en {
+                format!("{count} subagents")
             } else {
                 format!("{count} 个子智能体")
             };
@@ -845,22 +943,23 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                 .hover_fill(d.hover)
                 .child(el().w(6.0).h(6.0).radius(3.0).fill(if any_running { d.blue } else { d.caption }))
                 .child(
-                    text(if right_open {
-                        format!("子体 {count}")
-                    } else {
-                        format!("{count} 个子智能体")
-                    })
-                    .font(type_xxs12(500.0))
-                    .color(d.secondary),
+                    text(chip_lbl)
+                        .font(type_xxs12(500.0))
+                        .color(d.secondary),
                 )
                 .child(icon(&icons::CHEVRON_DOWN, 11.0).color(d.tertiary));
 
             let mut sub_menu = col().w(260.0).py(4.0).gap(2.0);
             for (cid, clbl, mode, running) in child_rows {
                 let mode_tag = match mode.as_str() {
-                    "one-shot" => "一次性",
-                    "continuable" => "可继续",
-                    _ => "子会话",
+                    "one-shot" => crate::i18n::tr(&s.locale, "一次性", "One-shot"),
+                    "continuable" => crate::i18n::tr(&s.locale, "可继续", "Continuable"),
+                    _ => crate::i18n::tr(&s.locale, "子会话", "Sub-session"),
+                };
+                let switch_sub_lbl = if en {
+                    format!("Switch to subagent {clbl}")
+                } else {
+                    format!("切换到子智能体 {clbl}")
                 };
                 let cid_jump = cid.clone();
                 let cid_side = cid.clone();
@@ -877,7 +976,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                             row()
                                 .key(format!("sub-jump-{cid}"))
                                 .role("button")
-                                .label(format!("切换到子智能体 {clbl}"))
+                                .label(switch_sub_lbl)
                                 .focusable(true)
                                 .grow(1.0)
                                 .min_w(0.0)
@@ -899,7 +998,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                             row()
                                 .key(format!("sub-side-{cid}"))
                                 .role("button")
-                                .label("在侧边栏打开")
+                                .label(crate::i18n::tr(&s.locale, "在侧边栏打开", "Open in sidebar"))
                                 .focusable(true)
                                 .w(24.0)
                                 .h(24.0)
@@ -916,7 +1015,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
             }
             left = left.child(
                 Popover::new("subagent-list-pop")
-                    .label("子智能体列表")
+                    .label(crate::i18n::tr(&s.locale, "子智能体列表", "Subagent list"))
                     .trigger(trigger)
                     .open(s.subagent_popover_open)
                     .placement(Placement::BottomStart)
@@ -963,10 +1062,15 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
     let cwd_main = cwd.clone();
     let app_main = default_app_id.clone();
 
+    let open_in_lbl = if crate::i18n::is_en(&s.locale) {
+        format!("Open in {default_app_label}")
+    } else {
+        format!("用 {default_app_label} 打开")
+    };
     let mut open_app_main = row()
         .key("open-in-explorer")
         .role("button")
-        .label(format!("用 {default_app_label} 打开"))
+        .label(open_in_lbl)
         .focusable(!cwd.is_empty())
         .h(24.0)
         .pl(7.0)
@@ -1005,7 +1109,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
             let mut app_menu = col().w(210.0).py(4.0).gap(1.0);
             if s.open_in_apps.is_empty() {
                 for (aid, albl) in [
-                    ("explorer", "文件资源管理器"),
+                    ("explorer", crate::i18n::tr(&s.locale, "文件资源管理器", "File Explorer")),
                     ("vscode", "VS Code"),
                     ("cursor", "Cursor"),
                     ("gitbash", "Git Bash"),
@@ -1036,7 +1140,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
             } else {
                 for app in &s.open_in_apps {
                     let aid = app.id.clone();
-                    let albl = icons::open_in_app_label(&aid).to_string();
+                    let albl = icons::open_in_app_label_for(&aid, &s.locale).to_string();
                     let px = app
                         .icon_png
                         .as_deref()
@@ -1071,7 +1175,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                 }
             }
             Popover::new("open-in-app-pop")
-                .label("更多打开方式")
+                .label(crate::i18n::tr(&s.locale, "更多打开方式", "More open options"))
                 .trigger(chev_trigger)
                 .open(s.open_in_app_open)
                 .placement(Placement::BottomEnd)
@@ -1081,7 +1185,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                 .on_close(|s: &mut State| s.open_in_app_open = false)
                 .build(&kit, layers)
                 .role("button")
-                .label("更多打开方式")
+                .label(crate::i18n::tr(&s.locale, "更多打开方式", "More open options"))
                 .focusable(true)
                 .focus_ring_radius(6.0)
                 .on_press(|s: &mut State| {
@@ -1112,7 +1216,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
             row()
                 .key("header-more-fork")
                 .role("button")
-                .label("分叉会话")
+                .label(crate::i18n::tr(&s.locale, "分叉会话", "Fork chat"))
                 .focusable(true)
                 .w_full()
                 .h(28.0)
@@ -1122,7 +1226,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                 .center_y()
                 .hover_fill(d.floating_hover)
                 .child(icon(&icons::BRANCH, 13.0).color(d.secondary))
-                .child(text("分叉会话").font(type_xs13(400.0)).color(d.text))
+                .child(text(crate::i18n::tr(&s.locale, "分叉会话", "Fork chat")).font(type_xs13(400.0)).color(d.text))
                 .on_press(|s: &mut State| {
                     s.header_more_open = false;
                     if let Some(sid) = s.selected.clone() {
@@ -1134,7 +1238,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
             row()
                 .key("header-more-export")
                 .role("button")
-                .label("导出会话日志")
+                .label(crate::i18n::tr(&s.locale, "导出会话日志", "Export chat log"))
                 .focusable(true)
                 .w_full()
                 .h(28.0)
@@ -1144,7 +1248,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                 .center_y()
                 .hover_fill(d.floating_hover)
                 .child(icon(&icons::DOWNLOAD, 13.0).color(d.secondary))
-                .child(text("导出会话日志").font(type_xs13(400.0)).color(d.text))
+                .child(text(crate::i18n::tr(&s.locale, "导出会话日志", "Export chat log")).font(type_xs13(400.0)).color(d.text))
                 .on_press(|s: &mut State| {
                     s.header_more_open = false;
                     if let Some(sid) = s.selected.clone() {
@@ -1163,7 +1267,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
             row()
                 .key("header-more-feedback")
                 .role("button")
-                .label("提交反馈")
+                .label(crate::i18n::tr(&s.locale, "提交反馈", "Submit feedback"))
                 .focusable(true)
                 .w_full()
                 .h(28.0)
@@ -1173,7 +1277,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                 .center_y()
                 .hover_fill(d.floating_hover)
                 .child(icon(&icons::EDIT, 13.0).color(d.secondary))
-                .child(text("提交反馈").font(type_xs13(400.0)).color(d.text))
+                .child(text(crate::i18n::tr(&s.locale, "提交反馈", "Submit feedback")).font(type_xs13(400.0)).color(d.text))
                 .on_press(|s: &mut State| {
                     s.header_more_open = false;
                     s.feedback_dialog_open = true;
@@ -1181,7 +1285,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
         );
 
     let more_btn = Popover::new("header-more-pop")
-        .label("会话操作菜单")
+        .label(crate::i18n::tr(&s.locale, "会话操作菜单", "Chat actions menu"))
         .trigger(more_trigger)
         .open(s.header_more_open)
         .placement(Placement::BottomEnd)
@@ -1191,7 +1295,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
         .on_close(|s: &mut State| s.header_more_open = false)
         .build(&kit, layers)
         .role("button")
-        .label("更多会话操作")
+        .label(crate::i18n::tr(&s.locale, "更多会话操作", "More chat actions"))
         .focusable(s.selected.is_some())
         .focus_ring_radius(6.0)
         .on_press(|s: &mut State| {
@@ -1206,7 +1310,11 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
     let right_sidebar_btn = row()
         .key("header-right-sidebar")
         .role("button")
-        .label(if right_open { "收起右侧栏" } else { "打开右侧栏" })
+        .label(if right_open {
+            crate::i18n::tr(&s.locale, "收起右侧栏", "Collapse right sidebar")
+        } else {
+            crate::i18n::tr(&s.locale, "打开右侧栏", "Expand right sidebar")
+        })
         .focusable(true)
         .w(26.0)
         .h(26.0)
@@ -1237,6 +1345,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
         .child(more_btn)
         .child(right_sidebar_btn);
 
+    let chat_tab_lbl = crate::i18n::tr(&s.locale, "对话", "Chat");
     let tab_row = row()
         .w_full()
         .h(34.0)
@@ -1248,7 +1357,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
             row()
                 .key("tab-chat")
                 .role("button")
-                .label("对话")
+                .label(chat_tab_lbl)
                 .focusable(true)
                 .px(4.0)
                 .h_full()
@@ -1257,7 +1366,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                     col()
                         .gap(4.0)
                         .child(
-                            text("对话")
+                            text(chat_tab_lbl)
                                 .font(type_xs13(500.0))
                                 .color(if cur_tab == ViewTab::Conversation { d.blue } else { d.tertiary }),
                         )
@@ -1273,11 +1382,12 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
         );
     let mut tab_row = tab_row;
     if s.developer_tools {
+        let traj_tab_lbl = crate::i18n::tr(&s.locale, "轨迹", "Trajectory");
         tab_row = tab_row.child(
             row()
                 .key("tab-trajectory")
                 .role("button")
-                .label("轨迹")
+                .label(traj_tab_lbl)
                 .focusable(true)
                 .px(4.0)
                 .h_full()
@@ -1286,7 +1396,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                     col()
                         .gap(4.0)
                         .child(
-                            text("轨迹")
+                            text(traj_tab_lbl)
                                 .font(type_xs13(500.0))
                                 .color(if cur_tab == ViewTab::Trajectory { d.blue } else { d.tertiary }),
                         )

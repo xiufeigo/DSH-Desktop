@@ -160,6 +160,8 @@ pub struct TrajectoryEntry {
     pub cache_read: u64,
     pub cache_write: u64,
     pub reasoning_text: String,
+    pub messages_json: String,
+    pub tools_json: String,
 }
 
 /// 审批卡片行的结构化负载。outcome 语义（host 源码 dsh-user-approval）：
@@ -331,6 +333,7 @@ pub struct Timeline {
     active_turn: Option<u64>,
     request_counter: u64,
     step_start_times: std::collections::BTreeMap<(u64, u64), u64>,
+    step_first_chunk_times: std::collections::BTreeMap<(u64, u64), u64>,
     traj_step_ids: std::collections::BTreeMap<(u64, u64), u64>,
     traj_tool_ids: std::collections::BTreeMap<String, u64>,
     /// 当前模型的上下文窗口：request/context 事件的 data.contextWindow 或 contextPressure 投影。
@@ -405,8 +408,9 @@ pub struct Timeline {
     pub todos: Vec<(String, String)>,
     /// 交付物清单：deliverables/presented 事件累积（present 工具语义=agent 明示
     /// 「这是我产出的文件」）。(path, description)——path 去重后写覆盖（同文件
-    /// 多次交付取最新描述）；turn/callId 是溯源信息，UI v1 不呈示。
+    /// 多次交付取最新描述）；按 turn 归档到 turn_deliverables 供回合卡展示。
     pub deliverables: Vec<(String, String)>,
+    pub turn_deliverables: std::collections::BTreeMap<u64, Vec<(String, String)>>,
     next_id: u64,
 }
 
@@ -581,6 +585,7 @@ impl Timeline {
         self.active_turn = None;
         self.request_counter = 0;
         self.step_start_times.clear();
+        self.step_first_chunk_times.clear();
         self.traj_step_ids.clear();
         self.traj_tool_ids.clear();
         self.context_window = 0;
@@ -615,6 +620,7 @@ impl Timeline {
         self.inbox_next_step.clear();
         self.todos.clear();
         self.deliverables.clear();
+        self.turn_deliverables.clear();
         // next_id 不清零：id 只需稳定唯一，跨会话单调无妨。
     }
 
@@ -1018,14 +1024,57 @@ impl Timeline {
         for (k, v) in sub.decided_outcomes {
             self.decided_outcomes.entry(k).or_insert(v);
         }
-        for (k, v) in sub.ptc_subcalls {
-            self.ptc_subcalls.entry(k).or_insert(v);
+        for (k, mut v) in sub.ptc_subcalls {
+            match self.ptc_subcalls.entry(k) {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+                std::collections::btree_map::Entry::Occupied(mut e) => {
+                    v.append(e.get_mut());
+                    *e.get_mut() = v;
+                }
+            }
         }
         for (k, v) in sub.tool_timings {
-            self.tool_timings.entry(k).or_insert(v);
+            self.tool_timings
+                .entry(k)
+                .and_modify(|cur| {
+                    if cur.0 == 0 {
+                        cur.0 = v.0;
+                    }
+                    if cur.1 == 0 {
+                        cur.1 = v.1;
+                    }
+                    if cur.2.is_none() {
+                        cur.2 = v.2.clone();
+                    }
+                })
+                .or_insert(v);
         }
         for (k, v) in sub.todo_prev_snapshots {
             self.todo_prev_snapshots.entry(k).or_insert(v);
+        }
+        for (path, desc) in sub.deliverables.into_iter().rev() {
+            if !self.deliverables.iter().any(|(p, _)| *p == path) {
+                self.deliverables.insert(0, (path, desc));
+            }
+        }
+        for (turn, old_list) in sub.turn_deliverables {
+            let slot = self.turn_deliverables.entry(turn).or_default();
+            for (path, desc) in old_list.into_iter().rev() {
+                if !slot.iter().any(|(p, _)| *p == path) {
+                    slot.insert(0, (path, desc));
+                }
+            }
+        }
+        if !sub.turn_outline.is_empty() {
+            let mut merged = sub.turn_outline;
+            for item in self.turn_outline.drain(..) {
+                if !merged.iter().any(|m| m.seq == item.seq) {
+                    merged.push(item);
+                }
+            }
+            self.turn_outline = merged;
         }
         for (k, old_rid) in sub.workflow_rows {
             if let Some(&new_rid) = row_id_map.get(&old_rid) {
@@ -1225,6 +1274,8 @@ impl Timeline {
                         cache_read: 0,
                         cache_write: 0,
                         reasoning_text: String::new(),
+                        messages_json: String::new(),
+                        tools_json: String::new(),
                     });
                 } else {
                     let traj_id = self.alloc_id();
@@ -1257,6 +1308,8 @@ impl Timeline {
                         cache_read: 0,
                         cache_write: 0,
                         reasoning_text: String::new(),
+                        messages_json: String::new(),
+                        tools_json: String::new(),
                     });
                 }
             }
@@ -1294,6 +1347,8 @@ impl Timeline {
                     cache_read: 0,
                     cache_write: 0,
                     reasoning_text: String::new(),
+                    messages_json: String::new(),
+                    tools_json: String::new(),
                 });
             }
             "request/header" => {
@@ -1309,6 +1364,16 @@ impl Timeline {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let messages_json = data
+                    .get("messages")
+                    .filter(|v| !v.is_null())
+                    .map(|v| cap_full(&serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())))
+                    .unwrap_or_default();
+                let tools_json = data
+                    .get("tools")
+                    .filter(|v| !v.is_null())
+                    .map(|v| cap_full(&serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())))
+                    .unwrap_or_default();
                 if self.model_spec.is_none() && !model.is_empty() {
                     self.model_spec = Some(if !provider.is_empty() {
                         format!("{provider}/{model}")
@@ -1346,10 +1411,25 @@ impl Timeline {
                     cache_read: 0,
                     cache_write: 0,
                     reasoning_text: String::new(),
+                    messages_json,
+                    tools_json,
                 });
             }
             "assistant/message" => self.fold_assistant(data, seq, time),
-            "assistant/live-chunk" => {}
+            "assistant/live-chunk" => {
+                if time > 0 {
+                    let (wt, ws) = match self.working {
+                        Some(Working::Generating { turn, step })
+                        | Some(Working::Tool { turn, step, .. }) => (turn, step),
+                        None => (self.active_turn.unwrap_or(0), 0),
+                    };
+                    let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(wt);
+                    let step = data.get("step").and_then(Value::as_u64).unwrap_or(ws);
+                    if step > 0 {
+                        self.step_first_chunk_times.entry((turn, step)).or_insert(time);
+                    }
+                }
+            }
             "tool/call" => {
                 self.close_step();
                 let call_id = data.get("callId").and_then(Value::as_str).unwrap_or("");
@@ -1593,6 +1673,8 @@ impl Timeline {
                             cache_read: 0,
                             cache_write: 0,
                             reasoning_text: String::new(),
+                            messages_json: String::new(),
+                            tools_json: String::new(),
                         });
                         self.traj_tool_ids.insert(sub_id, tid);
                     }
@@ -2029,6 +2111,11 @@ impl Timeline {
                 self.compaction_active = None;
             }
             "deliverables/presented" => {
+                let turn_num = data
+                    .get("turn")
+                    .and_then(Value::as_u64)
+                    .or(self.active_turn)
+                    .unwrap_or(0);
                 if let Some(files) = data.get("files").and_then(Value::as_array) {
                     for f in files {
                         let path = f.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -2037,8 +2124,15 @@ impl Timeline {
                         }
                         let desc = f.get("description").and_then(Value::as_str).unwrap_or("").to_string();
                         match self.deliverables.iter_mut().find(|(p, _)| *p == path) {
-                            Some(entry) => entry.1 = desc,
-                            None => self.deliverables.push((path, desc)),
+                            Some(entry) => entry.1 = desc.clone(),
+                            None => self.deliverables.push((path.clone(), desc.clone())),
+                        }
+                        if turn_num > 0 {
+                            let td = self.turn_deliverables.entry(turn_num).or_default();
+                            match td.iter_mut().find(|(p, _)| *p == path) {
+                                Some(entry) => entry.1 = desc,
+                                None => td.push((path, desc)),
+                            }
                         }
                     }
                 }
@@ -2107,6 +2201,8 @@ impl Timeline {
                     cache_read: 0,
                     cache_write: 0,
                     reasoning_text: String::new(),
+                    messages_json: String::new(),
+                    tools_json: String::new(),
                 });
             }
             "todo/write" => {
@@ -2337,6 +2433,8 @@ impl Timeline {
                     cache_read: 0,
                     cache_write: 0,
                     reasoning_text: String::new(),
+                    messages_json: String::new(),
+                    tools_json: String::new(),
                 });
                 self.traj_tool_ids.insert(call_id.to_string(), tid);
             }
@@ -2469,6 +2567,7 @@ impl Timeline {
             }
         }
         let step_start = self.step_start_times.get(&(turn, step)).copied().unwrap_or(0);
+        let chunk_time = self.step_first_chunk_times.get(&(turn, step)).copied();
         let assistant_preview = if !combined_text.is_empty() {
             compact(&Value::String(combined_text.clone()), 120)
         } else if !combined_reasoning.is_empty() {
@@ -2480,8 +2579,14 @@ impl Timeline {
         };
         if let Some(&tid) = self.traj_step_ids.get(&(turn, step)) {
             if let Some(te) = self.trajectory.iter_mut().find(|t| t.id == tid) {
-                if te.ttft_ms.is_none() && time > 0 && te.start_ms > 0 {
-                    te.ttft_ms = Some(time.saturating_sub(te.start_ms));
+                if te.start_ms > 0 {
+                    if let Some(ct) = chunk_time
+                        && ct >= te.start_ms
+                    {
+                        te.ttft_ms = Some(ct.saturating_sub(te.start_ms));
+                    } else if te.ttft_ms.is_none() && time > 0 {
+                        te.ttft_ms = Some(time.saturating_sub(te.start_ms));
+                    }
                 }
                 if time > 0 {
                     te.end_ms = time;
@@ -2497,8 +2602,9 @@ impl Timeline {
         } else {
             let tid = self.alloc_id();
             let s0 = if step_start > 0 { step_start } else { time };
-            let ttft = if time > 0 && step_start > 0 {
-                Some(time.saturating_sub(step_start))
+            let ttft_at = chunk_time.unwrap_or(time);
+            let ttft = if ttft_at > 0 && s0 > 0 {
+                Some(ttft_at.saturating_sub(s0))
             } else {
                 None
             };
@@ -2527,13 +2633,20 @@ impl Timeline {
                 cache_read: step_cr,
                 cache_write: step_cw,
                 reasoning_text: cap_full(&combined_reasoning),
+                messages_json: String::new(),
+                tools_json: String::new(),
             });
             self.traj_step_ids.insert((turn, step), tid);
         }
         for (cid, name, args, info, is_error) in tool_traj_items {
+            let pretty_args = serde_json::from_str::<Value>(&info.args_full)
+                .ok()
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .map(|s| cap_full(&s))
+                .unwrap_or(info.args_full);
             if let Some(&tid) = self.traj_tool_ids.get(&cid) {
                 if let Some(te) = self.trajectory.iter_mut().find(|t| t.id == tid) {
-                    te.args_json = info.args_full;
+                    te.args_json = pretty_args;
                     te.is_error = is_error;
                     if let Some((rt, _)) = info.result_full {
                         te.inline_result = compact(&Value::String(rt.clone()), 120);
@@ -2556,8 +2669,8 @@ impl Timeline {
                     label: name,
                     preview: args_brief(&args),
                     inline_result: compact(&Value::String(res_full.clone()), 120),
-                    raw_json: info.args_full.clone(),
-                    args_json: info.args_full,
+                    raw_json: pretty_args.clone(),
+                    args_json: pretty_args,
                     result_text: res_full,
                     call_id: Some(cid.clone()),
                     parent_call_id: None,
@@ -2568,6 +2681,8 @@ impl Timeline {
                     cache_read: 0,
                     cache_write: 0,
                     reasoning_text: String::new(),
+                    messages_json: String::new(),
+                    tools_json: String::new(),
                 });
                 self.traj_tool_ids.insert(cid, tid);
             }
@@ -3406,6 +3521,51 @@ mod tests {
         let a = tl.deliverables.iter().find(|(p, _)| p == "out/a.md").unwrap();
         assert_eq!(a.1, "终稿");
         assert!(tl.deliverables.iter().any(|(p, _)| p == "out/b.txt"));
+        assert_eq!(tl.turn_deliverables.get(&1).map(Vec::len), Some(1));
+        assert_eq!(tl.turn_deliverables.get(&2).map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn prepend_page_merges_cross_page_tool_results_timings_and_deliverables() {
+        let mut tl = Timeline::default();
+        // 新页（已加载）：包含工具结果 + 第 2 条 PTC 子调用 + 第 2 轮交付物
+        tl.fold(&serde_json::json!({
+            "type":"event","event":{"type":"tool/result","seq":20,"time":2500,
+                "data":{"message":{"toolCallId":"c-cross","isError":false,"content":[{"type":"text","text":"done"}]}}}
+        }));
+        tl.fold(&serde_json::json!({
+            "type":"event","event":{"type":"tool/ptc-dispatch-start","seq":21,"time":2600,
+                "data":{"parentCallId":"c-ptc","subCallId":"p2","name":"read","arguments":{}}}
+        }));
+        tl.fold(&serde_json::json!({
+            "type":"event","event":{"type":"deliverables/presented","seq":22,"time":2700,
+                "data":{"turn":2,"files":[{"path":"out/a.md","description":"新版"}]}}
+        }));
+
+        // 旧页（prepend）：包含对应 tool/call 开始时间 + 第 1 条 PTC 子调用 + 第 1 轮交付物
+        let older = vec![
+            serde_json::json!({
+                "type":"event","event":{"type":"tool/call","seq":10,"time":1000,
+                    "data":{"callId":"c-cross","toolName":"bash","arguments":{"command":"echo hi"}}}
+            }),
+            serde_json::json!({
+                "type":"event","event":{"type":"tool/ptc-dispatch-start","seq":11,"time":1100,
+                    "data":{"parentCallId":"c-ptc","subCallId":"p1","name":"ls","arguments":{}}}
+            }),
+            serde_json::json!({
+                "type":"event","event":{"type":"deliverables/presented","seq":12,"time":1200,
+                    "data":{"turn":1,"files":[{"path":"out/older.md","description":"旧文件"},{"path":"out/a.md","description":"旧版"}]}}
+            }),
+        ];
+        tl.prepend_page(&older, false);
+
+        assert_eq!(tl.tool_timings.get("c-cross").cloned(), Some((1000, 2500, None)));
+        assert_eq!(tl.ptc_subcalls.get("c-ptc").map(Vec::len), Some(2));
+        let a = tl.deliverables.iter().find(|(p, _)| p == "out/a.md").unwrap();
+        assert_eq!(a.1, "新版");
+        assert!(tl.deliverables.iter().any(|(p, _)| p == "out/older.md"));
+        assert_eq!(tl.turn_deliverables.get(&1).map(Vec::len), Some(2));
+        assert_eq!(tl.turn_deliverables.get(&2).map(Vec::len), Some(1));
     }
 
     #[test]
@@ -3709,5 +3869,55 @@ mod tests {
             "model": "gpt-6"
         })));
         assert_eq!(tl.model_spec.as_deref(), Some("stepfun/step-5"));
+    }
+
+    #[test]
+    fn live_chunk_records_ttft_and_request_captures_messages_tools() {
+        let mut tl = Timeline::default();
+        tl.fold(&event_at("turn/start", 1000, json!({ "turn": 1 })));
+        tl.fold(&event_at("step/start", 1050, json!({ "turn": 1, "step": 1 })));
+        tl.fold(&event_at("request/header", 1050, json!({
+            "turn": 1,
+            "step": 1,
+            "requestNum": 1,
+            "provider": "stepfun",
+            "model": "step-5",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "name": "read", "description": "read file" }]
+        })));
+        tl.fold(&event_at("assistant/live-chunk", 1180, json!({
+            "turn": 1,
+            "step": 1,
+            "text": "Hel"
+        })));
+        tl.fold(&event_at("assistant/live-chunk", 1250, json!({
+            "turn": 1,
+            "step": 1,
+            "text": "lo"
+        })));
+        tl.fold(&event_at("assistant/message", 1320, json!({
+            "turn": 1,
+            "step": 1,
+            "message": {
+                "id": "m-ttft-1",
+                "content": [{ "type": "text", "text": "Hello" }]
+            },
+            "usage": { "inputTokens": 12, "outputTokens": 4 }
+        })));
+
+        let req = tl
+            .trajectory
+            .iter()
+            .find(|t| t.kind == TrajKind::Request)
+            .expect("request entry");
+        assert!(req.messages_json.contains("\"role\": \"user\"") || req.messages_json.contains("\"role\":\"user\""));
+        assert!(req.tools_json.contains("\"name\": \"read\"") || req.tools_json.contains("\"name\":\"read\""));
+
+        let asst = tl
+            .trajectory
+            .iter()
+            .find(|t| t.kind == TrajKind::Assistant)
+            .expect("assistant entry");
+        assert_eq!(asst.ttft_ms, Some(130));
     }
 }
