@@ -1242,7 +1242,7 @@ fn turn_footer(
                 .placement(Placement::TopEnd)
                 .gutter(6.0)
                 .padding(4.0)
-                .child(panel)
+                .child(rune_kit::popover::fit_scroll(panel))
                 .on_close(move |s: &mut State| {
                     if s.turn_usage_popover == Some(turn_key) {
                         s.turn_usage_popover = None;
@@ -1929,6 +1929,8 @@ pub(crate) fn message_feedback_dialog(s: &State, layers: &mut Vec<El>) {
 
     let body = col()
         .w_full()
+        .px(20.0)
+        .pb(20.0)
         .gap(12.0)
         .child(text("选择问题类别").font(type_xxs12(500.0)).color(d.secondary))
         .child(cats)

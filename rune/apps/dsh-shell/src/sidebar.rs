@@ -3,7 +3,7 @@
 use crate::icons;
 use crate::net::{self, Cmd, SessionInfo};
 use crate::theme::{
-    dsw, dsw_kit, type_s14, type_s14_row, type_t10, type_xs13, type_xxs12,
+    dsw, dsw_kit, type_s14, type_s14_row, type_t10, type_t11, type_xs13, type_xxs12,
 };
 use crate::{
     ArchivedFilter, Conn, SessionOrderBy, State, WorkspaceGroupBy, commit_rename,
@@ -643,8 +643,9 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                             .h(24.0)
                             .radius(12.0)
                             .center()
-                            .fill(d.skeleton)
-                            .child(text(initial).font(type_xxs12(500.0)).color(d.tertiary)),
+                            .fill(d.module_platform)
+                            .border(0.5, d.border_l2)
+                            .child(text(initial).font(type_t11(500.0)).color(d.secondary)),
                     )
             } else {
                 row()
@@ -672,8 +673,9 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .h(24.0)
                         .radius(12.0)
                         .center()
-                        .fill(d.skeleton)
-                        .child(text(initial).font(type_xxs12(500.0)).color(d.tertiary)),
+                        .fill(d.module_platform)
+                        .border(0.5, d.border_l2)
+                        .child(text(initial).font(type_t11(500.0)).color(d.secondary)),
                 )
                 .child(
                     text(display.clone())
@@ -756,6 +758,15 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                             } else {
                                 s.open_settings("通用设置");
                             }
+                        }),
+                )
+                .item(
+                    MenuItem::new("退出登录")
+                        .key("account-menu-signout")
+                        .lead(icon(&icons::POWER, 16.0).color(d.error))
+                        .on_select(|s: &mut State| {
+                            s.account_menu_open = false;
+                            s.sign_out_dialog_open = true;
                         }),
                 )
                 .on_close(|s: &mut State| s.account_menu_open = false)

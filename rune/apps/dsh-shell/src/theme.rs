@@ -55,6 +55,9 @@ pub struct Dsw {
     pub inline_code: Color,
     pub skeleton: Color,
     pub mask_1: Color,
+    pub sidebar_nav_hover: Color,
+    pub sidebar_nav_active: Color,
+    pub selected_border: Color,
 }
 
 /// 精确 sRGB hex 解码（对应 CSS `#rrggbb` + alpha），确保与官方 Web 色彩逐通道一致。
@@ -120,6 +123,9 @@ pub fn dsw(dark: bool) -> Dsw {
             inline_code: hexrgb(0x292929, 1.0),
             skeleton: hexrgb(0xffffff, 0.08),
             mask_1: hexrgb(0x000000, 0.50),
+            sidebar_nav_hover: hexrgb(0x2c2c2e, 1.0),
+            sidebar_nav_active: hexrgb(0x43454a, 1.0),
+            selected_border: hexrgb(0x64748b, 1.0),
         }
     } else {
         Dsw {
@@ -169,6 +175,9 @@ pub fn dsw(dark: bool) -> Dsw {
             inline_code: hexrgb(0xfafafa, 1.0),
             skeleton: hexrgb(0x000000, 0.04),
             mask_1: hexrgb(0x000000, 0.24),
+            sidebar_nav_hover: hexrgb(0xf1f3f5, 1.0),
+            sidebar_nav_active: hexrgb(0xebeef2, 1.0),
+            selected_border: hexrgb(0x94a3b8, 1.0),
         }
     }
 }
@@ -244,7 +253,7 @@ pub fn dsw_kit(dark: bool) -> Kit {
     k.c.surface_raised_hover = d.floating_hover;
     k.c.surface_float = d.toast_bg;
     k.c.surface_disabled = d.dimmed;
-    k.c.border_weak = d.border_l1;
+    k.c.border_weak = d.border_l3;
     k.c.border_hover = d.border_l3;
     k.c.border_active = d.blue;
     k.c.border_disabled = d.border_l1;
@@ -252,13 +261,13 @@ pub fn dsw_kit(dark: bool) -> Kit {
     k.c.text_weak = d.secondary;
     k.c.text_invert_strong = d.inverted_fg;
     k.c.icon_weaker = d.caption;
-    k.c.std_border = d.border_l3;
+    k.c.std_border = if dark { hexrgb(0x4a4a4e, 1.0) } else { hexrgb(0xd4d7dc, 1.0) };
     k.c.std_icon = d.menu_icon;
     k.c.std_icon_invert = d.inverted_fg;
     k.c.std_icon_strong = d.text;
     k.c.std_text = d.text;
 
-    k.radius = Radius { xs: 4.0, sm: 8.0, md: 12.0, lg: 16.0, xl: 20.0 };
+    k.radius = Radius { xs: 4.0, sm: 4.0, md: 12.0, lg: 16.0, xl: 20.0 };
     k.metrics.dialog = Some(DialogMetrics {
         radius: 28.0,
         padding: 20.0,

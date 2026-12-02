@@ -25,14 +25,14 @@ mod timeline;
 mod tools;
 mod trajectory;
 
-use crate::theme::{dsw, dsw_kit, hexrgb, type_s14, type_xs13, type_xxs12};
+use crate::theme::{dsw, dsw_kit, hexrgb, type_s14, type_s16, type_xs13, type_xxs12};
 use net::{Cmd, CommandOutcome, NetEvent, SessionInfo};
 use serde_json::json;
 use dsh_session::reduce;
 use dsh_session::reduce::{ApprovalInfo, RowKind, Timeline};
 use rune::tok::{self, type_};
 use rune::{
-    App, AppSpec, Color, Cursor, Cx, Drag, El, Phase, TextEdit, Tx, Waker, col, el,
+    App, AppSpec, Cursor, Cx, Drag, El, Phase, TextEdit, Tx, Waker, col, el,
     icon, row, spacer, text, text_input,
 };
 use rune_kit::{Dialog, Markdown};
@@ -423,6 +423,7 @@ pub(crate) struct State {
     pub(crate) dir_picker: settings_view::DirPickerUiState,
     pub(crate) plugins_ui: pages::PluginsUiState,
     pub(crate) schedule_ui: pages::ScheduleUiState,
+    pub(crate) sign_out_dialog_open: bool,
     pub(crate) math: rune_kit::math::Client,
     /// 待发送图片附件（composer 粘贴捕获）——发送后清空。
     pub(crate) pending_images: Vec<PendingImage>,
@@ -658,6 +659,7 @@ impl State {
             dir_picker: settings_view::DirPickerUiState::default(),
             plugins_ui: pages::PluginsUiState::default(),
             schedule_ui: pages::ScheduleUiState::default(),
+            sign_out_dialog_open: false,
             math: rune_kit::math::Client::default(),
             pending_images: Vec::new(),
             image_lightbox: None,
@@ -1126,6 +1128,7 @@ impl State {
 }
 
 pub(crate) fn close_all_popovers(s: &mut State) {
+    s.settings_ui.open_menu = None;
     s.account_menu_open = false;
     s.view_options_open = false;
     s.session_menu_open = None;
@@ -3041,6 +3044,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     preview_dialog(s, layers);
     workspace_delete_dialog(s, layers);
     perm_risk_dialog(s, layers);
+    sign_out_dialog(s, layers);
     feedback_dialog(s, layers);
     timeline::message_feedback_dialog(s, layers);
     image_lightbox_dialog(s, layers);
@@ -3196,6 +3200,8 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         || s.shortcuts_ui.open
         || s.dir_picker.open
         || s.plugins_ui.install_open
+        || s.sign_out_dialog_open
+        || s.settings_ui.perm_danger_confirm
         || s.delete_workspace.is_some()
         || s.perm_risk_pending.is_some()
         || s.preview.is_some()
@@ -3388,6 +3394,8 @@ fn workspace_delete_dialog(s: &State, layers: &mut Vec<El>) {
     let confirm_id = ws_id.clone();
     let body = col()
         .w_full()
+        .px(20.0)
+        .pb(20.0)
         .gap(12.0)
         .child(
             text(format!("将把“{title}”从工作区列表中移除。文件夹与会话记录会保留，其会话将显示在“未分组”下。"))
@@ -3471,91 +3479,311 @@ fn workspace_delete_dialog(s: &State, layers: &mut Vec<El>) {
         .build(&kit, layers);
 }
 
+pub(crate) fn push_headless_modal<F>(
+    key: &str,
+    label: &str,
+    width: f32,
+    radius: f32,
+    click_outside: bool,
+    panel_content: El,
+    on_close: F,
+    dark: bool,
+    layers: &mut Vec<El>,
+) where
+    F: Fn(&mut State) + Clone + 'static,
+{
+    let d = dsw(dark);
+    let kit = dsw_kit(dark);
+    let panel = kit.elevate(
+        panel_content
+            .key(format!("{key}-dialog"))
+            .role("dialog")
+            .label(label.to_string())
+            .w_full()
+            .max_w(width)
+            .shrink()
+            .min_h(0.0)
+            .radius(radius)
+            .clip_rounded(radius)
+            .fill(d.layer_2)
+            .border(0.5, d.border_l4)
+            .token_motion(kit.motion.overlay),
+        &kit.elevation.overlay,
+    );
+    let panel = panel.modal(true, on_close).modal_click_outside(click_outside);
+    layers.push(
+        el().key(format!("{key}-scrim"))
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(kit.c.scrim)
+            .token_motion(kit.motion.overlay)
+            .a11y_hidden(),
+    );
+    layers.push(
+        col()
+            .key(format!("{key}-layer"))
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(24.0)
+            .center()
+            .child(panel),
+    );
+}
+
 fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
-    let t = tok::theme(s.dark);
+    let from_settings = s.settings_ui.perm_danger_confirm;
+    let line_opt = s.perm_risk_pending.clone();
+    if !from_settings && line_opt.is_none() {
+        return;
+    }
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
-    let Some(line) = &s.perm_risk_pending else {
-        Dialog::new("perm-risk-dialog", "启用完全权限？").open(false).build(&kit, layers);
-        return;
-    };
-    let line_c = line.clone();
     let ack = s.perm_risk_ack;
-    let body = col()
+    let perm_rev = s
+        .settings_ui
+        .snapshot
+        .as_ref()
+        .and_then(|sn| sn.namespaces.get("permission"))
+        .map(|v| v.revision);
+    let body_copy = if from_settings && line_opt.is_none() {
+        "启用完全权限后，新会话将减少确认步骤，并且可以直接执行更多操作，包括敏感操作、文件修改或外部命令。仅建议在你信任后续任务时使用。"
+    } else {
+        "启用完全权限后，智能体将减少确认步骤，并且可以直接执行更多操作，包括敏感操作、文件修改或外部命令。仅建议在你信任当前任务时使用。"
+    };
+
+    let header = row()
+        .w_full()
+        .pt(22.0)
+        .pr(14.0)
+        .pb(12.0)
+        .pl(24.0)
+        .center_y()
+        .child(text("确认启用完全权限？").font(type_s16(500.0)).color(d.text))
+        .child(spacer())
+        .child(
+            row()
+                .key("perm-risk-close")
+                .role("button")
+                .label("关闭风险确认")
+                .focusable(true)
+                .w(28.0)
+                .h(28.0)
+                .radius(8.0)
+                .center()
+                .hover_fill(d.hover)
+                .child(icon(&icons::CLOSE, 14.0).color(d.secondary))
+                .on_press(|s: &mut State| {
+                    s.perm_risk_ack = false;
+                    s.perm_risk_pending = None;
+                    s.settings_ui.perm_danger_confirm = false;
+                }),
+        );
+
+    let warning = row()
         .w_full()
         .gap(10.0)
+        .child(el().pt(2.0).child(icon(&icons::WARNING_TRIANGLE, 18.0).color(d.error)))
         .child(
-            text("完全权限（Full access）会减少确认步骤，允许直接执行更多操作——包括写工作区外的文件与执行外部命令。仅在信任当前任务时启用。")
-                .font(type_::BODY)
-                .color(t.text)
-                .w_full()
+            text(body_copy)
+                .font(type_s14(400.0))
+                .color(d.secondary)
+                .grow(1.0)
+                .min_w(0.0)
                 .wrap(),
-        )
+        );
+
+    let checkbox = row().w_full().pt(20.0).child(
+        rune_kit::Checkbox::new(ack)
+            .label("我已了解风险，并愿意继续")
+            .on_toggle(|s: &mut State| s.perm_risk_ack = !s.perm_risk_ack)
+            .build(&kit),
+    );
+
+    let line_c = line_opt.clone();
+    let footer = row()
+        .w_full()
+        .px(24.0)
+        .pt(20.0)
+        .pb(24.0)
+        .gap(8.0)
+        .center_y()
+        .child(spacer())
         .child(
-            rune_kit::Checkbox::new(ack)
-                .label("我已了解风险，并愿意继续")
-                .on_toggle(|s: &mut State| s.perm_risk_ack = !s.perm_risk_ack)
-                .build(&kit),
+            row()
+                .key("perm-risk-cancel")
+                .role("button")
+                .label("取消权限切换")
+                .focusable(true)
+                .h(36.0)
+                .min_w(72.0)
+                .px(14.0)
+                .radius(12.0)
+                .center()
+                .border(0.5, d.border_l3)
+                .hover_fill(d.hover)
+                .child(text("取消").font(type_s14(400.0)).color(d.text))
+                .on_press(|s: &mut State| {
+                    s.perm_risk_ack = false;
+                    s.perm_risk_pending = None;
+                    s.settings_ui.perm_danger_confirm = false;
+                }),
         )
         .child(
             row()
-                .gap(8.0)
+                .key("perm-risk-confirm")
+                .role("button")
+                .label("确认启用完全权限")
+                .focusable(ack)
+                .h(36.0)
+                .min_w(136.0)
+                .px(14.0)
+                .radius(12.0)
+                .center()
+                .fill(if ack { d.brand_primary } else { d.brand_primary.alpha(0.35) })
+                .hover_fill(if ack { d.brand_primary_hover } else { d.brand_primary.alpha(0.35) })
                 .child(
-                    row()
-                        .key("perm-risk-confirm")
-                        .role("button")
-                        .label("确认启用完全权限")
-                        .focusable(ack)
-                        .h(28.0)
-                        .px(12.0)
-                        .radius(6.0)
-                        .center_y()
-                        .fill(if ack { tok::accent(2, s.dark).alpha(0.75) } else { t.control_off.alpha(0.35) })
-                        .child(
-                            text("确认启用")
-                                .font(type_::LABEL)
-                                .color(if ack { Color::WHITE } else { d.tertiary }),
-                        )
-                        .on_press(move |s: &mut State| {
-                            if !s.perm_risk_ack {
-                                return;
-                            }
-                            if let Some(sid) = s.selected.clone() {
-                                s.send(Cmd::RunCommand { session_id: sid, line: line_c.clone() });
-                            }
-                            s.perm_risk_ack = false;
-                            s.perm_risk_pending = None;
-                        }),
+                    text("启用完全权限")
+                        .font(type_s14(500.0))
+                        .color(d.inverted_fg),
                 )
-                .child(
-                    row()
-                        .key("perm-risk-cancel")
-                        .role("button")
-                        .label("取消权限切换")
-                        .focusable(true)
-                        .h(28.0)
-                        .px(12.0)
-                        .radius(6.0)
-                        .center_y()
-                        .fill(t.control_off.alpha(0.5))
-                        .child(text("取消").font(type_::LABEL).color(t.text))
-                        .on_press(|s: &mut State| {
-                            s.perm_risk_ack = false;
-                            s.perm_risk_pending = None;
-                        }),
-                ),
+                .on_press(move |s: &mut State| {
+                    if !s.perm_risk_ack {
+                        return;
+                    }
+                    if from_settings && line_c.is_none() {
+                        s.default_permission = "danger-full-access".to_string();
+                        save_settings(s);
+                        s.send(Cmd::MutateSettings {
+                            ns: "permission".into(),
+                            ops: json!([{"op": "set", "path": ["defaultPreset"], "value": "danger-full-access"}]),
+                            expected_revision: perm_rev,
+                        });
+                    } else if let Some(line) = &line_c
+                        && let Some(sid) = s.selected.clone()
+                    {
+                        s.send(Cmd::RunCommand { session_id: sid, line: line.clone() });
+                    }
+                    s.perm_risk_ack = false;
+                    s.perm_risk_pending = None;
+                    s.settings_ui.perm_danger_confirm = false;
+                }),
         );
-    Dialog::new("perm-risk-dialog", "启用完全权限？")
-        .open(true)
-        .fit()
-        .width(420.0)
-        .close_label("关闭风险确认")
-        .on_close(|s: &mut State| {
+
+    let panel_content = col()
+        .w_full()
+        .child(header)
+        .child(col().w_full().px(24.0).pt(8.0).child(warning).child(checkbox))
+        .child(footer);
+
+    push_headless_modal(
+        "perm-risk",
+        "确认启用完全权限？",
+        440.0,
+        28.0,
+        true,
+        panel_content.into(),
+        |s: &mut State| {
             s.perm_risk_ack = false;
             s.perm_risk_pending = None;
-        })
-        .child(body)
-        .build(&kit, layers);
+            s.settings_ui.perm_danger_confirm = false;
+        },
+        s.dark,
+        layers,
+    );
+}
+
+fn sign_out_dialog(s: &State, layers: &mut Vec<El>) {
+    if !s.sign_out_dialog_open {
+        return;
+    }
+    let d = dsw(s.dark);
+    let header = row()
+        .w_full()
+        .pt(22.0)
+        .pr(14.0)
+        .pb(12.0)
+        .pl(24.0)
+        .center_y()
+        .child(text("退出登录").font(type_s16(500.0)).color(d.text))
+        .child(spacer())
+        .child(
+            row()
+                .key("sign-out-close")
+                .role("button")
+                .label("关闭退出登录确认")
+                .focusable(true)
+                .w(28.0)
+                .h(28.0)
+                .radius(8.0)
+                .center()
+                .hover_fill(d.hover)
+                .child(icon(&icons::CLOSE, 14.0).color(d.secondary))
+                .on_press(|s: &mut State| s.sign_out_dialog_open = false),
+        );
+    let body = col().w_full().px(24.0).pt(4.0).child(
+        text("退出登录不会丢失任何数据，你仍可以登录此账号。")
+            .font(type_s14(400.0))
+            .color(d.secondary)
+            .w_full()
+            .wrap(),
+    );
+    let footer = row()
+        .w_full()
+        .px(24.0)
+        .pt(20.0)
+        .pb(24.0)
+        .gap(8.0)
+        .center_y()
+        .child(spacer())
+        .child(
+            row()
+                .key("sign-out-cancel")
+                .role("button")
+                .label("取消退出登录")
+                .focusable(true)
+                .h(36.0)
+                .min_w(72.0)
+                .px(14.0)
+                .radius(12.0)
+                .center()
+                .border(0.5, d.border_l3)
+                .hover_fill(d.hover)
+                .child(text("取消").font(type_s14(400.0)).color(d.text))
+                .on_press(|s: &mut State| s.sign_out_dialog_open = false),
+        )
+        .child(
+            row()
+                .key("sign-out-confirm")
+                .role("button")
+                .label("确认退出登录")
+                .focusable(true)
+                .h(36.0)
+                .min_w(88.0)
+                .px(14.0)
+                .radius(12.0)
+                .center()
+                .fill(d.brand_primary)
+                .hover_fill(d.brand_primary_hover)
+                .child(text("退出登录").font(type_s14(500.0)).color(d.inverted_fg))
+                .on_press(|s: &mut State| {
+                    s.sign_out_dialog_open = false;
+                    s.send(Cmd::AccountSignOut);
+                }),
+        );
+    let panel_content = col().w_full().child(header).child(body).child(footer);
+    push_headless_modal(
+        "sign-out",
+        "退出登录",
+        380.0,
+        28.0,
+        true,
+        panel_content.into(),
+        |s: &mut State| s.sign_out_dialog_open = false,
+        s.dark,
+        layers,
+    );
 }
 
 fn feedback_dialog(s: &State, layers: &mut Vec<El>) {
@@ -3670,6 +3898,8 @@ fn feedback_dialog(s: &State, layers: &mut Vec<El>) {
 
     let body = col()
         .w_full()
+        .px(20.0)
+        .pb(20.0)
         .gap(12.0)
         .child(text("帮助我们改进 DeepSeek Harness。").font(type_xs13(400.0)).color(d.secondary))
         .child(cats)
@@ -3717,6 +3947,8 @@ fn image_lightbox_dialog(s: &State, layers: &mut Vec<El>) {
     );
     let body = col()
         .w_full()
+        .px(20.0)
+        .pb(20.0)
         .gap(10.0)
         .child(row().w_full().center().child(frame))
         .child(
@@ -3787,6 +4019,8 @@ fn preview_dialog(s: &State, layers: &mut Vec<El>) {
     let path_c = path.clone();
     let body = col()
         .w_full()
+        .px(20.0)
+        .pb(20.0)
         .gap(8.0)
         .child(
             row()
@@ -4709,6 +4943,50 @@ fn settings_scene(s: &mut State) {
             revision: 2,
         },
     );
+    namespaces.insert(
+        "llm".into(),
+        net::SettingsNamespaceView {
+            ns: "llm".into(),
+            auto_generate: false,
+            value: json!({
+                "deepseek": {"baseURL": "https://api.deepseek.com"},
+                "stepfun": {"baseURL": "https://api.stepfun.com/v1"},
+                "openai": {"baseURL": "https://api.openai.com/v1"}
+            }),
+            base: None,
+            user: None,
+            secrets: vec![],
+            revision: 1,
+        },
+    );
+    namespaces.insert(
+        "web-search-deepseek".into(),
+        net::SettingsNamespaceView {
+            ns: "web-search-deepseek".into(),
+            auto_generate: false,
+            value: json!({
+                "apiKeyEnv": "DEEPSEEK_API_KEY",
+                "baseURL": "https://api.deepseek.com",
+                "maxUses": 10
+            }),
+            base: None,
+            user: None,
+            secrets: vec![],
+            revision: 1,
+        },
+    );
+    namespaces.insert(
+        "agent-loop".into(),
+        net::SettingsNamespaceView {
+            ns: "agent-loop".into(),
+            auto_generate: false,
+            value: json!({"maxParallelToolCalls": 4}),
+            base: None,
+            user: None,
+            secrets: vec![],
+            revision: 1,
+        },
+    );
     s.settings_ui.snapshot = Some(net::SettingsSnapshot {
         writable: true,
         has_document: true,
@@ -4731,7 +5009,123 @@ fn settings_scene(s: &mut State) {
             declared: true,
             error: None,
         },
+        net::ConfigurableProvider {
+            provider: "openai".into(),
+            display_name: "OpenAI".into(),
+            settings_ns: "llm".into(),
+            settings_path: vec!["openai".into()],
+            declared: true,
+            error: None,
+        },
     ];
+    s.settings_ui.credentials.insert(
+        "DEEPSEEK_API_KEY".into(),
+        net::CredentialStatus {
+            configured: true,
+            source: Some("keychain".into()),
+            writable: true,
+        },
+    );
+    s.settings_ui.credentials.insert(
+        "STEPFUN_API_KEY".into(),
+        net::CredentialStatus {
+            configured: false,
+            source: None,
+            writable: true,
+        },
+    );
+    s.settings_ui.credentials.insert(
+        "OPENAI_API_KEY".into(),
+        net::CredentialStatus {
+            configured: false,
+            source: None,
+            writable: true,
+        },
+    );
+    s.plugins_ui.inventory = Some(net::PluginInventorySnapshotDto {
+        management_available: true,
+        entries: vec![
+            net::PluginEntryDto {
+                entry_id: "inv-global-web".into(),
+                module_name: "@deepseek-ai/dsh-host-web-search".into(),
+                title: "网页搜索提供方".into(),
+                description: "注册 DeepSeek 网页搜索宿主接口".into(),
+                error: None,
+                enabled: true,
+                fiber_phase: Some("active".into()),
+                patch_id: None,
+                read_only_reason: None,
+            },
+            net::PluginEntryDto {
+                entry_id: "inv-global-inv".into(),
+                module_name: "@deepseek-ai/dsh-host-plugin-inventory".into(),
+                title: "插件清单服务".into(),
+                description: "向设置与扩展界面公开模块状态".into(),
+                error: None,
+                enabled: true,
+                fiber_phase: Some("active".into()),
+                patch_id: None,
+                read_only_reason: None,
+            },
+        ],
+        agent_presets: vec![
+            net::InventoryPresetDto {
+                id: "standard".into(),
+                name: "Standard".into(),
+                is_default: true,
+                broken: None,
+                rows: vec![
+                    net::InventoryPresetRowDto {
+                        entry_id: Some("e-persona".into()),
+                        module_name: "@deepseek-ai/dsh-persona".into(),
+                        title: String::new(),
+                        description: "加载平台内置系统角色与人格设定".into(),
+                        error: None,
+                        enabled: "true".into(),
+                        condition: None,
+                        fiber_phase: Some("active".into()),
+                    },
+                    net::InventoryPresetRowDto {
+                        entry_id: Some("e-bash".into()),
+                        module_name: "@deepseek-ai/dsh-tool-bash".into(),
+                        title: String::new(),
+                        description: "POSIX Shell 沙盒执行工具".into(),
+                        error: None,
+                        enabled: "false".into(),
+                        condition: None,
+                        fiber_phase: None,
+                    },
+                    net::InventoryPresetRowDto {
+                        entry_id: Some("e-pwsh".into()),
+                        module_name: "@deepseek-ai/dsh-tool-pwsh".into(),
+                        title: String::new(),
+                        description: "Windows PowerShell 命令执行工具".into(),
+                        error: None,
+                        enabled: "true".into(),
+                        condition: None,
+                        fiber_phase: Some("active".into()),
+                    },
+                    net::InventoryPresetRowDto {
+                        entry_id: Some("e-fs".into()),
+                        module_name: "@deepseek-ai/dsh-tool-fs".into(),
+                        title: String::new(),
+                        description: "工作区文件读写与增量编辑工具".into(),
+                        error: None,
+                        enabled: "true".into(),
+                        condition: None,
+                        fiber_phase: Some("active".into()),
+                    },
+                ],
+            },
+            net::InventoryPresetDto {
+                id: "ptc".into(),
+                name: "PTC".into(),
+                is_default: false,
+                broken: None,
+                rows: vec![],
+            },
+        ],
+    });
     s.settings_ui.account_state = Some(net::AccountStateDto {
         status: "credential-stored".into(),
         usage_url: "https://platform.deepseek.com/usage".into(),
@@ -4744,10 +5138,131 @@ fn settings_scene(s: &mut State) {
     });
 }
 
+fn permrisk_scene(s: &mut State) {
+    demo_scene(s);
+    s.perm_risk_pending = Some("__default__".into());
+    s.perm_risk_ack = false;
+}
+
+fn modelsel_long_scene(s: &mut State) {
+    modelsel_scene(s);
+    s.catalog = Some(net::CatalogInfo {
+        default_spec: Some("deepseek-account/deepseek-v4-pro".into()),
+        groups: vec![
+            net::CatalogGroup {
+                id: "deepseek-account".into(),
+                name: "DeepSeek 账户".into(),
+                models: vec![
+                    net::CatalogModel { id: "deepseek-v4-pro".into(), name: "DeepSeek V4 Pro".into(), efforts: vec![("low".into(), "低".into()), ("medium".into(), "中".into()), ("high".into(), "高".into())], default_effort: Some("medium".into()) },
+                    net::CatalogModel { id: "deepseek-v4-fast".into(), name: "DeepSeek V4 Fast".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "deepseek-r2".into(), name: "DeepSeek R2".into(), efforts: vec![("medium".into(), "中".into()), ("high".into(), "高".into())], default_effort: Some("high".into()) },
+                ],
+            },
+            net::CatalogGroup {
+                id: "deepseek-official".into(),
+                name: "DeepSeek 官方".into(),
+                models: vec![
+                    net::CatalogModel { id: "deepseek-chat".into(), name: "DeepSeek Chat".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "deepseek-reasoner".into(), name: "DeepSeek Reasoner".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "deepseek-coder".into(), name: "DeepSeek Coder".into(), efforts: vec![], default_effort: None },
+                ],
+            },
+            net::CatalogGroup {
+                id: "minimax-cn".into(),
+                name: "MiniMax".into(),
+                models: vec![
+                    net::CatalogModel { id: "MiniMax-M3".into(), name: "MiniMax-M3".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "MiniMax-M2.7".into(), name: "MiniMax-M2.7".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "MiniMax-M3.1-Flash".into(), name: "MiniMax-M3.1-Flash".into(), efforts: vec![], default_effort: None },
+                ],
+            },
+            net::CatalogGroup {
+                id: "openai".into(),
+                name: "OpenAI".into(),
+                models: vec![
+                    net::CatalogModel { id: "gpt-6-luna".into(), name: "GPT-6 Luna".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "gpt-6.1-sol".into(), name: "GPT-6.1 Sol".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "gpt-6-astra".into(), name: "GPT-6 Astra".into(), efforts: vec![], default_effort: None },
+                ],
+            },
+            net::CatalogGroup {
+                id: "stepfun".into(),
+                name: "StepFun".into(),
+                models: vec![
+                    net::CatalogModel { id: "step-5".into(), name: "Step 5".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "step-5-preview".into(), name: "Step 5 Preview".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "step-4-turbo".into(), name: "Step 4 Turbo".into(), efforts: vec![], default_effort: None },
+                ],
+            },
+            net::CatalogGroup {
+                id: "xiaomi-token-plan-cn".into(),
+                name: "xiaomi-token-plan-cn".into(),
+                models: vec![
+                    net::CatalogModel { id: "mimo-v2.6-flash".into(), name: "MiMo-V2.6-Flash".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "mimo-v2.6-pro".into(), name: "MiMo-V2.6-Pro".into(), efforts: vec![], default_effort: None },
+                    net::CatalogModel { id: "mimo-code-2".into(), name: "MiMo-Code-2".into(), efforts: vec![], default_effort: None },
+                ],
+            },
+        ],
+    });
+    s.model_open = true;
+    s.model_menu_pane = ModelMenuPane::Model;
+}
+
+fn settings_plugins_scene(s: &mut State) {
+    settings_scene(s);
+    s.settings_nav = "内置插件".into();
+}
+
+fn settings_models_scene(s: &mut State) {
+    settings_scene(s);
+    s.settings_nav = "模型".into();
+    s.settings_ui.editing_provider = Some("deepseek".into());
+}
+
+fn settings_account_scene(s: &mut State) {
+    settings_scene(s);
+    s.settings_nav = "账号与余额".into();
+}
+
+fn settings_presets_scene(s: &mut State) {
+    settings_scene(s);
+    s.settings_nav = "Agent 预设".into();
+}
+
 fn plugins_scene(s: &mut State) {
-    hero_scene(s);
+    settings_scene(s);
+    s.settings_open = false;
+    if let Some(sn) = &mut s.settings_ui.snapshot {
+        sn.namespaces.insert(
+            "pwsh-sandbox".into(),
+            net::SettingsNamespaceView {
+                ns: "pwsh-sandbox".into(),
+                auto_generate: false,
+                value: json!({"timeoutMs": 30000, "maxOutputBytes": 1048576}),
+                base: None,
+                user: None,
+                secrets: vec![],
+                revision: 1,
+            },
+        );
+        sn.namespaces.insert(
+            "subagent".into(),
+            net::SettingsNamespaceView {
+                ns: "subagent".into(),
+                auto_generate: false,
+                value: json!({"maxDepth": 2, "maxActiveSubagents": 4}),
+                base: None,
+                user: None,
+                secrets: vec![],
+                revision: 1,
+            },
+        );
+    }
     seed_non_hero_session(s, "插件管理预览");
     s.view_plugins = true;
+    s.plugins_ui.selected_bundle = None;
+    s.plugins_ui.selected_official = None;
     s.plugins_ui.bundles = Some(vec![
         net::BundleInfoDto {
             name: "dsh-plugin-git".into(),
@@ -4812,7 +5327,7 @@ fn plugins_scene(s: &mut State) {
             overrides: vec![],
         },
     ]);
-    s.plugins_ui.selected_bundle = Some("dsh-plugin-git".into());
+    s.plugins_ui.selected_bundle = None;
     s.plugins_ui.plugins = vec![
         net::PluginEntryDto {
             entry_id: "entry-git-status".into(),
@@ -4919,7 +5434,11 @@ fn shortcuts_scene(s: &mut State) {
 fn dirpicker_scene(s: &mut State) {
     hero_scene(s);
     s.dir_picker.open = true;
-    s.dir_picker.selected_path = "C:/projects/dsh-desktop".into();
+    s.dir_picker.selected_path = "C:/projects/dsh-desktop/apps".into();
+    s.dir_picker.preview_children = Some((
+        "C:/projects/dsh-desktop/apps".into(),
+        vec!["dsh-shell".into(), "spike-shell".into()],
+    ));
     s.dir_picker.listing = Some(net::DirPickerListing {
         path: "C:/projects/dsh-desktop".into(),
         home: "C:/Users/demo".into(),
@@ -4949,10 +5468,16 @@ let spec = AppSpec::<State> {
             ("replay", replay_scene),
             ("markdown", markdown_scene),
             ("modelsel", modelsel_scene),
+            ("modelsel-long", modelsel_long_scene),
+            ("permrisk", permrisk_scene),
             ("trajectory", trajectory_scene),
             ("rightbar", rightbar_scene),
             ("rightbar-diff", rightbar_diff_scene),
             ("settings", settings_scene),
+            ("settings-plugins", settings_plugins_scene),
+            ("settings-models", settings_models_scene),
+            ("settings-account", settings_account_scene),
+            ("settings-presets", settings_presets_scene),
             ("plugins", plugins_scene),
             ("schedules", schedules_scene),
             ("shortcuts", shortcuts_scene),

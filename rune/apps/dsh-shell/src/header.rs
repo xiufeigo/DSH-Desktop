@@ -136,7 +136,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
         .child(text(ws_label).font(type_xs13(500.0)).color(d.text))
         .child(icon(&icons::CHEVRON_DOWN, 14.0).color(d.tertiary));
 
-    let mut ws_menu = col().w(260.0).py(4.0).gap(2.0);
+    let mut ws_menu = col().w(260.0).max_h(360.0).shrink().min_h(0.0).py(4.0).gap(2.0);
     if s.workspaces.is_empty() {
         ws_menu = ws_menu.child(
             row().px(10.0).py(6.0).child(
@@ -335,7 +335,14 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
         .placement(Placement::BottomStart)
         .gutter(6.0)
         .padding(4.0)
-        .child(preset_menu)
+        .child(
+            col()
+                .w(280.0)
+                .max_h(360.0)
+                .shrink()
+                .min_h(0.0)
+                .child(rune_kit::popover::fit_scroll(preset_menu)),
+        )
         .on_close(|s: &mut State| s.hero_preset_open = false)
         .build(&kit, layers)
         .role("button")

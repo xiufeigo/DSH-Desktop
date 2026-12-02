@@ -3,8 +3,8 @@
 //! dsh-client-ui-plan / dsh-client-ui-permission-presets / dsh-client-ui-subagent）。
 
 use crate::icons;
-use crate::net::{Cmd, GoalActionKind};
-use crate::theme::{dsw, dsw_kit, hexrgb, type_s14, type_xs13, type_xxs12};
+use crate::net::{self, Cmd, GoalActionKind};
+use crate::theme::{dsw, dsw_kit, hexrgb, type_s14, type_t11, type_xs13, type_xxs12};
 use crate::{
     ModelMenuPane, QuestionCard, State, StatsPopover, UploadStatus, Waterfall, active_at_token,
     attach_image, attach_pending, close_all_popovers, fmt_tokens, format_mention,
@@ -1558,7 +1558,14 @@ fn permission_chip(s: &State, layers: &mut Vec<El>) -> El {
         .placement(Placement::TopStart)
         .gutter(8.0)
         .padding(4.0)
-        .child(menu)
+        .child(
+            col()
+                .w(260.0)
+                .max_h(320.0)
+                .shrink()
+                .min_h(0.0)
+                .child(rune_kit::popover::fit_scroll(menu)),
+        )
         .on_close(|s: &mut State| s.perm_menu_open = false)
         .build(&kit, layers)
         .role("button")
@@ -2228,7 +2235,13 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
     }
     trigger = trigger.child(icon(&icons::CHEVRON_DOWN, 12.0).color(d.tertiary));
 
-    let mut body = col().w_full().min_w(0.0);
+    let mut body = col()
+        .min_w(240.0)
+        .max_w(420.0)
+        .max_h(360.0)
+        .shrink()
+        .min_h(0.0)
+        .clip_rounded(12.0);
     match s.model_menu_pane {
         ModelMenuPane::Root => {
             body = body.child(
@@ -2269,15 +2282,22 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                                     .grow(1.0)
                                     .min_w(0.0)
                                     .color(d.text)
-                                    .placeholder("搜索模型", d.caption)
+                                    .placeholder("搜索模型…", d.caption)
                                     .on_edit(|s: &mut State| &mut s.model_search_edit),
                             ),
                     )
-                    .child(el().w_full().h(1.0).mb(4.0).fill(d.border_l1));
+                    .child(el().w_full().h(1.0).mb(2.0).fill(d.border_l1));
             }
+            let mut ordered_groups: Vec<(usize, &net::CatalogGroup)> =
+                cat.groups.iter().enumerate().collect();
+            ordered_groups.sort_by_key(|(idx, g)| match g.id.as_str() {
+                "deepseek-account" => (0u8, *idx),
+                "deepseek-official" => (1u8, *idx),
+                _ => (2u8, *idx),
+            });
             let mut groups_el = col().w_full().min_w(0.0);
             let mut visible_count = 0usize;
-            for (gi, g) in cat.groups.iter().enumerate() {
+            for (gi, g) in ordered_groups {
                 let mut matched: Vec<(usize, (u8, usize))> = g
                     .models
                     .iter()
@@ -2293,13 +2313,20 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                 if !query.is_empty() {
                     matched.sort_by_key(|(mi, rk)| (*rk, *mi));
                 }
-                if gi > 0 && visible_count > 0 {
-                    groups_el = groups_el.child(el().w_full().h(1.0).mt(4.0).mb(4.0).fill(d.border_l1));
+                if visible_count > 0 {
+                    groups_el = groups_el.child(el().w_full().h(1.0).mt(3.0).mb(3.0).fill(d.border_l1));
                 }
+                let g_label = if !g.name.is_empty() {
+                    g.name.clone()
+                } else if g.id == "deepseek-account" {
+                    "DeepSeek 账号".to_string()
+                } else {
+                    g.id.clone()
+                };
                 groups_el = groups_el.child(
-                    row().w_full().h(26.0).px(8.0).center_y().child(
-                        text(if g.name.is_empty() { g.id.clone() } else { g.name.clone() })
-                            .font(type_xxs12(400.0))
+                    row().w_full().px(8.0).pt(4.0).pb(2.0).center_y().child(
+                        text(g_label)
+                            .font(type_t11(500.0))
                             .color(d.tertiary),
                     ),
                 );
@@ -2398,7 +2425,7 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                         ),
                     );
                 }
-                body = body.child(rows);
+                body = body.child(rune_kit::popover::fit_scroll(rows));
             }
         }
     }

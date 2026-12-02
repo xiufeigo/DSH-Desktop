@@ -125,23 +125,82 @@ if sk:
     step('B4 skill completion refill', v.startswith('/') and ' ' in v, repr(v[:40]))
 
 # ============ C. @ 文件提及 ============
-type_composer('@car', settle=2.0)
-atc = texts(lambda n: 'Cargo.toml' in (n or ''))
-step('C1 @mention candidates', len(atc) >= 1, atc[:2])
-# 回填闭环
-# 前缀锁定补全候选（label 是「引用 <path>」）——宽松子串会误中时间线
-# 工具行文件 chip（实证：'Read the file Cargo.toml in' 抢走点击，C2 假败）。
-# session 候选也含「引用」前缀（引用会话 …）——排他锁定文件候选
-# （引用 <path> 空格分隔），且回填必须是文件 mention 非 @[](dsh-session:)。
-atbtn = buttons(lambda n: (n or '').startswith('引用 ') and not (n or '').startswith('引用会话') and 'Cargo' in n)
+type_composer('@', settle=2.0)
+# 锁定文件候选（label 是「引用 <path>」，排除会话候选「引用会话 …」），不绑定特定工作区文件名。
+atbtn = buttons(lambda n: (n or '').startswith('引用 ') and not (n or '').startswith('引用会话'))
+step('C1 @mention candidates', len(atbtn) >= 1, [b.element_info.name[:40] for b in atbtn[:2]])
+# 回填闭环：文件补全以空格结尾，文件夹补全以 `/` 结尾继续下钻（非 @[](dsh-session:)）。
 if atbtn:
-    invoke(atbtn[0]); time.sleep(0.8)
+    files = [b for b in atbtn if '.' in (b.element_info.name or '').rsplit('/', 1)[-1]]
+    invoke(files[0] if files else atbtn[0]); time.sleep(0.8)
     v = composer_value() or ''
-    step('C2 @mention refill closed-loop', v.startswith('@') and len(v) > 6 and v.endswith(' ') and 'dsh-session:' not in v, repr(v[:40]))
+    if v.endswith('/'):
+        sub = buttons(lambda n: (n or '').startswith('引用 ') and not (n or '').startswith('引用会话'))
+        if sub:
+            sub_files = [b for b in sub if '.' in (b.element_info.name or '').rsplit('/', 1)[-1]]
+            invoke(sub_files[0] if sub_files else sub[0]); time.sleep(0.8)
+            v = composer_value() or ''
+    step('C2 @mention refill closed-loop', v.startswith('@') and len(v) > 3 and (v.endswith(' ') or v.endswith('/')) and 'dsh-session:' not in v, repr(v[:40]))
 else:
     step('C2 @mention refill closed-loop', False, 'candidate button not found')
 
 type_composer('', settle=0.5)
+
+def scroll_settings_bottom():
+    """通过 UIA IScrollItemProvider::ScrollIntoView 逐屏向下揭示设置内容（禁全局键盘注入）。"""
+    seen = set()
+    for _ in range(15):
+        refresh()
+        cur_texts = texts(lambda _: True)
+        has_d2 = len([t for t in cur_texts if 'React' in t or '兼容层' in t]) >= 2
+        has_d3 = len([t for t in cur_texts if '报错' in t or '未启动' in t or '按需' in t]) >= 1
+        if has_d2 and has_d3:
+            return True
+        sc = []
+        try:
+            sc = [d for d in win.descendants() if (d.element_info.name or '') == '设置内容']
+        except Exception:
+            sc = []
+        if not sc:
+            return False
+        picked = None
+        try:
+            kids = list(sc[0].descendants())
+        except Exception:
+            kids = []
+        for k in reversed(kids):
+            try:
+                si = k.iface_scroll_item
+            except Exception:
+                continue
+            ident = (
+                k.element_info.control_type or '',
+                k.element_info.name or '',
+                k.element_info.automation_id or '',
+            )
+            if ident not in seen:
+                picked = (k, si, ident)
+                break
+        if picked is None:
+            # All current children were tried; retry the very last one once in case viewport hasn't settled
+            for k in reversed(kids):
+                try:
+                    si = k.iface_scroll_item
+                    picked = (k, si, None)
+                    break
+                except Exception:
+                    continue
+        if picked is None:
+            return False
+        _, si, ident = picked
+        if ident is not None:
+            seen.add(ident)
+        try:
+            si.ScrollIntoView()
+        except Exception:
+            return False
+        time.sleep(0.25)
+    return False
 
 # ============ D. 设置面（React 兼容层）============
 # 官方左下角双态：未登录是设置行直接开面板；已登录点开上弹 AccountMenu，点「设置」进设置面板。
@@ -155,6 +214,10 @@ if gear:
         mis = [d for d in win.descendants(control_type='MenuItem') if (d.element_info.name or '') == '设置']
         if mis:
             invoke(mis[0]); time.sleep(1.0)
+    # 通用设置 1:1 改为普通设置行（非固定底栏），先滚到底部使 React 兼容层进入可视范围。
+    scroll_settings_bottom()
+    time.sleep(0.4)
+    refresh()
     dlg = texts(lambda n: 'React' in (n or '') or '兼容层' in (n or ''))
     step('D2 settings dialog + compat-layer copy', len(dlg) >= 2, dlg[:2])
     hint = texts(lambda n: '报错' in (n or '') or '未启动' in (n or '') or '按需' in (n or ''))

@@ -579,7 +579,7 @@ pub(crate) fn terminal_view(
         .placement(Placement::BottomEnd)
         .gutter(6.0)
         .padding(4.0)
-        .child(pop_col)
+        .child(rune_kit::popover::fit_scroll(pop_col).max_h(300.0))
         .on_close(move |s: &mut State| {
             let Some(sid) = s.selected.clone() else { return };
             if let Some(t) = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx) {

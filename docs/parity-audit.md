@@ -533,3 +533,21 @@ composer（官方布局全选择器/附件/拖拽/粘贴/历史召回）、侧�
 - Browser OAuth login & optional React compat view launch the system browser on demand (zero background Electron/Chromium tax).
 - Native folder picker (`tx.open_folder`) remains available as a fallback button inside the directory browser dialog.
 - Remote JPEG user avatar fetching (requires TLS client dependency) uses clean initial-letter circular avatars; editable-input inline `@mention` pills and intra-group drag-reorder remain documented Rune widget boundaries.
+
+## Wave 5.5 — 1:1 DSH Web Layout Polish & Wire Alignment
+
+### Wire Schema Fixes
+- **`credentials/describe` POSIX env-var ref schema** (`dsh-api-settings-controller/lib/index.js:55-68`): Host enforces `^[A-Za-z_][A-Za-z0-9_]*$` and at most 64 refs per request. `net.rs` now filters via `is_valid_credential_ref`, derives `derive_key_ref`, batches in `chunks(64)`, and `settings_view.rs` / `pages.rs` validate credential keys before invoking `credentials/{describe,set,unset}` (resolving `llm` `"llm-pi-ai"` and `web-search-deepseek` `"apiKeyEnv"` cleanly).
+- **`schedule/update` payload alignment**: `strip_schedule_expected_fields` strips catalog-only `sessionId`/`status`/`lastDelivery` from `expected`, handles idempotent `{updated: false, record}` responses cleanly, and `normalize_schedule_time_hms` ensures `HH:mm:ss` format for `daily`/`weekly` rules.
+
+### Rune / `rune-kit` Layout & UIA Findings
+- **`Dialog::fit` body padding**: `Dialog::build` adds padding only to header, not body; body containers in modals require explicit horizontal/bottom padding (`.px(20.0).pb(20.0)`) or headless `push_headless_modal` so controls do not touch 28px corner arcs.
+- **Popover scrolling & border**: Intermediate columns between `Popover` body and `fit_scroll` must carry `.shrink().min_h(0.0)` and `.clip_rounded(r)` for bounded scrollable popovers; `Kit::alpha(k.c.std_border, 0.5)` requires an opaque base `k.c.std_border` (`#d4d7dc` light / `#4a4a4e` dark) to yield a soft hairline surface border.
+- **Settings & Pages 1:1 parity**: Headless `800×640` Settings modal (unified surface without a vertical splitter, left nav with `"设置"` heading, 13 flat divider General rows with normal scrolling `React 兼容层`, inline-expanding Models cards, Built-in Plugins 2-col inventory grid, Agent Presets 2-col cards), borderless flat-hover `Plugins` 2-group list (`官方` host-plane config forms + `已安装`), responsive flex master-detail `Schedules` split, 2-column Miller `DirPicker` (`680×500`), `480×600` `Shortcuts`, `440px` `RiskConfirmation`, and `380px` `SignOutDialog`.
+- **Windows UIA scroll mechanics**: `accesskit_windows` implements `IScrollItemProvider` (`ScrollIntoView()`) on children of `.scroll(...)` viewports (revealed iteratively via `accesskit_consumer::common_filter`) rather than `IScrollProvider`.
+
+### Wave 5.5 Verification
+- `cargo test -p dsh-session -p dsh-shell`: **44/44 + 27/27 passed**, 0 compiler warnings; `cargo build -p dsh-shell` succeeded with 0 warnings.
+- Headless `--snap` visual verification (`--theme light|dark --settle --scale 1`): 13/13 scenes inspected spotless (`permrisk`, `modelsel-long`, `settings` light/dark, `settings-plugins`, `settings-models`, `settings-account`, `settings-presets`, `plugins`, `schedules`, `shortcuts`, `dirpicker`, `demo`).
+- `python rune/scripts/uia-verify/run_batch.py`: **BATCH RESULT: 4/4** (`build`, `pin/archive` 8/8, `@session` 2/2, `interact_full` 16/16 + `F1` skipped).
+- Live smoke (`DSH_SHELL_SMOKE=1`, `DSH_SHELL_SMOKE_MODEL="stepfun/step-5"`): exited `SMOKE_RC=0` with `turn/end reason.kind=completed`.

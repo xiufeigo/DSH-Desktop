@@ -2136,23 +2136,75 @@ fn update_settings(port: u16, cookie: &str, ns: &str, patch: &Value, expected_re
     parse_settings_ns(&v).ok_or_else(|| format!("settings/update({ns}): unexpected response {}", preview(&v, 180)))
 }
 
+pub(crate) fn is_valid_credential_ref(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub(crate) fn derive_key_ref(provider: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = true;
+    for ch in provider.to_ascii_uppercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    let base = if trimmed.is_empty() {
+        "PROVIDER".to_string()
+    } else if trimmed.as_bytes()[0].is_ascii_digit() {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    format!("{base}_API_KEY")
+}
+
+pub(crate) fn strip_schedule_expected_fields(expected: &Value) -> Value {
+    let Some(obj) = expected.as_object() else {
+        return expected.clone();
+    };
+    let mut clean = obj.clone();
+    clean.remove("sessionId");
+    clean.remove("status");
+    clean.remove("lastDelivery");
+    Value::Object(clean)
+}
+
 fn describe_credentials(port: u16, cookie: &str, refs: &[String]) -> Result<std::collections::HashMap<String, CredentialStatus>, String> {
-    if refs.is_empty() {
+    let mut valid = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for r in refs {
+        if is_valid_credential_ref(r) && seen.insert(r.clone()) {
+            valid.push(r.clone());
+        }
+    }
+    if valid.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    let v = rpc(port, cookie, "credentials/describe", json!({"args": {"refs": refs}}))
-        .map_err(|e| format!("credentials/describe: {e}"))?;
     let mut out = std::collections::HashMap::new();
-    if let Some(obj) = v.as_object() {
-        for (k, val) in obj {
-            out.insert(
-                k.clone(),
-                CredentialStatus {
-                    configured: val.get("configured").and_then(Value::as_bool).unwrap_or(false),
-                    source: val.get("source").and_then(Value::as_str).map(str::to_string),
-                    writable: val.get("writable").and_then(Value::as_bool).unwrap_or(false),
-                },
-            );
+    for chunk in valid.chunks(64) {
+        let v = rpc(port, cookie, "credentials/describe", json!({"args": {"refs": chunk}}))
+            .map_err(|e| format!("credentials/describe: {e}"))?;
+        if let Some(obj) = v.as_object() {
+            for (k, val) in obj {
+                out.insert(
+                    k.clone(),
+                    CredentialStatus {
+                        configured: val.get("configured").and_then(Value::as_bool).unwrap_or(false),
+                        source: val.get("source").and_then(Value::as_str).map(str::to_string),
+                        writable: val.get("writable").and_then(Value::as_bool).unwrap_or(false),
+                    },
+                );
+            }
         }
     }
     Ok(out)
@@ -3843,15 +3895,25 @@ pub fn run(
                     send(&ui, &waker, NetEvent::CredentialsLoaded(result));
                 }
                 Cmd::SetCredential { cred_ref, value } => {
-                    let result = rpc(port, &cookie, "credentials/set", json!({"args": {"ref": cred_ref, "value": value}}))
-                        .map(|_| ())
-                        .map_err(|e| format!("credentials/set: {e}"));
+                    let result = if !is_valid_credential_ref(&cred_ref) {
+                        Err(format!("invalid credential ref: {cred_ref}"))
+                    } else if value.is_empty() {
+                        Err("API key cannot be empty".to_string())
+                    } else {
+                        rpc(port, &cookie, "credentials/set", json!({"args": {"ref": cred_ref, "value": value}}))
+                            .map(|_| ())
+                            .map_err(|e| format!("credentials/set: {e}"))
+                    };
                     send(&ui, &waker, NetEvent::CredentialUpdated { cred_ref, result });
                 }
                 Cmd::UnsetCredential { cred_ref } => {
-                    let result = rpc(port, &cookie, "credentials/unset", json!({"args": {"ref": cred_ref}}))
-                        .map(|_| ())
-                        .map_err(|e| format!("credentials/unset: {e}"));
+                    let result = if !is_valid_credential_ref(&cred_ref) {
+                        Err(format!("invalid credential ref: {cred_ref}"))
+                    } else {
+                        rpc(port, &cookie, "credentials/unset", json!({"args": {"ref": cred_ref}}))
+                            .map(|_| ())
+                            .map_err(|e| format!("credentials/unset: {e}"))
+                    };
                     send(&ui, &waker, NetEvent::CredentialUpdated { cred_ref, result });
                 }
                 Cmd::ListConfigurableProviders => {
@@ -3994,7 +4056,8 @@ pub fn run(
                     send(&ui, &waker, NetEvent::ScheduleHistoryLoaded { id, append, result });
                 }
                 Cmd::UpdateSchedule { session_id, id, expected, title, prompt, change } => {
-                    let mut req = json!({"sessionId": session_id, "id": id, "expected": expected});
+                    let clean_expected = strip_schedule_expected_fields(&expected);
+                    let mut req = json!({"sessionId": session_id, "id": id, "expected": clean_expected});
                     if let Some(t) = title {
                         req["title"] = json!(t);
                     }
@@ -4007,7 +4070,13 @@ pub fn run(
                     let result = rpc(port, &cookie, "schedule/update", json!({"args": {"request": req}}))
                         .map_err(|e| format!("schedule/update: {e}"))
                         .and_then(|v| {
-                            if v.get("updated").and_then(Value::as_bool) == Some(true) {
+                            if v.get("record").is_some() {
+                                if v.get("updated").and_then(Value::as_bool) == Some(false) {
+                                    Ok("规则未变更".to_string())
+                                } else {
+                                    Ok("自动化任务已更新".to_string())
+                                }
+                            } else if v.get("updated").and_then(Value::as_bool) == Some(true) {
                                 Ok("自动化任务已更新".to_string())
                             } else {
                                 let code = v.get("code").and_then(Value::as_str).unwrap_or("error");
@@ -4646,5 +4715,37 @@ mod tests {
         assert!(!listing.crumbs.is_empty());
         assert!(listing.entries.iter().any(|e| e.name == "alpha-dir" && !e.hidden));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn credential_ref_validation_and_derivation() {
+        assert!(is_valid_credential_ref("DEEPSEEK_API_KEY"));
+        assert!(is_valid_credential_ref("_LOCAL_1"));
+        assert!(!is_valid_credential_ref(""));
+        assert!(!is_valid_credential_ref("web-search-deepseek"));
+        assert!(!is_valid_credential_ref("llm/deepseek"));
+        assert!(!is_valid_credential_ref("llm:key.name"));
+        assert!(!is_valid_credential_ref("9_DIGIT"));
+
+        assert_eq!(derive_key_ref("deepseek"), "DEEPSEEK_API_KEY");
+        assert_eq!(derive_key_ref("minimax-cn"), "MINIMAX_CN_API_KEY");
+        assert_eq!(derive_key_ref("xiaomi-token-plan-cn"), "XIAOMI_TOKEN_PLAN_CN_API_KEY");
+    }
+
+    #[test]
+    fn schedule_expected_strips_catalog_only_keys() {
+        let stripped = strip_schedule_expected_fields(&json!({
+            "id": "sch-1",
+            "sessionId": "sess-a",
+            "kind": "daily",
+            "title": "t",
+            "prompt": "p",
+            "status": "active",
+            "lastDelivery": {"messageId": "m1"}
+        }));
+        assert!(stripped.get("id").is_some());
+        assert!(stripped.get("sessionId").is_none());
+        assert!(stripped.get("status").is_none());
+        assert!(stripped.get("lastDelivery").is_none());
     }
 }
