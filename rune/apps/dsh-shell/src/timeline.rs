@@ -6,8 +6,8 @@ use crate::theme::{dsw, dsw_kit, hexrgb, scaled_text, type_t11, type_xs13, type_
 use crate::{State, abs_time, close_all_popovers, fmt_tokens, icons, open_in_browser, tools, waterfall_for};
 use dsh_session::reduce::{ApprovalInfo, Row, RowKind, TurnBoundaryInfo};
 use rune::tok;
-use rune::{Cursor, Drag, El, Phase, ScrollSpec, TextEdit, col, el, icon, row, spacer, text, text_input};
-use rune_kit::{Dialog, Markdown, MarkdownStyle, Placement, Popover};
+use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, TextEdit, col, el, icon, row, spacer, text, text_input};
+use rune_kit::{Dialog, Markdown, MarkdownStyle, Placement, Popover, TableShrink};
 use std::rc::Rc;
 
 const FEEDBACK_CATEGORIES: [(&str, &str); 7] = [
@@ -20,7 +20,7 @@ const FEEDBACK_CATEGORIES: [(&str, &str); 7] = [
     ("other", "其他"),
 ];
 
-pub(crate) fn md_style_scaled(dark: bool, font_size: f32) -> MarkdownStyle {
+pub(crate) fn md_style_scaled_w(dark: bool, font_size: f32, max_w: f32) -> MarkdownStyle {
     let d = dsw(dark);
     let kit = dsw_kit(dark);
     let scale = (font_size / 14.0).clamp(10.0 / 14.0, 22.0 / 14.0);
@@ -38,8 +38,22 @@ pub(crate) fn md_style_scaled(dark: bool, font_size: f32) -> MarkdownStyle {
         .heading_font(3, scaled_text(16.0, 600.0, 24.0, font_size))
         .heading_font(4, scaled_text(14.5, 600.0, 22.0, font_size))
         .code_block_font(crate::theme::mono_style((12.5 * scale * 2.0).round() / 2.0, (18.5 * scale * 2.0).round() / 2.0))
-        .text_width(724.0)
+        .text_width(max_w)
+        .table_outline(None)
+        .table_header_fill(Color::TRANSPARENT)
+        .table_header_rule(d.border_l3)
+        .table_rules(d.border_l2)
+        .table_flush_left(true)
+        .table_cell_padding(16.0, 10.0)
+        .table_shrink(TableShrink::WidestFirst)
+        .table_min_column(100.0)
+        .table_full_width(true)
+        .table_scroll_bar(d.border_l3, d.tertiary)
         .diagram_surface(d.layer_1, d.border_l2, d.layer_2)
+}
+
+pub(crate) fn md_style_scaled(dark: bool, font_size: f32) -> MarkdownStyle {
+    md_style_scaled_w(dark, font_size, 724.0)
 }
 
 pub(crate) fn md_style(dark: bool) -> MarkdownStyle {
@@ -47,9 +61,18 @@ pub(crate) fn md_style(dark: bool) -> MarkdownStyle {
 }
 
 pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -> El {
+    let w = if s.center_width > 0.0 {
+        (s.center_width - 96.0).clamp(320.0, s.content_width.max(724.0))
+    } else {
+        724.0
+    };
+    assistant_md_w(s, key_id, src, streaming, w)
+}
+
+pub(crate) fn assistant_md_w(s: &State, key_id: u64, src: &str, streaming: bool, max_w: f32) -> El {
     let dark = s.dark;
     let d = dsw(dark);
-    let style = md_style_scaled(dark, s.font_size);
+    let style = md_style_scaled_w(dark, s.font_size, max_w);
     let copied_key_match = s.copied_feedback.as_ref().map(|(k, _)| k.clone());
     let wrapped_set = s.wrapped_code_blocks.clone();
     let wrapped_for_frame = wrapped_set.clone();
@@ -2227,11 +2250,6 @@ fn turn_footer(
     }
 
     let ts = turn_time.map(|t| format_date_time_in(t, &s.locale)).unwrap_or_default();
-    if !ts.is_empty() {
-        bar = bar.child(text(ts.clone()).font(type_t11(400.0)).color(d.caption).pl(4.0));
-    }
-
-    bar = bar.child(spacer());
 
     if let Some(bi) = boundary
         && s.performance_usage != "compact"
@@ -2244,7 +2262,11 @@ fn turn_footer(
         };
         let bt_loc = boundary_text.map(|bt| localize_reducer_text(bt, &s.locale)).unwrap_or_default();
         let chip_label = if !tok_summary.is_empty() {
-            tok_summary.clone()
+            if en {
+                format!("Usage {tok_summary}")
+            } else {
+                format!("用量 {tok_summary}")
+            }
         } else if !bt_loc.is_empty() {
             bt_loc
         } else if en {
@@ -2298,35 +2320,41 @@ fn turn_footer(
             .child(text(chip_label.clone()).font(type_t11(400.0)).color(d.caption));
 
         bar = bar.child(
-            Popover::new(format!("turn-usage-pop-{turn_key}"))
-                .label(if en { "Turn usage details" } else { "本轮统计详情" })
-                .trigger(trigger)
-                .open(open)
-                .placement(Placement::TopEnd)
-                .gutter(6.0)
-                .padding(4.0)
-                .child(rune_kit::popover::fit_scroll(panel))
-                .on_close(move |s: &mut State| {
-                    if s.turn_usage_popover == Some(turn_key) {
-                        s.turn_usage_popover = None;
-                    }
-                })
-                .build(&kit, layers)
-                .role("button")
-                .label(chip_label)
-                .focusable(true)
-                .focus_ring_radius(5.0)
-                .on_press(move |s: &mut State| {
-                    let next = s.turn_usage_popover != Some(turn_key);
-                    close_all_popovers(s);
-                    s.turn_usage_popover = next.then_some(turn_key);
-                }),
+            row().pl(4.0).child(
+                Popover::new(format!("turn-usage-pop-{turn_key}"))
+                    .label(if en { "Turn usage details" } else { "本轮统计详情" })
+                    .trigger(trigger)
+                    .open(open)
+                    .placement(Placement::TopEnd)
+                    .gutter(6.0)
+                    .padding(4.0)
+                    .child(rune_kit::popover::fit_scroll(panel))
+                    .on_close(move |s: &mut State| {
+                        if s.turn_usage_popover == Some(turn_key) {
+                            s.turn_usage_popover = None;
+                        }
+                    })
+                    .build(&kit, layers)
+                    .role("button")
+                    .label(chip_label)
+                    .focusable(true)
+                    .focus_ring_radius(5.0)
+                    .on_press(move |s: &mut State| {
+                        let next = s.turn_usage_popover != Some(turn_key);
+                        close_all_popovers(s);
+                        s.turn_usage_popover = next.then_some(turn_key);
+                    }),
+            ),
         );
     } else if let Some(bt) = boundary_text
         && !bt.is_empty()
     {
         let bt_loc = localize_reducer_text(bt, &s.locale);
-        bar = bar.child(text(bt_loc).font(type_t11(400.0)).color(d.caption));
+        bar = bar.child(text(bt_loc).font(type_t11(400.0)).color(d.caption).pl(4.0));
+    }
+
+    if !ts.is_empty() {
+        bar = bar.child(text(ts).font(type_t11(400.0)).color(d.caption).pl(4.0));
     }
 
     bar.into()
@@ -2839,6 +2867,14 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
         .min_h(0.0)
         .items_center()
         .scroll(ScrollSpec { stick_bottom: true })
+        .on_at_bottom_if(move |s: &mut State, at| {
+            if at && s.turn_nav_active.is_some() {
+                s.turn_nav_active = None;
+                true
+            } else {
+                false
+            }
+        })
         .on_scroll_offset(move |pos: rune::ScrollPos| {
             off.set(pos.offset[1]);
             max.set(pos.max[1]);
@@ -2915,11 +2951,33 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 .border(0.8, d.border_l2)
                 .shadow(4.0, 14.0, hexrgb(0x000000, if s.dark { 0.35 } else { 0.14 }))
                 .child(icon(&icons::ARROW_DOWN, 14.0).color(d.text))
-                .on_press_tx(|_s: &mut State, tx| tx.scroll_into_view("timeline-bottom-anchor")),
+                .on_press_tx(|s: &mut State, tx| {
+                    s.turn_nav_active = None;
+                    tx.scroll_into_view("timeline-bottom-anchor");
+                }),
         );
     }
 
-    // TurnNavigator（融合 turn_outline 与 live nav_items，生成右侧居中竖向刻度尺 + 悬停预览卡）
+    let live_resp_snip = |turn_num: Option<u64>, seq: Option<u64>| -> String {
+        let joined = s
+            .timeline
+            .rows
+            .iter()
+            .filter(|r| {
+                r.kind == RowKind::Assistant
+                    && ((turn_num.is_some() && r.turn == turn_num)
+                        || (seq.is_some_and(|sq| sq > 0) && r.seq == seq))
+            })
+            .flat_map(|r| r.text.lines())
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" ");
+        joined.chars().take(120).collect()
+    };
+
+    // TurnNavigator（融合 turn_outline 与 live nav_items，生成右侧居中竖向刻度尺 + 独立浮层预览卡）
     let loc = &s.locale;
     let mut outline_entries: Vec<(u64, u64, String, String, Option<u64>)> = Vec::new();
     if !s.timeline.turn_outline.is_empty() {
@@ -2939,7 +2997,10 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 .map(|l| l.trim())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let resp_snip: String = resp_line.chars().take(120).collect();
+            let mut resp_snip: String = resp_line.chars().take(120).collect();
+            if resp_snip.is_empty() {
+                resp_snip = live_resp_snip(Some(o.turn), Some(o.seq));
+            }
             let loaded_key = nav_items
                 .iter()
                 .find(|(tn, seq, _, _)| *tn == Some(o.turn) || *seq == Some(o.seq))
@@ -2961,16 +3022,18 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 .iter()
                 .any(|(et, es, _, _, _)| *et == tnum || (tseq > 0 && *es == tseq))
             {
-                outline_entries.push((tnum, tseq, summary.clone(), String::new(), Some(*tk)));
+                let resp_snip = live_resp_snip(*tn, *seq);
+                outline_entries.push((tnum, tseq, summary.clone(), resp_snip, Some(*tk)));
             }
         }
     } else {
         for (idx, (tn, seq, tk, summary)) in nav_items.iter().enumerate() {
+            let resp_snip = live_resp_snip(*tn, *seq);
             outline_entries.push((
                 tn.unwrap_or((idx + 1) as u64),
                 seq.unwrap_or(0),
                 summary.clone(),
-                String::new(),
+                resp_snip,
                 Some(*tk),
             ));
         }
@@ -2987,29 +3050,38 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
     if has_turn_nav {
         let is_busy = s.timeline.working.is_some();
         let total_turns = outline_entries.len();
+        let active_idx = s
+            .turn_nav_active
+            .filter(|&i| i < total_turns)
+            .unwrap_or(total_turns.saturating_sub(1));
 
-        // 右侧居中竖向刻度尺：支持滚动容纳超 32 轮，活跃/悬停/未加载/运行态区分颜色与长度。
-        let mut tick_items = col().gap(4.0).items_end();
+        // 右侧垂直居中透明刻度尺：10px 间距 / 2px 刻线，滚动渐隐与无边框。
+        let mut tick_items = col().gap(0.0).items_end();
         for (idx, (tturn, tseq, _summary, _resp, loaded_key)) in outline_entries.iter().enumerate() {
             let is_last = idx + 1 == total_turns;
+            let is_active = idx == active_idx;
             let is_hovered = s.turn_nav_hovered == Some(idx);
-            let tick_w = if is_hovered {
+            let tick_w = if is_active {
                 20.0
-            } else if is_last {
-                16.0
+            } else if is_hovered {
+                18.0
             } else if loaded_key.is_some() {
                 12.0
             } else {
                 8.0
             };
-            let tick_col = if is_last && is_busy {
-                d.warn_label
-            } else if is_hovered || is_last {
-                d.blue
-            } else if loaded_key.is_some() {
+            let tick_col = if is_active {
+                if is_last && is_busy {
+                    d.warn_label
+                } else {
+                    d.text
+                }
+            } else if is_hovered {
                 d.tertiary
+            } else if loaded_key.is_some() {
+                d.caption.alpha(0.75)
             } else {
-                d.caption.alpha(0.55)
+                d.caption.alpha(0.45)
             };
             let mut tick_btn = row()
                 .key(format!("turn-tick-{tturn}-{idx}"))
@@ -3018,10 +3090,9 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 .focusable(true)
                 .w(24.0)
                 .h(10.0)
-                .items_end()
                 .justify_end()
                 .center_y()
-                .child(el().w(tick_w).h(2.5).radius(1.5).fill(tick_col))
+                .child(el().w(tick_w).h(2.0).radius(1.0).fill(tick_col))
                 .on_hover_change(move |s: &mut State, inside, _tx| {
                     if inside {
                         s.turn_nav_hovered = Some(idx);
@@ -3039,6 +3110,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 };
                 tick_btn = tick_btn.on_press_tx(move |s: &mut State, tx| {
                     s.turn_nav_open = false;
+                    s.turn_nav_active = Some(idx);
                     tx.scroll_into_view(target_id.clone());
                 });
             } else {
@@ -3046,6 +3118,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 let ts = *tseq;
                 tick_btn = tick_btn.on_press(move |s: &mut State| {
                     s.turn_nav_open = false;
+                    s.turn_nav_active = Some(idx);
                     s.load_older_through(tn, ts);
                 });
             }
@@ -3056,59 +3129,55 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             .py(6.0)
             .px(4.0)
             .max_h(360.0)
-            .radius(10.0)
             .items_end()
-            .fill(d.elevated_fill.alpha(0.72))
-            .border(0.6, d.border_l1)
             .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_edge_fade(20.0)
             .child(tick_items);
 
-        let hovered_card: Option<El> = if let Some(hidx) = s.turn_nav_hovered
-            && let Some((hturn, _hseq, hsum, hresp, hloaded)) = outline_entries.get(hidx)
+        // 悬停卡片独立置于不响应指针的 overlay 层，避免撑开刻度尺引发鼠标移入移出抖动。
+        if let Some(hidx) = s.turn_nav_hovered
+            && let Some((_hturn, _hseq, hsum, hresp, hloaded)) = outline_entries.get(hidx)
         {
             let mut card = col()
                 .key("turn-nav-hover-preview")
-                .w(216.0)
-                .px(10.0)
-                .py(8.0)
-                .gap(3.0)
+                .w(260.0)
+                .max_h(100.0)
+                .clip_rounded(10.0)
+                .px(12.0)
+                .py(10.0)
+                .gap(4.0)
                 .radius(10.0)
                 .fill(d.layer_2)
                 .border(0.8, d.border_l2)
                 .shadow(6.0, 14.0, hexrgb(0x000000, if s.dark { 0.35 } else { 0.14 }))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(text(format!("#{hturn}")).font(type_t11(600.0)).color(d.blue))
-                        .child(spacer())
-                        .child(if hloaded.is_none() {
-                            text(crate::i18n::tr(loc, "点击加载", "Click to load")).font(type_t11(400.0)).color(d.caption).into()
-                        } else {
-                            el()
-                        }),
-                )
-                .child(text(hsum.clone()).font(type_xxs12(400.0)).color(d.text).wrap());
+                .child(text(hsum.clone()).font(type_xxs12(500.0)).color(d.text).wrap());
             if !hresp.is_empty() {
                 card = card.child(text(hresp.clone()).font(type_t11(400.0)).color(d.secondary).wrap());
             }
-            Some(card.into())
-        } else {
-            None
-        };
-
-        let mut rail_row = row().gap(8.0).center_y();
-        if let Some(hc) = hovered_card {
-            rail_row = rail_row.child(hc);
+            if hloaded.is_none() {
+                card = card.child(
+                    text(crate::i18n::tr(loc, "点击加载", "Click to load"))
+                        .font(type_t11(400.0))
+                        .color(d.caption),
+                );
+            }
+            container = container.child(
+                col()
+                    .pin(None, Some(0.0), Some(42.0), Some(0.0))
+                    .justify_center()
+                    .items_end()
+                    .inert()
+                    .child(card),
+            );
         }
-        rail_row = rail_row.child(tick_rail);
-        let nav_wrap = col()
-            .pin(None, Some(0.0), Some(10.0), Some(0.0))
-            .center_y()
-            .items_end()
-            .child(rail_row);
-        container = container.child(nav_wrap);
+
+        container = container.child(
+            col()
+                .pin(None, Some(0.0), Some(10.0), Some(0.0))
+                .justify_center()
+                .items_end()
+                .child(tick_rail),
+        );
     }
 
     if s.chat_find_open {
@@ -3189,6 +3258,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                     text_input(&s.chat_find_edit, type_xxs12(400.0))
                         .key("chat-find-input")
                         .label(crate::i18n::tr(loc, "在当前对话中搜索", "Find in chat"))
+                        .single_line()
                         .color(d.text)
                         .placeholder(crate::i18n::tr(loc, "搜索对话内容…", "Search messages…"), d.caption)
                         .w(164.0)

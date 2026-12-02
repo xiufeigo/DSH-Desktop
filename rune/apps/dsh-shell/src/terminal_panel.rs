@@ -119,6 +119,8 @@ pub(crate) struct TerminalTabState {
     pub(crate) shell_menu_open: bool,
     pub(crate) last_scale: f32,
     pub(crate) pane_width: f32,
+    pub(crate) pane_height: f32,
+    pub(crate) last_sequence: u64,
 }
 
 impl TerminalTabState {
@@ -156,12 +158,19 @@ impl TerminalTabState {
             shell_menu_open: false,
             last_scale: 1.0,
             pane_width: 0.0,
+            pane_height: 0.0,
+            last_sequence: 0,
         }
     }
 
     pub(crate) fn apply_info(&mut self, info: &TerminalInfo) {
         if !info.title.trim().is_empty() && !self.renaming {
-            self.title = info.title.clone();
+            let t = info.title.trim();
+            self.title = if t.ends_with(".exe") && (t.contains('\\') || t.contains('/')) {
+                t.rsplit(['\\', '/']).next().unwrap_or(t).to_string()
+            } else {
+                t.to_string()
+            };
         }
         if !info.shell.name.is_empty() {
             self.shell = Some(info.shell.clone());
@@ -169,19 +178,20 @@ impl TerminalTabState {
         if !info.cwd.is_empty() {
             self.cwd = info.cwd.clone();
         }
-        let cols = info.cols.max(20);
-        let rows = info.rows.max(5);
-        if (cols, rows) != (self.cols, self.rows) {
-            self.resize_local(cols, rows);
-        }
-        let was_running = self.state == "running";
+        let was_writable = self.is_writable();
         self.state = info.state.clone();
-        if !was_running && self.state == "running" {
-            self.last_sent_size = (0, 0);
-        }
         self.exit_code = info.exit_code;
         self.error = info.error.clone();
         self.controller_id = info.controller_id.clone();
+        let cols = info.cols.max(20);
+        let rows = info.rows.max(5);
+        // 仅非控制方跟随远端窗口尺寸；控制方本地测量是权威源，防止延迟回声抽搐。
+        if !self.is_writable() && (cols, rows) != (self.cols, self.rows) {
+            self.resize_local(cols, rows);
+        }
+        if !was_writable && self.is_writable() {
+            self.last_sent_size = (0, 0);
+        }
     }
 
     pub(crate) fn resize_local(&mut self, cols: u16, rows: u16) {
@@ -197,16 +207,11 @@ impl TerminalTabState {
     }
 
     pub(crate) fn append_output(&mut self, chunk: &str) {
-        let pending_title = if let Ok(mut guard) = self.vt.lock() {
+        if let Ok(mut guard) = self.vt.lock() {
             guard.parser.process(chunk.as_bytes());
-            guard.title_slot.lock().ok().and_then(|mut s| s.take())
-        } else {
-            None
-        };
-        if let Some(t) = pending_title
-            && !self.renaming
-        {
-            self.title = t;
+            if let Ok(mut slot) = guard.title_slot.lock() {
+                let _ = slot.take();
+            }
         }
         if self.find_open && !self.find_edit.text.trim().is_empty() {
             self.recompute_find_matches();
@@ -223,13 +228,10 @@ impl TerminalTabState {
         };
         let mut inner = VtInner::new(self.cols, self.rows);
         inner.parser.process(bytes);
-        let pending_title = inner.title_slot.lock().ok().and_then(|mut s| s.take());
-        self.vt = Arc::new(Mutex::new(inner));
-        if let Some(t) = pending_title
-            && !self.renaming
-        {
-            self.title = t;
+        if let Ok(mut slot) = inner.title_slot.lock() {
+            let _ = slot.take();
         }
+        self.vt = Arc::new(Mutex::new(inner));
         self.selection = None;
         if self.find_open && !self.find_edit.text.trim().is_empty() {
             self.recompute_find_matches();
@@ -241,6 +243,10 @@ impl TerminalTabState {
             .lock()
             .ok()
             .and_then(|g| g.clip_slot.lock().ok().and_then(|mut s| s.take()))
+    }
+
+    pub(crate) fn is_writable(&self) -> bool {
+        self.state == "running" && self.controller_id.as_deref() == Some(self.attachment_id.as_str())
     }
 
     pub(crate) fn is_readonly(&self) -> bool {
@@ -574,7 +580,7 @@ fn xterm_256_color(idx: u8, dark: bool) -> Color {
         12 => hexrgb(if dark { 0x79B8FF } else { 0x2563EB }, 1.0),
         13 => hexrgb(if dark { 0xB392F0 } else { 0x9333EA }, 1.0),
         14 => hexrgb(if dark { 0x76E4F7 } else { 0x0891B2 }, 1.0),
-        15 => hexrgb(if dark { 0xFFFFFF } else { 0x0F1115 }, 1.0),
+        15 => hexrgb(0xFFFFFF, 1.0),
         16..=231 => {
             let n = idx - 16;
             let ri = n / 36;
@@ -587,6 +593,37 @@ fn xterm_256_color(idx: u8, dark: bool) -> Color {
             let v = 8 + (idx - 232) * 10;
             rgb_u8(v, v, v)
         }
+    }
+}
+
+fn ensure_min_contrast(fg: Color, bg: Color) -> Color {
+    let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    let l_fg = lum(fg);
+    let l_bg = lum(bg);
+    let ratio = (l_fg.max(l_bg) + 0.05) / (l_fg.min(l_bg) + 0.05);
+    if ratio >= 4.5 {
+        return fg;
+    }
+    let dark_target = hexrgb(0x0F1115, 1.0);
+    let light_target = hexrgb(0xFFFFFF, 1.0);
+    let end = if l_bg > 0.179 { dark_target } else { light_target };
+    let l_end = lum(end);
+    let target_l = if l_bg > 0.179 {
+        ((l_bg + 0.05) / 4.5 - 0.05).max(l_end)
+    } else {
+        (4.5 * (l_bg + 0.05) - 0.05).min(l_end)
+    };
+    let denom = l_end - l_fg;
+    let t = if denom.abs() < 1e-4 {
+        1.0
+    } else {
+        ((target_l - l_fg) / denom).clamp(0.0, 1.0)
+    };
+    Color {
+        r: fg.r + (end.r - fg.r) * t,
+        g: fg.g + (end.g - fg.g) * t,
+        b: fg.b + (end.b - fg.b) * t,
+        a: fg.a,
     }
 }
 
@@ -659,6 +696,8 @@ fn build_grid_rows(
             if cell.dim() {
                 fg = fg.alpha(0.55);
             }
+            let eff_bg = bg.unwrap_or(default_bg);
+            fg = ensure_min_contrast(fg, eff_bg);
             if let Some(bgc) = bg {
                 let end_c = (c + width).min(cols);
                 if let Some(last) = bg_runs.last_mut()
@@ -824,7 +863,7 @@ pub(crate) fn handle_app_ime(s: &mut State, ime: &Ime, tx: &mut Tx) -> bool {
         }
         Ime::Commit(text) => {
             term.ime_preedit = None;
-            if text.is_empty() || term.is_readonly() || term.state != "running" {
+            if text.is_empty() || !term.is_writable() {
                 return false;
             }
             term.selection = None;
@@ -1068,8 +1107,8 @@ fn handle_terminal_key(
         }
     }
 
-    // 应用层全局捷径让路 (Ctrl+P/B/T/W/K/N/, 或 Alt+arrows)
-    if mods.ctrl && !mods.shift && !mods.alt && matches!(ev.key, Key::Command('b' | 'k' | 'n' | 't' | 'w' | 'p' | ',')) {
+    // 仅保留面板切换/设置全局快捷键（Ctrl+` / Ctrl+,），其余 Ctrl+B/K/N/T/W/P 放行进 PTY（bash/vim/tmux）
+    if mods.ctrl && !mods.shift && !mods.alt && matches!(ev.key, Key::Command('`' | ',')) {
         return false;
     }
     if mods.ctrl && mods.alt {
@@ -1079,7 +1118,7 @@ fn handle_terminal_key(
     let Some(term) = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx) else {
         return false;
     };
-    if term.is_readonly() || term.state != "running" {
+    if !term.is_writable() {
         return false;
     }
     let app_cursor = term
@@ -1189,6 +1228,42 @@ fn handle_terminal_drag(
     }
 }
 
+pub(crate) fn sync_terminal_resize(s: &mut State, sid: &str, pane_idx: usize, tab_idx: usize) {
+    let (max_cols, max_rows) = s
+        .right_dock
+        .terminal_env(sid)
+        .and_then(|(env_res, _, _)| env_res.as_ref().ok())
+        .map(|env| (env.max_cols.max(20), env.max_rows.max(5)))
+        .unwrap_or((240, 120));
+    let req = s.right_dock.terminal_mut(sid, pane_idx, tab_idx).and_then(|t| {
+        if t.pane_width <= 40.0 || t.pane_height <= 20.0 || !t.is_writable() {
+            return None;
+        }
+        let scale = if t.last_scale > 0.0 { t.last_scale } else { 1.0 };
+        let (cw, ch, _) = measure_cell(12.5, scale);
+        let bw = (t.pane_width - PAD_X * 2.0).max(cw * 20.0);
+        let bh = (t.pane_height - PAD_Y * 2.0).max(ch * 5.0);
+        let fit_cols = ((bw / cw).floor() as u16).clamp(20, max_cols);
+        let fit_rows = ((bh / ch).floor() as u16).clamp(5, max_rows);
+        if t.last_sent_size != (fit_cols, fit_rows) {
+            t.last_sent_size = (fit_cols, fit_rows);
+            t.resize_local(fit_cols, fit_rows);
+            Some((t.id.clone(), t.attachment_id.clone(), fit_cols, fit_rows))
+        } else {
+            None
+        }
+    });
+    if let Some((tid, aid, fit_cols, fit_rows)) = req {
+        s.send(Cmd::TerminalResize {
+            session_id: sid.to_string(),
+            id: tid,
+            attachment_id: aid,
+            cols: fit_cols,
+            rows: fit_rows,
+        });
+    }
+}
+
 pub(crate) fn terminal_view(
     s: &State,
     pane_idx: usize,
@@ -1206,9 +1281,9 @@ pub(crate) fn terminal_view(
         .unwrap_or_else(|| (Vec::new(), Vec::new()));
 
     // 终端画布深/浅与官方 xterm 主题一致
-    let term_bg = if s.dark { hexrgb(0x111317, 1.0) } else { hexrgb(0xFFFFFF, 1.0) };
-    let term_bar = if s.dark { hexrgb(0x181B21, 1.0) } else { hexrgb(0xF9FAFB, 1.0) };
-    let term_fg = if s.dark { hexrgb(0xE6E9F0, 1.0) } else { hexrgb(0x0F1115, 1.0) };
+    let term_bg = if s.dark { d.base } else { hexrgb(0xFFFFFF, 1.0) };
+    let term_bar = if s.dark { d.layer_1 } else { hexrgb(0xF9FAFB, 1.0) };
+    let term_fg = if s.dark { d.text } else { hexrgb(0x0F1115, 1.0) };
     let term_muted = if s.dark { hexrgb(0x959DAB, 1.0) } else { hexrgb(0x61666B, 1.0) };
     let term_border = d.border_l2;
     let term_hover = hexrgb(if s.dark { 0xFFFFFF } else { 0x000000 }, 0.08);
@@ -1255,6 +1330,7 @@ pub(crate) fn terminal_view(
                     text_input(&term.rename_edit, type_xxs12(500.0))
                         .key(format!("term-rename-input-{pane_idx}-{tab_idx}"))
                         .label(if en { "Terminal name" } else { "终端名称" })
+                        .single_line()
                         .color(term_fg)
                         .w_full()
                         .on_edit(move |s: &mut State| {
@@ -1607,6 +1683,7 @@ pub(crate) fn terminal_view(
                     text_input(&term.find_edit, type_xxs12(400.0))
                         .key(format!("term-find-input-{pane_idx}-{tab_idx}"))
                         .label(crate::i18n::tr(&s.locale, "搜索终端输出", "Search terminal output"))
+                        .single_line()
                         .color(term_fg)
                         .placeholder(
                             crate::i18n::tr(&s.locale, "在终端缓冲区中查找…", "Find in terminal buffer…"),
@@ -1920,6 +1997,7 @@ pub(crate) fn terminal_view(
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
+        .clip_rounded(0.0)
         .child(screen_layer);
 
     if sb_off > 0 {
@@ -1953,7 +2031,9 @@ pub(crate) fn terminal_view(
 
     let scrollbar_el = if sb_len > 0 {
         let total = (sb_len + rows as usize) as f32;
-        let track_h = (rows as f32 * cell_h).max(40.0);
+        let track_h = (term.pane_height - PAD_Y * 2.0)
+            .max(rows as f32 * cell_h)
+            .max(40.0);
         let thumb_h = ((rows as f32 / total) * track_h).clamp(18.0, track_h);
         let travel = (track_h - thumb_h).max(0.0);
         let from_top = sb_len.saturating_sub(sb_off) as f32;
@@ -2002,48 +2082,24 @@ pub(crate) fn terminal_view(
                 return;
             }
             let scale = tx.scale().max(1.0);
-            let (cw, ch, _) = measure_cell(12.5, scale);
-            let bw = (w - PAD_X * 2.0).max(cw * 20.0);
-            let bh = (h - PAD_Y * 2.0).max(ch * 5.0);
             let Some(sid) = s.selected.clone() else { return };
-            let (max_cols, max_rows) = s
-                .right_dock
-                .terminal_env(&sid)
-                .and_then(|(env_res, _, _)| env_res.as_ref().ok())
-                .map(|env| (env.max_cols.max(20), env.max_rows.max(5)))
-                .unwrap_or((240, 120));
-            let fit_cols = ((bw / cw).floor() as u16).clamp(20, max_cols);
-            let fit_rows = ((bh / ch).floor() as u16).clamp(5, max_rows);
-            let resize_info = s
-                .right_dock
-                .terminal_mut(&sid, pane_idx, tab_idx)
-                .and_then(|t| {
-                    t.last_scale = scale;
-                    if (t.pane_width - w).abs() > 1.0 {
-                        t.pane_width = w;
-                    }
-                    if t.last_sent_size != (fit_cols, fit_rows) {
-                        t.last_sent_size = (fit_cols, fit_rows);
-                        t.resize_local(fit_cols, fit_rows);
-                        if !t.is_readonly() && t.state == "running" {
-                            return Some((t.id.clone(), t.attachment_id.clone()));
-                        }
-                    }
-                    None
-                });
-            let clip = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx).and_then(|t| t.take_pending_osc52());
+            let clip = {
+                let Some(t) = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx) else {
+                    return;
+                };
+                t.last_scale = scale;
+                if (t.pane_width - w).abs() > 1.0 {
+                    t.pane_width = w;
+                }
+                if (t.pane_height - h).abs() > 1.0 {
+                    t.pane_height = h;
+                }
+                t.take_pending_osc52()
+            };
             if let Some(txt) = clip {
                 tx.copy(txt);
             }
-            if let Some((tid, aid)) = resize_info {
-                s.send(Cmd::TerminalResize {
-                    session_id: sid,
-                    id: tid,
-                    attachment_id: aid,
-                    cols: fit_cols,
-                    rows: fit_rows,
-                });
-            }
+            sync_terminal_resize(s, &sid, pane_idx, tab_idx);
         })
         .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
             handle_terminal_key(s, pane_idx, tab_idx, ev, tx)
@@ -2118,9 +2174,14 @@ mod tests {
 
     #[test]
     fn vt100_ansi_sgr_cr_osc_title_and_scrollback() {
-        let mut t = TerminalTabState::new("t1".into(), "a1".into(), None);
-        t.append_output("\x1b]2;MyShell\x07\x1b[1;32mok\x1b[0m\r\nline2\r\n中文测试");
-        assert_eq!(t.title, "MyShell");
+        let mut t = TerminalTabState::new(
+            "t1".into(),
+            "a1".into(),
+            Some(TerminalShell { path: r"C:\WINDOWS\system32\cmd.exe".into(), args: vec![], name: "cmd.exe".into() }),
+        );
+        t.append_output("\x1b]0;C:\\WINDOWS\\system32\\cmd.exe\x07\x1b[1;32mok\x1b[0m\r\nline2\r\n中文测试");
+        // OSC 0/2 must not clobber authoritative shell/info title with a raw executable path
+        assert_eq!(t.title, "cmd.exe");
         let txt = t.all_text();
         assert!(txt.contains("ok"));
         assert!(txt.contains("line2"));
@@ -2169,9 +2230,9 @@ mod tests {
     fn vt100_double_click_word_and_running_resize_reset() {
         let mut t = TerminalTabState::new("t5".into(), "a5".into(), None);
         t.last_sent_size = (90, 26);
-        let info = TerminalInfo {
+        let info_no_ctrl = TerminalInfo {
             id: "t5".into(),
-            title: "pwsh".into(),
+            title: r"C:\Windows\System32\cmd.exe".into(),
             shell: TerminalShell { path: "pwsh".into(), args: vec![], name: "pwsh".into() },
             cwd: ".".into(),
             cols: 90,
@@ -2181,8 +2242,22 @@ mod tests {
             error: None,
             controller_id: None,
         };
-        t.apply_info(&info);
+        t.apply_info(&info_no_ctrl);
+        assert!(!t.is_writable());
+        assert_eq!(t.title, "cmd.exe");
+        assert_eq!(t.cols, 90);
+        // Attaching controllerId transitions writable false -> true and resets last_sent_size
+        let info_ctrl = TerminalInfo {
+            controller_id: Some("a5".into()),
+            ..info_no_ctrl.clone()
+        };
+        t.apply_info(&info_ctrl);
+        assert!(t.is_writable());
         assert_eq!(t.last_sent_size, (0, 0));
+        // Delayed State frames must not shrink/overwrite VT size while writable
+        t.resize_local(120, 48);
+        t.apply_info(&info_ctrl);
+        assert_eq!((t.cols, t.rows), (120, 48));
         t.append_output("foo_bar baz");
         t.selection = t.word_selection_at(SelPoint { abs_row: 0, col: 4 });
         assert_eq!(t.selected_text().as_deref(), Some("foo_bar"));

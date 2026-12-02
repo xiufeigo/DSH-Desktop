@@ -309,6 +309,7 @@ fn trajectory_toolbar(s: &State, visible_turns: &[u64]) -> El {
             text_input(&s.traj_search_edit, type_xxs12(400.0))
                 .key("traj-search")
                 .label(crate::i18n::tr(loc, "搜索轨迹", "Search trajectory"))
+                .single_line()
                 .grow(1.0)
                 .min_w(0.0)
                 .color(d.text)

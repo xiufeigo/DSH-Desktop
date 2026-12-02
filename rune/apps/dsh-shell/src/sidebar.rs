@@ -807,28 +807,40 @@ fn session_row(
 pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
-    let signed_in = !s.account_name.is_empty() || !s.account_contact.is_empty();
+    let signed_in = !s.account_name.is_empty()
+        || !s.account_contact.is_empty()
+        || s.settings_ui
+            .account_state
+            .as_ref()
+            .is_some_and(|a| a.status == "credential-stored");
 
     let collapsed = s.is_sidebar_collapsed();
 
     let account_avatar = |initial: String| -> El {
-        if let Some(img) = s.account_avatar_img.as_ref().filter(|i| i.is_ready()) {
+        if let Some(img) = s
+            .account_avatar_img
+            .as_ref()
+            .filter(|i| i.is_ready() && i.size().is_some())
+        {
             el().w(24.0)
                 .h(24.0)
                 .radius(12.0)
                 .clip_rounded(12.0)
-                .border(0.5, d.border_l2)
-                .pixels(img.pixels())
+                .pixels_fit(img.pixels(), rune::SurfaceFit::Fill)
                 .into()
         } else {
+            let fallback: El = if initial.is_empty() || initial == "?" {
+                icon(&icons::USER, 13.0).color(d.secondary).into()
+            } else {
+                text(initial).font(type_t11(500.0)).color(d.secondary).into()
+            };
             row()
                 .w(24.0)
                 .h(24.0)
                 .radius(12.0)
                 .center()
-                .fill(d.module_platform)
-                .border(0.5, d.border_l2)
-                .child(text(initial).font(type_t11(500.0)).color(d.secondary))
+                .fill(d.skeleton)
+                .child(fallback)
                 .into()
         }
     };
@@ -850,7 +862,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     .h(36.0)
                     .radius(12.0)
                     .center()
-                    .hover_fill(d.hover)
+                    .hover_fill(d.sidebar_nav_hover)
                     .child(account_avatar(initial))
             } else {
                 row()
@@ -859,7 +871,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     .h(36.0)
                     .radius(12.0)
                     .center()
-                    .hover_fill(d.hover)
+                    .hover_fill(d.sidebar_nav_hover)
                     .child(icon(&icons::SETTINGS_MEDIUM, 18.0).color(d.text))
             }
         } else if signed_in {
@@ -871,7 +883,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .radius(12.0)
                 .center_y()
-                .hover_fill(d.hover)
+                .hover_fill(d.sidebar_nav_hover)
                 .child(account_avatar(initial))
                 .child(
                     text(display.clone())
@@ -890,7 +902,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .radius(12.0)
                 .center_y()
-                .hover_fill(d.hover)
+                .hover_fill(d.sidebar_nav_hover)
                 .child(icon(&icons::SETTINGS_MEDIUM, 16.0).color(d.text))
                 .child(text(crate::i18n::tr(&s.locale, "设置", "Settings")).font(type_s14_row(400.0)).color(d.text))
         };
@@ -2662,6 +2674,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .clip_fade(0.0, 0.0, 0.0, 28.0)
                 .child(list),
         );
 

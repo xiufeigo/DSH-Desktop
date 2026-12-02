@@ -136,6 +136,7 @@ pub(crate) enum StatsPopover {
     Time,
     Usage,
     Context,
+    MeterQuota,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,6 +527,7 @@ pub(crate) struct State {
     pub(crate) attachment_errors: std::collections::HashSet<String>,
     pub(crate) lightbox_attachment: Option<(String, String)>,
     pub(crate) window_width: f32,
+    pub(crate) window_height: f32,
     pub(crate) center_width: f32,
     pub(crate) pending_scroll_right_tab: Option<String>,
     pub(crate) pending_focus_key: Option<String>,
@@ -541,11 +543,14 @@ pub(crate) struct State {
     pub(crate) md_image_loading: std::collections::HashSet<String>,
     pub(crate) md_image_errors: std::collections::HashSet<String>,
     pub(crate) turn_nav_hovered: Option<usize>,
+    pub(crate) turn_nav_active: Option<usize>,
     pub(crate) pending_traj_scroll: Option<u64>,
     pub(crate) traj_hover_entry: Option<u64>,
     pub(crate) traj_brush: Option<(f32, f32)>,
     pub(crate) traj_brush_anchor: Option<f32>,
     pub(crate) traj_timeline_w: f32,
+    pub(crate) meter_quota: Option<net::MeterQuotaDto>,
+    pub(crate) meter_quota_last_key: String,
 }
 
 fn smoke_enabled() -> bool {
@@ -807,6 +812,7 @@ impl State {
             attachment_errors: std::collections::HashSet::new(),
             lightbox_attachment: None,
             window_width: 0.0,
+            window_height: 0.0,
             center_width: 0.0,
             pending_scroll_right_tab: None,
             pending_focus_key: None,
@@ -824,11 +830,14 @@ impl State {
             md_image_loading: std::collections::HashSet::new(),
             md_image_errors: std::collections::HashSet::new(),
             turn_nav_hovered: None,
+            turn_nav_active: None,
             pending_traj_scroll: None,
             traj_hover_entry: None,
             traj_brush: None,
             traj_brush_anchor: None,
             traj_timeline_w: 0.0,
+            meter_quota: None,
+            meter_quota_last_key: String::new(),
         }
     }
 
@@ -1078,6 +1087,7 @@ impl State {
         self.traj_brush = None;
         self.traj_brush_anchor = None;
         self.turn_nav_hovered = None;
+        self.turn_nav_active = None;
         self.md_image_cache.clear();
         self.md_image_loading.clear();
         self.md_image_errors.clear();
@@ -1102,6 +1112,38 @@ impl State {
         });
         self.esc_stop_armed_at = None;
         self.send(Cmd::Follow { id, parent_id });
+    }
+
+    pub(crate) fn refresh_meter_quota(&mut self, force: bool) {
+        let Some(spec) = self
+            .timeline
+            .model_spec
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.catalog
+                    .as_ref()
+                    .and_then(|c| c.default_spec.as_deref())
+                    .filter(|s| !s.is_empty())
+            })
+        else {
+            return;
+        };
+        let Some((provider, model)) = spec.split_once('/') else {
+            return;
+        };
+        if provider.is_empty() || model.is_empty() {
+            return;
+        }
+        let key = format!("{provider}/{model}");
+        if !force && key == self.meter_quota_last_key {
+            return;
+        }
+        self.meter_quota_last_key = key;
+        self.send(Cmd::FetchMeterQuota {
+            provider: provider.to_string(),
+            model: model.to_string(),
+        });
     }
 
     pub(crate) fn select_session_with_parent(&mut self, id: &str, parent_id: Option<String>) {
@@ -1940,9 +1982,8 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.web_url = Some(web_url);
                 s.right_dock.host_origin = Some(format!("http://127.0.0.1:{port}"));
                 s.send(Cmd::SetLocale(s.locale.clone()));
-                if crate::i18n::is_en(&s.locale) {
-                    s.send(Cmd::FetchAccountState);
-                }
+                s.send(Cmd::FetchAccountState);
+                s.send(Cmd::FetchPluginsAll);
             }
             NetEvent::JobOutput { append, lossy } => {
                 s.job_output.push_str(&append);
@@ -1977,10 +2018,41 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.conn = Conn::Failed(e);
             }
             NetEvent::MuxReady => {
-                // 重连成功：降级态回到 Ready，时间线留重连证据（首次 boot 的 MuxReady 不落行）。
+                // 重连成功：降级态回到 Ready，时间线留重连证据并重订活跃文件监听与终端流。
                 if let Conn::Reconnecting(port) = s.conn {
                     s.conn = Conn::Ready(port);
                     s.timeline.push(RowKind::Log, "已重连 — 会话按最新快照重同步");
+                    let mut watches = Vec::new();
+                    for (sid, tree) in &s.right_dock.files_by_session {
+                        if tree.auto_refresh {
+                            for dir in &tree.watching {
+                                watches.push((sid.clone(), dir.clone()));
+                            }
+                        }
+                    }
+                    for (sid, path) in watches {
+                        s.send(Cmd::WorkspaceFilesWatch { session_id: sid, path });
+                    }
+                    let mut attaches = Vec::new();
+                    for (sid, dock) in &s.right_dock.sessions {
+                        for pane in &dock.panes {
+                            for tab in &pane.tabs {
+                                if let right_sidebar::DockPanelKind::Terminal(term) = &tab.panel
+                                    && matches!(term.state.as_str(), "running" | "creating")
+                                    && !term.id.is_empty()
+                                {
+                                    attaches.push((
+                                        sid.clone(),
+                                        term.id.clone(),
+                                        term.attachment_id.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    for (sid, id, attachment_id) in attaches {
+                        s.send(Cmd::TerminalAttach { session_id: sid, id, attachment_id });
+                    }
                 }
             }
             NetEvent::Sessions(list) => {
@@ -2034,7 +2106,13 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
             NetEvent::FollowItem { session_id, value } => {
                 if s.selected.as_deref() == Some(session_id.as_str()) {
+                    let was_working = s.timeline.working.is_some();
+                    let prev_spec = s.timeline.model_spec.clone();
                     s.timeline.fold(&value);
+                    let turn_done = was_working && s.timeline.working.is_none();
+                    if turn_done || prev_spec != s.timeline.model_spec {
+                        s.refresh_meter_quota(turn_done);
+                    }
                 }
             }
             NetEvent::FollowEnd { .. } => {
@@ -2261,6 +2339,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
             NetEvent::WorkspaceFilesRead { session_id, path, append, result } => {
                 let mut scroll_target: Option<String> = None;
+                let mut version_mismatch_reload: Vec<String> = Vec::new();
                 let cur_sel = s.selected.clone();
                 if let Some(dock) = s.right_dock.sessions.get_mut(&session_id) {
                     for (pi, pane) in dock.panes.iter_mut().enumerate() {
@@ -2271,6 +2350,18 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                                 doc.loading = false;
                                 match &result {
                                     Ok(ft) => {
+                                        if append
+                                            && !doc.version.is_empty()
+                                            && !ft.version.is_empty()
+                                            && doc.version != ft.version
+                                        {
+                                            // 磁盘版本已变：避免按旧偏移拼接导致行错乱，标记变更并触发整文件重载
+                                            doc.disk_changed = true;
+                                            if cur_sel.as_deref() == Some(session_id.as_str()) {
+                                                version_mismatch_reload.push(doc.path.clone());
+                                            }
+                                            continue;
+                                        }
                                         doc.error = None;
                                         doc.disk_changed = false;
                                         doc.disk_absent = false;
@@ -2306,6 +2397,11 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 if let Some(st) = scroll_target {
                     s.pending_scroll_right_tab = Some(st);
                 }
+                version_mismatch_reload.sort();
+                version_mismatch_reload.dedup();
+                for rp in version_mismatch_reload {
+                    s.reload_doc_preview(&rp);
+                }
             }
             NetEvent::WorkspaceFilesBytesRead { session_id, path, result } => {
                 let cache = s.image_cache.as_ref();
@@ -2313,49 +2409,49 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 let mut md_loaded_img = None;
                 let mut scroll_target: Option<String> = None;
                 let cur_sel = s.selected.clone();
-                if cur_sel.as_deref() == Some(session_id.as_str()) {
-                    if let Some(dock) = s.right_dock.sessions.get_mut(&session_id) {
-                        for (pi, pane) in dock.panes.iter_mut().enumerate() {
-                            for (ti, tab) in pane.tabs.iter_mut().enumerate() {
-                                if let right_sidebar::DockPanelKind::DocumentPreview(doc) = &mut tab.panel
-                                    && doc.path == path
-                                {
-                                    doc.loading = false;
-                                    match &result {
-                                        Ok(fb) => {
-                                            doc.error = None;
-                                            doc.disk_changed = false;
-                                            doc.disk_absent = false;
-                                            doc.absolute_path = fb.absolute_path.clone();
-                                            doc.version = fb.version.clone();
-                                            doc.total_bytes = fb.bytes;
-                                            doc.image_bytes = Some(fb.data.clone());
-                                            if doc.viewer == files_panel::DocViewerKind::HtmlSource {
-                                                let txt = String::from_utf8_lossy(&fb.data).into_owned();
-                                                doc.lines_loaded = txt.lines().count() as u64;
-                                                doc.text_content = txt;
-                                                doc.eof = true;
-                                            } else if is_svg {
-                                                let txt = String::from_utf8_lossy(&fb.data).into_owned();
-                                                doc.lines_loaded = txt.lines().count() as u64;
-                                                doc.text_content = txt;
-                                                doc.eof = true;
-                                                doc.image = None;
-                                                if let Ok((w, h, rgba)) = rune::image::svg_rgba(&fb.data, 1024) {
-                                                    let px = rune::Pixels::new();
-                                                    px.set(w, h, rgba);
-                                                    doc.svg_pixels = Some((px, (w, h)));
-                                                }
-                                            } else {
-                                                doc.image = cache.map(|c| c.load(fb.data.clone()));
+                if let Some(dock) = s.right_dock.sessions.get_mut(&session_id) {
+                    for (pi, pane) in dock.panes.iter_mut().enumerate() {
+                        for (ti, tab) in pane.tabs.iter_mut().enumerate() {
+                            if let right_sidebar::DockPanelKind::DocumentPreview(doc) = &mut tab.panel
+                                && doc.path == path
+                            {
+                                doc.loading = false;
+                                match &result {
+                                    Ok(fb) => {
+                                        doc.error = None;
+                                        doc.disk_changed = false;
+                                        doc.disk_absent = false;
+                                        doc.absolute_path = fb.absolute_path.clone();
+                                        doc.version = fb.version.clone();
+                                        doc.total_bytes = fb.bytes;
+                                        doc.image_bytes = Some(fb.data.clone());
+                                        if doc.viewer == files_panel::DocViewerKind::HtmlSource {
+                                            let txt = String::from_utf8_lossy(&fb.data).into_owned();
+                                            doc.lines_loaded = txt.lines().count() as u64;
+                                            doc.text_content = txt;
+                                            doc.eof = true;
+                                        } else if is_svg {
+                                            let txt = String::from_utf8_lossy(&fb.data).into_owned();
+                                            doc.lines_loaded = txt.lines().count() as u64;
+                                            doc.text_content = txt;
+                                            doc.eof = true;
+                                            doc.image = None;
+                                            if let Ok((w, h, rgba)) = rune::image::svg_rgba(&fb.data, 1024) {
+                                                let px = rune::Pixels::new();
+                                                px.set(w, h, rgba);
+                                                doc.svg_pixels = Some((px, (w, h)));
                                             }
-                                            if let Some(ln) = doc.target_line {
-                                                scroll_target = Some(format!("doc-line-{pi}-{ti}-{}", ln.saturating_sub(1)));
-                                            }
+                                        } else {
+                                            doc.image = cache.map(|c| c.load(fb.data.clone()));
                                         }
-                                        Err(e) => {
-                                            doc.error = Some(e.clone());
+                                        if cur_sel.as_deref() == Some(session_id.as_str())
+                                            && let Some(ln) = doc.target_line
+                                        {
+                                            scroll_target = Some(format!("doc-line-{pi}-{ti}-{}", ln.saturating_sub(1)));
                                         }
+                                    }
+                                    Err(e) => {
+                                        doc.error = Some(e.clone());
                                     }
                                 }
                             }
@@ -2399,11 +2495,19 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                                 if for_md {
                                     s.md_image_cache.insert(url, img);
                                 }
-                            } else if for_md {
-                                s.md_image_errors.insert(url);
+                            } else {
+                                if for_avatar {
+                                    eprintln!("[dsh-shell] avatar load failed: image_cache unavailable");
+                                }
+                                if for_md {
+                                    s.md_image_errors.insert(url);
+                                }
                             }
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            if for_avatar {
+                                eprintln!("[dsh-shell] avatar load failed: {e}");
+                            }
                             if for_md {
                                 s.md_image_errors.insert(url);
                             }
@@ -2430,20 +2534,23 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     }
                 });
             }
-            NetEvent::WorkspaceFileChanged { path, absolute_path, version, absent } => {
-                let mut relists = Vec::new();
-                for (sid, tree) in &mut s.right_dock.files_by_session {
-                    if tree.auto_refresh && tree.expanded_dirs.contains(&path) {
-                        tree.loading.insert(path.clone());
-                        relists.push((sid.clone(), path.clone()));
-                    }
-                }
-                for (sid, dir) in relists {
-                    s.send(Cmd::WorkspaceFilesList { session_id: sid, path: dir });
+            NetEvent::WorkspaceFileChanged { session_id, path, absolute_path, version, absent } => {
+                if let Some(tree) = s.right_dock.files_by_session.get_mut(&session_id)
+                    && tree.auto_refresh
+                    && tree.expanded_dirs.contains(&path)
+                {
+                    tree.loading.insert(path.clone());
+                    s.send(Cmd::WorkspaceFilesList {
+                        session_id: session_id.clone(),
+                        path: path.clone(),
+                    });
                 }
                 let mut to_reload = Vec::new();
                 let cur_sel = s.selected.clone();
                 s.right_dock.for_each_doc_mut(|doc_sid, doc| {
+                    if doc_sid != session_id.as_str() {
+                        return;
+                    }
                     let match_path = doc.path == path
                         || (!absolute_path.is_empty() && doc.absolute_path == absolute_path);
                     if !match_path {
@@ -2468,9 +2575,23 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
             }
             NetEvent::TerminalEnvLoaded { session_id, env, shells, terminals } => {
+                let sid_sync = session_id.clone();
                 s.right_dock
                     .terminal_env_by_session
                     .insert(session_id, (env, shells, terminals));
+                let mut term_coords = Vec::new();
+                if let Some(dock) = s.right_dock.sessions.get(&sid_sync) {
+                    for (pi, pane) in dock.panes.iter().enumerate() {
+                        for (ti, tab) in pane.tabs.iter().enumerate() {
+                            if matches!(tab.panel, right_sidebar::DockPanelKind::Terminal(_)) {
+                                term_coords.push((pi, ti));
+                            }
+                        }
+                    }
+                }
+                for (pi, ti) in term_coords {
+                    terminal_panel::sync_terminal_resize(s, &sid_sync, pi, ti);
+                }
             }
             NetEvent::TerminalCreated { session_id, id, result } => {
                 let mut attach_id = None;
@@ -2499,7 +2620,11 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             NetEvent::TerminalWriteError { id, error } => {
                 s.right_dock.for_each_terminal_mut(|_, term| {
                     if term.id == id {
-                        term.error = Some(error.clone());
+                        if error.contains("control-unavailable") {
+                            term.controller_id = None;
+                        } else {
+                            term.error = Some(error.clone());
+                        }
                     }
                 });
             }
@@ -2617,6 +2742,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 eprintln!("[dsh-shell] ui: catalog {} groups default {:?}", c.groups.len(), c.default_spec);
                 s.catalog_error = None;
                 s.catalog = Some(c);
+                s.refresh_meter_quota(false);
             }
             NetEvent::ModelCatalogError(e) => {
                 s.catalog_error = Some(e);
@@ -2637,6 +2763,8 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                         };
                         s.timeline.push(RowKind::Error, msg);
                     }
+                } else {
+                    s.refresh_meter_quota(true);
                 }
                 // 成功无显式确认：selectModel 写 model/selection 事件进会话日志，
                 // follow 流折进 reducer（model_spec 更新 + Log 行）即被动确认。
@@ -2693,12 +2821,15 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.account_name = name;
                 s.account_contact = contact;
                 s.account_balance = balance;
+                let is_http = avatar_url.starts_with("https://") || avatar_url.starts_with("http://");
                 if s.account_avatar_url != avatar_url {
                     s.account_avatar_url = avatar_url.clone();
                     s.account_avatar_img = None;
-                    if avatar_url.starts_with("https://") || avatar_url.starts_with("http://") {
+                    if is_http {
                         s.send(Cmd::FetchRemoteImage { url: avatar_url });
                     }
+                } else if is_http && s.account_avatar_img.is_none() {
+                    s.send(Cmd::FetchRemoteImage { url: avatar_url });
                 }
             }
             NetEvent::PinnedSessions(ids) => {
@@ -3080,8 +3211,9 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     });
                 }
             },
-            NetEvent::PluginsLoaded { bundles, plugins, inventory, registries } => {
+            NetEvent::PluginsLoaded { bundles, plugins, inventory, registries, desktop_extra } => {
                 s.plugins_ui.loading = false;
+                s.plugins_ui.desktop_extra = desktop_extra;
                 match bundles {
                     Ok(list) => {
                         if let Some(sel) = &s.plugins_ui.selected_bundle
@@ -3105,6 +3237,9 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 if let Ok(reg) = registries {
                     s.plugins_ui.registries = Some(reg);
                 }
+            }
+            NetEvent::MeterQuota(q) => {
+                s.meter_quota = q;
             }
             NetEvent::PluginOpDone { message } => {
                 let localized = message
@@ -5068,13 +5203,16 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(d.base)
-        .on_layout(|s: &mut State, [_, _, w, _]| {
+        .on_layout(|s: &mut State, [_, _, w, h]| {
             if w > 1.0 && (s.window_width - w).abs() > 1.0 {
                 let was_wide = s.window_width == 0.0 || s.window_width >= 1024.0;
                 s.window_width = w;
                 if was_wide && w < 1024.0 {
                     s.narrow_sidebar_expanded = false;
                 }
+            }
+            if h > 1.0 && (s.window_height - h).abs() > 1.0 {
+                s.window_height = h;
             }
         })
         // 拖拽附件（官方同形 UX）：文件拖入窗口任意处即入 pending_uploads——
@@ -7357,6 +7495,7 @@ fn settings_scene(s: &mut State) {
         net::SettingsNamespaceView {
             ns: "permission".into(),
             auto_generate: false,
+            schema: serde_json::Value::Null,
             value: json!({"defaultPreset": "workspace-write"}),
             base: None,
             user: Some(json!({"defaultPreset": "workspace-write"})),
@@ -7369,6 +7508,7 @@ fn settings_scene(s: &mut State) {
         net::SettingsNamespaceView {
             ns: "ui-settings".into(),
             auto_generate: false,
+            schema: serde_json::Value::Null,
             value: json!({"enabled": true}),
             base: None,
             user: Some(json!({"enabled": true})),
@@ -7381,6 +7521,7 @@ fn settings_scene(s: &mut State) {
         net::SettingsNamespaceView {
             ns: "llm".into(),
             auto_generate: false,
+            schema: serde_json::Value::Null,
             value: json!({
                 "deepseek": {"baseURL": "https://api.deepseek.com"},
                 "stepfun": {"baseURL": "https://api.stepfun.com/v1"},
@@ -7397,6 +7538,7 @@ fn settings_scene(s: &mut State) {
         net::SettingsNamespaceView {
             ns: "web-search-deepseek".into(),
             auto_generate: false,
+            schema: serde_json::Value::Null,
             value: json!({
                 "apiKeyEnv": "DEEPSEEK_API_KEY",
                 "baseURL": "https://api.deepseek.com",
@@ -7413,6 +7555,7 @@ fn settings_scene(s: &mut State) {
         net::SettingsNamespaceView {
             ns: "agent-loop".into(),
             auto_generate: false,
+            schema: serde_json::Value::Null,
             value: json!({"maxParallelToolCalls": 4}),
             base: None,
             user: None,
@@ -7679,6 +7822,7 @@ fn plugins_scene(s: &mut State) {
             net::SettingsNamespaceView {
                 ns: "pwsh-sandbox".into(),
                 auto_generate: false,
+                schema: serde_json::Value::Null,
                 value: json!({"timeoutMs": 30000, "maxOutputBytes": 1048576}),
                 base: None,
                 user: None,
@@ -7691,6 +7835,7 @@ fn plugins_scene(s: &mut State) {
             net::SettingsNamespaceView {
                 ns: "subagent".into(),
                 auto_generate: false,
+                schema: serde_json::Value::Null,
                 value: json!({"maxDepth": 2, "maxActiveSubagents": 4}),
                 base: None,
                 user: None,

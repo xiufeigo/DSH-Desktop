@@ -850,15 +850,30 @@ impl State {
 
     pub(crate) fn toggle_workspace_dir(&mut self, dir_path: &str) {
         let Some(sid) = self.selected.clone() else { return };
-        let mut unwatch = false;
+        let mut to_unwatch: Vec<String> = Vec::new();
         let mut fetch_list = false;
         let mut watch = false;
         {
             let Some(tree) = self.right_dock.files_by_session.get_mut(&sid) else { return };
             if tree.expanded_dirs.contains(dir_path) {
-                tree.expanded_dirs.remove(dir_path);
-                if tree.watching.remove(dir_path) {
-                    unwatch = true;
+                let prefix = dir_path.trim_end_matches(['/', '\\']);
+                let slash_pref = format!("{prefix}/");
+                let bslash_pref = format!("{prefix}\\");
+                tree.expanded_dirs.retain(|d| {
+                    d != dir_path && !d.starts_with(&slash_pref) && !d.starts_with(&bslash_pref)
+                });
+                let rm_watch: Vec<String> = tree
+                    .watching
+                    .iter()
+                    .filter(|d| {
+                        *d == dir_path || d.starts_with(&slash_pref) || d.starts_with(&bslash_pref)
+                    })
+                    .cloned()
+                    .collect();
+                for w in rm_watch {
+                    if tree.watching.remove(&w) {
+                        to_unwatch.push(w);
+                    }
                 }
             } else {
                 tree.expanded_dirs.insert(dir_path.to_string());
@@ -872,11 +887,12 @@ impl State {
                 }
             }
         }
-        if unwatch {
-            self.send(Cmd::WorkspaceFilesUnwatch { path: dir_path.to_string() });
+        for up in to_unwatch {
+            self.send(Cmd::WorkspaceFilesUnwatch { session_id: sid.clone(), path: up });
         }
         if fetch_list {
-            self.send(Cmd::WorkspaceFilesList { session_id: sid.clone(), path: dir_path.to_string() });
+            let list_path = if dir_path.is_empty() { "." } else { dir_path };
+            self.send(Cmd::WorkspaceFilesList { session_id: sid.clone(), path: list_path.to_string() });
         }
         if watch {
             self.send(Cmd::WorkspaceFilesWatch { session_id: sid, path: dir_path.to_string() });
@@ -906,7 +922,7 @@ impl State {
             self.send(Cmd::WorkspaceFilesWatch { session_id: sid.clone(), path: d });
         }
         for p in to_unwatch {
-            self.send(Cmd::WorkspaceFilesUnwatch { path: p });
+            self.send(Cmd::WorkspaceFilesUnwatch { session_id: sid.clone(), path: p });
         }
     }
 
@@ -985,8 +1001,8 @@ impl State {
             self.send(Cmd::WorkspaceFilesRead {
                 session_id: sid.to_string(),
                 path: path.to_string(),
-                offset: Some(0),
-                limit: Some(500),
+                offset: Some(1),
+                limit: Some(2000),
                 append: false,
             });
             self.send(Cmd::WorkspaceFilesWatch {
@@ -1081,11 +1097,17 @@ impl State {
         };
         self.auto_collapse_sidebar_if_narrow();
         self.mark_scroll_right_tab(&sid, pi, ti);
+        let (init_cols, init_rows) = self
+            .right_dock
+            .terminal_env(&sid)
+            .and_then(|(env_res, _, _)| env_res.as_ref().ok())
+            .map(|env| (80u16.min(env.max_cols.max(20)), 24u16.min(env.max_rows.max(5))))
+            .unwrap_or((80, 24));
         self.send(Cmd::TerminalCreate {
             session_id: sid,
             id: term_id,
-            cols: 90,
-            rows: 26,
+            cols: init_cols,
+            rows: init_rows,
             shell_path,
         });
     }
@@ -1238,7 +1260,7 @@ impl State {
                 }
             }
             DockPanelKind::DocumentPreview(d) => {
-                self.send(Cmd::WorkspaceFilesUnwatch { path: d.path });
+                self.send(Cmd::WorkspaceFilesUnwatch { session_id: sid.to_string(), path: d.path });
                 if d.html_tab_id != 0 {
                     self.browser_engine.close_tab(d.html_tab_id);
                 }
@@ -1301,33 +1323,54 @@ impl State {
     }
 
     pub(crate) fn handle_terminal_frame(&mut self, id: &str, frame: TerminalFrameKind) {
-        self.right_dock.for_each_terminal_mut(|_, term| {
-            if term.id != id {
-                return;
-            }
-            match &frame {
-                TerminalFrameKind::Snapshot { screen, info, .. } => {
-                    term.apply_info(info);
-                    if !screen.is_empty() {
-                        term.set_screen(screen);
-                    }
-                }
-                TerminalFrameKind::Output { data, .. } => {
-                    term.append_output(data);
-                }
-                TerminalFrameKind::State { info } => {
-                    term.apply_info(info);
-                }
-                TerminalFrameKind::Closed(err) => {
-                    if term.state == "running" || term.state == "creating" {
-                        term.state = "disconnected".to_string();
-                        if err.is_some() {
-                            term.error = err.clone();
+        let mut sync_targets: Vec<(String, usize, usize)> = Vec::new();
+        for (sid, st) in &mut self.right_dock.sessions {
+            for (pi, pane) in st.panes.iter_mut().enumerate() {
+                for (ti, tab) in pane.tabs.iter_mut().enumerate() {
+                    if let DockPanelKind::Terminal(term) = &mut tab.panel
+                        && term.id == id
+                    {
+                        match &frame {
+                            TerminalFrameKind::Snapshot { sequence, screen, info } => {
+                                term.last_sequence = *sequence;
+                                term.apply_info(info);
+                                if !screen.is_empty() {
+                                    term.set_screen(screen);
+                                }
+                                sync_targets.push((sid.clone(), pi, ti));
+                            }
+                            TerminalFrameKind::Output { sequence, data } => {
+                                if term.last_sequence > 0 && *sequence > term.last_sequence + 1 {
+                                    eprintln!(
+                                        "[dsh-shell] terminal {}: output sequence gap {} -> {}",
+                                        term.id, term.last_sequence, sequence
+                                    );
+                                }
+                                if *sequence > 0 {
+                                    term.last_sequence = *sequence;
+                                }
+                                term.append_output(data);
+                            }
+                            TerminalFrameKind::State { info } => {
+                                term.apply_info(info);
+                                sync_targets.push((sid.clone(), pi, ti));
+                            }
+                            TerminalFrameKind::Closed(err) => {
+                                if term.state == "running" || term.state == "creating" {
+                                    term.state = "disconnected".to_string();
+                                    if err.is_some() {
+                                        term.error = err.clone();
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-        });
+        }
+        for (sid, pi, ti) in sync_targets {
+            terminal_panel::sync_terminal_resize(self, &sid, pi, ti);
+        }
     }
 }
 
@@ -2601,6 +2644,7 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                     text_input(&b.url_edit, type_xxs12(400.0))
                         .key(format!("browser-url-{pane_idx}-{tab_idx}"))
                         .label(if en { "Browser address bar" } else { "浏览器地址栏" })
+                        .single_line()
                         .color(d.text)
                         .placeholder(if en { "Enter HTTP(S) URL" } else { "输入 HTTP(S) 地址" }, d.caption)
                         .grow(1.0)

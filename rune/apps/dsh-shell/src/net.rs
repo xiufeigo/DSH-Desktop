@@ -76,12 +76,13 @@ fn spawn_host() -> std::io::Result<HostProcess> {
         eprintln!("[dsh-shell] search patch overlay 写入失败（搜索将不可用）: {e}");
     }
     let overlay_str = overlay.to_string_lossy().replace('\\', "/");
+    let profile_env = std::env::var("DSH_PROFILE").ok().filter(|s| !s.trim().is_empty());
     HostProcess::spawn_ext(
         &SpawnOptions {
             bin_js: DSH_BIN,
             node: "node",
             dsh_home: None,
-            profile: None,
+            profile: profile_env.as_deref(),
             boot_timeout: Duration::from_secs(90),
         },
         &SpawnExtras {
@@ -265,7 +266,7 @@ pub enum Cmd {
     FetchRemoteImage { url: String },
     WorkspaceFilesStat { session_id: String, path: String },
     WorkspaceFilesWatch { session_id: String, path: String },
-    WorkspaceFilesUnwatch { path: String },
+    WorkspaceFilesUnwatch { session_id: String, path: String },
     TerminalLoadEnv { session_id: String },
     TerminalCreate { session_id: String, id: String, cols: u16, rows: u16, shell_path: Option<String> },
     TerminalAttach { session_id: String, id: String, attachment_id: String },
@@ -313,6 +314,7 @@ pub enum Cmd {
     AccountCancelSignIn { attempt_id: String },
     AccountSignOut,
     FetchPluginsAll,
+    FetchMeterQuota { provider: String, model: String },
     SetBundleEnabled { name: String, enabled: bool },
     SetPluginEnabled { id: String, enabled: bool },
     InspectPluginSpec { spec: String, registry: Option<String> },
@@ -474,7 +476,7 @@ pub enum NetEvent {
     WorkspaceFilesBytesRead { session_id: String, path: String, result: Result<WorkspaceFileBytes, String> },
     RemoteImageLoaded { url: String, result: Result<Vec<u8>, String> },
     WorkspaceFilesStated { session_id: String, path: String, result: Result<WorkspaceFileStat, String> },
-    WorkspaceFileChanged { path: String, absolute_path: String, version: Option<String>, absent: bool },
+    WorkspaceFileChanged { session_id: String, path: String, absolute_path: String, version: Option<String>, absent: bool },
     TerminalEnvLoaded { session_id: String, env: Result<TerminalEnv, String>, shells: Vec<TerminalShell>, terminals: Vec<TerminalInfo> },
     TerminalCreated { session_id: String, id: String, result: Result<TerminalInfo, String> },
     TerminalFrame { id: String, frame: TerminalFrameKind },
@@ -502,7 +504,9 @@ pub enum NetEvent {
         plugins: Result<Vec<PluginEntryDto>, String>,
         inventory: Result<PluginInventorySnapshotDto, String>,
         registries: Result<PluginRegistriesDto, String>,
+        desktop_extra: Vec<DesktopProfilePluginDto>,
     },
+    MeterQuota(Option<MeterQuotaDto>),
     PluginOpDone { message: Result<String, String> },
     PluginInspected(Result<Value, String>),
     PluginInstallFinished(Result<Value, String>),
@@ -544,8 +548,8 @@ struct Live {
     jobs_sid: Option<String>,
     /// job/follow 输出观察流：v1 单任务——随展开开关，与 roster 流独立生命周期。
     job_follow_sid: Option<String>,
-    /// workspaceFiles/changes 监听流（stream_id -> path）。
-    file_watch_sids: std::collections::HashMap<String, String>,
+    /// workspaceFiles/changes 监听流（stream_id -> (session_id, path)）。
+    file_watch_sids: std::collections::HashMap<String, (String, String)>,
     /// terminal/follow 流（stream_id -> terminal_id）。
     terminal_follow_sids: std::collections::HashMap<String, String>,
     /// terminal/retain 保活流（terminal_id -> stream_id）。
@@ -1733,6 +1737,28 @@ fn workspace_files_list(port: u16, cookie: &str, session_id: &str, path: &str) -
     Ok(WorkspaceDirListing { path: resolved, entries, truncated })
 }
 
+fn workspace_files_read_payload(
+    session_id: &str,
+    path: &str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> Value {
+    let mut range = serde_json::Map::new();
+    if let Some(o) = offset {
+        range.insert("offset".into(), json!(o.max(1)));
+    }
+    if let Some(l) = limit {
+        range.insert("limit".into(), json!(l.max(1)));
+    }
+    json!({
+        "args": {
+            "workspaceFileScopeId": session_id,
+            "path": path,
+            "range": Value::Object(range),
+        }
+    })
+}
+
 fn workspace_files_read(
     port: u16,
     cookie: &str,
@@ -1741,23 +1767,10 @@ fn workspace_files_read(
     offset: Option<u64>,
     limit: Option<u64>,
 ) -> Result<WorkspaceFileText, String> {
-    let mut range = serde_json::Map::new();
-    if let Some(o) = offset {
-        range.insert("offset".into(), json!(o));
-    }
-    if let Some(l) = limit {
-        range.insert("limit".into(), json!(l));
-    }
-    let payload = json!({
-        "args": {
-            "workspaceFileScopeId": session_id,
-            "path": path,
-            "range": Value::Object(range),
-        }
-    });
+    let payload = workspace_files_read_payload(session_id, path, offset, limit);
     let v = rpc(port, cookie, "workspaceFiles/read", payload).map_err(|e| format!("workspaceFiles/read: {e}"))?;
     Ok(WorkspaceFileText {
-        offset: v.get("offset").and_then(Value::as_u64).unwrap_or(0),
+        offset: v.get("offset").and_then(Value::as_u64).unwrap_or(1),
         text: v.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
         lines: v.get("lines").and_then(Value::as_u64).unwrap_or(0),
         eof: v.get("eof").and_then(Value::as_bool).unwrap_or(true),
@@ -1921,7 +1934,16 @@ fn fetch_remote_image(url: &str) -> Result<Vec<u8>, String> {
         return Err("unsupported image URL scheme".to_string());
     }
     let mut cmd = std::process::Command::new("curl.exe");
-    cmd.args(["-fsSL", "--max-time", "5", "--max-filesize", "5242880", "--", trimmed]);
+    cmd.args([
+        "-fsSL",
+        "--ssl-no-revoke",
+        "--max-time",
+        "5",
+        "--max-filesize",
+        "5242880",
+        "--",
+        trimmed,
+    ]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1961,9 +1983,15 @@ fn parse_terminal_shell(v: &Value) -> TerminalShell {
 
 fn parse_terminal_info(v: &Value) -> Option<TerminalInfo> {
     let id = v.get("id").and_then(Value::as_str)?.to_string();
+    let raw_title = v.get("title").and_then(Value::as_str).unwrap_or("").trim();
+    let title = if raw_title.ends_with(".exe") && (raw_title.contains('\\') || raw_title.contains('/')) {
+        raw_title.rsplit(['\\', '/']).next().unwrap_or(raw_title).to_string()
+    } else {
+        raw_title.to_string()
+    };
     Some(TerminalInfo {
         id,
-        title: v.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+        title,
         shell: v.get("shell").map(parse_terminal_shell).unwrap_or(TerminalShell {
             path: String::new(),
             args: Vec::new(),
@@ -2044,6 +2072,7 @@ fn export_session_zip(port: u16, cookie: &str, session_id: &str, dest_path: &str
 pub struct SettingsNamespaceView {
     pub ns: String,
     pub auto_generate: bool,
+    pub schema: Value,
     pub value: Value,
     pub base: Option<Value>,
     pub user: Option<Value>,
@@ -2193,6 +2222,197 @@ pub struct PluginRegistriesDto {
     pub resolved: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DesktopProfilePluginDto {
+    pub name: String,
+    pub spec: String,
+    pub title: String,
+    pub description: String,
+    pub has_client_ui: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct MeterQuotaWindowDto {
+    pub key: String,
+    pub percent: Option<f64>,
+    pub resets_at: Option<String>,
+    pub text: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct MeterQuotaDto {
+    pub family: String,
+    pub provider_label: String,
+    pub provider: String,
+    pub windows: Vec<MeterQuotaWindowDto>,
+}
+
+fn resolve_dsh_home_dir() -> Option<std::path::PathBuf> {
+    std::env::var("DSH_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|h| std::path::PathBuf::from(h).join(".dsh"))
+        })
+}
+
+/// 只读扫描 `~/.dsh/profiles/desktop/package.json` 中的扩展插件（绝不修改 desktop profile），
+/// 供 web profile 下的插件页提示与一键同步安装。
+pub(crate) fn scan_desktop_profile_extra_bundles() -> Vec<DesktopProfilePluginDto> {
+    let Some(home) = resolve_dsh_home_dir() else {
+        return Vec::new();
+    };
+    let desktop_dir = home.join("profiles").join("desktop");
+    let Ok(raw) = std::fs::read_to_string(desktop_dir.join("package.json")) else {
+        return Vec::new();
+    };
+    let Ok(pkg) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+
+    const BUILTIN: &[&str] = &[
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-web-app",
+        "@deepseek-ai/dsh-desktop-app",
+    ];
+    let mut specs: Vec<(String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Some(deps) = pkg.get("dependencies").and_then(Value::as_object) {
+        for (name, val) in deps {
+            if BUILTIN.contains(&name.as_str()) {
+                continue;
+            }
+            let raw_spec = val.as_str().unwrap_or("").trim();
+            let spec = if raw_spec.starts_with("github:")
+                || raw_spec.starts_with("gitlab:")
+                || raw_spec.starts_with("bitbucket:")
+                || raw_spec.starts_with("gist:")
+                || raw_spec.starts_with("git+")
+                || raw_spec.starts_with("http://")
+                || raw_spec.starts_with("https://")
+                || raw_spec.starts_with("file:")
+            {
+                raw_spec.to_string()
+            } else {
+                name.clone()
+            };
+            if seen.insert(name.clone()) {
+                specs.push((name.clone(), spec));
+            }
+        }
+    }
+    if let Some(bundles) = pkg
+        .get("dsh")
+        .and_then(|d| d.get("profile"))
+        .and_then(|p| p.get("bundles"))
+        .and_then(Value::as_array)
+    {
+        for item in bundles {
+            if let Some(name) = item.as_str()
+                && !BUILTIN.contains(&name)
+                && seen.insert(name.to_string())
+            {
+                specs.push((name.to_string(), name.to_string()));
+            }
+        }
+    }
+
+    specs
+        .into_iter()
+        .map(|(name, spec)| {
+            let mut title = name
+                .strip_prefix("@deepseek-ai/")
+                .unwrap_or(&name)
+                .strip_prefix("dsh-")
+                .unwrap_or(name.strip_prefix("@deepseek-ai/").unwrap_or(&name))
+                .to_string();
+            let mut description = String::new();
+            let mut has_client_ui = false;
+            let mod_pkg = desktop_dir.join("node_modules").join(&name).join("package.json");
+            if let Ok(m_raw) = std::fs::read_to_string(mod_pkg)
+                && let Ok(m_json) = serde_json::from_str::<Value>(&m_raw)
+            {
+                if let Some(d) = m_json.get("description").and_then(Value::as_str) {
+                    description = d.trim().to_string();
+                }
+                if let Some(dsh_meta) = m_json.get("dsh") {
+                    has_client_ui = dsh_meta.get("client").is_some();
+                    if let Some(t) = dsh_meta.get("title").and_then(Value::as_str)
+                        && !t.trim().is_empty()
+                    {
+                        title = t.trim().to_string();
+                    }
+                }
+                if let Some(dn) = m_json.get("displayName").and_then(Value::as_str)
+                    && !dn.trim().is_empty()
+                {
+                    title = dn.trim().to_string();
+                }
+            }
+            DesktopProfilePluginDto { name, spec, title, description, has_client_ui }
+        })
+        .collect()
+}
+
+fn percent_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_meter_quota_value(v: &Value) -> Option<MeterQuotaDto> {
+    let windows_arr = v.get("windows").and_then(Value::as_array)?;
+    let windows: Vec<MeterQuotaWindowDto> = windows_arr
+        .iter()
+        .filter_map(|w| {
+            let obj = w.as_object()?;
+            let key = obj.get("key").and_then(Value::as_str).unwrap_or("").to_string();
+            let percent = obj.get("percent").and_then(Value::as_f64);
+            let resets_at = obj.get("resetsAt").and_then(Value::as_str).map(str::to_string);
+            let text = obj.get("text").and_then(Value::as_str).map(str::to_string);
+            if percent.is_none() && text.as_deref().is_none_or(str::is_empty) {
+                return None;
+            }
+            Some(MeterQuotaWindowDto { key, percent, resets_at, text })
+        })
+        .collect();
+    if windows.is_empty() {
+        return None;
+    }
+    Some(MeterQuotaDto {
+        family: v.get("family").and_then(Value::as_str).unwrap_or("").to_string(),
+        provider_label: v.get("providerLabel").and_then(Value::as_str).unwrap_or("").to_string(),
+        provider: v.get("provider").and_then(Value::as_str).unwrap_or("").to_string(),
+        windows,
+    })
+}
+
+fn fetch_meter_quota(port: u16, cookie: &str, provider: &str, model: &str) -> Option<MeterQuotaDto> {
+    let path = format!(
+        "/plugins/dsh-meter/quota?provider={}&model={}",
+        percent_encode_component(provider),
+        percent_encode_component(model),
+    );
+    let resp = wire_http::get(port, &path, Some(cookie)).ok()?;
+    if resp.status != 200 {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&resp.body).ok()?;
+    parse_meter_quota_value(&v)
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ScheduleDeliveryDto {
@@ -2297,6 +2517,7 @@ pub fn resolve_localized_text(v: Option<&Value>) -> String {
 fn parse_settings_ns(v: &Value) -> Option<SettingsNamespaceView> {
     let ns = v.get("ns").and_then(Value::as_str)?.to_string();
     let auto_generate = v.get("autoGenerate").and_then(Value::as_bool).unwrap_or(false);
+    let schema = v.get("schema").cloned().unwrap_or(Value::Null);
     let value = v.get("value").cloned().unwrap_or(Value::Null);
     let base = v.get("base").cloned();
     let user = v.get("user").cloned();
@@ -2318,7 +2539,7 @@ fn parse_settings_ns(v: &Value) -> Option<SettingsNamespaceView> {
         })
         .unwrap_or_default();
     let revision = v.get("revision").and_then(Value::as_u64).unwrap_or(0);
-    Some(SettingsNamespaceView { ns, auto_generate, value, base, user, secrets, revision })
+    Some(SettingsNamespaceView { ns, auto_generate, schema, value, base, user, secrets, revision })
 }
 
 fn fetch_settings_snapshot(port: u16, cookie: &str) -> Result<SettingsSnapshot, String> {
@@ -2968,6 +3189,9 @@ fn query_account(port: u16, cookie: &str, locale: &str) -> Result<(String, Strin
     let client = serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "locale": locale, "timezoneOffsetSeconds": 28800});
     let pv = rpc(port, cookie, "account/getProfile", serde_json::json!({"args": {"client": client}}))
         .map_err(|e| format!("account/getProfile: {e}"))?;
+    if pv.get("status").and_then(Value::as_str) != Some("ready") {
+        return Err("account/getProfile not ready".to_string());
+    }
     let inner = pv.get("value").cloned().unwrap_or(Value::Null);
     let name = inner.get("name").and_then(Value::as_str).unwrap_or("").to_string();
     let contact = inner.get("contact").and_then(Value::as_str).unwrap_or("").to_string();
@@ -3772,8 +3996,8 @@ pub fn run(
                 }
                 Cmd::WorkspaceFilesWatch { session_id, path } => {
                     if let MuxConn::Live(live) = &mut mux_conn {
-                        live.file_watch_sids.retain(|sid, watched| {
-                            if watched == &path {
+                        live.file_watch_sids.retain(|sid, (wsid, watched)| {
+                            if wsid == &session_id && watched == &path {
                                 live.mux.cancel_stream(sid);
                                 false
                             } else {
@@ -3784,13 +4008,13 @@ pub fn run(
                             "workspaceFiles/changes",
                             json!({"args": {"workspaceFileScopeId": session_id, "path": path}}),
                         );
-                        live.file_watch_sids.insert(sid, path);
+                        live.file_watch_sids.insert(sid, (session_id, path));
                     }
                 }
-                Cmd::WorkspaceFilesUnwatch { path } => {
+                Cmd::WorkspaceFilesUnwatch { session_id, path } => {
                     if let MuxConn::Live(live) = &mut mux_conn {
-                        live.file_watch_sids.retain(|sid, watched| {
-                            if watched == &path {
+                        live.file_watch_sids.retain(|sid, (wsid, watched)| {
+                            if wsid == &session_id && watched == &path {
                                 live.mux.cancel_stream(sid);
                                 false
                             } else {
@@ -4261,6 +4485,9 @@ pub fn run(
                 Cmd::FetchAccountState => {
                     let result = fetch_account_state(port, &cookie, &rpc_loc);
                     send(&ui, &waker, NetEvent::AccountStateUpdated(result));
+                    if let Ok((name, contact, balance, avatar_url)) = query_account(port, &cookie, &rpc_loc) {
+                        send(&ui, &waker, NetEvent::AccountProfile { name, contact, balance, avatar_url });
+                    }
                 }
                 Cmd::CheckRunningAccountTasks => {
                     let has = rpc(port, &cookie, "account/hasRunningAccountTasks", json!({"args":{}}))
@@ -4309,7 +4536,16 @@ pub fn run(
                     let plugins = fetch_plugin_list(port, &cookie, &rpc_loc);
                     let inventory = fetch_plugin_inventory(port, &cookie, &rpc_loc);
                     let registries = fetch_plugin_registries(port, &cookie);
-                    send(&ui, &waker, NetEvent::PluginsLoaded { bundles, plugins, inventory, registries });
+                    let desktop_extra = scan_desktop_profile_extra_bundles();
+                    send(
+                        &ui,
+                        &waker,
+                        NetEvent::PluginsLoaded { bundles, plugins, inventory, registries, desktop_extra },
+                    );
+                }
+                Cmd::FetchMeterQuota { provider, model } => {
+                    let quota = fetch_meter_quota(port, &cookie, &provider, &model);
+                    send(&ui, &waker, NetEvent::MeterQuota(quota));
                 }
                 Cmd::SetBundleEnabled { name, enabled } => {
                     let message = rpc(
@@ -4890,7 +5126,7 @@ pub fn run(
                                     })
                                 }
                             }
-                        } else if let Some(watch_path) = live.file_watch_sids.get(&ev.stream_id).cloned() {
+                        } else if let Some((watch_sid, watch_path)) = live.file_watch_sids.get(&ev.stream_id).cloned() {
                             if ev.kind == StreamKind::Item
                                 && inner.get("kind").and_then(Value::as_str) == Some("change")
                             {
@@ -4899,6 +5135,7 @@ pub fn run(
                                 let ver = ch.get("version").and_then(Value::as_str).map(str::to_string);
                                 let absent = ch.get("absent").and_then(Value::as_bool) == Some(true);
                                 send(&ui, &waker, NetEvent::WorkspaceFileChanged {
+                                    session_id: watch_sid,
                                     path: watch_path,
                                     absolute_path: abs,
                                     version: ver,
@@ -5183,5 +5420,29 @@ mod tests {
         let sub_req = follow_request_payload("sub-1", Some("sess-1"));
         assert_eq!(sub_req["args"]["request"]["assistantStream"], json!(true));
         assert_eq!(sub_req["args"]["request"]["address"]["kind"], "subagent");
+    }
+
+    #[test]
+    fn workspace_files_read_payload_enforces_one_based_offset() {
+        let p0 = workspace_files_read_payload("s1", "README.md", Some(0), Some(2000));
+        assert_eq!(p0["args"]["range"]["offset"], json!(1));
+        assert_eq!(p0["args"]["range"]["limit"], json!(2000));
+
+        let p2 = workspace_files_read_payload("s1", "README.md", Some(2001), Some(500));
+        assert_eq!(p2["args"]["range"]["offset"], json!(2001));
+    }
+
+    #[test]
+    fn parse_terminal_info_strips_windows_exe_dir_prefix() {
+        let info = parse_terminal_info(&json!({
+            "id": "term-1",
+            "title": "C:\\WINDOWS\\system32\\cmd.exe",
+            "cwd": "C:\\work",
+            "cols": 80,
+            "rows": 24,
+            "state": "running"
+        }))
+        .unwrap();
+        assert_eq!(info.title, "cmd.exe");
     }
 }

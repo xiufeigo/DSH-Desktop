@@ -27,6 +27,9 @@ pub(crate) struct CustomModelDraft {
     pub(crate) context_window: TextEdit,
     pub(crate) max_tokens: TextEdit,
     pub(crate) supports_image: bool,
+    pub(crate) extra: serde_json::Map<String, Value>,
+    pub(crate) input_key: String,
+    pub(crate) expanded: bool,
 }
 
 #[derive(Default)]
@@ -54,12 +57,13 @@ pub(crate) struct SettingsUiState {
     pub(crate) custom_url_edit: TextEdit,
     pub(crate) custom_api: String,
     pub(crate) custom_key_edit: TextEdit,
-    pub(crate) plugins_subtab: String,
     pub(crate) inventory_search_edit: TextEdit,
     pub(crate) inventory_preset_id: String,
     pub(crate) session_plugins_open: bool,
     pub(crate) global_plugins_open: bool,
     pub(crate) expanded_inventory_cards: HashSet<String>,
+    pub(crate) ext_cfg_open: bool,
+    pub(crate) ext_cfg_edits: HashMap<(String, String), TextEdit>,
     pub(crate) perm_danger_confirm: bool,
     pub(crate) preset_expanded: Option<String>,
     pub(crate) preset_guide_open: Option<String>,
@@ -69,6 +73,11 @@ pub(crate) struct SettingsUiState {
     pub(crate) custom_models: Vec<CustomModelDraft>,
     pub(crate) edit_models: Vec<CustomModelDraft>,
     pub(crate) edit_models_provider: Option<String>,
+    pub(crate) edit_models_dirty: bool,
+    pub(crate) edit_base_url_orig: String,
+    pub(crate) edit_display_name_orig: String,
+    pub(crate) edit_api_orig: String,
+    pub(crate) edit_cred_env_orig: Option<String>,
     pub(crate) delete_provider_confirm: Option<(String, String)>,
     pub(crate) status_notice: Option<String>,
     pub(crate) account_state: Option<AccountStateDto>,
@@ -82,9 +91,9 @@ impl SettingsUiState {
             custom_add_tab: "third-party".to_string(),
             custom_third_party_provider: "openai".to_string(),
             custom_api: "openai-completions".to_string(),
-            plugins_subtab: "inventory".to_string(),
             session_plugins_open: true,
             global_plugins_open: false,
+            ext_cfg_open: true,
             ..Default::default()
         }
     }
@@ -404,7 +413,7 @@ impl State {
             .unwrap_or_else(|| "deepseek".to_string());
         self.settings_ui.selected_provider = sel.clone();
 
-        let (base_url, disp_name, api_proto, seed_models) = self
+        let (base_url, disp_name, api_proto, cred_env_orig, seed_models) = self
             .settings_ui
             .configurable_providers
             .iter()
@@ -432,52 +441,35 @@ impl State {
                     .and_then(Value::as_str)
                     .unwrap_or("openai-completions")
                     .to_string();
-                let models = cur
-                    .get("models")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|m| {
-                                let id = m.get("id").and_then(Value::as_str).unwrap_or("").trim();
-                                let name = m.get("name").and_then(Value::as_str).unwrap_or("").trim();
-                                let cw = m
-                                    .get("contextWindow")
-                                    .and_then(Value::as_u64)
-                                    .map(format_capacity_tokens)
-                                    .unwrap_or_default();
-                                let mt = m
-                                    .get("maxTokens")
-                                    .and_then(Value::as_u64)
-                                    .map(format_capacity_tokens)
-                                    .unwrap_or_default();
-                                let img = m
-                                    .get("input")
-                                    .and_then(Value::as_array)
-                                    .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("image")));
-                                if id.is_empty() && name.is_empty() && cw.is_empty() {
-                                    None
-                                } else {
-                                    Some(CustomModelDraft {
-                                        id: text_edit_from(id),
-                                        name: text_edit_from(name),
-                                        context_window: text_edit_from(&cw),
-                                        max_tokens: text_edit_from(&mt),
-                                        supports_image: img,
-                                    })
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                Some((url, dname, api_p, models))
+                let cred_env = cur
+                    .get("apiKeyEnv")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let models = drafts_from_provider_value(cur);
+                Some((url, dname, api_p, cred_env, models))
             })
-            .unwrap_or_else(|| (String::new(), sel.clone(), "openai-completions".to_string(), Vec::new()));
+            .unwrap_or_else(|| {
+                (
+                    String::new(),
+                    sel.clone(),
+                    "openai-completions".to_string(),
+                    None,
+                    Vec::new(),
+                )
+            });
+        self.settings_ui.edit_base_url_orig = base_url.clone();
+        self.settings_ui.edit_display_name_orig = disp_name.clone();
+        self.settings_ui.edit_api_orig = api_proto.clone();
+        self.settings_ui.edit_cred_env_orig = cred_env_orig;
         self.settings_ui.base_url_edit = text_edit_from(&base_url);
         self.settings_ui.edit_display_name = text_edit_from(&disp_name);
         self.settings_ui.edit_api = api_proto;
         self.settings_ui.api_key_edit = TextEdit::default();
         self.settings_ui.edit_models = seed_models;
         self.settings_ui.edit_models_provider = Some(sel);
+        self.settings_ui.edit_models_dirty = false;
         self.settings_ui.discovered_models.clear();
         self.settings_ui.discover_err = None;
     }
@@ -497,6 +489,63 @@ impl State {
     }
 }
 
+pub(crate) fn drafts_from_provider_value(cur: &Value) -> Vec<CustomModelDraft> {
+    cur.get("models")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let obj = m.as_object()?;
+                    let id = obj.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                    let name = obj.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                    let cw_num = obj.get("contextWindow").and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f.round() as u64))
+                    });
+                    let cw = cw_num.map(format_capacity_tokens).unwrap_or_default();
+                    let mt_num = obj.get("maxTokens").and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f.round() as u64))
+                    });
+                    let mt = mt_num.map(format_capacity_tokens).unwrap_or_default();
+                    let input_key = if obj.contains_key("inputModalities") {
+                        "inputModalities".to_string()
+                    } else {
+                        "input".to_string()
+                    };
+                    let img = obj
+                        .get(&input_key)
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("image")));
+                    let mut extra = serde_json::Map::new();
+                    for (k, v) in obj {
+                        if !matches!(
+                            k.as_str(),
+                            "id" | "name" | "contextWindow" | "maxTokens" | "input" | "inputModalities"
+                        ) {
+                            extra.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if id.is_empty() && name.is_empty() && cw.is_empty() {
+                        None
+                    } else {
+                        Some(CustomModelDraft {
+                            id: text_edit_from(id),
+                            name: text_edit_from(name),
+                            context_window: text_edit_from(&cw),
+                            max_tokens: text_edit_from(&mt),
+                            supports_image: img,
+                            extra,
+                            input_key,
+                            expanded: false,
+                        })
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn format_capacity_tokens(n: u64) -> String {
     if n >= 1_000_000 && n % 1_000_000 == 0 {
         format!("{}M", n / 1_000_000)
@@ -514,9 +563,13 @@ pub(crate) fn parse_capacity_tokens(raw: &str) -> Option<u64> {
     }
     let lower = s.to_ascii_lowercase();
     if let Some(num) = lower.strip_suffix('m') {
-        num.trim().parse::<u64>().ok().filter(|v| *v > 0).and_then(|v| v.checked_mul(1_000_000))
+        let v = num.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)?;
+        let scaled = (v * 1_000_000.0).round();
+        (scaled >= 1.0 && scaled <= (u64::MAX as f64)).then_some(scaled as u64)
     } else if let Some(num) = lower.strip_suffix('k') {
-        num.trim().parse::<u64>().ok().filter(|v| *v > 0).and_then(|v| v.checked_mul(1_000))
+        let v = num.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)?;
+        let scaled = (v * 1_000.0).round();
+        (scaled >= 1.0 && scaled <= (u64::MAX as f64)).then_some(scaled as u64)
     } else {
         lower.parse::<u64>().ok().filter(|v| *v > 0)
     }
@@ -529,20 +582,27 @@ pub(crate) fn serialize_custom_models(rows: &[CustomModelDraft]) -> Vec<Value> {
         if id.is_empty() {
             continue;
         }
-        let mut obj = serde_json::Map::new();
+        let mut obj = m.extra.clone();
         obj.insert("id".into(), Value::String(id.to_string()));
         let name = m.name.text.trim();
         if !name.is_empty() {
             obj.insert("name".into(), Value::String(name.to_string()));
+        } else {
+            obj.remove("name");
         }
         if let Some(cw) = parse_capacity_tokens(&m.context_window.text) {
             obj.insert("contextWindow".into(), json!(cw));
+        } else {
+            obj.remove("contextWindow");
         }
         if let Some(mt) = parse_capacity_tokens(&m.max_tokens.text) {
             obj.insert("maxTokens".into(), json!(mt));
+        } else {
+            obj.remove("maxTokens");
         }
+        let input_key = if m.input_key.is_empty() { "input" } else { m.input_key.as_str() };
         obj.insert(
-            "input".into(),
+            input_key.to_string(),
             if m.supports_image {
                 json!(["text", "image"])
             } else {
@@ -581,9 +641,11 @@ fn models_editor_block(
                     d,
                 )
                 .on_press(move |s: &mut State| {
-                    let blank = CustomModelDraft::default();
+                    let mut blank = CustomModelDraft::default();
+                    blank.expanded = true;
                     if is_edit {
                         s.settings_ui.edit_models.push(blank);
+                        s.settings_ui.edit_models_dirty = true;
                     } else {
                         s.settings_ui.custom_models.push(blank);
                     }
@@ -616,12 +678,14 @@ fn models_editor_block(
                 text_input(ed, type_xxs12(400.0))
                     .key(key_s)
                     .label(ph)
+                    .single_line()
                     .color(d.text)
                     .placeholder(ph, d.caption)
                     .grow(1.0)
                     .min_w(0.0)
                     .on_edit(move |s: &mut State| {
                         let vec = if is_edit {
+                            s.settings_ui.edit_models_dirty = true;
                             &mut s.settings_ui.edit_models
                         } else {
                             &mut s.settings_ui.custom_models
@@ -639,41 +703,134 @@ fn models_editor_block(
             )
         };
         let img_on = mdl.supports_image;
-        box_col = box_col.child(
-            row()
+        let exp_on = mdl.expanded;
+        let mut spec_parts = Vec::new();
+        let cw_s = mdl.context_window.text.trim();
+        if !cw_s.is_empty() {
+            spec_parts.push(cw_s.to_string());
+        }
+        let mt_s = mdl.max_tokens.text.trim();
+        if !mt_s.is_empty() {
+            spec_parts.push(mt_s.to_string());
+        }
+        if img_on {
+            spec_parts.push(if en { "Img" } else { "图像" }.to_string());
+        }
+        let spec_summary = if spec_parts.is_empty() {
+            if en { "Specs" } else { "规格" }.to_string()
+        } else {
+            spec_parts.join("·")
+        };
+
+        let mut card_row = col()
+            .w_full()
+            .gap(6.0)
+            .px(8.0)
+            .py(6.0)
+            .radius(10.0)
+            .fill(d.layer_1.alpha(0.45))
+            .border(0.5, d.border_l3)
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(cell(
+                        format!("{prefix}-id-{idx}"),
+                        &mdl.id,
+                        if en { "Model ID" } else { "模型 ID" },
+                        1.1,
+                        None,
+                        0,
+                    ))
+                    .child(cell(
+                        format!("{prefix}-name-{idx}"),
+                        &mdl.name,
+                        if en { "Display name (opt)" } else { "显示名（可选）" },
+                        1.0,
+                        None,
+                        1,
+                    ))
+                    .child(
+                        row()
+                            .key(format!("{prefix}-exp-{idx}"))
+                            .role("button")
+                            .label(if en { "Toggle model specs" } else { "展开或收起模型规格" })
+                            .focusable(true)
+                            .h(26.0)
+                            .px(7.0)
+                            .gap(4.0)
+                            .radius(8.0)
+                            .center_y()
+                            .fill(if exp_on { d.blue_bg } else { d.layer_1 })
+                            .border(0.5, if exp_on { d.blue } else { d.border_l3 })
+                            .child(
+                                text(spec_summary)
+                                    .font(type_t11(500.0))
+                                    .color(if exp_on { d.blue } else { d.secondary }),
+                            )
+                            .child(
+                                icon(
+                                    if exp_on { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT },
+                                    10.0,
+                                )
+                                .color(if exp_on { d.blue } else { d.tertiary }),
+                            )
+                            .on_press(move |s: &mut State| {
+                                let vec = if is_edit {
+                                    &mut s.settings_ui.edit_models
+                                } else {
+                                    &mut s.settings_ui.custom_models
+                                };
+                                if let Some(m) = vec.get_mut(idx) {
+                                    m.expanded = !m.expanded;
+                                }
+                            }),
+                    )
+                    .child(
+                        row()
+                            .key(format!("{prefix}-del-{idx}"))
+                            .role("button")
+                            .label(if en { "Remove model" } else { "删除模型" })
+                            .focusable(true)
+                            .w(26.0)
+                            .h(26.0)
+                            .radius(8.0)
+                            .center()
+                            .hover_fill(d.hover_danger)
+                            .child(icon(&icons::CLOSE, 11.0).color(d.error))
+                            .on_press(move |s: &mut State| {
+                                let vec = if is_edit {
+                                    s.settings_ui.edit_models_dirty = true;
+                                    &mut s.settings_ui.edit_models
+                                } else {
+                                    &mut s.settings_ui.custom_models
+                                };
+                                if idx < vec.len() {
+                                    vec.remove(idx);
+                                }
+                            }),
+                    ),
+            );
+        if exp_on {
+            let mut row2 = row()
                 .w_full()
                 .gap(6.0)
                 .center_y()
                 .child(cell(
-                    format!("{prefix}-id-{idx}"),
-                    &mdl.id,
-                    if en { "Model ID" } else { "模型 ID" },
-                    1.2,
-                    None,
-                    0,
-                ))
-                .child(cell(
-                    format!("{prefix}-name-{idx}"),
-                    &mdl.name,
-                    if en { "Name (opt)" } else { "显示名" },
-                    0.9,
-                    None,
-                    1,
-                ))
-                .child(cell(
                     format!("{prefix}-cw-{idx}"),
                     &mdl.context_window,
-                    if en { "Ctx 256K" } else { "上下文 256K" },
+                    if en { "Context (e.g. 256K)" } else { "上下文 (如 256K)" },
                     0.0,
-                    Some(82.0),
+                    Some(104.0),
                     2,
                 ))
                 .child(cell(
                     format!("{prefix}-mt-{idx}"),
                     &mdl.max_tokens,
-                    if en { "MaxOut 8K" } else { "输出 8K" },
+                    if en { "MaxOut (e.g. 8K)" } else { "输出 (如 8K)" },
                     0.0,
-                    Some(78.0),
+                    Some(104.0),
                     3,
                 ))
                 .child(
@@ -683,18 +840,19 @@ fn models_editor_block(
                         .label(if en { "Toggle image input" } else { "切换图像输入支持" })
                         .focusable(true)
                         .h(26.0)
-                        .px(7.0)
+                        .px(8.0)
                         .radius(8.0)
                         .center()
                         .fill(if img_on { d.blue_bg } else { d.layer_1 })
                         .border(0.5, if img_on { d.blue } else { d.border_l3 })
                         .child(
-                            text(if en { "Img" } else { "图像" })
+                            text(if en { "Image input" } else { "图像输入" })
                                 .font(type_t11(500.0))
                                 .color(if img_on { d.blue } else { d.tertiary }),
                         )
                         .on_press(move |s: &mut State| {
                             let vec = if is_edit {
+                                s.settings_ui.edit_models_dirty = true;
                                 &mut s.settings_ui.edit_models
                             } else {
                                 &mut s.settings_ui.custom_models
@@ -703,31 +861,21 @@ fn models_editor_block(
                                 m.supports_image = !m.supports_image;
                             }
                         }),
-                )
-                .child(
-                    row()
-                        .key(format!("{prefix}-del-{idx}"))
-                        .role("button")
-                        .label(if en { "Remove model" } else { "删除模型" })
-                        .focusable(true)
-                        .w(26.0)
-                        .h(26.0)
-                        .radius(8.0)
-                        .center()
-                        .hover_fill(d.hover_danger)
-                        .child(icon(&icons::CLOSE, 11.0).color(d.error))
-                        .on_press(move |s: &mut State| {
-                            let vec = if is_edit {
-                                &mut s.settings_ui.edit_models
-                            } else {
-                                &mut s.settings_ui.custom_models
-                            };
-                            if idx < vec.len() {
-                                vec.remove(idx);
-                            }
-                        }),
-                ),
-        );
+                );
+            if !mdl.extra.is_empty() {
+                row2 = row2.child(spacer()).child(
+                    text(if en {
+                        "Extra compat/cost metadata preserved"
+                    } else {
+                        "已保留兼容/费率等扩展字段"
+                    })
+                    .font(type_t11(400.0))
+                    .color(d.caption),
+                );
+            }
+            card_row = card_row.child(row2);
+        }
+        box_col = box_col.child(card_row);
     }
     box_col.into()
 }
@@ -840,7 +988,7 @@ pub(crate) fn flat_divider_row(title: &str, desc: Option<&str>, control: El, has
 }
 
 fn selector_pill_menu<F>(
-    menu_id: &'static str,
+    menu_id: &str,
     label: &str,
     current_label: String,
     options: Vec<(String, String)>,
@@ -868,7 +1016,7 @@ where
         .child(text(current_label).font(type_s14(400.0)).color(d.text))
         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(d.tertiary));
 
-    let mut menu = Menu::new(menu_id)
+    let mut menu = Menu::new(menu_id.to_string())
         .label(label.to_string())
         .trigger(trigger)
         .open(is_open)
@@ -1003,23 +1151,30 @@ fn render_account_section(s: &State, d: Dsw) -> El {
             usage_url.clone()
         };
 
-        let avatar_badge: El = if let Some(img) = s.account_avatar_img.as_ref().filter(|i| i.is_ready()) {
+        let avatar_badge: El = if let Some(img) = s
+            .account_avatar_img
+            .as_ref()
+            .filter(|i| i.is_ready() && i.size().is_some())
+        {
             el().w(32.0)
                 .h(32.0)
                 .radius(16.0)
                 .clip_rounded(16.0)
-                .border(0.5, d.border_l2)
-                .pixels(img.pixels())
+                .pixels_fit(img.pixels(), rune::SurfaceFit::Fill)
                 .into()
         } else {
+            let fallback: El = if initial.is_empty() || initial == "?" {
+                icon(&icons::USER, 16.0).color(d.secondary).into()
+            } else {
+                text(initial).font(type_xs13(500.0)).color(d.secondary).into()
+            };
             row()
                 .w(32.0)
                 .h(32.0)
                 .radius(16.0)
                 .center()
-                .fill(d.module_platform)
-                .border(0.5, d.border_l2)
-                .child(text(initial).font(type_xs13(500.0)).color(d.secondary))
+                .fill(d.skeleton)
+                .child(fallback)
                 .into()
         };
 
@@ -2073,6 +2228,27 @@ fn render_models_section(
         let configured = cred_stat.is_some_and(|st| st.configured);
         let readonly_env = cred_stat.is_some_and(|st| st.configured && !st.writable);
         let is_editing = s.settings_ui.editing_provider.as_deref() == Some(pid.as_str());
+        let has_path_in = |root_opt: Option<&Value>| -> bool {
+            let Some(mut cur) = root_opt else {
+                return false;
+            };
+            for seg in &ppath {
+                let Some(next) = cur.get(seg) else {
+                    return false;
+                };
+                cur = next;
+            }
+            !cur.is_null()
+        };
+        let has_user_entry = snap_ref
+            .and_then(|sn| sn.namespaces.get(&pns))
+            .is_some_and(|n| has_path_in(n.user.as_ref()));
+        let has_base_entry = snap_ref
+            .and_then(|sn| sn.namespaces.get(&pns))
+            .is_some_and(|n| has_path_in(n.base.as_ref()));
+        let removable = (!ppath.is_empty() && has_user_entry && !has_base_entry)
+            || (snap_ref.is_none() && is_custom);
+        let show_cred_dot = pid != "deepseek-account";
 
         let mut card = col()
             .key(format!("mdl-card-{pid}"))
@@ -2102,14 +2278,13 @@ fn render_models_section(
                     .child(text(if en { "Custom" } else { "自定义" }).font(type_t11(400.0)).color(d.tertiary)),
             );
         }
-        head = head.child(
-            el().w(8.0)
-                .h(8.0)
-                .radius(4.0)
-                .fill(if configured { d.success } else { d.error }),
-        );
-        if let Some(err) = perr {
-            head = head.child(text(err).font(type_t11(400.0)).color(d.error).truncate());
+        if show_cred_dot {
+            head = head.child(
+                el().w(8.0)
+                    .h(8.0)
+                    .radius(4.0)
+                    .fill(if configured { d.success } else { d.error }),
+            );
         }
         head = head.child(spacer()).child(
             chip_btn(
@@ -2136,7 +2311,7 @@ fn render_models_section(
                 }
             }),
         );
-        if is_custom {
+        if removable {
             head = head.child(
                 row()
                     .key(format!("mdl-del-{pid}"))
@@ -2157,6 +2332,9 @@ fn render_models_section(
             );
         }
         card = card.child(head);
+        if let Some(err) = perr {
+            card = card.child(text(err).font(type_t11(400.0)).color(d.error).wrap());
+        }
         if s.settings_ui
             .delete_provider_confirm
             .as_ref()
@@ -2314,6 +2492,7 @@ fn render_models_section(
                                             text_input(&s.settings_ui.api_key_edit, type_xs13(400.0))
                                                 .key("mdl-apikey-input")
                                                 .label(api_key_lbl)
+                                                .single_line()
                                                 .color(if readonly_env { d.caption } else { d.text })
                                                 .placeholder(key_placeholder, d.caption)
                                                 .grow(1.0)
@@ -2408,6 +2587,7 @@ fn render_models_section(
                                         text_input(&s.settings_ui.edit_display_name, type_xs13(400.0))
                                             .key("mdl-edit-disp-name")
                                             .label(if en { "Display name" } else { "显示名称" })
+                                            .single_line()
                                             .color(d.text)
                                             .placeholder(if en { "Display name" } else { "显示名称" }, d.caption)
                                             .grow(1.0)
@@ -2441,6 +2621,7 @@ fn render_models_section(
                                             text_input(&s.settings_ui.base_url_edit, type_xs13(400.0))
                                                 .key("mdl-baseurl-input")
                                                 .label(api_url_lbl)
+                                                .single_line()
                                                 .color(d.text)
                                                 .placeholder(
                                                     if en { "Provider default" } else { "提供商默认" },
@@ -2530,7 +2711,9 @@ fn render_models_section(
                                                 context_window: text_edit_from(&cw),
                                                 max_tokens: text_edit_from(&mt),
                                                 supports_image: img,
+                                                ..Default::default()
                                             });
+                                            s.settings_ui.edit_models_dirty = true;
                                             added += 1;
                                         }
                                     }
@@ -2554,7 +2737,7 @@ fn render_models_section(
                     for (d_idx, dm) in s.settings_ui.discovered_models.iter().enumerate() {
                         let mut specs = Vec::new();
                         if let Some(cw) = dm.context_window {
-                            specs.push(format!("{}K", cw / 1000));
+                            specs.push(format_capacity_tokens(cw));
                         }
                         if !dm.input_modalities.is_empty() {
                             specs.push(dm.input_modalities.join("+"));
@@ -2615,7 +2798,9 @@ fn render_models_section(
                                                 context_window: text_edit_from(&dm_cw),
                                                 max_tokens: text_edit_from(&dm_mt),
                                                 supports_image: dm_img,
+                                                ..Default::default()
                                             });
+                                            s.settings_ui.edit_models_dirty = true;
                                         }
                                     }),
                                 ),
@@ -2626,6 +2811,7 @@ fn render_models_section(
                 ed = ed.child(models_editor_block("mdl-edit-m", &s.settings_ui.edit_models, &s.locale, d, true));
             }
 
+            let pid_save = pid.clone();
             ed = ed.child(
                 row()
                     .w_full()
@@ -2640,55 +2826,70 @@ fn render_models_section(
                         btn_md("mdl-edit-save".into(), if en { "Save" } else { "保存" }, true, d).on_press(
                             move |s: &mut State| {
                                 let k = s.settings_ui.api_key_edit.text.trim().to_string();
-                                if !k.is_empty() {
+                                let wrote_key = !k.is_empty();
+                                if wrote_key {
                                     s.send(Cmd::SetCredential { cred_ref: cred_save.clone(), value: k });
                                     s.settings_ui.api_key_edit = TextEdit::default();
                                 }
                                 if !ppath_save.is_empty() || !pns_save.is_empty() {
-                                    let mut full_path = ppath_save.clone();
-                                    full_path.push("baseURL".to_string());
+                                    let mut ops = Vec::new();
                                     let url = s.settings_ui.base_url_edit.text.trim().to_string();
-                                    let mut ops = vec![if url.is_empty() {
-                                        json!({"op": "unset", "path": full_path})
-                                    } else {
-                                        json!({"op": "set", "path": full_path, "value": url})
-                                    }];
+                                    if url != s.settings_ui.edit_base_url_orig {
+                                        let mut full_path = ppath_save.clone();
+                                        full_path.push("baseURL".to_string());
+                                        if url.is_empty() {
+                                            ops.push(json!({"op": "unset", "path": full_path}));
+                                        } else {
+                                            ops.push(json!({"op": "set", "path": full_path, "value": url}));
+                                        }
+                                        s.settings_ui.edit_base_url_orig = url;
+                                    }
                                     if is_custom {
                                         let disp = s.settings_ui.edit_display_name.text.trim().to_string();
-                                        let mut dn_path = ppath_save.clone();
-                                        dn_path.push("displayName".to_string());
-                                        if disp.is_empty() {
-                                            ops.push(json!({"op": "unset", "path": dn_path}));
-                                        } else {
-                                            ops.push(json!({"op": "set", "path": dn_path, "value": disp}));
-                                        }
-                                        let mut api_path = ppath_save.clone();
-                                        api_path.push("api".to_string());
-                                        ops.push(json!({"op": "set", "path": api_path, "value": s.settings_ui.edit_api.clone()}));
-                                    }
-                                    let had_models = s
-                                        .settings_ui
-                                        .snapshot
-                                        .as_ref()
-                                        .and_then(|sn| sn.namespaces.get(&pns_save))
-                                        .and_then(|n| {
-                                            let mut cur = &n.value;
-                                            for seg in &ppath_save {
-                                                cur = cur.get(seg)?;
+                                        if disp != s.settings_ui.edit_display_name_orig {
+                                            let mut dn_path = ppath_save.clone();
+                                            dn_path.push("displayName".to_string());
+                                            if disp.is_empty() {
+                                                ops.push(json!({"op": "unset", "path": dn_path}));
+                                            } else {
+                                                ops.push(json!({"op": "set", "path": dn_path, "value": disp}));
                                             }
-                                            cur.get("models").and_then(Value::as_array)
-                                        })
-                                        .is_some_and(|a| !a.is_empty());
-                                    if !s.settings_ui.edit_models.is_empty() || had_models {
+                                            s.settings_ui.edit_display_name_orig = disp;
+                                        }
+                                        if s.settings_ui.edit_api != s.settings_ui.edit_api_orig {
+                                            let mut api_path = ppath_save.clone();
+                                            api_path.push("api".to_string());
+                                            ops.push(json!({"op": "set", "path": api_path, "value": s.settings_ui.edit_api.clone()}));
+                                            s.settings_ui.edit_api_orig = s.settings_ui.edit_api.clone();
+                                        }
+                                    }
+                                    if wrote_key
+                                        && s.settings_ui.edit_cred_env_orig.is_none()
+                                        && pid_save != "deepseek-account"
+                                        && !ppath_save.is_empty()
+                                    {
+                                        let mut env_path = ppath_save.clone();
+                                        env_path.push("apiKeyEnv".to_string());
+                                        ops.push(json!({"op": "set", "path": env_path, "value": cred_save}));
+                                        s.settings_ui.edit_cred_env_orig = Some(cred_save.clone());
+                                    }
+                                    if s.settings_ui.edit_models_dirty {
                                         let mut m_path = ppath_save.clone();
                                         m_path.push("models".to_string());
-                                        ops.push(json!({
-                                            "op": "set",
-                                            "path": m_path,
-                                            "value": serialize_custom_models(&s.settings_ui.edit_models)
-                                        }));
+                                        if s.settings_ui.edit_models.is_empty() {
+                                            ops.push(json!({"op": "unset", "path": m_path}));
+                                        } else {
+                                            ops.push(json!({
+                                                "op": "set",
+                                                "path": m_path,
+                                                "value": serialize_custom_models(&s.settings_ui.edit_models)
+                                            }));
+                                        }
+                                        s.settings_ui.edit_models_dirty = false;
                                     }
-                                    s.mutate_host_setting(&pns_save, Value::Array(ops));
+                                    if !ops.is_empty() {
+                                        s.mutate_host_setting(&pns_save, Value::Array(ops));
+                                    }
                                 }
                             },
                         ),
@@ -2852,6 +3053,7 @@ fn render_models_section(
                             text_input(&s.settings_ui.custom_key_edit, type_xs13(400.0))
                                 .key("mdl-3p-key")
                                 .label(tp_key_lbl)
+                                .single_line()
                                 .color(d.text)
                                 .placeholder(
                                     if en { "Enter API key" } else { "输入 API 密钥" },
@@ -2958,6 +3160,7 @@ fn render_models_section(
                                     text_input(&s.settings_ui.custom_id_edit, type_xs13(400.0))
                                         .key("mdl-custom-id")
                                         .label("Provider ID")
+                                        .single_line()
                                         .color(d.text)
                                         .placeholder(
                                             crate::i18n::tr(&s.locale, "Provider ID（如 my-proxy）", "Provider ID (e.g. my-proxy)"),
@@ -2981,6 +3184,7 @@ fn render_models_section(
                                     text_input(&s.settings_ui.custom_name_edit, type_xs13(400.0))
                                         .key("mdl-custom-name")
                                         .label(crate::i18n::tr(&s.locale, "显示名称", "Display name"))
+                                        .single_line()
                                         .color(d.text)
                                         .placeholder(crate::i18n::tr(&s.locale, "显示名称", "Display name"), d.caption)
                                         .grow(1.0)
@@ -3002,6 +3206,7 @@ fn render_models_section(
                             text_input(&s.settings_ui.custom_url_edit, type_xs13(400.0))
                                 .key("mdl-custom-url")
                                 .label(crate::i18n::tr(&s.locale, "API 地址", "API base URL"))
+                                .single_line()
                                 .color(d.text)
                                 .placeholder("https://api.example.com/v1", d.caption)
                                 .grow(1.0)
@@ -3028,6 +3233,7 @@ fn render_models_section(
                                     text_input(&s.settings_ui.custom_key_edit, type_xs13(400.0))
                                         .key("mdl-custom-key")
                                         .label(crate::i18n::tr(&s.locale, "API Key（可选）", "API Key (optional)"))
+                                        .single_line()
                                         .color(d.text)
                                         .placeholder(crate::i18n::tr(&s.locale, "API Key（可选）", "API Key (optional)"), d.caption)
                                         .grow(1.0)
@@ -3068,20 +3274,30 @@ fn render_models_section(
                             .on_press(|s: &mut State| {
                                 let pid = s.settings_ui.custom_id_edit.text.trim().to_string();
                                 let url = s.settings_ui.custom_url_edit.text.trim().to_string();
-                                let id_ok = !pid.is_empty()
-                                    && pid
-                                        .as_bytes()
-                                        .first()
-                                        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                                    && pid
-                                        .bytes()
-                                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+                                let mut prev_hyphen = false;
+                                let id_ok = pid
+                                    .as_bytes()
+                                    .first()
+                                    .is_some_and(|b| b.is_ascii_lowercase())
+                                    && !pid.ends_with('-')
+                                    && pid.bytes().all(|b| {
+                                        if b == b'-' {
+                                            if prev_hyphen {
+                                                return false;
+                                            }
+                                            prev_hyphen = true;
+                                            true
+                                        } else {
+                                            prev_hyphen = false;
+                                            b.is_ascii_lowercase() || b.is_ascii_digit()
+                                        }
+                                    });
                                 if !id_ok {
                                     s.settings_ui.status_notice = Some(
                                         crate::i18n::tr(
                                             &s.locale,
-                                            "Provider ID 须以小写字母或数字开头，仅含小写字母、数字和连字符（-）",
-                                            "Provider ID must start with a lowercase letter or digit and contain only [a-z0-9-]",
+                                            "Provider ID 须以小写字母开头，仅含小写字母、数字和单个连字符（-）",
+                                            "Provider ID must start with a lowercase letter and contain only [a-z0-9] separated by single hyphens",
                                         )
                                         .to_string(),
                                     );
@@ -3370,6 +3586,7 @@ fn render_plugins_settings_section(
                 text_input(&s.settings_ui.inventory_search_edit, type_xs13(400.0))
                     .key("inv-search-input")
                     .label(search_ph)
+                    .single_line()
                     .color(d.text)
                     .placeholder(search_ph, d.caption)
                     .grow(1.0)
@@ -3407,6 +3624,17 @@ fn render_plugins_settings_section(
             .py(12.0),
         );
         return c.into();
+    };
+
+    let plugin_phase_lbl = |ph: Option<&str>| -> Option<&'static str> {
+        match ph {
+            Some("active") => Some(if en { "Running" } else { "运行中" }),
+            Some("loading") => Some(if en { "Loading" } else { "加载中" }),
+            Some("pending") => Some(if en { "Pending" } else { "等待依赖" }),
+            Some("failed") => Some(if en { "Failed" } else { "启动失败" }),
+            Some("unloading") => Some(if en { "Unloading" } else { "卸载中" }),
+            _ => None,
+        }
     };
 
     // Group 1: 会话插件 (Agent preset scoped)
@@ -3476,7 +3704,8 @@ fn render_plugins_settings_section(
                 {
                     continue;
                 }
-                let status_pill = if r.error.is_some() {
+                let is_failed = r.error.is_some() || r.fiber_phase.as_deref() == Some("failed");
+                let status_pill = if is_failed {
                     Some((if en { "Failed" } else { "启动失败" }.into(), d.error_bg, d.error))
                 } else if r.enabled == "false" {
                     Some((if en { "Disabled" } else { "已停用" }.into(), d.module_platform, d.secondary))
@@ -3498,9 +3727,11 @@ fn render_plugins_settings_section(
                     } else {
                         if en { "Enabled" } else { "已启用" }.into()
                     },
-                    run_state: r.fiber_phase.clone().unwrap_or_else(|| {
-                        if en { "Running" } else { "运行中" }.into()
-                    }),
+                    run_state: r
+                        .error
+                        .clone()
+                        .or_else(|| plugin_phase_lbl(r.fiber_phase.as_deref()).map(str::to_string))
+                        .unwrap_or_else(|| if en { "Running" } else { "运行中" }.into()),
                     jump_presets: false,
                 });
             }
@@ -3586,7 +3817,8 @@ fn render_plugins_settings_section(
         {
             continue;
         }
-        if p.error.is_some() {
+        let is_failed = p.error.is_some() || p.fiber_phase.as_deref() == Some("failed");
+        if is_failed {
             fail_count += 1;
         }
         let preset_uses_entry = inv.agent_presets.iter().any(|ap| {
@@ -3596,7 +3828,7 @@ fn render_plugins_settings_section(
                         || r.module_name == p.module_name)
             })
         });
-        let status_pill = if p.error.is_some() {
+        let status_pill = if is_failed {
             Some((if en { "Failed" } else { "启动失败" }.into(), d.error_bg, d.error))
         } else if !p.enabled && preset_uses_entry {
             Some((if en { "Enabled by preset" } else { "由预设启用" }.into(), d.blue_bg, d.blue))
@@ -3622,8 +3854,8 @@ fn render_plugins_settings_section(
             },
             run_state: if let Some(err) = &p.error {
                 err.clone()
-            } else if p.fiber_phase.is_some() {
-                if en { "Running" } else { "运行中" }.into()
+            } else if let Some(ph) = plugin_phase_lbl(p.fiber_phase.as_deref()) {
+                ph.into()
             } else if p.enabled {
                 if en { "Idle" } else { "未运行" }.into()
             } else {
@@ -3698,7 +3930,386 @@ fn render_plugins_settings_section(
     }
     c = c.child(global_block);
 
+    // Group 3: 扩展配置（Schemastery 动态渲染未在专用页面展示的已安装插件命名空间）
+    if let Some(ext_sec) = render_extension_namespaces_block(s, d, kit, popups, en) {
+        c = c.child(ext_sec);
+    }
+
     c.into()
+}
+
+fn schemastery_resolve<'a>(root: &'a Value, node: &'a Value) -> &'a Value {
+    if let Some(refs) = root.get("refs").and_then(Value::as_object) {
+        if let Some(id) = node.as_u64() {
+            let key = id.to_string();
+            if let Some(resolved) = refs.get(&key) {
+                return resolved;
+            }
+        } else if let Some(s) = node.as_str()
+            && let Some(resolved) = refs.get(s)
+        {
+            return resolved;
+        }
+    }
+    node
+}
+
+fn schemastery_root_dict<'a>(schema: &'a Value) -> Option<(&'a Value, Vec<(String, &'a Value)>)> {
+    let cur = if let Some(uid) = schema.get("uid") {
+        schemastery_resolve(schema, uid)
+    } else {
+        schema
+    };
+    let dict = cur.get("dict").and_then(Value::as_object)?;
+    let mut fields = Vec::new();
+    for (k, v) in dict {
+        fields.push((k.clone(), schemastery_resolve(schema, v)));
+    }
+    fields.sort_by(|a, b| a.0.cmp(&b.0));
+    Some((schema, fields))
+}
+
+fn ext_scalar_control(
+    s: &State,
+    ns: &str,
+    fk: &str,
+    val_str: &str,
+    is_num: bool,
+    en: bool,
+    d: Dsw,
+) -> El {
+    let fallback = text_edit_from(val_str);
+    let ekey = (ns.to_string(), fk.to_string());
+    let ed_ref = s.settings_ui.ext_cfg_edits.get(&ekey).unwrap_or(&fallback);
+    let ns_e = ns.to_string();
+    let fk_e = fk.to_string();
+    let val_seed = val_str.to_string();
+    let ns_save = ns.to_string();
+    let fk_save = fk.to_string();
+    let val_default = val_str.to_string();
+    row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            row()
+                .w(180.0)
+                .h(32.0)
+                .px(10.0)
+                .radius(10.0)
+                .center_y()
+                .fill(d.layer_1)
+                .border(0.5, d.border_l4)
+                .child(
+                    text_input(ed_ref, type_xxs12(400.0))
+                        .key(format!("ext-inp-{ns}-{fk}"))
+                        .label(fk)
+                        .single_line()
+                        .color(d.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_edit(move |s: &mut State| {
+                            s.settings_ui
+                                .ext_cfg_edits
+                                .entry((ns_e.clone(), fk_e.clone()))
+                                .or_insert_with(|| text_edit_from(&val_seed))
+                        }),
+                ),
+        )
+        .child(
+            chip_btn(
+                format!("ext-save-{ns}-{fk}"),
+                if en { "Save" } else { "保存" }.into(),
+                false,
+                d,
+            )
+            .on_press(move |s: &mut State| {
+                let raw = s
+                    .settings_ui
+                    .ext_cfg_edits
+                    .get(&(ns_save.clone(), fk_save.clone()))
+                    .map(|e| e.text.trim().to_string())
+                    .unwrap_or_else(|| val_default.clone());
+                let v_json = if is_num {
+                    if let Ok(i) = raw.parse::<i64>() {
+                        json!(i)
+                    } else if let Ok(f) = raw.parse::<f64>() {
+                        json!(f)
+                    } else {
+                        return;
+                    }
+                } else {
+                    json!(raw)
+                };
+                s.mutate_host_setting(
+                    &ns_save,
+                    json!([{"op": "set", "path": [fk_save.clone()], "value": v_json}]),
+                );
+            }),
+        )
+        .into()
+}
+
+fn render_extension_namespaces_block(
+    s: &State,
+    d: Dsw,
+    kit: &rune_kit::Kit,
+    popups: &mut Vec<El>,
+    en: bool,
+) -> Option<El> {
+    let snap = s.settings_ui.snapshot.as_ref()?;
+    const CORE_NS: &[&str] = &[
+        "ui-locale",
+        "ui-theme",
+        "ui-chat",
+        "ui-conversation",
+        "ui-settings",
+        "ui-shortcuts",
+        "llm-pi-ai",
+        "llm-deepseek",
+        "llm-deepseek-account",
+        "llm",
+        "agent-preset",
+        "permission",
+        "permission-presets",
+        "tool-bash",
+        "tool-pwsh",
+        "pwsh-sandbox",
+        "shell",
+        "agent-loop",
+        "subagent",
+        "web-search-deepseek",
+        "session-log",
+        "account",
+    ];
+    let mut extras: Vec<&SettingsNamespaceView> = snap
+        .namespaces
+        .values()
+        .filter(|n| !CORE_NS.contains(&n.ns.as_str()))
+        .filter(|n| {
+            schemastery_root_dict(&n.schema).is_some_and(|(_, f)| !f.is_empty())
+                || n.value.as_object().is_some_and(|o| {
+                    o.values()
+                        .any(|v| v.is_boolean() || v.is_string() || v.is_number())
+                })
+        })
+        .collect();
+    if extras.is_empty() {
+        return None;
+    }
+    extras.sort_by(|a, b| a.ns.cmp(&b.ns));
+
+    let open = s.settings_ui.ext_cfg_open;
+    let mut block = col()
+        .w_full()
+        .pt(14.0)
+        .gap(10.0)
+        .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l2)
+        .child(
+            row()
+                .key("inv-group-ext-cfg")
+                .role("button")
+                .label(if en { "Toggle extension settings" } else { "展开或收起扩展配置" })
+                .focusable(true)
+                .gap(8.0)
+                .center_y()
+                .hover_fill(d.hover)
+                .radius(8.0)
+                .px(4.0)
+                .py(4.0)
+                .child(
+                    icon(
+                        if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT },
+                        12.0,
+                    )
+                    .color(d.secondary),
+                )
+                .child(
+                    text(if en { "Extension settings" } else { "扩展配置" })
+                        .font(type_s14(500.0))
+                        .color(d.text),
+                )
+                .on_press(|s: &mut State| {
+                    s.settings_ui.ext_cfg_open = !s.settings_ui.ext_cfg_open;
+                }),
+        )
+        .child(
+            text(if en {
+                format!("Installed plugin namespaces · {}", extras.len())
+            } else {
+                format!("已安装扩展插件配置 · {} 个", extras.len())
+            })
+            .font(type_xxs12(400.0))
+            .color(d.tertiary)
+            .pl(20.0),
+        );
+
+    if !open {
+        return Some(block.into());
+    }
+
+    for nview in extras {
+        let mut card = col()
+            .key(format!("ext-ns-{}", nview.ns))
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(10.0)
+            .radius(16.0)
+            .fill(d.layer_2)
+            .border(0.5, d.border_l3)
+            .child(
+                text(nview.ns.clone())
+                    .font(type_s14(600.0))
+                    .color(d.text),
+            );
+
+        if let Some((root_schema, fields)) = schemastery_root_dict(&nview.schema) {
+            for (fk, fnode) in fields {
+                let ftype = fnode.get("type").and_then(Value::as_str).unwrap_or("");
+                let meta = fnode.get("meta");
+                let desc = meta.and_then(|m| m.get("description")).and_then(Value::as_str);
+                let val_opt = nview
+                    .value
+                    .as_object()
+                    .and_then(|o| o.get(&fk))
+                    .or_else(|| meta.and_then(|m| m.get("default")));
+
+                let union_opts: Option<Vec<(String, String)>> = if ftype == "union" {
+                    fnode.get("list").and_then(Value::as_array).map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let rn = schemastery_resolve(root_schema, item);
+                                if rn.get("type").and_then(Value::as_str) == Some("const") {
+                                    let v_str = rn
+                                        .get("value")
+                                        .and_then(|v| {
+                                            v.as_str()
+                                                .map(str::to_string)
+                                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                                        })?;
+                                    let lbl = rn
+                                        .get("meta")
+                                        .and_then(|m| m.get("description"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| v_str.clone());
+                                    Some((v_str, lbl))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                } else {
+                    None
+                };
+
+                if ftype == "boolean" || val_opt.is_some_and(Value::is_boolean) {
+                    let cur_on = val_opt.and_then(Value::as_bool).unwrap_or(false);
+                    let ns_o = nview.ns.clone();
+                    let fk_o = fk.clone();
+                    let ctrl = toggle_switch(
+                        &format!("ext-tog-{}-{fk}", nview.ns),
+                        &fk,
+                        cur_on,
+                        d,
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.mutate_host_setting(
+                            &ns_o,
+                            json!([{"op": "set", "path": [fk_o.clone()], "value": !cur_on}]),
+                        );
+                    });
+                    card = card.child(flat_divider_row(&fk, desc, ctrl, true, d));
+                } else if let Some(opts) = union_opts.filter(|o| !o.is_empty()) {
+                    let cur_v = val_opt
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        })
+                        .unwrap_or_else(|| opts[0].0.clone());
+                    let cur_lbl = opts
+                        .iter()
+                        .find(|(v, _)| v == &cur_v)
+                        .map(|(_, l)| l.clone())
+                        .unwrap_or_else(|| cur_v.clone());
+                    let menu_id = format!("ext-menu-{}-{fk}", nview.ns);
+                    let ns_o = nview.ns.clone();
+                    let fk_o = fk.clone();
+                    let ctrl = selector_pill_menu(
+                        &menu_id,
+                        &fk,
+                        cur_lbl,
+                        opts,
+                        cur_v,
+                        s.settings_ui.open_menu.as_deref() == Some(menu_id.as_str()),
+                        move |s, picked| {
+                            s.mutate_host_setting(
+                                &ns_o,
+                                json!([{"op": "set", "path": [fk_o.clone()], "value": picked}]),
+                            );
+                        },
+                        d,
+                        kit,
+                        popups,
+                    );
+                    card = card.child(flat_divider_row(&fk, desc, ctrl, true, d));
+                } else if matches!(ftype, "string" | "number" | "natural")
+                    || val_opt.is_some_and(|v| v.is_string() || v.is_number())
+                {
+                    let is_num = matches!(ftype, "number" | "natural")
+                        || val_opt.is_some_and(Value::is_number);
+                    let val_str = val_opt
+                        .map(|v| match v {
+                            Value::String(st) => st.clone(),
+                            Value::Number(nu) => nu.to_string(),
+                            _ => String::new(),
+                        })
+                        .unwrap_or_default();
+                    let ctrl = ext_scalar_control(s, &nview.ns, &fk, &val_str, is_num, en, d);
+                    card = card.child(flat_divider_row(&fk, desc, ctrl, true, d));
+                }
+            }
+        } else if let Some(obj) = nview.value.as_object() {
+            let mut entries: Vec<(&String, &Value)> = obj
+                .iter()
+                .filter(|(_, v)| v.is_boolean() || v.is_string() || v.is_number())
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (fk, val) in entries {
+                if let Some(cur_on) = val.as_bool() {
+                    let ns_o = nview.ns.clone();
+                    let fk_o = fk.clone();
+                    let ctrl = toggle_switch(
+                        &format!("ext-tog-{}-{fk}", nview.ns),
+                        fk,
+                        cur_on,
+                        d,
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.mutate_host_setting(
+                            &ns_o,
+                            json!([{"op": "set", "path": [fk_o.clone()], "value": !cur_on}]),
+                        );
+                    });
+                    card = card.child(flat_divider_row(fk, None, ctrl, true, d));
+                } else if val.is_string() || val.is_number() {
+                    let is_num = val.is_number();
+                    let val_str = match val {
+                        Value::String(st) => st.clone(),
+                        Value::Number(nu) => nu.to_string(),
+                        _ => String::new(),
+                    };
+                    let ctrl = ext_scalar_control(s, &nview.ns, fk, &val_str, is_num, en, d);
+                    card = card.child(flat_divider_row(fk, None, ctrl, true, d));
+                }
+            }
+        }
+        block = block.child(card);
+    }
+
+    Some(block.into())
 }
 
 // ── 5. Agent 预设 (dsh-client-ui-agent-preset) ──
@@ -4170,6 +4781,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
     let left_nav = col()
         .w(188.0)
         .h_full()
+        .min_h(0.0)
         .pt(22.0)
         .px(12.0)
         .pb(16.0)
@@ -4180,7 +4792,14 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
                 .color(d.text)
                 .px(12.0),
         )
-        .child(nav_list);
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(nav_list),
+        );
 
     let has_doc = s.settings_ui.snapshot.as_ref().is_some_and(|sn| sn.has_document);
     let mut right_header = row()
@@ -4192,6 +4811,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
         .pl(10.0)
         .gap(8.0)
         .center_y()
+        .fill(d.layer_2)
         .child(spacer());
     if has_doc || s.settings_ui.snapshot.is_none() {
         right_header = right_header.child(
@@ -4265,6 +4885,8 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
         .grow(1.0)
         .min_w(0.0)
         .h_full()
+        .min_h(0.0)
+        .clip_rounded(0.0)
         .child(right_header)
         .child(
             col()
@@ -4273,11 +4895,17 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                .clip_rounded(0.0)
                 .scroll(ScrollSpec { stick_bottom: false })
                 .child(options_inner),
         );
 
-    let shell = row().w_full().h(640.0).min_h(0.0).child(left_nav).child(right_col);
+    let modal_h = if s.window_height > 0.0 {
+        (s.window_height - 48.0).clamp(480.0, 760.0)
+    } else {
+        640.0
+    };
+    let shell = row().w_full().h(modal_h).min_h(0.0).child(left_nav).child(right_col);
     push_headless_modal(
         "settings",
         if en { "Settings" } else { "设置" },
@@ -4429,6 +5057,7 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
                     text_input(&s.shortcuts_ui.search_edit, type_xs13(400.0))
                         .key("shortcuts-search-input")
                         .label(search_ph)
+                        .single_line()
                         .color(d.text)
                         .placeholder(search_ph, d.caption)
                         .grow(1.0)
@@ -4814,6 +5443,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                     text_input(&dp.path_edit, type_xs13(500.0))
                         .key("dp-path-input")
                         .label(if en { "Directory path" } else { "输入目录路径" })
+                        .single_line()
                         .color(d.text)
                         .placeholder(
                             if en { "Enter path and press Enter…" } else { "输入路径并回车前往…" },
@@ -4987,6 +5617,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                             text_input(&dp.new_folder_edit, type_xs13(400.0))
                                 .key("dp-new-folder-input")
                                 .label(if en { "New folder name" } else { "新文件夹名称" })
+                                .single_line()
                                 .color(d.text)
                                 .placeholder(if en { "New folder name" } else { "新文件夹名称" }, d.caption)
                                 .grow(1.0)
@@ -5384,6 +6015,7 @@ mod tests {
                 context_window: text_edit_from("128K"),
                 max_tokens: text_edit_from("16K"),
                 supports_image: true,
+                ..Default::default()
             },
             CustomModelDraft {
                 id: text_edit_from("text-only"),
@@ -5391,6 +6023,7 @@ mod tests {
                 context_window: TextEdit::default(),
                 max_tokens: TextEdit::default(),
                 supports_image: false,
+                ..Default::default()
             },
         ];
         let val = serialize_custom_models(&rows);
@@ -5400,5 +6033,44 @@ mod tests {
         assert_eq!(val[0]["maxTokens"], 16_000);
         assert_eq!(val[0]["input"], json!(["text", "image"]));
         assert_eq!(val[1]["input"], json!(["text"]));
+    }
+
+    #[test]
+    fn parse_capacity_tokens_supports_decimals_and_suffixes() {
+        assert_eq!(parse_capacity_tokens("1.5M"), Some(1_500_000));
+        assert_eq!(parse_capacity_tokens("128.5K"), Some(128_500));
+        assert_eq!(parse_capacity_tokens("256k"), Some(256_000));
+        assert_eq!(parse_capacity_tokens("131072"), Some(131_072));
+        assert_eq!(parse_capacity_tokens("0"), None);
+        assert_eq!(parse_capacity_tokens(""), None);
+    }
+
+    #[test]
+    fn custom_model_draft_preserves_extra_compat_and_input_modalities() {
+        let provider = json!({
+            "models": [{
+                "id": "k3.1-pro",
+                "name": "Kimi K3.1 Pro",
+                "contextWindow": 262144,
+                "maxTokens": 32768,
+                "inputModalities": ["text", "image"],
+                "compat": {"supportsDeveloperRole": false},
+                "reasoningEfforts": ["low", "high"],
+                "cost": {"input": 1.2, "output": 4.8}
+            }]
+        });
+        let drafts = drafts_from_provider_value(&provider);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].input_key, "inputModalities");
+        assert!(drafts[0].supports_image);
+
+        let serialized = serialize_custom_models(&drafts);
+        assert_eq!(serialized.len(), 1);
+        assert_eq!(serialized[0]["id"], "k3.1-pro");
+        assert_eq!(serialized[0]["compat"], json!({"supportsDeveloperRole": false}));
+        assert_eq!(serialized[0]["reasoningEfforts"], json!(["low", "high"]));
+        assert_eq!(serialized[0]["cost"], json!({"input": 1.2, "output": 4.8}));
+        assert_eq!(serialized[0]["inputModalities"], json!(["text", "image"]));
+        assert!(serialized[0].get("input").is_none());
     }
 }

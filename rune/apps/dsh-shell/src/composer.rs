@@ -2591,6 +2591,119 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
         );
     }
 
+    if let Some(q) = &s.meter_quota {
+        let en = crate::i18n::is_en(&s.locale);
+        let title_str = if !q.provider_label.is_empty() {
+            q.provider_label.clone()
+        } else if !q.family.is_empty() {
+            q.family.clone()
+        } else {
+            q.provider.clone()
+        };
+        let open = s.stats_popover == Some(StatsPopover::MeterQuota);
+        let mut panel = col()
+            .w(248.0)
+            .px(10.0)
+            .py(8.0)
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(
+                        text(if title_str.is_empty() {
+                            if en { "Quota".into() } else { "额度限制".into() }
+                        } else {
+                            title_str
+                        })
+                        .font(type_xxs12(600.0))
+                        .color(d.text),
+                    )
+                    .child(spacer())
+                    .child(text(if en { "Remaining" } else { "剩余" }).font(type_t11(400.0)).color(d.tertiary)),
+            );
+        for w in &q.windows {
+            let w_lbl = meter_window_label(&w.key, en);
+            let w_val = if let Some(p) = w.percent {
+                let rem = (100.0 - p).clamp(0.0, 100.0).round() as u8;
+                if let Some(ra) = &w.resets_at {
+                    let short_ra = ra.split('T').next().unwrap_or(ra);
+                    format!("{rem}% · {short_ra}")
+                } else {
+                    format!("{rem}%")
+                }
+            } else {
+                w.text.clone().unwrap_or_default()
+            };
+            panel = panel.child(stat_kv(&w_lbl, &w_val, d));
+        }
+
+        let primary = meter_primary_remaining(q);
+        let (lbl_txt, ring_pct, val_color) = if let Some((rem, _)) = primary {
+            let col = if rem <= 10 {
+                d.error
+            } else if rem <= 30 {
+                d.warn_label
+            } else {
+                d.tertiary
+            };
+            (format!("{rem}%"), Some(rem), col)
+        } else {
+            let txt = q
+                .windows
+                .iter()
+                .find_map(|w| w.text.as_deref())
+                .unwrap_or("")
+                .to_string();
+            (txt, None, d.tertiary)
+        };
+
+        if !lbl_txt.is_empty() {
+            let mut trig = row()
+                .key("stats-meter-vis")
+                .h(22.0)
+                .px(6.0)
+                .gap(5.0)
+                .radius(5.0)
+                .center_y()
+                .shrink()
+                .hover_fill(d.hover)
+                .fill(if open { d.hover } else { Color::TRANSPARENT });
+            if let Some(rem) = ring_pct {
+                let ring = icons::context_ring(rem, s.dark);
+                trig = trig.child(el().w(14.0).h(14.0).pixels(&ring));
+            }
+            trig = trig.child(text(lbl_txt.clone()).font(type_xxs12(400.0)).color(val_color));
+
+            pills = pills.child(
+                Popover::new("stats-meter-pop")
+                    .label(crate::i18n::tr(&s.locale, "模型额度", "Model quota"))
+                    .trigger(trig)
+                    .open(open)
+                    .placement(Placement::TopEnd)
+                    .gutter(8.0)
+                    .padding(4.0)
+                    .child(panel)
+                    .on_close(|s: &mut State| {
+                        if s.stats_popover == Some(StatsPopover::MeterQuota) {
+                            s.stats_popover = None;
+                        }
+                    })
+                    .build(&kit, layers)
+                    .role("button")
+                    .label(lbl_txt)
+                    .focusable(true)
+                    .focus_ring_radius(5.0)
+                    .shrink()
+                    .on_press(|s: &mut State| {
+                        let next = s.stats_popover != Some(StatsPopover::MeterQuota);
+                        close_all_popovers(s);
+                        s.stats_popover = next.then_some(StatsPopover::MeterQuota);
+                    }),
+            );
+        }
+    }
+
     row()
         .w_full()
         .max_w(s.content_width)
@@ -2601,6 +2714,63 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
         .min_w(0.0)
         .child(pills)
         .into()
+}
+
+pub(crate) fn meter_period_minutes(key: &str) -> u64 {
+    let text = key.trim().to_ascii_lowercase();
+    match text.as_str() {
+        "minute" => return 1,
+        "hour" => return 60,
+        "day" => return 1440,
+        "week" => return 10_080,
+        "month" => return 43_200,
+        "year" => return 525_600,
+        _ => {}
+    }
+    let Some(unit) = text.chars().last() else {
+        return u64::MAX;
+    };
+    let mult = match unit {
+        'm' => 1,
+        'h' => 60,
+        'd' => 1440,
+        'w' => 10_080,
+        'y' => 525_600,
+        _ => return u64::MAX,
+    };
+    let num: u64 = text[..text.len() - 1].trim().parse().ok().unwrap_or(0);
+    if num == 0 { u64::MAX } else { num.saturating_mul(mult) }
+}
+
+pub(crate) fn meter_window_label(key: &str, en: bool) -> String {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "5h" => if en { "5h window".into() } else { "5 小时窗口".into() },
+        "1h" => if en { "1h window".into() } else { "1 小时窗口".into() },
+        "1d" | "today" => if en { "Daily".into() } else { "今日".into() },
+        "7d" | "week" => if en { "7d window".into() } else { "7 天窗口".into() },
+        "30d" | "month" => if en { "30d window".into() } else { "30 天窗口".into() },
+        "1y" => if en { "Annual".into() } else { "年度".into() },
+        "balance" => if en { "Balance".into() } else { "余额".into() },
+        "bonus" => if en { "Bonus".into() } else { "赠金".into() },
+        "plan" => if en { "Plan".into() } else { "套餐".into() },
+        "quota" => if en { "Quota".into() } else { "额度".into() },
+        "used" => if en { "Used".into() } else { "已用".into() },
+        other if !other.is_empty() => other.to_string(),
+        _ => if en { "Quota".into() } else { "额度".into() },
+    }
+}
+
+pub(crate) fn meter_primary_remaining(q: &net::MeterQuotaDto) -> Option<(u8, String)> {
+    let best = q
+        .windows
+        .iter()
+        .filter_map(|w| w.percent.map(|p| (w, p)))
+        .min_by_key(|(w, _)| meter_period_minutes(&w.key));
+    if let Some((win, used_pct)) = best {
+        let rem = (100.0 - used_pct).clamp(0.0, 100.0).round() as u8;
+        return Some((rem, win.key.clone()));
+    }
+    None
 }
 
 fn stat_kv(label: &str, value: &str, d: crate::theme::Dsw) -> El {
@@ -4197,4 +4367,37 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
             }
         })
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meter_quota_shortest_window_and_remaining() {
+        assert!(meter_period_minutes("5h") < meter_period_minutes("7d"));
+        assert!(meter_period_minutes("7d") < meter_period_minutes("30d"));
+        let dto = net::MeterQuotaDto {
+            family: "stepfun".into(),
+            provider_label: "StepFun".into(),
+            provider: "stepfun".into(),
+            windows: vec![
+                net::MeterQuotaWindowDto {
+                    key: "30d".into(),
+                    percent: Some(40.0),
+                    resets_at: None,
+                    text: None,
+                },
+                net::MeterQuotaWindowDto {
+                    key: "5h".into(),
+                    percent: Some(3.2),
+                    resets_at: Some("2026-12-03T00:00:00Z".into()),
+                    text: None,
+                },
+            ],
+        };
+        let (rem, k) = meter_primary_remaining(&dto).unwrap();
+        assert_eq!(k, "5h");
+        assert_eq!(rem, 97);
+    }
 }

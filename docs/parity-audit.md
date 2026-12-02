@@ -620,4 +620,38 @@ composer（官方布局全选择器/附件/拖拽/粘贴/历史召回）、侧�
 - **`python rune\scripts\uia-verify\run_batch.py`**: **`BATCH RESULT: 4/4`** (`PASS build`, `PASS pin/archive roundtrip` `8/8`, `PASS @session reference` `S1+S2`, `PASS interact_full regression` `16/16 passed`).
 - **Live Smoke (`DSH_SHELL_SMOKE=1`, `DSH_SHELL_SMOKE_MODEL="stepfun/step-5-preview"`)**: **`SMOKE_RC=0`**, **`ICU4X=0`**, `172` capture lines in `dsh-shell-capture.jsonl`, captured `session-20a42850-8c98-4756-8a1d-825d4bb70437` reaching `turn/end` (`reason.kind="completed"`).
 
+## Wave 9: Files, Terminal Full-Height & Resize Sync, TurnNavigator, Tables, Sidebar Fade, Settings & Plugin Architecture
+
+Wave 9 resolves the remaining visual, functional, and plugin-surface parity gaps reported after Wave 8:
+
+- **Workspace Files 1-Based Pagination & Session-Scoped Watchers (`net.rs`, `right_sidebar.rs`, `files_panel.rs`, `main.rs`)**:
+  - Updated `workspace_files_read_payload` / `fetch_doc_preview` / Load-More pagination to enforce 1-based `offset` (`>= 1`) matching `@deepseek-ai/dsh-api-workspace-files`, eliminating `gateway/bad-request` on initial file opens.
+  - Scoped `WorkspaceFilesWatch`/`Unwatch` and `WorkspaceFileChanged` events by `(session_id, path)` with `MuxReady` re-subscription, `append` version-drift protection, immediate `WorkspaceFilesBytesRead` preview refresh, and `img.is_ready() && img.size().is_some()` guard.
+- **Terminal Full-Height Viewport, Resize Controller Sync & Tab Title Hygiene (`terminal_panel.rs`, `right_sidebar.rs`, `net.rs`, `main.rs`)**:
+  - Added full `pane_height` calculation + matching scrollbar height, `.clip_rounded(0.0)` on `viewport_stack`, minimum contrast enforcement (`>= 4.5`), Ctrl shortcut pass-through to PTY, and preserved user/short tab titles instead of overwriting with raw Windows `.exe` directory paths (`parse_terminal_info` + OSC title drain).
+  - Fixed stuck `90×26` resize & flicker by tracking `is_writable()` / `controller_id`, resetting `last_sent_size` on controller attach, skipping local resize overrides while host controller is active, syncing `terminal/resize` on `Snapshot`/`State`/`TerminalEnvLoaded`, and clearing `controller_id` on `control-unavailable`.
+- **Timeline Tables, Footer Alignment, `TurnNavigator` & Markdown Preview Width (`timeline.rs`, `files_panel.rs`, `main.rs`)**:
+  - Replaced rigid bordered markdown tables with borderless `TableShrink::WidestFirst` layout (`table_outline(None)`, `table_header_fill(Color::TRANSPARENT)`, `table_min_column(100.0)`, `table_full_width(true)`), and introduced `md_style_scaled_w` / `assistant_md_w` so both conversation turns and the right-pane Markdown viewer size cleanly to container width.
+  - Removed middle `spacer()` in `turn_footer` so action controls and token/elapsed metadata group cleanly from the left.
+  - Rebuilt `TurnNavigator` with transparent rail, `.scroll_edge_fade(20.0)`, outer `.justify_center()` vertical centering, `.inert()` `260×100` hover preview card showing live response snippets (eliminating hover-twitch), and scroll-synced `turn_nav_active` tracking with `on_at_bottom_if` reset.
+- **Sidebar Bottom Gradient Fade, Hover Consistency & Avatar Loading (`sidebar.rs`, `net.rs`, `main.rs`)**:
+  - Added smooth `.clip_fade(0.0, 0.0, 0.0, 28.0)` fade-out at the bottom of `session-scroll` into the footer instead of a hard hairline divider, unified `.hover_fill(d.sidebar_nav_hover)` rounded pill hover states, recognized `credential-stored` auth state, added `--ssl-no-revoke` to `fetch_remote_image` `curl.exe` + `account/getProfile` fetch inside `Cmd::FetchAccountState`, and rendered borderless `.pixels_fit(..., SurfaceFit::Fill)` avatars with `d.skeleton` fallback.
+- **Settings Modal Clipping, Single-Line Inputs, Models Preservation & Plugin Ecosystem (`settings_view.rs`, `pages.rs`, `net.rs`, `composer.rs`, `main.rs`)**:
+  - Eliminated Settings modal top-edge bleed and fixed `640px` height via responsive `modal_h` (`window_height`), scrollable `left_nav`, `right_header .fill(d.layer_2)`, `.min_h(0.0).clip_rounded(0.0)` on `right_col`/`settings-scroll`, and `.single_line()` across all single-line text inputs (`settings_view.rs`, `pages.rs`, `files_panel.rs`, `timeline.rs`, `trajectory.rs`, `right_sidebar.rs`).
+  - Preserved `compat`, `reasoningEfforts`, `cost`, and `inputModalities` in `CustomModelDraft` across save via `*_orig` diffing & `edit_models_dirty`, wrote `apiKeyEnv`, switched to decimal capacity parsing/formatting, collapsed custom model rows into 2-row expandable cards, fixed `ROUTE_PATTERN` (`[a-z]`-leading), wrapped `perr` under card headers, fixed `hasUser && !hasBase` delete visibility & `deepseek-account` status badge, localized `fiber_phase` & `failed` detection, and added generic Schemastery (`uid`/`refs`) `"扩展配置"` rendering (`ext_scalar_control`).
+  - Separated `--profile web` vs Electron `--profile desktop` plugins cleanly: honored optional `DSH_PROFILE` override on `spawn_host()`, hid built-in `BUILTIN_PROFILE_BUNDLES`, surfaced read-only `~/.dsh/profiles/desktop/package.json` extras under `"桌面端 (desktop) 配置中已安装的插件"` with 1-click install & `"在浏览器中打开插件界面"` shortcut, and added optional `dsh-meter` `/plugins/dsh-meter/quota` composer ring (`stats-meter-vis`/`stats-meter-pop`).
+
+### Wave 9 Post-Final-Edit Verification Ledger
+- **`cargo test --manifest-path rune\Cargo.toml -p dsh-session -p dsh-shell`**: **`52 passed; 0 failed`** (`dsh-session`) + **`59 passed; 0 failed`** (`dsh-shell`), **0 warnings**.
+- **`cargo build --manifest-path rune\Cargo.toml -p dsh-shell`**: **`BUILD_RC=0`**, **0 warnings**; PE resource parsing on `rune\target\debug\dsh-shell.exe` confirmed `PE_RSRC_TYPES: [3, 14, 16]`, `HAS_ICON(3): True`, `HAS_GROUP_ICON(14): True`, `RT_GROUP_ICON_IDS: [1]`.
+- **Headless `--snap --settle --scale=1` Visual Regression (12 scenes)**: `demo-light`, `demo-dark`, `markdown-light`, `rightbar-light`, `rightbar-term-dark`, `settings-models-light`, `settings-plugins-light`, `settings-account-light`, `plugins-light`, `hero-light`, `trajectory-light`, `schedules-light` — **`FAILS=0`**, **`TOTAL_ICU4X=0`**; 8 key PNGs visually verified via `read_file`.
+- **Read-Only Live-Host RPC Probe (`node_modules/@deepseek-ai/dsh/lib/bin.js --profile web`)**:
+  - `workspaceFiles/read` (`offset: 1, limit: 20` on `session-20a42850-8c98-4756-8a1d-825d4bb70437/.gitignore`) returned `ok: true` (`offset: 1, lines: 20, textLen: 344`).
+  - `terminal/create` -> WS `terminal/follow` (`controllerId` matched `attachmentId`) -> `terminal/resize` (`120x42`, `{ok: true}`) -> `terminal/close` (`{ok: true}`).
+  - `account/getProfile` returned `ok: true, status: "ready"` + `avatarUrl`, and `curl.exe -fsSL --ssl-no-revoke` downloaded valid JPEG bytes (`4865` bytes, magic `ffd8ffe0`).
+- **`python rune\scripts\uia-verify\run_batch.py`**: **`BATCH RESULT: 4/4`** (`PASS build`, `PASS pin/archive roundtrip` `8/8`, `PASS @session reference` `S1+S2`, `PASS interact_full regression` `16/16 passed`).
+- **Live Smoke (`DSH_SHELL_SMOKE=1`)**:
+  - Tested both `stepfun/step-5-preview` (host fallback to default `stepfun/step-5`, `70` capture lines, `ICU4X=0`, `turn/end` `reason.kind="completed"`) and `minimax-cn/MiniMax-M2.7` (**`SMOKE_RC=0`**, **`ICU4X=0`**, `165` capture lines in `dsh-shell-capture.jsonl`, `selectModel` succeeded, `account: 又在睡觉的大笨猫 balance ¥57.74`, `turn/end` `seq=40` `reason.kind="completed"`).
+
+
 

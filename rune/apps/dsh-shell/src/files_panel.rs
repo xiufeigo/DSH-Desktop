@@ -444,6 +444,7 @@ pub(crate) fn files_panel_view(s: &State) -> El {
                     text_input(&tree.filter_edit, type_xxs12(400.0))
                         .key("files-filter-input")
                         .label(crate::i18n::tr(&s.locale, "过滤文件名", "Filter files"))
+                        .single_line()
                         .color(d.text)
                         .placeholder(
                             crate::i18n::tr(&s.locale, "过滤文件名称…", "Filter by filename…"),
@@ -1385,6 +1386,7 @@ pub(crate) fn document_preview_view(
                     text_input(&doc.find_edit, type_xxs12(400.0))
                         .key(format!("doc-find-input-{pane_idx}-{tab_idx}"))
                         .label(if en { "Find in document" } else { "文档内查找" })
+                        .single_line()
                         .color(d.text)
                         .placeholder(if en { "Find in document…" } else { "查找文档内容…" }, d.caption)
                         .grow(1.0)
@@ -1597,7 +1599,7 @@ pub(crate) fn document_preview_view(
                 .or_else(|| {
                     doc.image
                         .as_ref()
-                        .filter(|img| img.is_ready())
+                        .filter(|img| img.is_ready() && img.size().is_some())
                         .map(|img| (img.pixels(), img.size().unwrap_or([320, 240])))
                 })
             {
@@ -1676,14 +1678,15 @@ pub(crate) fn document_preview_view(
         }
         DocViewerKind::Markdown if !doc.source_mode => {
             let key_seed = 0x5052_4556u64 ^ ((pane_idx as u64) << 16) ^ (tab_idx as u64);
+            let avail_w = (s.right_dock.width - 48.0).clamp(320.0, 820.0);
             let mut inner = col()
                 .w_full()
                 .px(16.0)
                 .py(12.0)
                 .gap(8.0)
-                .child(timeline::assistant_md(s, key_seed, &doc.text_content, false));
+                .child(timeline::assistant_md_w(s, key_seed, &doc.text_content, false, avail_w));
             if !doc.eof {
-                let next_off = doc.lines_loaded;
+                let next_off = doc.lines_loaded.saturating_add(1).max(1);
                 let p_more = doc.path.clone();
                 let more_lbl = crate::i18n::tr(&s.locale, "加载更多", "Load more");
                 inner = inner.child(
@@ -2061,7 +2064,7 @@ pub(crate) fn document_preview_view(
                 }
             }
             if !doc.eof {
-                let next_off = doc.lines_loaded;
+                let next_off = doc.lines_loaded.saturating_add(1).max(1);
                 let p_more = doc.path.clone();
                 let more_lbl = crate::i18n::tr(&s.locale, "加载更多", "Load more");
                 code_col = code_col.child(

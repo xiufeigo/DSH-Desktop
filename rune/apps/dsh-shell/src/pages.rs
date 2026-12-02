@@ -2,8 +2,9 @@
 //! 自动化任务（@deepseek-ai/dsh-client-ui-schedule 1:1）。
 
 use crate::net::{
-    BundleInfoDto, Cmd, PluginEntryDto, PluginInventorySnapshotDto, PluginRegistriesDto,
-    ScheduleEntryDto, ScheduleHistoryPageDto, is_valid_credential_ref, resolve_localized_text_for,
+    BundleInfoDto, Cmd, DesktopProfilePluginDto, PluginEntryDto, PluginInventorySnapshotDto,
+    PluginRegistriesDto, ScheduleEntryDto, ScheduleHistoryPageDto, is_valid_credential_ref,
+    resolve_localized_text_for,
 };
 use crate::right_sidebar::text_edit_from;
 use crate::settings_view::{btn_md, chip_btn, flat_divider_row, toggle_switch};
@@ -21,6 +22,7 @@ pub(crate) struct PluginsUiState {
     pub(crate) plugins: Vec<PluginEntryDto>,
     pub(crate) inventory: Option<PluginInventorySnapshotDto>,
     pub(crate) registries: Option<PluginRegistriesDto>,
+    pub(crate) desktop_extra: Vec<DesktopProfilePluginDto>,
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
     pub(crate) selected_bundle: Option<String>,
@@ -54,6 +56,7 @@ impl Default for PluginsUiState {
             plugins: Vec::new(),
             inventory: None,
             registries: None,
+            desktop_extra: Vec::new(),
             loading: false,
             error: None,
             selected_bundle: None,
@@ -377,6 +380,7 @@ fn form_input_box_ex(
     let mut inp = text_input(edit, type_xs13(400.0))
         .key(key_s.to_string())
         .label(aria.to_string())
+        .single_line()
         .color(d.text)
         .placeholder(placeholder, d.caption)
         .grow(1.0)
@@ -1253,7 +1257,13 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
     c.into()
 }
 
-fn render_installed_bundle_row(b: &BundleInfoDto, locale: &str, d: Dsw) -> El {
+fn render_installed_bundle_row(
+    b: &BundleInfoDto,
+    has_client_ui: bool,
+    open_url: Option<&str>,
+    locale: &str,
+    d: Dsw,
+) -> El {
     let is_en = crate::i18n::is_en(locale);
     let bname_open = b.name.clone();
     let bname_toggle = b.name.clone();
@@ -1380,6 +1390,21 @@ fn render_installed_bundle_row(b: &BundleInfoDto, locale: &str, d: Dsw) -> El {
         .hover_fill(d.hover)
         .child(main_hit);
 
+    if has_client_ui && bundle_on && let Some(url) = open_url {
+        let u = url.to_string();
+        outer = outer.child(
+            chip_btn(
+                format!("plug-open-web-{}", b.name),
+                if is_en { "Open plugin UI" } else { "在浏览器中打开插件界面" }.into(),
+                false,
+                d,
+            )
+            .on_press(move |_s: &mut State| {
+                crate::open_in_browser(&u);
+            }),
+        );
+    }
+
     if editable {
         outer = outer.child(
             toggle_switch(
@@ -1446,7 +1471,6 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                 )
                 .on_press(|s: &mut State| {
                     s.open_settings("内置插件");
-                    s.settings_ui.plugins_subtab = "config".to_string();
                 }),
             ),
     );
@@ -1684,6 +1708,7 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                     .child(
                         text_input(&s.plugins_ui.component_filter_edit, type_t11(400.0))
                             .key("plug-comp-filter")
+                            .single_line()
                             .color(d.text)
                             .placeholder(if is_en { "Filter components" } else { "筛选组件" }, d.caption)
                             .grow(1.0)
@@ -2089,9 +2114,34 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
             ),
         ];
 
+        const BUILTIN_PROFILE_BUNDLES: &[&str] = &[
+            "@deepseek-ai/dsh-base",
+            "@deepseek-ai/dsh-web-app",
+            "@deepseek-ai/dsh-desktop-app",
+        ];
         let active_tab = s.plugins_ui.active_tab.as_str();
         let show_official = active_tab != "installed";
         let show_installed = active_tab != "official";
+        let installed: Vec<&BundleInfoDto> = s
+            .plugins_ui
+            .bundles
+            .as_ref()
+            .map(|bs| {
+                bs.iter()
+                    .filter(|b| b.installed && !BUILTIN_PROFILE_BUNDLES.contains(&b.name.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let optional_avail: Vec<&BundleInfoDto> = s
+            .plugins_ui
+            .bundles
+            .as_ref()
+            .map(|bs| bs.iter().filter(|b| !b.installed).collect())
+            .unwrap_or_default();
+        let web_target = s
+            .web_url
+            .as_deref()
+            .or(s.right_dock.host_origin.as_deref());
 
         if show_official {
             let mut official_sec = col()
@@ -2145,24 +2195,60 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                         .on_press(move |s: &mut State| open_official_plugin(s, &id_owned)),
                 );
             }
+            for b in optional_avail {
+                let b_spec = b.name.clone();
+                official_sec = official_sec.child(
+                    row()
+                        .key(format!("plug-opt-{}", b.name))
+                        .w_full()
+                        .px(12.0)
+                        .py(12.0)
+                        .gap(12.0)
+                        .radius(20.0)
+                        .center_y()
+                        .hover_fill(d.hover)
+                        .child(
+                            row()
+                                .w(48.0)
+                                .h(48.0)
+                                .radius(14.0)
+                                .center()
+                                .fill(d.module_platform)
+                                .child(icon(&icons::PACKAGE, 20.0).color(d.secondary)),
+                        )
+                        .child(
+                            col()
+                                .gap(3.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(text(b.title.clone()).font(type_s14(500.0)).color(d.text))
+                                .child(
+                                    text(b.description.clone())
+                                        .font(type_xxs12(400.0))
+                                        .color(d.secondary)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            chip_btn(
+                                format!("plug-opt-install-{}", b.name),
+                                if en { "Install" } else { "安装" }.into(),
+                                true,
+                                d,
+                            )
+                            .on_press(move |s: &mut State| {
+                                s.plugins_ui.install_open = true;
+                                s.plugins_ui.install_spec_edit = text_edit_from(&b_spec);
+                                s.plugins_ui.inspect_result = None;
+                                s.plugins_ui.install_result = None;
+                            }),
+                        ),
+                );
+            }
             canvas = canvas.child(official_sec);
         }
 
         if show_installed {
-            // 组二：已安装插件包 + 可选未安装插件包
-            let installed: Vec<&BundleInfoDto> = s
-                .plugins_ui
-                .bundles
-                .as_ref()
-                .map(|bs| bs.iter().filter(|b| b.installed).collect())
-                .unwrap_or_default();
-            let optional_avail: Vec<&BundleInfoDto> = s
-                .plugins_ui
-                .bundles
-                .as_ref()
-                .map(|bs| bs.iter().filter(|b| !b.installed).collect())
-                .unwrap_or_default();
-
             let mut installed_sec = col()
                 .w_full()
                 .gap(4.0)
@@ -2176,9 +2262,9 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
             if installed.is_empty() {
                 installed_sec = installed_sec.child(
                     text(if en {
-                        "No plugins installed yet."
+                        "No user plugins installed in the active profile yet."
                     } else {
-                        "还没有安装任何插件。"
+                        "当前配置尚未安装用户插件。"
                     })
                     .font(type_s14(400.0))
                     .color(d.tertiary)
@@ -2187,27 +2273,64 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                 );
             } else {
                 for b in installed {
-                    installed_sec = installed_sec.child(render_installed_bundle_row(b, &s.locale, d));
+                    let has_ui = s
+                        .plugins_ui
+                        .desktop_extra
+                        .iter()
+                        .any(|dx| dx.name == b.name && dx.has_client_ui);
+                    installed_sec = installed_sec.child(render_installed_bundle_row(
+                        b,
+                        has_ui,
+                        web_target,
+                        &s.locale,
+                        d,
+                    ));
                 }
             }
             canvas = canvas.child(installed_sec);
 
-            if !optional_avail.is_empty() {
-                let mut opt_sec = col()
+            let desktop_missing: Vec<&DesktopProfilePluginDto> = s
+                .plugins_ui
+                .desktop_extra
+                .iter()
+                .filter(|dx| {
+                    !s.plugins_ui
+                        .bundles
+                        .as_ref()
+                        .is_some_and(|bs| bs.iter().any(|b| b.installed && b.name == dx.name))
+                })
+                .collect();
+            if !desktop_missing.is_empty() {
+                let mut desk_sec = col()
                     .w_full()
-                    .gap(4.0)
+                    .gap(6.0)
                     .child(
-                        text(if en { "Optional" } else { "可选" })
-                            .font(type_xxs12(500.0))
-                            .color(d.tertiary)
-                            .px(12.0)
-                            .pb(4.0),
+                        text(if en {
+                            "Installed in desktop profile"
+                        } else {
+                            "桌面端 (desktop) 配置中已安装的插件"
+                        })
+                        .font(type_xxs12(500.0))
+                        .color(d.tertiary)
+                        .px(12.0),
+                    )
+                    .child(
+                        text(if en {
+                            "Host runs the web profile because CLI cannot run Electron's desktop profile outside Electron. Install them into the active profile with one click:"
+                        } else {
+                            "当前以 Web 配置运行（@deepseek-ai/dsh 仅允许 Electron 运行 desktop 配置）。可一键将以下桌面端插件安装到当前配置："
+                        })
+                        .font(type_t11(400.0))
+                        .color(d.secondary)
+                        .px(12.0)
+                        .pb(4.0)
+                        .wrap(),
                     );
-                for b in optional_avail {
-                    let b_spec = b.name.clone();
-                    opt_sec = opt_sec.child(
+                for dx in desktop_missing {
+                    let spec_install = dx.spec.clone();
+                    desk_sec = desk_sec.child(
                         row()
-                            .key(format!("plug-opt-{}", b.name))
+                            .key(format!("plug-desk-{}", dx.name))
                             .w_full()
                             .px(12.0)
                             .py(12.0)
@@ -2229,31 +2352,57 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                                     .gap(3.0)
                                     .grow(1.0)
                                     .min_w(0.0)
-                                    .child(text(b.title.clone()).font(type_s14(500.0)).color(d.text))
                                     .child(
-                                        text(b.description.clone())
-                                            .font(type_xxs12(400.0))
-                                            .color(d.secondary)
-                                            .truncate(),
+                                        row()
+                                            .w_full()
+                                            .gap(8.0)
+                                            .center_y()
+                                            .child(text(dx.title.clone()).font(type_s14(500.0)).color(d.text))
+                                            .child(
+                                                text(dx.spec.clone())
+                                                    .font(mono_style(11.0, 14.0))
+                                                    .color(d.tertiary)
+                                                    .truncate(),
+                                            ),
+                                    )
+                                    .child(
+                                        text(if dx.description.is_empty() {
+                                            dx.name.clone()
+                                        } else {
+                                            dx.description.clone()
+                                        })
+                                        .font(type_xxs12(400.0))
+                                        .color(d.secondary)
+                                        .truncate(),
                                     ),
                             )
                             .child(
                                 chip_btn(
-                                    format!("plug-opt-install-{}", b.name),
-                                    if en { "Install" } else { "安装" }.into(),
+                                    format!("plug-desk-install-{}", dx.name),
+                                    if en { "Install to active profile" } else { "安装到当前配置" }.into(),
                                     true,
                                     d,
                                 )
                                 .on_press(move |s: &mut State| {
                                     s.plugins_ui.install_open = true;
-                                    s.plugins_ui.install_spec_edit = text_edit_from(&b_spec);
+                                    s.plugins_ui.install_spec_edit = text_edit_from(&spec_install);
                                     s.plugins_ui.inspect_result = None;
                                     s.plugins_ui.install_result = None;
+                                    let req_id = format!("plug-sync-{}", s.tick);
+                                    let reg = active_registry_override(&s.plugins_ui);
+                                    s.plugins_ui.installing = true;
+                                    s.plugins_ui.install_req_id = req_id.clone();
+                                    s.send(Cmd::InstallPluginBundle {
+                                        spec: spec_install.clone(),
+                                        registry: reg,
+                                        request_id: req_id,
+                                        approved_builds: None,
+                                    });
                                 }),
                             ),
                     );
                 }
-                canvas = canvas.child(opt_sec);
+                canvas = canvas.child(desk_sec);
             }
         }
     }
@@ -2307,6 +2456,7 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
             .child(
                 text_input(&p.install_spec_edit, type_xs13(400.0))
                     .key("install-spec-input")
+                    .single_line()
                     .color(d.text)
                     .placeholder(
                         if en {
@@ -2372,6 +2522,7 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
                 .child(
                     text_input(&p.install_custom_reg_edit, type_xxs12(400.0))
                         .key("install-custom-reg-input")
+                        .single_line()
                         .color(d.text)
                         .placeholder("https://npm.example.com/", d.caption)
                         .grow(1.0)
@@ -2994,6 +3145,7 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
                     .child(
                         text_input(&s.schedule_ui.search_edit, type_xs13(400.0))
                             .key("sch-search-input")
+                            .single_line()
                             .color(d.text)
                             .placeholder(if en { "Search schedules" } else { "搜索自动化任务" }, d.caption)
                             .grow(1.0)
@@ -3499,6 +3651,7 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
                     .child(
                         text_input(&s.schedule_ui.edit_title, type_xxs12(400.0))
                             .key("sch-edit-title")
+                            .single_line()
                             .color(d.text)
                             .placeholder(if en { "Schedule title" } else { "自动化任务名称" }, d.caption)
                             .grow(1.0)
@@ -3591,6 +3744,7 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
                         .child(
                             text_input(&s.schedule_ui.edit_arg_edit, type_xxs12(400.0))
                                 .key("sch-edit-arg")
+                                .single_line()
                                 .color(d.text)
                                 .placeholder(arg_placeholder, d.caption)
                                 .grow(1.0)
@@ -3610,6 +3764,7 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
                         .child(
                             text_input(&s.schedule_ui.edit_tz_edit, type_xxs12(400.0))
                                 .key("sch-edit-tz")
+                                .single_line()
                                 .color(d.text)
                                 .placeholder(if en { "Time zone" } else { "时区" }, d.caption)
                                 .grow(1.0)
