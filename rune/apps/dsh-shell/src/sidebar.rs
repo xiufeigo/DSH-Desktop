@@ -360,10 +360,7 @@ fn session_row(
     }
 
     let id_sel = info.id.clone();
-    let id_hover = info.id.clone();
-    let hovered = s.hovered_session.as_deref() == Some(info.id.as_str());
     let menu_open = s.session_menu_open.as_deref() == Some(info.id.as_str());
-    let actions_visible = !info.blank && (hovered || menu_open);
     let is_pinned = s.pinned.iter().any(|x| x == &info.id);
     let is_archived = s.archived.contains(&info.id);
     let has_active_work = info.running
@@ -383,6 +380,19 @@ fn session_row(
                 .any(|it| it.status == "active" && it.session_id == info.id)
         });
 
+    let row_rest_bg = if on {
+        d.sidebar_nav_active
+    } else if menu_open {
+        d.sidebar_nav_hover
+    } else {
+        Color::TRANSPARENT
+    };
+    let row_hover_bg = if on {
+        d.sidebar_nav_active
+    } else {
+        d.sidebar_nav_hover
+    };
+
     let mut r = row()
         .key(format!("session-{index}"))
         .role("button")
@@ -394,8 +404,9 @@ fn session_row(
         .gap(0.0)
         .radius(12.0)
         .center_y()
-        .fill(if on { d.hover } else { Color::TRANSPARENT })
-        .hover_fill(d.hover)
+        .fill(row_rest_bg)
+        .hover_fill(row_hover_bg)
+        .hover_group()
         .child(if is_archived {
             el().w(16.0).h(20.0)
         } else {
@@ -430,51 +441,46 @@ fn session_row(
     if info.blank {
         // 官方 blank 占位行：无时间、无 hover 操作菜单
         return r
-            .on_hover_change(move |s: &mut State, inside, _tx| {
-                if inside {
-                    s.hovered_session = Some(id_hover.clone());
-                } else if s.hovered_session.as_deref() == Some(id_hover.as_str()) {
-                    s.hovered_session = None;
-                }
-            })
             .on_press(move |s: &mut State| {
                 s.select_session(id_sel.clone());
             })
             .into();
     }
 
-    // 静止态右侧：时间戳 / 待审批标签 + 自动化时钟 + 非交互 pinned 指示图标
-    if !actions_visible {
-        let (trailing_text, trailing_color) = match dot {
-            DotState::WarningApproval => (crate::i18n::tr(&s.locale, "待审批", "Approval").to_string(), d.warn_label),
-            DotState::WarningQuestion => (crate::i18n::tr(&s.locale, "待回答", "Question").to_string(), d.warn_label),
-            DotState::WarningPlanReview => (crate::i18n::tr(&s.locale, "计划待审", "Plan review").to_string(), d.warn_label),
-            _ => (rel_time_compact_in(info.updated_at, &s.locale), d.tertiary),
-        };
-        if is_scheduled && dot == DotState::Idle {
-            r = r.child(
-                row()
-                    .pr(4.0)
-                    .center_y()
-                    .child(icon(&icons::CLOCK, 11.0).color(d.caption)),
-            );
-        }
-        if !trailing_text.is_empty() {
-            r = r.child(
-                text(trailing_text)
-                    .font(type_t10(400.0))
-                    .color(trailing_color),
-            );
-        }
-        if is_pinned && !is_archived {
-            r = r.child(
-                row()
-                    .pl(6.0)
-                    .center_y()
-                    .child(icon(&icons::PIN_FILL, 14.0).color(d.caption)),
-            );
-        }
+    // 静止态右侧：时间戳 / 待审批标签 + 自动化时钟 + 非交互 pinned 指示图标（hover_group 渐隐，避免视图重建）
+    let (trailing_text, trailing_color) = match dot {
+        DotState::WarningApproval => (crate::i18n::tr(&s.locale, "待审批", "Approval").to_string(), d.warn_label),
+        DotState::WarningQuestion => (crate::i18n::tr(&s.locale, "待回答", "Question").to_string(), d.warn_label),
+        DotState::WarningPlanReview => (crate::i18n::tr(&s.locale, "计划待审", "Plan review").to_string(), d.warn_label),
+        _ => (rel_time_compact_in(info.updated_at, &s.locale), d.tertiary),
+    };
+    let mut trailing_zone = row()
+        .center_y()
+        .group_opacity(if menu_open { 0.0 } else { 1.0 }, 0.0);
+    if is_scheduled && dot == DotState::Idle {
+        trailing_zone = trailing_zone.child(
+            row()
+                .pr(4.0)
+                .center_y()
+                .child(icon(&icons::CLOCK, 11.0).color(d.caption)),
+        );
     }
+    if !trailing_text.is_empty() {
+        trailing_zone = trailing_zone.child(
+            text(trailing_text)
+                .font(type_t10(400.0))
+                .color(trailing_color),
+        );
+    }
+    if is_pinned && !is_archived {
+        trailing_zone = trailing_zone.child(
+            row()
+                .pl(6.0)
+                .center_y()
+                .child(icon(&icons::PIN_FILL, 14.0).color(d.caption)),
+        );
+    }
+    r = r.child(trailing_zone);
 
     // 官方行尾「…」菜单 + hover 快捷按钮（已归档无置顶项）
     let id_menu = info.id.clone();
@@ -483,18 +489,20 @@ fn session_row(
     } else {
         info.title.clone()
     };
-    let menu_trigger = if actions_visible {
-        row()
-            .key(format!("session-menu-visual-{index}"))
-            .w(20.0)
-            .h(20.0)
-            .radius(4.0)
-            .center()
-            .hover_fill(d.hover)
-            .child(icon(&icons::ELLIPSIS, 16.0).color(d.tertiary))
-    } else {
-        el().key(format!("session-menu-trigger-{index}")).w(0.0).h(0.0)
-    };
+    let menu_trigger = row()
+        .key(format!("session-menu-visual-{index}"))
+        .w(20.0)
+        .h(20.0)
+        .radius(4.0)
+        .center()
+        .hover_fill(d.hover)
+        .child(
+            el().w(16.0)
+                .h(16.0)
+                .center()
+                .group_opacity(if menu_open { 1.0 } else { 0.0 }, 1.0)
+                .child(icon(&icons::ELLIPSIS, 16.0).color(d.tertiary)),
+        );
 
     let id_pin_menu = info.id.clone();
     let id_ren_menu = info.id.clone();
@@ -659,7 +667,7 @@ fn session_row(
         .build(&kit, layers)
         .role("button")
         .label(menu_a11y)
-        .focusable(actions_visible)
+        .focusable(true)
         .on_press(move |s: &mut State| {
             if s.session_menu_open.as_deref() == Some(id_menu.as_str()) {
                 s.session_menu_open = None;
@@ -669,55 +677,72 @@ fn session_row(
         });
 
     let id_arch_quick = info.id.clone();
-    let arch_quick_el = if actions_visible {
-        row()
-            .key(format!("arch-arm-{index}"))
-            .role("button")
-            .label(if is_archived {
-                crate::i18n::tr(&s.locale, "取消归档", "Unarchive")
-            } else {
-                crate::i18n::tr(&s.locale, "归档会话", "Archive chat")
-            })
-            .focusable(true)
-            .w(20.0)
-            .h(20.0)
-            .radius(4.0)
-            .center()
-            .hover_fill(d.hover)
-            .child(
-                icon(
-                    if is_archived {
-                        &icons::UNARCHIVE
-                    } else {
-                        &icons::ARCHIVE
-                    },
-                    14.0,
-                )
-                .color(d.tertiary),
-            )
-            .on_press(move |s: &mut State| {
+    let arch_quick_el = row()
+        .key(format!("arch-arm-{index}"))
+        .role("button")
+        .label(if is_archived {
+            crate::i18n::tr(&s.locale, "取消归档", "Unarchive")
+        } else {
+            crate::i18n::tr(&s.locale, "归档会话", "Archive chat")
+        })
+        .focusable(true)
+        .w(20.0)
+        .h(20.0)
+        .radius(4.0)
+        .center()
+        .hover_fill(d.hover)
+        .child(
+            icon(
                 if is_archived {
-                    s.send(Cmd::UnarchiveSession {
-                        session_id: id_arch_quick.clone(),
-                    });
-                } else if has_active_work {
-                    s.archive_armed = Some(id_arch_quick.clone());
+                    &icons::UNARCHIVE
                 } else {
-                    s.pending_archive_stopped = false;
-                    s.pending_archive_toast = Some(id_arch_quick.clone());
-                    s.send(Cmd::ArchiveSession {
-                        session_id: id_arch_quick.clone(),
-                        stop_activity: false,
-                    });
-                }
-            })
-    } else {
-        row().key(format!("arch-arm-{index}")).w(0.0).h(0.0)
-    };
+                    &icons::ARCHIVE
+                },
+                14.0,
+            )
+            .color(d.tertiary),
+        )
+        .on_press(move |s: &mut State| {
+            if is_archived {
+                s.send(Cmd::UnarchiveSession {
+                    session_id: id_arch_quick.clone(),
+                });
+            } else if has_active_work {
+                s.archive_armed = Some(id_arch_quick.clone());
+            } else {
+                s.pending_archive_stopped = false;
+                s.pending_archive_toast = Some(id_arch_quick.clone());
+                s.send(Cmd::ArchiveSession {
+                    session_id: id_arch_quick.clone(),
+                    stop_activity: false,
+                });
+            }
+        });
 
     let id_pin_quick = info.id.clone();
-    let pin_quick_el = if actions_visible && !is_archived {
-        row()
+    let mut actions_row = row()
+        .center_y()
+        .h(28.0)
+        .pl(6.0)
+        .pr(2.0)
+        .gap(6.0)
+        .radius(8.0)
+        .pin(None, Some(2.0), Some(6.0), Some(2.0))
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(8.0)
+                .fill(row_hover_bg)
+                .group_opacity(if menu_open { 1.0 } else { 0.0 }, 1.0)
+                .inert(),
+        )
+        .child(menu_el)
+        .child(
+            el().group_opacity(if menu_open { 1.0 } else { 0.0 }, 1.0)
+                .child(arch_quick_el),
+        );
+
+    if !is_archived {
+        let pin_quick_el = row()
             .key(format!("pin-arm-{index}"))
             .role("button")
             .label(if is_pinned {
@@ -731,6 +756,7 @@ fn session_row(
             .radius(4.0)
             .center()
             .hover_fill(d.hover)
+            .group_opacity(if menu_open { 1.0 } else { 0.0 }, 1.0)
             .child(
                 icon(
                     if is_pinned {
@@ -752,23 +778,12 @@ fn session_row(
                         session_id: id_pin_quick.clone(),
                     });
                 }
-            })
-    } else {
-        row().key(format!("pin-arm-{index}")).w(0.0).h(0.0)
-    };
-
-    let mut actions_row = row().center_y().gap(if actions_visible { 10.0 } else { 0.0 });
-    actions_row = actions_row.child(menu_el).child(arch_quick_el).child(pin_quick_el);
+            });
+        actions_row = actions_row.child(pin_quick_el);
+    }
 
     let title_dbl = info.title.clone();
     r.child(actions_row)
-        .on_hover_change(move |s: &mut State, inside, _tx| {
-            if inside {
-                s.hovered_session = Some(id_hover.clone());
-            } else if s.hovered_session.as_deref() == Some(id_hover.as_str()) {
-                s.hovered_session = None;
-            }
-        })
         .on_press(move |s: &mut State| {
             if is_archived {
                 crate::show_toast(
@@ -1038,150 +1053,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
 
     // 56px 折叠态 icon rail（官方 collapsed sidebar）
     if collapsed {
-        return col()
-            .w(56.0)
-            .h_full()
-            .fill(d.sidebar)
-            .border_sides([0.0, 0.5, 0.0, 0.0], d.border_l3)
-            .px(10.0)
-            .pt(18.0)
-            .pb(6.0)
-            .child(
-                row().w_full().h(36.0).mb(12.0).center().child(
-                    row()
-                        .key("rail-brand")
-                        .role("button")
-                        .label(crate::i18n::tr(&s.locale, "打开侧边栏", "Open sidebar"))
-                        .focusable(true)
-                        .w(36.0)
-                        .h(36.0)
-                        .radius(12.0)
-                        .center()
-                        .hover_fill(d.hover)
-                        .child(if s.rail_brand_hovered {
-                            icon(&icons::PANEL_LEFT, 18.0).color(d.text)
-                        } else {
-                            el().w(24.0).h(17.7).pixels(&icons::deepseek_logo(s.dark))
-                        })
-                        .on_hover_change(|s: &mut State, inside, _tx| {
-                            s.rail_brand_hovered = inside;
-                        })
-                        .on_press(|s: &mut State| {
-                            s.sidebar_collapsed = false;
-                            s.narrow_sidebar_expanded = true;
-                        }),
-                ),
-            )
-            .child(
-                row().w_full().mb(12.0).center().child(
-                    row()
-                        .key("rail-new-session")
-                        .role("button")
-                        .label(crate::i18n::tr(&s.locale, "新会话", "New Chat"))
-                        .focusable(true)
-                        .w(36.0)
-                        .h(36.0)
-                        .radius(12.0)
-                        .center()
-                        .hover_fill(d.hover)
-                        .child(icon(&icons::NEW_CHAT_REGULAR, 18.0).color(d.text))
-                        .on_press(|s: &mut State| {
-                            let cwd = s.new_session_cwd.text.trim().to_string();
-                            s.create_or_reuse_blank_session(cwd);
-                        }),
-                ),
-            )
-            .child(
-                col()
-                    .w_full()
-                    .gap(12.0)
-                    .mb(12.0)
-                    .center()
-                    .child(
-                        row()
-                            .key("rail-plugins")
-                            .role("button")
-                            .label(crate::i18n::tr(&s.locale, "插件", "Plugins"))
-                            .focusable(true)
-                            .w(36.0)
-                            .h(36.0)
-                            .radius(12.0)
-                            .center()
-                            .fill(if s.view_plugins { d.hover } else { Color::TRANSPARENT })
-                            .hover_fill(d.hover)
-                            .child(icon(&icons::PLUGIN_PINWHEEL, 18.0).color(d.text))
-                            .on_press(|s: &mut State| {
-                                if s.view_plugins {
-                                    s.view_plugins = false;
-                                } else {
-                                    s.open_plugins_page();
-                                }
-                            }),
-                    )
-                    .child(
-                        row()
-                            .key("rail-schedules")
-                            .role("button")
-                            .label(crate::i18n::tr(&s.locale, "自动化任务", "Automations"))
-                            .focusable(true)
-                            .w(36.0)
-                            .h(36.0)
-                            .radius(12.0)
-                            .center()
-                            .fill(if s.view_schedules { d.hover } else { Color::TRANSPARENT })
-                            .hover_fill(d.hover)
-                            .child(icon(&icons::CLOCK, 18.0).color(d.text))
-                            .on_press(|s: &mut State| {
-                                if s.view_schedules {
-                                    s.view_schedules = false;
-                                } else {
-                                    s.open_schedules_page();
-                                }
-                            }),
-                    ),
-            )
-            .child(
-                row().w_full().center().mb(8.0).child(
-                    row()
-                        .key("rail-add-workspace")
-                        .role("button")
-                        .label(crate::i18n::tr(&s.locale, "添加工作区", "Add workspace"))
-                        .focusable(true)
-                        .w(36.0)
-                        .h(36.0)
-                        .radius(12.0)
-                        .center()
-                        .hover_fill(d.hover)
-                        .child(icon(&icons::PROJECT_ADD, 18.0).color(d.text))
-                        .on_press(|s: &mut State| {
-                            s.open_dir_picker(crate::settings_view::DirPickerTarget::AddWorkspace);
-                        }),
-                ),
-            )
-            .child(
-                row().w_full().center().child(
-                    row()
-                        .key("rail-search")
-                        .role("button")
-                        .label(crate::i18n::tr(&s.locale, "搜索会话", "Search chats"))
-                        .focusable(true)
-                        .w(36.0)
-                        .h(36.0)
-                        .radius(12.0)
-                        .center()
-                        .hover_fill(d.hover)
-                        .child(icon(&icons::SEARCH, 18.0).color(d.text))
-                        .on_press_tx(|s: &mut State, tx| {
-                            s.sidebar_collapsed = false;
-                            s.narrow_sidebar_expanded = true;
-                            s.workspace_search_open = true;
-                            tx.focus("session-search", false);
-                        }),
-                ),
-            )
-            .child(spacer())
-            .child(row().w_full().center().child(footer_widget(layers)))
-            .into();
+        return el().w(0.0).h(0.0);
     }
 
     // 宽栏会话列表构建
@@ -1825,34 +1697,52 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                             .into(),
                     );
                 } else {
-                    let group_hovered = s.hovered_group.as_deref() == Some(gk);
-                    let gk_hover = gk.to_string();
                     let gk_c = gk.to_string();
                     let folder_active =
                         has_child_sel || (!collapsed && selected_in_group);
                     let folder_color = if folder_active { d.blue } else { d.tertiary };
+                    let ws_menu_open = ws_hit
+                        .as_ref()
+                        .is_some_and(|(ws_id, _)| s.workspace_menu_open.as_deref() == Some(ws_id.as_str()));
 
-                    let lead_slot = el().w(16.0).h(20.0).center().child(if group_hovered {
-                        icon(
-                            if collapsed {
-                                &icons::TRIANGLE_RIGHT
-                            } else {
-                                &icons::TRIANGLE_DOWN
-                            },
-                            14.0,
+                    let lead_slot = el()
+                        .w(16.0)
+                        .h(20.0)
+                        .child(
+                            el()
+                                .w(16.0)
+                                .h(20.0)
+                                .center()
+                                .group_opacity(if ws_menu_open { 0.0 } else { 1.0 }, 0.0)
+                                .child(
+                                    icon(
+                                        if collapsed {
+                                            &icons::FOLDER_CLOSE
+                                        } else {
+                                            &icons::FOLDER_OPEN
+                                        },
+                                        16.0,
+                                    )
+                                    .color(folder_color),
+                                ),
                         )
-                        .color(d.tertiary)
-                    } else {
-                        icon(
-                            if collapsed {
-                                &icons::FOLDER_CLOSE
-                            } else {
-                                &icons::FOLDER_OPEN
-                            },
-                            16.0,
-                        )
-                        .color(folder_color)
-                    });
+                        .child(
+                            el()
+                                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                                .center()
+                                .group_opacity(if ws_menu_open { 1.0 } else { 0.0 }, 1.0)
+                                .child(
+                                    icon(
+                                        if collapsed {
+                                            &icons::TRIANGLE_RIGHT
+                                        } else {
+                                            &icons::TRIANGLE_DOWN
+                                        },
+                                        14.0,
+                                    )
+                                    .color(d.tertiary),
+                                ),
+                        );
 
                     let mut hdr = row()
                         .key(format!("group-{gk}"))
@@ -1868,7 +1758,9 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .gap(6.0)
                         .radius(12.0)
                         .center_y()
-                        .hover_fill(d.hover)
+                        .fill(if ws_menu_open { d.sidebar_nav_hover } else { Color::TRANSPARENT })
+                        .hover_fill(d.sidebar_nav_hover)
+                        .hover_group()
                         .child(lead_slot)
                         .child(
                             text(label.clone())
@@ -1880,21 +1772,22 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         );
 
                     if let Some((ws_id, ws_title)) = &ws_hit {
-                        let menu_open = s.workspace_menu_open.as_deref() == Some(ws_id.as_str());
-                        let actions_visible = group_hovered || menu_open;
+                        let menu_open = ws_menu_open;
                         let ws_menu_id = ws_id.clone();
-                        let trigger = if actions_visible {
-                            row()
-                                .key(format!("ws-menu-visual-{gk}"))
-                                .w(20.0)
-                                .h(20.0)
-                                .radius(4.0)
-                                .center()
-                                .hover_fill(d.hover)
-                                .child(icon(&icons::ELLIPSIS, 16.0).color(d.tertiary))
-                        } else {
-                            el().key(format!("ws-menu-trigger-{gk}")).w(0.0).h(0.0)
-                        };
+                        let trigger = row()
+                            .key(format!("ws-menu-visual-{gk}"))
+                            .w(20.0)
+                            .h(20.0)
+                            .radius(4.0)
+                            .center()
+                            .hover_fill(d.hover)
+                            .child(
+                                el().w(16.0)
+                                    .h(16.0)
+                                    .center()
+                                    .group_opacity(if menu_open { 1.0 } else { 0.0 }, 1.0)
+                                    .child(icon(&icons::ELLIPSIS, 16.0).color(d.tertiary)),
+                            );
                         let ren_id = ws_id.clone();
                         let ren_seed = ws_title.clone();
                         let del_id = ws_id.clone();
@@ -1981,58 +1874,65 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                                         s.delete_workspace_error = None;
                                     }),
                             );
-                        hdr = hdr.child(
-                            ws_menu
-                                .on_close(|s: &mut State| s.workspace_menu_open = None)
-                                .build(&kit, layers)
-                                .role("button")
-                                .label(ws_menu_aria)
-                                .focusable(actions_visible)
-                                .on_press(move |s: &mut State| {
-                                    if s.workspace_menu_open.as_deref() == Some(ws_menu_id.as_str()) {
-                                        s.workspace_menu_open = None;
-                                    } else {
-                                        s.workspace_menu_open = Some(ws_menu_id.clone());
-                                    }
-                                }),
-                        );
-                        if actions_visible {
-                            let create_ws = ws_id.clone();
-                            let aria = if crate::i18n::is_en(&s.locale) {
-                                format!("New chat in workspace “{ws_title}”")
-                            } else {
-                                format!("在工作区“{ws_title}”中新建会话")
-                            };
-                            hdr = hdr.child(
-                                row()
-                                    .key(format!("ws-new-session-{gk}"))
-                                    .role("button")
-                                    .label(aria)
-                                    .focusable(true)
-                                    .w(20.0)
-                                    .h(20.0)
-                                    .radius(4.0)
-                                    .center()
-                                    .hover_fill(d.hover)
-                                    .child(icon(&icons::NEW_CHAT_REGULAR, 16.0).color(d.tertiary))
-                                    .on_press(move |s: &mut State| {
-                                        s.create_or_reuse_blank_in_workspace(&create_ws);
-                                    }),
-                            );
+                        let ws_menu_el = ws_menu
+                            .on_close(|s: &mut State| s.workspace_menu_open = None)
+                            .build(&kit, layers)
+                            .role("button")
+                            .label(ws_menu_aria)
+                            .focusable(true)
+                            .on_press(move |s: &mut State| {
+                                if s.workspace_menu_open.as_deref() == Some(ws_menu_id.as_str()) {
+                                    s.workspace_menu_open = None;
+                                } else {
+                                    s.workspace_menu_open = Some(ws_menu_id.clone());
+                                }
+                            });
+                        let create_ws = ws_id.clone();
+                        let aria = if crate::i18n::is_en(&s.locale) {
+                            format!("New chat in workspace “{ws_title}”")
                         } else {
-                            hdr = hdr.child(el().key(format!("ws-new-session-{gk}")).w(0.0).h(0.0));
-                        }
+                            format!("在工作区“{ws_title}”中新建会话")
+                        };
+                        let ws_new_btn = row()
+                            .key(format!("ws-new-session-{gk}"))
+                            .role("button")
+                            .label(aria)
+                            .focusable(true)
+                            .w(20.0)
+                            .h(20.0)
+                            .radius(4.0)
+                            .center()
+                            .hover_fill(d.hover)
+                            .child(icon(&icons::NEW_CHAT_REGULAR, 16.0).color(d.tertiary))
+                            .on_press(move |s: &mut State| {
+                                s.create_or_reuse_blank_in_workspace(&create_ws);
+                            });
+                        hdr = hdr.child(
+                            row()
+                                .center_y()
+                                .h(28.0)
+                                .pl(6.0)
+                                .pr(2.0)
+                                .gap(4.0)
+                                .radius(8.0)
+                                .pin(None, Some(3.0), Some(6.0), Some(3.0))
+                                .child(
+                                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                                        .radius(8.0)
+                                        .fill(d.sidebar_nav_hover)
+                                        .group_opacity(if menu_open { 1.0 } else { 0.0 }, 1.0)
+                                        .inert(),
+                                )
+                                .child(ws_menu_el)
+                                .child(
+                                    el().group_opacity(if menu_open { 1.0 } else { 0.0 }, 1.0)
+                                        .child(ws_new_btn),
+                                ),
+                        );
                     }
 
                     list_items.push(
-                        hdr.on_hover_change(move |s: &mut State, inside, _tx| {
-                            if inside {
-                                s.hovered_group = Some(gk_hover.clone());
-                            } else if s.hovered_group.as_deref() == Some(gk_hover.as_str()) {
-                                s.hovered_group = None;
-                            }
-                        })
-                        .on_press(move |s: &mut State| {
+                        hdr.on_press(move |s: &mut State| {
                             if collapsed {
                                 s.collapsed_groups.remove(&gk_c);
                                 s.open_groups.insert(gk_c.clone());
@@ -2512,20 +2412,84 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
             .into()
     };
 
+    let more_lbl = crate::i18n::tr(&s.locale, "更多", "More");
+    let more_trigger = row()
+        .key("nav-more-visual")
+        .w_full()
+        .h(34.0)
+        .px(8.0)
+        .gap(8.0)
+        .radius(12.0)
+        .center_y()
+        .fill(if s.sidebar_more_menu_open {
+            d.sidebar_nav_hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(d.sidebar_nav_hover)
+        .child(icon(&icons::APPS_ADD, 16.0).color(d.text))
+        .child(text(more_lbl).font(type_s14(400.0)).color(d.text));
+    let more_menu = Menu::new("sidebar-more-menu")
+        .label(more_lbl)
+        .trigger(more_trigger)
+        .open(s.sidebar_more_menu_open)
+        .placement(Placement::BottomStart)
+        .min_width(220.0)
+        .item(
+            MenuItem::new(crate::i18n::tr(&s.locale, "浏览更多插件", "Browse other plugins"))
+                .key("sidebar-more-browse")
+                .lead(icon(&icons::PLUGIN_PINWHEEL, 16.0).color(d.menu_icon))
+                .on_select(|s: &mut State| {
+                    s.sidebar_more_menu_open = false;
+                    s.open_plugins_page();
+                }),
+        )
+        .item(
+            MenuItem::new(crate::i18n::tr(&s.locale, "创建你的插件", "Create your plugin"))
+                .key("sidebar-more-create")
+                .lead(icon(&icons::PLUS, 16.0).color(d.menu_icon))
+                .on_select(|s: &mut State| {
+                    s.sidebar_more_menu_open = false;
+                    let cwd = s.new_session_cwd.text.trim().to_string();
+                    s.create_or_reuse_blank_session(cwd);
+                    s.staged_agent_preset = Some("cordis".into());
+                    let prompt = crate::i18n::tr(
+                        &s.locale,
+                        "创建一个带左侧栏入口的 DSH 插件。",
+                        "Create a DSH plugin with a left sidebar entry.",
+                    );
+                    if s.input.text.trim().is_empty() {
+                        s.input = TextEdit::default();
+                    } else if !s.input.text.ends_with('\n') {
+                        s.input.insert("\n");
+                    }
+                    s.input.insert(prompt);
+                    s.pending_focus_key = Some("composer".into());
+                }),
+        )
+        .on_close(|s: &mut State| s.sidebar_more_menu_open = false)
+        .build(&kit, layers)
+        .role("button")
+        .label(more_lbl)
+        .focusable(true)
+        .on_press(|s: &mut State| {
+            let was = s.sidebar_more_menu_open;
+            crate::close_all_popovers(s);
+            s.sidebar_more_menu_open = !was;
+        });
+
     let mut root = col()
         .w(s.sidebar_width)
         .h_full()
         .fill(d.sidebar)
-        .border_sides([0.0, 0.5, 0.0, 0.0], d.border_l3)
         .px(12.0)
-        .py(6.0)
+        .pt(0.0)
+        .pb(6.0)
         .child(
             row()
                 .w_full()
-                .h(60.0)
-                .pl(4.0)
-                .py(8.0)
-                .mb(4.0)
+                .h(40.0)
+                .pl(8.0)
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -2543,28 +2507,10 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                             let cwd = s.new_session_cwd.text.trim().to_string();
                             s.create_or_reuse_blank_session(cwd);
                         }),
-                )
-                .child(spacer())
-                .child(
-                    row()
-                        .key("collapse-sidebar")
-                        .role("button")
-                        .label(crate::i18n::tr(&s.locale, "收起侧边栏", "Collapse sidebar"))
-                        .focusable(true)
-                        .w(28.0)
-                        .h(28.0)
-                        .radius(8.0)
-                        .center()
-                        .hover_fill(d.hover)
-                        .child(icon(&icons::PANEL_LEFT, 16.0).color(d.secondary))
-                        .on_press(|s: &mut State| {
-                            s.sidebar_collapsed = true;
-                            s.narrow_sidebar_expanded = false;
-                        }),
                 ),
         )
         .child(
-            row().w_full().px(2.0).mb(12.0).child(
+            row().w_full().px(2.0).mt(6.0).mb(10.0).child(
                 row()
                     .key("new-session")
                     .role("button")
@@ -2577,6 +2523,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     .center_y()
                     .fill(d.elevated_fill)
                     .hover_fill(d.floating_hover)
+                    .hover_group()
                     .border(0.5, d.border_l3)
                     .child(
                         row()
@@ -2587,14 +2534,14 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                             .child(icon(&icons::NEW_CHAT_MEDIUM, 14.0).color(d.text))
                             .child(text(crate::i18n::tr(&s.locale, "新会话", "New Session")).font(type_s14(500.0)).color(d.text)),
                     )
-                    .child(if s.new_session_hovered {
-                        text("Ctrl+N").font(type_xxs12(400.0)).color(d.tertiary).into()
-                    } else {
-                        el().w(0.0).h(0.0)
-                    })
-                    .on_hover_change(|s: &mut State, inside, _tx| {
-                        s.new_session_hovered = inside;
-                    })
+                    .child(
+                        row()
+                            .h_full()
+                            .center_y()
+                            .pin(None, Some(0.0), Some(12.0), Some(0.0))
+                            .group_opacity(0.0, 1.0)
+                            .child(text("Ctrl+N").font(type_xxs12(400.0)).color(d.tertiary)),
+                    )
                     .on_press(|s: &mut State| {
                         let cwd = s.new_session_cwd.text.trim().to_string();
                         s.create_or_reuse_blank_session(cwd);
@@ -2605,7 +2552,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
             col()
                 .w_full()
                 .px(2.0)
-                .gap(4.0)
+                .gap(2.0)
                 .mb(8.0)
                 .child(
                     row()
@@ -2614,17 +2561,17 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .label(crate::i18n::tr(&s.locale, "插件", "Plugins"))
                         .focusable(true)
                         .w_full()
-                        .h(36.0)
+                        .h(34.0)
                         .px(8.0)
                         .gap(8.0)
                         .radius(12.0)
                         .center_y()
                         .fill(if s.view_plugins {
-                            d.hover
+                            d.sidebar_nav_active
                         } else {
                             Color::TRANSPARENT
                         })
-                        .hover_fill(d.hover)
+                        .hover_fill(d.sidebar_nav_hover)
                         .child(icon(&icons::PLUGIN_PINWHEEL, 16.0).color(d.text))
                         .child(text(crate::i18n::tr(&s.locale, "插件", "Plugins")).font(type_s14(400.0)).color(d.text))
                         .on_press(|s: &mut State| {
@@ -2642,17 +2589,17 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .label(crate::i18n::tr(&s.locale, "自动化任务", "Automations"))
                         .focusable(true)
                         .w_full()
-                        .h(36.0)
+                        .h(34.0)
                         .px(8.0)
                         .gap(8.0)
                         .radius(12.0)
                         .center_y()
                         .fill(if s.view_schedules {
-                            d.hover
+                            d.sidebar_nav_active
                         } else {
                             Color::TRANSPARENT
                         })
-                        .hover_fill(d.hover)
+                        .hover_fill(d.sidebar_nav_hover)
                         .child(icon(&icons::CLOCK, 16.0).color(d.text))
                         .child(text(crate::i18n::tr(&s.locale, "自动化任务", "Automations")).font(type_s14(400.0)).color(d.text))
                         .on_press(|s: &mut State| {
@@ -2662,7 +2609,8 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                                 s.open_schedules_page();
                             }
                         }),
-                ),
+                )
+                .child(more_menu),
         )
         .child(section_header)
         .child(

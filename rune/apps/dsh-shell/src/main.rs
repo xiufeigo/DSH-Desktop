@@ -38,7 +38,7 @@ use rune::{
     App, AppSpec, Cursor, Cx, Drag, El, Phase, TextEdit, Tx, Waker, col, el,
     icon, row, spacer, text, text_input,
 };
-use rune_kit::{Dialog, Markdown};
+use rune_kit::{Dialog, Markdown, Menu, MenuItem, Placement};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -295,15 +295,14 @@ pub(crate) struct State {
     sidebar_drag_start_w: f32,
     pub(crate) last_clock: f64,
     pub(crate) search_debounce_due: Option<f64>,
-    pub(crate) rail_brand_hovered: bool,
-    pub(crate) new_session_hovered: bool,
     pub(crate) account_menu_open: bool,
+    pub(crate) app_menu_open: bool,
+    pub(crate) edit_menu_open: bool,
+    pub(crate) edit_focus_return: Option<String>,
+    pub(crate) about_dialog_open: bool,
+    pub(crate) sidebar_more_menu_open: bool,
     /// Workspaces header 的展开式搜索（官方默认只露 magnifier，点击才展开输入条）。
     pub(crate) workspace_search_open: bool,
-    /// 当前 hover 的会话行：官方行动作（pin/rename/archive）只在 hover 时显形。
-    pub(crate) hovered_session: Option<String>,
-    /// 当前 hover 的 workspace 组行：重命名/注册动作同样 hover-only。
-    pub(crate) hovered_group: Option<String>,
     /// 当前打开「…」菜单的会话行（官方 row action menu）。
     pub(crate) session_menu_open: Option<String>,
     /// 当前打开「…」菜单的 workspace 行（官方 row action menu）。
@@ -645,12 +644,13 @@ impl State {
             sidebar_drag_start_w: settings.sidebar_width,
             last_clock: 0.0,
             search_debounce_due: None,
-            rail_brand_hovered: false,
-            new_session_hovered: false,
             account_menu_open: false,
+            app_menu_open: false,
+            edit_menu_open: false,
+            edit_focus_return: None,
+            about_dialog_open: false,
+            sidebar_more_menu_open: false,
             workspace_search_open: false,
-            hovered_session: None,
-            hovered_group: None,
             session_menu_open: None,
             workspace_menu_open: None,
             view_options_open: false,
@@ -1683,6 +1683,9 @@ impl State {
 pub(crate) fn close_all_popovers(s: &mut State) {
     s.settings_ui.open_menu = None;
     s.account_menu_open = false;
+    s.app_menu_open = false;
+    s.edit_menu_open = false;
+    s.sidebar_more_menu_open = false;
     s.view_options_open = false;
     s.session_menu_open = None;
     s.workspace_menu_open = None;
@@ -2130,7 +2133,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                                 .and_then(|m| m.as_str())
                                 .map(|s| s.to_string())
                         })
-                        .unwrap_or_else(|| error.chars().take(120).collect());
+                        .unwrap_or_else(|| error.chars().take(240).collect());
                     s.timeline.push(RowKind::Error, format!("流错误: {short}"));
                 }
             }
@@ -5014,12 +5017,328 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     root.into()
 }
 
-fn view(s: &State, _: &mut Cx<State>) -> El {
+fn cached_dsh_version() -> &'static str {
+    static VER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VER.get_or_init(|| {
+        let mut candidates = Vec::new();
+        if let Ok(p) = std::env::var("DSH_BIN_JS") {
+            if let Some(root) = std::path::Path::new(&p).parent().and_then(|d| d.parent()) {
+                candidates.push(root.join("package.json"));
+            }
+        }
+        if let Some(root) = std::path::Path::new(net::DSH_BIN).parent().and_then(|d| d.parent()) {
+            candidates.push(root.join("package.json"));
+        }
+        for path in candidates {
+            if let Ok(txt) = std::fs::read_to_string(&path)
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+                && let Some(ver) = v.get("version").and_then(serde_json::Value::as_str)
+                && !ver.trim().is_empty()
+            {
+                return ver.trim().to_string();
+            }
+        }
+        "0.2.2-rc.5".to_string()
+    })
+}
+
+fn about_dialog(s: &State, layers: &mut Vec<El>) {
     let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
+    let title = i18n::tr(&s.locale, "关于 DeepSeek Harness", "About DeepSeek Harness");
+    if !s.about_dialog_open {
+        Dialog::new("about-dialog", title).open(false).build(&kit, layers);
+        return;
+    }
+    let host_ver = cached_dsh_version();
+    let shell_ver = env!("CARGO_PKG_VERSION");
+    let body = col()
+        .w_full()
+        .px(20.0)
+        .pb(20.0)
+        .gap(12.0)
+        .child(
+            row()
+                .gap(10.0)
+                .center_y()
+                .child(el().w(28.0).h(20.6).pixels(&icons::deepseek_logo(s.dark)))
+                .child(el().w(140.0).h(21.5).pixels(&icons::deepseek_wordmark(s.dark))),
+        )
+        .child(
+            text(format!("DSH Desktop · Shell v{shell_ver} · Host v{host_ver}"))
+                .font(type_xs13(400.0))
+                .color(d.secondary),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .child(
+                    row()
+                        .key("about-close-btn")
+                        .role("button")
+                        .label(i18n::tr(&s.locale, "关闭", "Close"))
+                        .focusable(true)
+                        .h(32.0)
+                        .px(14.0)
+                        .radius(8.0)
+                        .center_y()
+                        .border(0.8, d.border_l2)
+                        .hover_fill(d.hover)
+                        .child(text(i18n::tr(&s.locale, "关闭", "Close")).font(type_xs13(500.0)).color(d.text))
+                        .on_press(|s: &mut State| s.about_dialog_open = false),
+                ),
+        );
+    Dialog::new("about-dialog", title)
+        .open(true)
+        .fit()
+        .width(420.0)
+        .close_label(i18n::tr(&s.locale, "关闭", "Close"))
+        .on_close(|s: &mut State| s.about_dialog_open = false)
+        .child(body)
+        .build(&kit, layers);
+}
+
+fn desktop_titlebar(s: &State, insets: rune::ChromeInsets, layers: &mut Vec<El>) -> El {
+    let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
+    let collapsed = s.is_sidebar_collapsed();
+    let toggle_lbl = if collapsed {
+        i18n::tr(&s.locale, "打开侧边栏", "Open sidebar")
+    } else {
+        i18n::tr(&s.locale, "收起侧边栏", "Collapse sidebar")
+    };
+
+    let mut bar = row()
+        .key("desktop-titlebar")
+        .w_full()
+        .h(40.0)
+        .pl(12.0)
+        .pr(insets.trailing.max(12.0))
+        .center_y()
+        .gap(0.0)
+        .fill(d.sidebar)
+        .window_drag()
+        .child(
+            row()
+                .key("sidebar-toggle")
+                .role("button")
+                .label(toggle_lbl)
+                .focusable(true)
+                .no_window_drag()
+                .w(28.0)
+                .h(28.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(d.hover)
+                .child(icon(&icons::PANEL_LEFT, 16.0).color(d.secondary))
+                .on_press(|s: &mut State| {
+                    close_all_popovers(s);
+                    let next = !s.is_sidebar_collapsed();
+                    s.sidebar_collapsed = next;
+                    s.narrow_sidebar_expanded = !next;
+                }),
+        );
+
+    if collapsed {
+        bar = bar
+            .child(el().w(8.0))
+            .child(
+                row()
+                    .key("titlebar-new-session")
+                    .role("button")
+                    .label(i18n::tr(&s.locale, "新建会话", "New session"))
+                    .focusable(true)
+                    .no_window_drag()
+                    .w(28.0)
+                    .h(28.0)
+                    .radius(6.0)
+                    .center()
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::NEW_CHAT_REGULAR, 16.0).color(d.secondary))
+                    .on_press(|s: &mut State| {
+                        close_all_popovers(s);
+                        let cwd = s.new_session_cwd.text.trim().to_string();
+                        s.create_or_reuse_blank_session(cwd);
+                    }),
+            );
+    }
+
+    let app_lbl = i18n::tr(&s.locale, "应用", "App");
+    let app_trigger = row()
+        .key("desktop-app-menu-visual")
+        .h(28.0)
+        .px(10.0)
+        .radius(6.0)
+        .center_y()
+        .fill(if s.app_menu_open { d.hover } else { rune::Color::TRANSPARENT })
+        .hover_fill(d.hover)
+        .child(
+            text(app_lbl)
+                .font(type_s14(400.0))
+                .color(if s.app_menu_open { d.text } else { d.secondary }),
+        );
+    let app_menu = Menu::new("desktop-app-menu")
+        .label(app_lbl)
+        .trigger(app_trigger)
+        .open(s.app_menu_open)
+        .placement(Placement::BottomStart)
+        .min_width(210.0)
+        .item(
+            MenuItem::new(i18n::tr(&s.locale, "关于 DeepSeek Harness", "About DeepSeek Harness"))
+                .key("app-menu-about")
+                .on_select(|s: &mut State| {
+                    s.app_menu_open = false;
+                    s.about_dialog_open = true;
+                }),
+        )
+        .separator_keyed("app-menu-sep-1")
+        .item(
+            MenuItem::new(i18n::tr(&s.locale, "设置", "Settings"))
+                .key("app-menu-settings")
+                .shortcut("Ctrl+,")
+                .on_select(|s: &mut State| {
+                    s.app_menu_open = false;
+                    s.open_settings("通用设置");
+                }),
+        )
+        .item(
+            MenuItem::new(i18n::tr(&s.locale, "键盘快捷键", "Keyboard Shortcuts"))
+                .key("app-menu-shortcuts")
+                .shortcut("Ctrl+/")
+                .on_select(|s: &mut State| {
+                    s.app_menu_open = false;
+                    s.shortcuts_ui.open = true;
+                }),
+        )
+        .separator_keyed("app-menu-sep-2")
+        .item(
+            MenuItem::new(i18n::tr(&s.locale, "重新加载", "Reload"))
+                .key("app-menu-reload")
+                .shortcut("Ctrl+R")
+                .on_select(|s: &mut State| {
+                    s.app_menu_open = false;
+                    s.send(Cmd::RefreshSessions);
+                    if let Some(sid) = s.selected.clone() {
+                        let pid = s
+                            .sessions
+                            .iter()
+                            .find(|x| x.id == sid && x.is_subagent())
+                            .map(|x| x.parent_id.clone());
+                        s.select_session_with_parent(&sid, pid);
+                    }
+                }),
+        )
+        .item(
+            MenuItem::new(i18n::tr(&s.locale, "退出 DeepSeek Harness", "Exit DeepSeek Harness"))
+                .key("app-menu-exit")
+                .on_select_tx(|s: &mut State, tx| {
+                    s.app_menu_open = false;
+                    tx.close_window();
+                }),
+        )
+        .on_close(|s: &mut State| s.app_menu_open = false)
+        .build(&kit, layers)
+        .role("button")
+        .label(app_lbl)
+        .focusable(true)
+        .no_window_drag()
+        .on_press(|s: &mut State| {
+            let was = s.app_menu_open;
+            close_all_popovers(s);
+            s.app_menu_open = !was;
+        });
+
+    let cmd_ev = |c: char| rune::KeyEvent {
+        key: rune::Key::Command(c),
+        mods: rune::Mods {
+            cmd: true,
+            ctrl: !cfg!(target_os = "macos"),
+            ..rune::Mods::default()
+        },
+    };
+    let edit_cmd = |label: &'static str, key_str: &'static str, sc: &'static str, ev: rune::KeyEvent| -> MenuItem {
+        MenuItem::new(label)
+            .key(key_str)
+            .shortcut(sc)
+            .on_select_tx(move |s: &mut State, tx| {
+                s.edit_menu_open = false;
+                if let Some(target) = s.edit_focus_return.clone() {
+                    tx.focus(target, false);
+                } else if !s.settings_open {
+                    tx.focus("composer", false);
+                }
+                tx.send_key(ev.clone());
+            })
+    };
+    let edit_lbl = i18n::tr(&s.locale, "编辑", "Edit");
+    let edit_trigger = row()
+        .key("desktop-edit-menu-visual")
+        .h(28.0)
+        .px(10.0)
+        .radius(6.0)
+        .center_y()
+        .fill(if s.edit_menu_open { d.hover } else { rune::Color::TRANSPARENT })
+        .hover_fill(d.hover)
+        .child(
+            text(edit_lbl)
+                .font(type_s14(400.0))
+                .color(if s.edit_menu_open { d.text } else { d.secondary }),
+        );
+    let edit_menu = Menu::new("desktop-edit-menu")
+        .label(edit_lbl)
+        .trigger(edit_trigger)
+        .open(s.edit_menu_open)
+        .placement(Placement::BottomStart)
+        .min_width(180.0)
+        .item(edit_cmd(i18n::tr(&s.locale, "撤销", "Undo"), "edit-menu-undo", "Ctrl+Z", cmd_ev('z')))
+        .item(edit_cmd(i18n::tr(&s.locale, "重做", "Redo"), "edit-menu-redo", "Ctrl+Y", cmd_ev('y')))
+        .separator_keyed("edit-menu-sep-1")
+        .item(edit_cmd(i18n::tr(&s.locale, "剪切", "Cut"), "edit-menu-cut", "Ctrl+X", cmd_ev('x')))
+        .item(edit_cmd(i18n::tr(&s.locale, "复制", "Copy"), "edit-menu-copy", "Ctrl+C", cmd_ev('c')))
+        .item(edit_cmd(i18n::tr(&s.locale, "粘贴", "Paste"), "edit-menu-paste", "Ctrl+V", cmd_ev('v')))
+        .item(edit_cmd(
+            i18n::tr(&s.locale, "删除", "Delete"),
+            "edit-menu-delete",
+            "Delete",
+            rune::KeyEvent { key: rune::Key::Delete, mods: rune::Mods::default() },
+        ))
+        .separator_keyed("edit-menu-sep-2")
+        .item(edit_cmd(i18n::tr(&s.locale, "全选", "Select All"), "edit-menu-select-all", "Ctrl+A", cmd_ev('a')))
+        .on_close(|s: &mut State| s.edit_menu_open = false)
+        .build(&kit, layers)
+        .role("button")
+        .label(edit_lbl)
+        .focusable(true)
+        .no_window_drag()
+        .on_press_tx(|s: &mut State, tx| {
+            let cur = tx.focused().map(str::to_string).filter(|k| !k.starts_with("desktop-"));
+            let was = s.edit_menu_open;
+            close_all_popovers(s);
+            if !was && cur.is_some() {
+                s.edit_focus_return = cur;
+            }
+            s.edit_menu_open = !was;
+        });
+
+    bar = bar
+        .child(el().w(8.0))
+        .child(app_menu)
+        .child(el().w(2.0))
+        .child(edit_menu)
+        .child(spacer());
+
+    bar.into()
+}
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let d = dsw(s.dark);
+    cx.caption_color(d.text);
+    let insets = cx.chrome_insets();
     let mut layers = Vec::new();
     let mut split = row().w_full().grow(1.0).min_h(0.0);
-    split = split.child(sidebar::sidebar(s, &mut layers));
     if !s.is_sidebar_collapsed() {
+        split = split.child(sidebar::sidebar(s, &mut layers));
         split = split.child(
             el()
                 .key("sidebar-resize")
@@ -5045,15 +5364,28 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 }),
         );
     }
+    let mut right_pane = row().grow(1.0).h_full().min_w(0.0);
     if !s.right_sidebar_fullscreen() {
-        split = split.child(main_area(s, &mut layers));
+        right_pane = right_pane.child(main_area(s, &mut layers));
     }
     if s.right_sidebar_expanded() {
         if !s.right_sidebar_fullscreen() {
-            split = split.child(right_sidebar::right_resize_handle(s));
+            right_pane = right_pane.child(right_sidebar::right_resize_handle(s));
         }
-        split = split.child(right_sidebar::right_sidebar_view(s, &mut layers));
+        right_pane = right_pane.child(right_sidebar::right_sidebar_view(s, &mut layers));
     }
+    let tl = if s.is_sidebar_collapsed() { 0.0 } else { 16.0 };
+    let mut center_shell = col()
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .fill(d.base)
+        .corners([tl, 0.0, 0.0, 0.0])
+        .clip_corners([tl, 0.0, 0.0, 0.0]);
+    if s.is_sidebar_collapsed() {
+        center_shell = center_shell.border_sides([0.5, 0.0, 0.0, 0.0], d.border_l3);
+    }
+    split = split.child(center_shell.child(right_pane));
     if let Some((sid, stopped, _)) = &s.archive_toast {
         let undo_id = sid.clone();
         let archived_msg = if *stopped {
@@ -5167,7 +5499,8 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         || s.feedback_dialog_open
         || s.msg_feedback_target.is_some()
         || s.image_lightbox.is_some()
-        || s.lightbox_attachment.is_some();
+        || s.lightbox_attachment.is_some()
+        || s.about_dialog_open;
     if s.file_drop_hover && !modal_open {
         let overlay = row()
             .key("file-drop-overlay")
@@ -5199,10 +5532,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             );
         layers.push(overlay.into());
     }
+    about_dialog(s, &mut layers);
+    let titlebar = desktop_titlebar(s, insets, &mut layers);
     let base = col()
         .w_full()
         .h_full()
-        .fill(d.base)
+        .fill(d.sidebar)
         .on_layout(|s: &mut State, [_, _, w, h]| {
             if w > 1.0 && (s.window_width - w).abs() > 1.0 {
                 let was_wide = s.window_width == 0.0 || s.window_width >= 1024.0;
@@ -5233,6 +5568,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 attach_pending(s, path);
             }
         })
+        .child(titlebar)
         .child(split)
         .on_key_preview(move |s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
             if tx.key_repeat() {
@@ -5378,6 +5714,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     return true;
                 }
                 if s.account_menu_open
+                    || s.app_menu_open
+                    || s.edit_menu_open
+                    || s.sidebar_more_menu_open
                     || s.view_options_open
                     || s.session_menu_open.is_some()
                     || s.workspace_menu_open.is_some()
@@ -6666,6 +7005,11 @@ fn replay_scene(s: &mut State) {
 
 /// demo 场景：fold 合成事件走真实 reducer 路径，覆盖 round-2 全部视觉要素——
 /// 用户/助手/思考/工具合并行、待决+已决审批卡片、工作指示行。
+fn collapsed_scene(s: &mut State) {
+    demo_scene(s);
+    s.sidebar_collapsed = true;
+}
+
 fn demo_scene(s: &mut State) {
     use serde_json::json;
     s.conn = Conn::Ready(57760);
@@ -8236,6 +8580,7 @@ fn main() {
         poll: Some(poll),
         scenes: &[
             ("demo", demo_scene),
+            ("collapsed", collapsed_scene),
             ("hero", hero_scene),
             ("replay", replay_scene),
             ("markdown", markdown_scene),
@@ -8264,7 +8609,7 @@ fn main() {
         ],
         ..AppSpec::new("dsh — DeepSeek Harness", (1100.0, 760.0), State::new, view)
     };
-    let app = App::new(spec);
+    let app = App::new(spec).titlebar(rune::Titlebar::new(40.0));
     // storybook 属内部开发仪器：仅 --playground 显式求取时接线——
     // 日常壳面不应挂着 stories 计数与 Playground 节（官方 GUI 无此物）。
     let app = if std::env::args().any(|a| a == "--playground" || a.starts_with("--playground=")) {

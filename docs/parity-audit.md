@@ -653,5 +653,35 @@ Wave 9 resolves the remaining visual, functional, and plugin-surface parity gaps
 - **Live Smoke (`DSH_SHELL_SMOKE=1`)**:
   - Tested both `stepfun/step-5-preview` (host fallback to default `stepfun/step-5`, `70` capture lines, `ICU4X=0`, `turn/end` `reason.kind="completed"`) and `minimax-cn/MiniMax-M2.7` (**`SMOKE_RC=0`**, **`ICU4X=0`**, `165` capture lines in `dsh-shell-capture.jsonl`, `selectModel` succeeded, `account: 又在睡觉的大笨猫 balance ¥57.74`, `turn/end` `seq=40` `reason.kind="completed"`).
 
+## Wave 10 — 宿主升级 0.2.2-rc.5 / 消除 Hover 全量重绘 / Windows 桌面端顶栏与收起样式
+
+### 修复与变更清单
+1. **宿主包升级与流错误解码修复**（`package.json`, `package-lock.json`, `rune/apps/dsh-shell/src/net.rs`, `rune/apps/dsh-shell/src/main.rs`）：
+   - 通过 `node scripts/update-dsh.mjs` 将 `@deepseek-ai/dsh` 由 `0.2.0-rc.2` 升级至 `0.2.2-rc.5`，同步获得 `job/registered`/`job/settled` 事件支持与 `kimi-coding` `k3.1-pro` `supportsDeveloperRole` compat gate 修复。
+   - 在 `net.rs` 新增 `resolve_dsh_bin_with` / `resolve_dsh_bin`（按 `DSH_BIN_JS` → `DSH_BIN` → 全局 `%APPDATA%/npm` 路径解析）并接入 `spawn_host()`；新增 `extract_stream_error(v, max_len)` 供 `FollowError` 与 `SubagentFollowError` 提取结构化错误信息，替代截断 JSON 预览（`main.rs` 兜底截断上限同步提至 240 字符）。
+2. **消除 `sidebar.rs` Hover 视图重绘与保持 UIA 菜单可访问性**（`rune/apps/dsh-shell/src/sidebar.rs`）：
+   - 将侧栏行（空白行与普通会话行）、工作区组头（含文件夹图标悬停切换三角图标）及 `+ 新会话` 上的 4 处 `on_hover_change` 全部替换为声明式 `.hover_group()` + `.group_opacity(...)`。
+   - 由于 Rune 的 a11y 裁剪（`opacity <= 0.01` 祖先节点及其后代不入 AccessKit/UIA 树），将 `.group_opacity(...)` 从外层 `actions_row` / `ws_actions` 移至 `.inert()` 透明底色遮罩、图标包裹层（`ELLIPSIS`）、`arch_quick_el`、`pin_quick_el` 与 `ws_new_btn`，确保 `session-menu-{index}-trigger` 与 `ws-menu-{gk}-trigger` 在静息态保持 `opacity = 1.0`。
+3. **Windows 桌面端顶栏与收起布局 1:1 对齐**（`rune/apps/dsh-shell/src/main.rs`, `sidebar.rs`, `icons.rs`）：
+   - 在 `main()` 启用 `rune::Titlebar::new(40.0)`；新增 `desktop_titlebar`（`40px` 高度，含左侧 `sidebar-toggle`、收起态 `titlebar-new-session`、`应用`（`About` 弹窗含 `cached_dsh_version()` 与 `Exit`）/ `编辑`（通过 `tx.send_key` 分发剪贴板与全选键事件）菜单及右侧窗口控制按钮，`cx.caption_color(d.text)` + `cx.chrome_insets()`）。
+   - 收起态侧栏宽度由 56px 图标轨改为 `0px`（`el().w(0.0).h(0.0)`），展开态移除右侧边线并采用 `h(40.0)` logo 行；主内容区采用左上角 `16px` 圆角裁切（`.corners([tl,0,0,0]).clip_corners(...)`）；新增 `icons::APPS_ADD` 与侧栏 `更多` 菜单（`Browse other plugins` / `Create your plugin` 预设 `cordis`）。
+4. **UIA 验证脚本冷启就绪等待**（`rune/scripts/uia-verify/run_batch.py`）：
+   - 将固定 `time.sleep(4)` 替换为按进程 PID 轮询等待 `session-0` UIA Button 就绪（最长 20s），避免 `@deepseek-ai/dsh@0.2.2-rc.5` 加载 137 个会话耗时约 5–6s 导致的冷启竞态；补充 `verify_session_ref.py` 非零退出尾部输出。
+
+### Wave 10 Verification Ledger
+- `npm test` (`scripts/payload-contract.test.mjs`): `4/4` passed (`NPM_TEST_RC=0`).
+- `cargo test --manifest-path rune\Cargo.toml -p dsh-session -p dsh-shell`: **`52 passed; 0 failed`** (`dsh_session`) + **`61 passed; 0 failed`** (`dsh_shell`), **`TEST_RC=0`**.
+- `python rune\scripts\uia-verify\run_batch.py`: **`BATCH RESULT: 4/4`** (`BATCH_RC=0` — `PASS build`, `PASS pin/archive roundtrip` `8 / 8`, `PASS @session reference` `S1+S2`, `PASS interact_full regression` `16 / 16 passed`).
+- **Live Host RPC Probe (`node wave10_live_probe.mjs`, `@deepseek-ai/dsh@0.2.2-rc.5`)**:
+  - `session-cdbb4db7-a874-4615-ba27-5a516eb820bc` & `session-c7a63703-8ac9-43b9-9127-fdb00052655b`: `FEEDBACK_OK`, `FOLLOW_OK` (`records: 241` / `records: 50`), 0 `job/registered` errors.
+  - `PROVIDERS_COUNT 46`, `ANY_PROVIDER_ERRORS: []` (`kimi-coding` 报错清零).
+- **Live Follow Audit (`DSH_SHELL_FOLLOW=session-cdbb4db7-a874-4615-ba27-5a516eb820bc`)**:
+  - `[dsh-shell] snapshot: 241 records`, `HOVER_WARN=0`, `JOB_REG=0`, `FEEDBACK_FAIL=0`, `ICU4X=0`, `FOLLOW_ERR=0`.
+- **Headless `--snap` Spot-Check (`--theme light --settle --scale=1`)**:
+  - `demo`, `collapsed`, `hero` 均 `rc=0`, **`TOTAL_ICU4X=0`**; `demo-light.png` 与 `hero-light.png` 目视确认桌面顶栏、16px 左上圆角、侧栏 `更多` 与静息行无悬停按钮残留。
+- **Live Smoke (`DSH_SHELL_SMOKE=1`)**:
+  - `DSH_SHELL_SMOKE_MODEL="stepfun/step-5-preview"`: `selectModel` 返回 `session/model-unavailable` 后由宿主默认模型继续完成回合，`SMOKE_RC=0`, `ICU4X=0`, `HOVER_WARN=0`, `CAPTURE_LINES=216`, `turn/end` `seq=47` `reason.kind="completed"`.
+  - `DSH_SHELL_SMOKE_MODEL="minimax-cn/MiniMax-M2.7"`: `model selected minimax-cn/MiniMax-M2.7`, **`SMOKE_RC=0`**, **`ICU4X=0`**, **`HOVER_WARN=0`**, `CAPTURE_LINES=129`, `turn/end` `seq=36` `reason.kind="completed"`.
+
 
 

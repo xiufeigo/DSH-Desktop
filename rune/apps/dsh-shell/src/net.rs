@@ -56,6 +56,54 @@ pub fn kill_shared_host(host: &SharedHost) {
 pub const DSH_BIN: &str =
     "C:/sensorsdata/main/program/DSH-Desktop/node_modules/@deepseek-ai/dsh/lib/bin.js";
 
+fn resolve_dsh_bin_with(
+    env_override: Option<&str>,
+    repo_bin: &str,
+    appdata: Option<&str>,
+) -> String {
+    if let Some(p) = env_override.map(str::trim).filter(|s| !s.is_empty())
+        && std::path::Path::new(p).is_file()
+    {
+        return p.to_string();
+    }
+    if std::path::Path::new(repo_bin).is_file() {
+        return repo_bin.to_string();
+    }
+    if let Some(app) = appdata.map(str::trim).filter(|s| !s.is_empty()) {
+        let global = std::path::Path::new(app)
+            .join("npm")
+            .join("node_modules")
+            .join("@deepseek-ai")
+            .join("dsh")
+            .join("lib")
+            .join("bin.js");
+        if global.is_file() {
+            return global.to_string_lossy().replace('\\', "/");
+        }
+    }
+    repo_bin.to_string()
+}
+
+pub(crate) fn resolve_dsh_bin() -> String {
+    let env_override = std::env::var("DSH_BIN_JS").ok();
+    let appdata = std::env::var("APPDATA").ok();
+    resolve_dsh_bin_with(env_override.as_deref(), DSH_BIN, appdata.as_deref())
+}
+
+pub(crate) fn extract_stream_error(v: &Value, max_len: usize) -> String {
+    if let Some(msg) = v
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| v.get("message").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return msg.chars().take(max_len).collect();
+    }
+    preview(v, max_len)
+}
+
 /// host spawn 参数单源：首次 boot 与崩溃重生共用。
 fn spawn_host() -> std::io::Result<HostProcess> {
     // 全文搜索启用：host 部署默认 `openAt: never`（cordis.patch.yml 实证——
@@ -77,9 +125,10 @@ fn spawn_host() -> std::io::Result<HostProcess> {
     }
     let overlay_str = overlay.to_string_lossy().replace('\\', "/");
     let profile_env = std::env::var("DSH_PROFILE").ok().filter(|s| !s.trim().is_empty());
+    let bin_js = resolve_dsh_bin();
     HostProcess::spawn_ext(
         &SpawnOptions {
-            bin_js: DSH_BIN,
+            bin_js: &bin_js,
             node: "node",
             dsh_home: None,
             profile: profile_env.as_deref(),
@@ -5122,7 +5171,7 @@ pub fn run(
                                 StreamKind::Error => {
                                     send(&ui, &waker, NetEvent::FollowError {
                                         session_id,
-                                        error: preview(&inner, 300),
+                                        error: extract_stream_error(&inner, 300),
                                     })
                                 }
                             }
@@ -5193,7 +5242,7 @@ pub fn run(
                                 }),
                                 StreamKind::Error => send(&ui, &waker, NetEvent::SubagentFollowError {
                                     subagent_id: sub_id,
-                                    error: preview(&inner, 240),
+                                    error: extract_stream_error(&inner, 240),
                                 }),
                                 StreamKind::End => {}
                             }
@@ -5444,5 +5493,78 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(info.title, "cmd.exe");
+    }
+
+    #[test]
+    fn extract_stream_error_prefers_structured_message_over_truncated_json() {
+        let long_msg = format!(
+            "session \"s-1\" contains event type \"job/registered\" (seq 46) unknown to this harness ({})",
+            "x".repeat(320)
+        );
+        let frame = json!({
+            "type": "error",
+            "streamId": "s9",
+            "error": {
+                "code": "gateway/internal",
+                "message": long_msg,
+            }
+        });
+        let extracted = extract_stream_error(&frame, 300);
+        assert!(extracted.starts_with("session \"s-1\" contains event type \"job/registered\""));
+        assert!(!extracted.starts_with('{'));
+        assert_eq!(extracted.chars().count(), 300);
+
+        let fallback = json!({"unexpected": 123});
+        assert_eq!(extract_stream_error(&fallback, 300), "{\"unexpected\":123}");
+    }
+
+    #[test]
+    fn resolve_dsh_bin_with_respects_override_then_repo_then_global() {
+        let tmp = std::env::temp_dir().join(format!("dsh-bin-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_repo = tmp.join("repo-bin.js");
+        let fake_env = tmp.join("env-bin.js");
+        let fake_appdata = tmp.join("appdata");
+        let fake_global = fake_appdata
+            .join("npm")
+            .join("node_modules")
+            .join("@deepseek-ai")
+            .join("dsh")
+            .join("lib")
+            .join("bin.js");
+        std::fs::create_dir_all(fake_global.parent().unwrap()).unwrap();
+        std::fs::write(&fake_global, "// global").unwrap();
+
+        let missing = tmp.join("missing.js");
+        assert_eq!(
+            resolve_dsh_bin_with(
+                None,
+                &missing.to_string_lossy(),
+                Some(&fake_appdata.to_string_lossy())
+            ),
+            fake_global.to_string_lossy().replace('\\', "/")
+        );
+
+        std::fs::write(&fake_repo, "// repo").unwrap();
+        assert_eq!(
+            resolve_dsh_bin_with(
+                None,
+                &fake_repo.to_string_lossy(),
+                Some(&fake_appdata.to_string_lossy())
+            ),
+            fake_repo.to_string_lossy()
+        );
+
+        std::fs::write(&fake_env, "// env").unwrap();
+        assert_eq!(
+            resolve_dsh_bin_with(
+                Some(&fake_env.to_string_lossy()),
+                &fake_repo.to_string_lossy(),
+                Some(&fake_appdata.to_string_lossy())
+            ),
+            fake_env.to_string_lossy()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

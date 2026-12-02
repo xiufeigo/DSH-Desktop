@@ -26,10 +26,31 @@ rc, out = run('"C:/Users/xiufe/.rustup/toolchains/1.97.1-x86_64-pc-windows-msvc/
 rec('build', rc == 0, out[-160:] if rc else '')
 
 if rc == 0:
-    # 1. 启动 app（无 follow——主界面验证 pin/archive）
+    # 1. 启动 app（无 follow——主界面验证 pin/archive；按 PID 轮询等待 session-0 UIA 就绪，避免冷启竞态）
     exe = RUNE + r'\target\debug\dsh-shell.exe'
-    subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(4)
+    proc = subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        import pywinauto.findwindows as fw
+        from pywinauto import Application
+        app = Application(backend='uia').connect(process=proc.pid)
+        deadline = time.time() + 20.0
+        ready = False
+        while time.time() < deadline and proc.poll() is None:
+            try:
+                vis = [e for e in fw.find_elements(process=proc.pid, backend='uia') if e.visible]
+                main = [e for e in vis if e.name == 'dsh — DeepSeek Harness' or e.class_name == 'Window Class']
+                cand = main[0] if main else (vis[0] if vis else None)
+                if cand is not None:
+                    win = app.window(handle=cand.handle)
+                    if any((d.element_info.automation_id or '') == 'session-0' for d in win.descendants(control_type='Button')):
+                        ready = True
+                        break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        time.sleep(1.5 if ready else 0.5)
+    except Exception:
+        time.sleep(8)
 
     # 2. pin/archive 验证（既有脚本）
     rc, out = run('python scripts/uia-verify/verify_pin_archive.py', 240)
@@ -42,9 +63,12 @@ if rc == 0:
     # 3. @session 引用验证
     rc, out = run('python scripts/uia-verify/verify_session_ref.py', 120)
     lines = [l for l in out.splitlines() if l.startswith(('PASS', 'FAIL'))]
-    print('\n'.join(lines), flush=True)
+    if lines:
+        print('\n'.join(lines), flush=True)
+    elif rc != 0:
+        print(out[-400:], flush=True)
     fails = [l for l in lines if l.startswith('FAIL')]
-    rec('@session reference', rc == 0 and not fails, '; '.join(fails[:2]))
+    rec('@session reference', rc == 0 and not fails, '; '.join(fails[:2]) or (out[-200:] if rc != 0 else ''))
 
     # 4. 全量交互回归
     rc, out = run('python scripts/uia-verify/interact_full.py', 600)
