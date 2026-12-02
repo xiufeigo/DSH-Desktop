@@ -127,7 +127,7 @@ impl TerminalTabState {
             .as_ref()
             .map(|s| s.name.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "终端".to_string());
+            .unwrap_or_default();
         Self {
             id,
             title,
@@ -1282,8 +1282,8 @@ pub(crate) fn terminal_view(
                 ),
         );
     } else {
-        let title_label = if en && term.title == "终端" {
-            "Terminal".to_string()
+        let title_label = if term.title.trim().is_empty() || term.title == "终端" {
+            if en { "Terminal".to_string() } else { "终端".to_string() }
         } else {
             term.title.clone()
         };
@@ -1621,6 +1621,17 @@ pub(crate) fn terminal_view(
                                 None => &mut s.orphan_edit,
                             }
                         })
+                        .on_input_key(move |s: &mut State, ev: &rune::KeyEvent, tx| {
+                            if matches!(ev.key, rune::Key::Escape) {
+                                let sid = s.selected.clone().unwrap_or_default();
+                                if let Some(t) = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx) {
+                                    t.find_open = false;
+                                }
+                                tx.focus(&format!("term-grid-{pane_idx}-{tab_idx}"), false);
+                                return true;
+                            }
+                            false
+                        })
                         .on_submit(move |s: &mut State, _| {
                             let sid = s.selected.clone().unwrap_or_default();
                             if let Some(t) = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx) {
@@ -1777,6 +1788,7 @@ pub(crate) fn terminal_view(
         } else {
             format!("进程已退出（{code_str}）")
         };
+        let new_term_lbl = crate::i18n::tr(&s.locale, "新建终端", "New terminal");
         body = body.child(
             row()
                 .w_full()
@@ -1785,7 +1797,23 @@ pub(crate) fn terminal_view(
                 .gap(8.0)
                 .center_y()
                 .fill(term_chip_bg)
-                .child(text(exited_msg).font(type_t11(400.0)).color(term_muted)),
+                .child(text(exited_msg).font(type_t11(400.0)).color(term_muted).grow(1.0).min_w(0.0))
+                .child(
+                    row()
+                        .key(format!("term-restart-{pane_idx}-{tab_idx}"))
+                        .role("button")
+                        .label(new_term_lbl)
+                        .focusable(true)
+                        .h(22.0)
+                        .px(8.0)
+                        .radius(5.0)
+                        .center()
+                        .fill(d.blue)
+                        .child(text(new_term_lbl).font(type_t11(500.0)).color(d.inverted_fg))
+                        .on_press(move |s: &mut State| {
+                            s.open_new_terminal_tab(None);
+                        }),
+                ),
         );
     } else if let Some(err) = &term.error {
         let err_msg = if crate::i18n::is_en(&s.locale) {
@@ -1977,9 +2005,15 @@ pub(crate) fn terminal_view(
             let (cw, ch, _) = measure_cell(12.5, scale);
             let bw = (w - PAD_X * 2.0).max(cw * 20.0);
             let bh = (h - PAD_Y * 2.0).max(ch * 5.0);
-            let fit_cols = ((bw / cw).floor() as u16).clamp(20, 400);
-            let fit_rows = ((bh / ch).floor() as u16).clamp(5, 200);
             let Some(sid) = s.selected.clone() else { return };
+            let (max_cols, max_rows) = s
+                .right_dock
+                .terminal_env(&sid)
+                .and_then(|(env_res, _, _)| env_res.as_ref().ok())
+                .map(|env| (env.max_cols.max(20), env.max_rows.max(5)))
+                .unwrap_or((240, 120));
+            let fit_cols = ((bw / cw).floor() as u16).clamp(20, max_cols);
+            let fit_rows = ((bh / ch).floor() as u16).clamp(5, max_rows);
             let resize_info = s
                 .right_dock
                 .terminal_mut(&sid, pane_idx, tab_idx)

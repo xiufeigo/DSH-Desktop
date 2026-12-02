@@ -240,7 +240,7 @@ pub enum Cmd {
     Prompt {
         session_id: String,
         text: String,
-        images: Vec<String>,
+        images: Vec<(String, String, String)>,
         files: Vec<(String, String)>,
         file_receipts: Vec<String>,
         mode: String,
@@ -262,6 +262,7 @@ pub enum Cmd {
     WorkspaceFilesList { session_id: String, path: String },
     WorkspaceFilesRead { session_id: String, path: String, offset: Option<u64>, limit: Option<u64>, append: bool },
     WorkspaceFilesReadBytes { session_id: String, path: String },
+    FetchRemoteImage { url: String },
     WorkspaceFilesStat { session_id: String, path: String },
     WorkspaceFilesWatch { session_id: String, path: String },
     WorkspaceFilesUnwatch { path: String },
@@ -274,6 +275,8 @@ pub enum Cmd {
     TerminalClose { session_id: String, id: String },
     FetchSubagentSnapshot { session_id: String, parent_id: String },
     CloseSubagentStream { subagent_id: String },
+    SubagentPrompt { parent_session_id: String, child_session_id: String, text: String, delivery: String },
+    SubagentInterrupt { parent_session_id: String, child_session_id: String },
     /// 人本取消后台任务（job.kill RPC）——终局由 roster 流回推。
     KillJob { session_id: String, job_id: String },
     /// @ 文件提及候选查询——响应回显 query 供 UI 丢弃过期帧。
@@ -333,6 +336,7 @@ pub enum Cmd {
     },
     DeleteSchedule { session_id: String, id: String },
     DirPickerList { path: Option<String> },
+    DirPickerPreview { path: String },
     DirPickerCreate { path: String, name: String },
     RestartHost,
     ReadAgentPreset { preset_id: String },
@@ -401,7 +405,7 @@ pub enum NetEvent {
     ArchiveError { session_id: String, error: String },
     /// 账号投影（account/getProfile+getBalance 双查合一）——侧栏底部用户卡片数据源。
     /// 两次 RPC 任一失败则整体静默（账号卡本就是锦上添花，不扰主流程）。
-    AccountProfile { name: String, contact: String, balance: String },
+    AccountProfile { name: String, contact: String, balance: String, avatar_url: String },
     /// session/fork 终局：成功给新会话 id（UI 随即选中——分支即上下文）。
     ForkResult { result: Result<String, String> },
     /// session/cancel RPC 结果。accepted=true 只代表 host 受理中断意图——
@@ -413,9 +417,9 @@ pub enum NetEvent {
     CommandResult { session_id: String, line: String, result: Result<CommandOutcome, String> },
     /// commands/list 目录：自动补全数据源（(name, description) 对）。
     CommandCatalog { session_id: String, result: Result<Vec<(String, String)>, String> },
-    SkillCatalog { session_id: String, result: Result<Vec<(String, String)>, String> },
-    /// agentPresets/list 终局：(id, name 或空, description 或空, isDefault)。
-    AgentPresetRoster { result: Result<Vec<(String, String, String, bool)>, String> },
+    SkillCatalog { session_id: String, result: Result<Vec<(String, String, bool)>, String> },
+    /// agentPresets/list 终局。
+    AgentPresetRoster { result: Result<Vec<AgentPresetInfo>, String> },
     /// agentPresets/select 终局——错误（locked/invalid）落行。
     AgentPresetSelected { session_id: String, result: Result<(), String> },
     /// messageFeedback/list 终局：(messageId, rating, version) 三元组——评价归属态恢复。
@@ -435,7 +439,7 @@ pub enum NetEvent {
     /// `api-session/activity` emit：args=[sessionId, epochMillis]——活跃脉冲，排序键。
     SessionActivity { session_id: String, at: u64 },
     /// session/search 结果：query 回显供过期守卫（旧查询后到则丢弃）。
-    SearchResults { query: String, result: Result<Vec<(String, String)>, String> },
+    SearchResults { query: String, result: Result<(Vec<(String, String)>, bool), String> },
     Sessions(Vec<SessionInfo>),
     SessionCreated(String),
     FollowItem { session_id: String, value: Value },
@@ -468,6 +472,7 @@ pub enum NetEvent {
     WorkspaceFilesListed { session_id: String, path: String, result: Result<WorkspaceDirListing, String> },
     WorkspaceFilesRead { session_id: String, path: String, append: bool, result: Result<WorkspaceFileText, String> },
     WorkspaceFilesBytesRead { session_id: String, path: String, result: Result<WorkspaceFileBytes, String> },
+    RemoteImageLoaded { url: String, result: Result<Vec<u8>, String> },
     WorkspaceFilesStated { session_id: String, path: String, result: Result<WorkspaceFileStat, String> },
     WorkspaceFileChanged { path: String, absolute_path: String, version: Option<String>, absent: bool },
     TerminalEnvLoaded { session_id: String, env: Result<TerminalEnv, String>, shells: Vec<TerminalShell>, terminals: Vec<TerminalInfo> },
@@ -477,6 +482,7 @@ pub enum NetEvent {
     TerminalClosed { id: String, result: Result<(), String> },
     SubagentFollowItem { subagent_id: String, value: Value },
     SubagentFollowError { subagent_id: String, error: String },
+    SubagentActionResult { child_id: String, result: Result<(), String> },
     /// session/page 成功：records 与增量帧同形（`{type:"event",event}`）。
     /// through_seq 回显请求时的 cut——重同步会重设 cut，UI 借此丢弃过期页。
     PageLoaded { session_id: String, records: Vec<Value>, has_more: bool, through_seq: i64 },
@@ -506,11 +512,12 @@ pub enum NetEvent {
     ScheduleMutated { id: String, result: Result<String, String> },
     ScheduleChanged,
     DirPickerListed(Result<DirPickerListing, String>),
+    DirPickerPreviewLoaded { path: String, result: Result<Vec<DirPickerEntry>, String> },
     DirPickerCreated(Result<String, String>),
     AgentPresetDetail { preset_id: String, result: Result<String, String> },
     LlmProvidersLoaded(Result<Vec<(String, String)>, String>),
     SessionAttachmentLoaded { session_id: String, attachment_id: String, result: Result<(String, Vec<u8>), String> },
-    RunningAccountTasks(bool),
+    RunningAccountTasks(Option<bool>),
     ModelCatalogError(String),
     Error(String),
     /// mux 死亡（终止事件或 channel 断开），net 进入自动重连——UI 转降级态，
@@ -634,10 +641,19 @@ pub struct SessionInfo {
     /// 最近活跃时间戳（epoch millis）：sidebar 排序键——api-session/added 的
     /// updatedAt 实证是数字（1795958638010）；session/list 防御容忍 ISO 字符串。
     pub updated_at: u64,
-    /// 父会话 id：subagent 子会话实证携带（api-session/added 的
-    /// parentSessionId + origin:"subagent"——capture 帧级证据）；
-    /// 空串 = 顶层会话。sideber 分组键：子会话缩进紧随父会话渲染。
+    /// 父会话 id：subagent 子会话与 fork 分支会话均可能携带（api-session/added 的
+    /// parentSessionId——capture 帧级证据）；空串 = 独立顶层会话。
     pub parent_id: String,
+    /// 会话来源标记：`""`（普通/fork 会话）或 `"subagent"`（子智能体）。
+    /// 上游仅 `origin == "subagent"` 在侧栏隐藏且 follow 走 subagent 寻址，
+    /// fork 会话与父会话同为顶层 `kind: "session"`。
+    pub origin: String,
+}
+
+impl SessionInfo {
+    pub fn is_subagent(&self) -> bool {
+        self.origin == "subagent"
+    }
 }
 
 /// mux item 帧 payload 解包，容忍两种 wire 形状：
@@ -709,8 +725,9 @@ pub fn parse_session_list(value: &Value) -> Vec<SessionInfo> {
             let cwd = it.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
             let updated_at = it.get("updatedAt").map(parse_updated_at).unwrap_or(0);
             let parent_id = it.get("parentSessionId").and_then(Value::as_str).unwrap_or("").to_string();
+            let origin = it.get("origin").and_then(Value::as_str).unwrap_or("").to_string();
             Some(SessionInfo { id, title, running,
-                    blank: it.get("blank").and_then(Value::as_bool) == Some(true), cwd, updated_at, parent_id })
+                    blank: it.get("blank").and_then(Value::as_bool) == Some(true), cwd, updated_at, parent_id, origin })
         })
         .collect()
 }
@@ -762,7 +779,7 @@ fn send_prompt(
     cookie: &str,
     session_id: &str,
     text: &str,
-    images: &[String],
+    images: &[(String, String, String)],
     files: &[(String, String)],
     file_receipts: &[String],
     mode: &str,
@@ -777,8 +794,8 @@ fn send_prompt(
         let receipt = upload_file(port, cookie, session_id, name, b64)?;
         content.push(json!({"type":"file","receiptId": receipt}));
     }
-    content.extend(images.iter().enumerate().map(|(i, b64)| {
-        json!({"type":"image","mediaType":"image/png","data": b64,"name": format!("paste-{}.png", i + 1)})
+    content.extend(images.iter().map(|(media_type, name, b64)| {
+        json!({"type":"image","mediaType": media_type,"data": b64,"name": name})
     }));
     if !text.is_empty() {
         content.push(json!({"type":"text","text": text}));
@@ -884,7 +901,7 @@ fn follow_request_payload(session_id: &str, parent_id: Option<&str>) -> Value {
         }),
         _ => json!({"kind": "session", "sessionId": session_id}),
     };
-    let mut request = json!({"address": address});
+    let mut request = json!({"address": address, "assistantStream": true});
     if let Ok(mm) = std::env::var("DSH_SHELL_PAGE_MM")
         && let Ok(n) = mm.parse::<u64>()
     {
@@ -992,17 +1009,20 @@ fn unarchive_session(port: u16, cookie: &str, session_id: &str) -> Result<Vec<St
 
 /// session/search：`{query}` → `{items:[{sessionId,snippet}],hasMore}`（typert schema 实证）。
 /// 返回 (sessionId, snippet) 对；hasMore 分页暂不支持（v1 一页足够定位）。
-fn search_sessions(port: u16, cookie: &str, query: &str) -> Result<Vec<(String, String)>, String> {
+fn search_sessions(port: u16, cookie: &str, query: &str) -> Result<(Vec<(String, String)>, bool), String> {
     let payload = json!({"args":{"request":{"query": query}}});
     let v = rpc(port, cookie, "session/search", payload).map_err(|e| format!("session/search: {e}"))?;
-    Ok(v.get("items")
+    let has_more = v.get("hasMore").and_then(Value::as_bool).unwrap_or(false);
+    let items = v
+        .get("items")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|it| {
             let id = it.get("sessionId").and_then(Value::as_str)?.to_string();
             let snip = it.get("snippet").and_then(Value::as_str).unwrap_or("").to_string();
             Some((id, snip))
         }).collect())
-        .unwrap_or_default())
+        .unwrap_or_default();
+    Ok((items, has_more))
 }
 
 /// commands/list：`{agentId}` → `[{name, description, input?}]`——会话可用命令目录
@@ -1023,8 +1043,17 @@ fn list_commands(port: u16, cookie: &str, session_id: &str) -> Result<Vec<(Strin
 ///（typert：parameters wire name 是 request——与 feedback 同 envelope 族，区别于 commands 的
 /// agentId 位置参）。modelInvocable=false 的 skill 仅用户可引——上游菜单标注 "user only"，
 /// 此处只取 (name, description) 二元组，标注留给 UI 文案。
+#[derive(Debug, Clone)]
+pub struct AgentPresetInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub is_default: bool,
+    pub broken: Option<String>,
+}
+
 /// agentPresets/list：无参全局 RPC。响应 domain union 钻孔 + presets 数组解析。
-fn list_agent_presets(port: u16, cookie: &str) -> Result<Vec<(String, String, String, bool)>, String> {
+fn list_agent_presets(port: u16, cookie: &str) -> Result<Vec<AgentPresetInfo>, String> {
     let v = rpc(port, cookie, "agentPresets/list", json!({"args": {}})).map_err(|e| format!("agentPresets/list: {e}"))?;
     let inner = v.get("value").filter(|x| x.is_object()).cloned().unwrap_or_else(|| v.clone());
     let mut out = Vec::new();
@@ -1037,7 +1066,19 @@ fn list_agent_presets(port: u16, cookie: &str) -> Result<Vec<(String, String, St
             let name = p.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let desc = p.get("description").and_then(Value::as_str).unwrap_or("").to_string();
             let is_default = p.get("isDefault").and_then(Value::as_bool).unwrap_or(false);
-            out.push((id, name, desc, is_default));
+            let broken = p
+                .get("broken")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            out.push(AgentPresetInfo {
+                id,
+                name,
+                description: desc,
+                is_default,
+                broken,
+            });
         }
     }
     Ok(out)
@@ -1111,14 +1152,15 @@ fn read_session_attachment(port: u16, cookie: &str, session_id: &str, attachment
     Ok((media_type, bytes))
 }
 
-fn list_skills(port: u16, cookie: &str, session_id: &str) -> Result<Vec<(String, String)>, String> {
+fn list_skills(port: u16, cookie: &str, session_id: &str) -> Result<Vec<(String, String, bool)>, String> {
     let payload = json!({"args":{"request":{"sessionId": session_id}}});
     let v = rpc(port, cookie, "skills/list", payload).map_err(|e| format!("skills/list: {e}"))?;
     let arr = v.get("skills").and_then(Value::as_array).cloned().unwrap_or_default();
     Ok(arr.iter().filter_map(|it| {
         let name = it.get("name").and_then(Value::as_str)?.to_string();
         let desc = it.get("description").and_then(Value::as_str).unwrap_or("").to_string();
-        Some((name, desc))
+        let invocable = it.get("modelInvocable").and_then(Value::as_bool).unwrap_or(true);
+        Some((name, desc, invocable))
     }).collect())
 }
 
@@ -1872,6 +1914,29 @@ fn workspace_files_read_bytes(port: u16, cookie: &str, session_id: &str, path: &
     Err("readBytes: expected multipart binary response".to_string())
 }
 
+fn fetch_remote_image(url: &str) -> Result<Vec<u8>, String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err("unsupported image URL scheme".to_string());
+    }
+    let mut cmd = std::process::Command::new("curl.exe");
+    cmd.args(["-fsSL", "--max-time", "5", "--max-filesize", "5242880", "--", trimmed]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().map_err(|e| format!("curl spawn: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("curl exited with {}", output.status));
+    }
+    if output.stdout.is_empty() || output.stdout.len() > 5 * 1024 * 1024 {
+        return Err("remote image empty or exceeds 5MB".to_string());
+    }
+    Ok(output.stdout)
+}
+
 fn workspace_files_stat(port: u16, cookie: &str, session_id: &str, path: &str) -> Result<WorkspaceFileStat, String> {
     let payload = json!({"args": {"workspaceFileScopeId": session_id, "path": path}});
     let v = rpc(port, cookie, "workspaceFiles/stat", payload).map_err(|e| format!("workspaceFiles/stat: {e}"))?;
@@ -1898,7 +1963,7 @@ fn parse_terminal_info(v: &Value) -> Option<TerminalInfo> {
     let id = v.get("id").and_then(Value::as_str)?.to_string();
     Some(TerminalInfo {
         id,
-        title: v.get("title").and_then(Value::as_str).unwrap_or("终端").to_string(),
+        title: v.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
         shell: v.get("shell").map(parse_terminal_shell).unwrap_or(TerminalShell {
             path: String::new(),
             args: Vec::new(),
@@ -2224,6 +2289,7 @@ pub fn resolve_localized_text_for(v: Option<&Value>, locale: &str) -> String {
     String::new()
 }
 
+#[cfg(test)]
 pub fn resolve_localized_text(v: Option<&Value>) -> String {
     resolve_localized_text_for(v, "zh-CN")
 }
@@ -2380,7 +2446,7 @@ fn list_configurable_providers(port: u16, cookie: &str) -> Result<Vec<Configurab
                         .and_then(Value::as_array)
                         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                         .unwrap_or_default();
-                    let declared = p.get("declared").and_then(Value::as_bool).unwrap_or(true);
+                    let declared = p.get("declared").and_then(Value::as_bool).unwrap_or(false);
                     let error = p.get("error").and_then(Value::as_str).map(str::to_string);
                     Some(ConfigurableProvider { provider, display_name, settings_ns, settings_path, declared, error })
                 })
@@ -2898,13 +2964,18 @@ fn dir_picker_create_rpc_or_local(port: u16, cookie: &str, path: &str, name: &st
 /// client metadata 形状 {version,locale,timezoneOffsetSeconds}；
 /// 响应 {status:"ready",value:{…}} 二层解包。东八区硬编码的替代：时区偏移
 /// 对 profile/balance 内容无影响（server 用它本地化文案，数值不变）。
-fn query_account(port: u16, cookie: &str, locale: &str) -> Result<(String, String, String), String> {
+fn query_account(port: u16, cookie: &str, locale: &str) -> Result<(String, String, String, String), String> {
     let client = serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "locale": locale, "timezoneOffsetSeconds": 28800});
     let pv = rpc(port, cookie, "account/getProfile", serde_json::json!({"args": {"client": client}}))
         .map_err(|e| format!("account/getProfile: {e}"))?;
     let inner = pv.get("value").cloned().unwrap_or(Value::Null);
     let name = inner.get("name").and_then(Value::as_str).unwrap_or("").to_string();
     let contact = inner.get("contact").and_then(Value::as_str).unwrap_or("").to_string();
+    let avatar_url = inner
+        .get("avatarUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     // balance 是增强信息，失败不应吞掉 profile（上游 details 也是分离投影）。
     let bal = rpc(port, cookie, "account/getBalance", serde_json::json!({"args": {"client": client}}))
         .ok()
@@ -2925,7 +2996,7 @@ fn query_account(port: u16, cookie: &str, locale: &str) -> Result<(String, Strin
     if name.is_empty() && contact.is_empty() {
         return Err("account: empty profile identity".to_string());
     }
-    Ok((name, contact, short))
+    Ok((name, contact, short, avatar_url))
 }
 
 fn query_catalog(port: u16, cookie: &str) -> Result<CatalogInfo, String> {
@@ -3155,9 +3226,9 @@ pub fn run(
                 }
             }
             match query_account(port, &cookie_bg, "zh-CN") {
-                Ok((name, contact, balance)) => {
+                Ok((name, contact, balance, avatar_url)) => {
                     eprintln!("[dsh-shell] account: {name} balance ¥{balance}");
-                    send(&ui_bg, &waker_bg, NetEvent::AccountProfile { name, contact, balance });
+                    send(&ui_bg, &waker_bg, NetEvent::AccountProfile { name, contact, balance, avatar_url });
                 }
                 Err(e) => eprintln!("[dsh-shell] account: query FAILED: {e}"),
             }
@@ -3309,9 +3380,13 @@ pub fn run(
                         })
                     })
                     .unwrap_or_default();
-                let smoke_images: Vec<String> = if std::env::var("DSH_SHELL_SMOKE_IMAGE").is_ok_and(|v| v != "0") {
+                let smoke_images: Vec<(String, String, String)> = if std::env::var("DSH_SHELL_SMOKE_IMAGE").is_ok_and(|v| v != "0") {
                     // 公认有效的 1×1 透明 PNG。
-                    vec!["iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".to_string()]
+                    vec![(
+                        "image/png".to_string(),
+                        "smoke.png".to_string(),
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".to_string(),
+                    )]
                 } else {
                     Vec::new()
                 };
@@ -3683,6 +3758,14 @@ pub fn run(
                     let result = workspace_files_read_bytes(port, &cookie, &session_id, &path);
                     send(&ui, &waker, NetEvent::WorkspaceFilesBytesRead { session_id, path, result });
                 }
+                Cmd::FetchRemoteImage { url } => {
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    std::thread::spawn(move || {
+                        let result = fetch_remote_image(&url);
+                        send(&ui_bg, &waker_bg, NetEvent::RemoteImageLoaded { url, result });
+                    });
+                }
                 Cmd::WorkspaceFilesStat { session_id, path } => {
                     let result = workspace_files_stat(port, &cookie, &session_id, &path);
                     send(&ui, &waker, NetEvent::WorkspaceFilesStated { session_id, path, result });
@@ -3809,7 +3892,7 @@ pub fn run(
                         });
                         let sid = live.mux.open_stream(
                             "session/follow",
-                            json!({"args": {"request": {"address": {"kind": "subagent", "parentSessionId": parent_id, "childSessionId": session_id, "mode": "unknown"}}}}),
+                            follow_request_payload(&session_id, Some(&parent_id)),
                         );
                         live.subagent_follow_sids.insert(sid, session_id);
                     }
@@ -3825,6 +3908,32 @@ pub fn run(
                             }
                         });
                     }
+                }
+                Cmd::SubagentPrompt { parent_session_id, child_session_id, text, delivery } => {
+                    let req_id = uuid::Uuid::new_v4().to_string();
+                    let payload = json!({"args": {"request": {
+                        "requestId": req_id,
+                        "parentSessionId": parent_session_id,
+                        "childSessionId": child_session_id,
+                        "mode": "continuable",
+                        "delivery": delivery,
+                        "content": [{"type": "text", "text": text}],
+                    }}});
+                    let result = rpc(port, &cookie, "subagents/prompt", payload)
+                        .map(|_| ())
+                        .map_err(|e| format!("subagents/prompt: {e}"));
+                    send(&ui, &waker, NetEvent::SubagentActionResult { child_id: child_session_id, result });
+                }
+                Cmd::SubagentInterrupt { parent_session_id, child_session_id } => {
+                    let payload = json!({"args": {
+                        "childSessionId": child_session_id,
+                        "parentSessionId": parent_session_id,
+                        "mode": "continuable",
+                    }});
+                    let result = rpc(port, &cookie, "subagents/interruptByParent", payload)
+                        .map(|_| ())
+                        .map_err(|e| format!("subagents/interruptByParent: {e}"));
+                    send(&ui, &waker, NetEvent::SubagentActionResult { child_id: child_session_id, result });
                 }
                 Cmd::AnswerWaterfall { event_id, value } => {
                     if client_id.is_empty() {
@@ -4156,8 +4265,7 @@ pub fn run(
                 Cmd::CheckRunningAccountTasks => {
                     let has = rpc(port, &cookie, "account/hasRunningAccountTasks", json!({"args":{}}))
                         .ok()
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
+                        .and_then(|v| v.as_bool());
                     send(&ui, &waker, NetEvent::RunningAccountTasks(has));
                 }
                 Cmd::RefreshCatalog => {
@@ -4235,7 +4343,7 @@ pub fn run(
                     send(&ui, &waker, NetEvent::PluginInspected(res));
                 }
                 Cmd::InstallPluginBundle { spec, registry, request_id, approved_builds } => {
-                    let mut opts = json!({"enabled": true, "requestId": request_id});
+                    let mut opts = json!({"enabled": false, "requestId": request_id});
                     if let Some(reg) = registry.filter(|s| !s.is_empty()) {
                         opts["registry"] = json!(reg);
                     }
@@ -4342,6 +4450,16 @@ pub fn run(
                 Cmd::DirPickerList { path } => {
                     let res = dir_picker_list_rpc_or_local(port, &cookie, path.as_deref());
                     send(&ui, &waker, NetEvent::DirPickerListed(res));
+                }
+                Cmd::DirPickerPreview { path } => {
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    std::thread::spawn(move || {
+                        let result = dir_picker_list_rpc_or_local(port, &cookie_bg, Some(&path))
+                            .map(|listing| listing.entries);
+                        send(&ui_bg, &waker_bg, NetEvent::DirPickerPreviewLoaded { path, result });
+                    });
                 }
                 Cmd::DirPickerCreate { path, name } => {
                     let res = dir_picker_create_rpc_or_local(port, &cookie, &path, &name);
@@ -4528,10 +4646,11 @@ pub fn run(
                                                 let cwd = summary.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
                                                 let updated_at = summary.get("updatedAt").map(parse_updated_at).unwrap_or(0);
                                                 let parent_id = summary.get("parentSessionId").and_then(Value::as_str).unwrap_or("").to_string();
+                                                let origin = summary.get("origin").and_then(Value::as_str).unwrap_or("").to_string();
                                                 if !id.is_empty() {
                                                     eprintln!("[dsh-shell] emit: session added {id} title={title:?} running={running}");
                                                     send(&ui, &waker, NetEvent::SessionUpsert { info: SessionInfo { id, title, running,
-                                                blank: summary.get("blank").and_then(Value::as_bool) == Some(true), cwd, updated_at, parent_id } });
+                                                blank: summary.get("blank").and_then(Value::as_bool) == Some(true), cwd, updated_at, parent_id, origin } });
                                                 }
                                             }
                                         }
@@ -4746,10 +4865,10 @@ pub fn run(
                                             && !q.is_empty() && q != "0"
                                         {
                                             match search_sessions(port, &cookie, &q) {
-                                                Ok(items) if items.iter().any(|(id, _)| id == &session_id) => {
+                                                Ok((items, _)) if items.iter().any(|(id, _)| id == &session_id) => {
                                                     smoke_exit(&host, &mut capture, 0, &format!("search verified — self in {} hits (turn kind={kind})", items.len()));
                                                 }
-                                                Ok(items) => {
+                                                Ok((items, _)) => {
                                                     smoke_exit(&host, &mut capture, 1, &format!("search 结果（{} 项）不含本会话", items.len()));
                                                 }
                                                 Err(e) => {
@@ -5026,5 +5145,43 @@ mod tests {
                 AccountWalletDto { currency: "USD".into(), balance: "12.50".into() },
             ]
         );
+    }
+
+    #[test]
+    fn parse_session_list_distinguishes_fork_vs_subagent_via_origin() {
+        let raw = json!({
+            "items": [
+                {
+                    "sessionId": "fork-1",
+                    "parentSessionId": "root-1",
+                    "updatedAt": 1000,
+                    "title": "Forked branch"
+                },
+                {
+                    "sessionId": "sub-1",
+                    "parentSessionId": "root-1",
+                    "origin": "subagent",
+                    "updatedAt": 2000,
+                    "title": "Explorer subagent"
+                }
+            ]
+        });
+        let sessions = parse_session_list(&raw);
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].parent_id, "root-1");
+        assert!(!sessions[0].is_subagent());
+        assert_eq!(sessions[1].parent_id, "root-1");
+        assert!(sessions[1].is_subagent());
+    }
+
+    #[test]
+    fn follow_request_payload_opts_into_assistant_stream() {
+        let root_req = follow_request_payload("sess-1", None);
+        assert_eq!(root_req["args"]["request"]["assistantStream"], json!(true));
+        assert_eq!(root_req["args"]["request"]["address"]["kind"], "session");
+
+        let sub_req = follow_request_payload("sub-1", Some("sess-1"));
+        assert_eq!(sub_req["args"]["request"]["assistantStream"], json!(true));
+        assert_eq!(sub_req["args"]["request"]["address"]["kind"], "subagent");
     }
 }

@@ -6,10 +6,10 @@ use crate::icons;
 use crate::net::{self, Cmd, GoalActionKind};
 use crate::theme::{dsw, dsw_kit, hexrgb, type_s14, type_t10, type_t11, type_xs13, type_xxs12};
 use crate::{
-    ModelMenuPane, QuestionCard, State, StatsPopover, UploadStatus, Waterfall, active_at_token,
-    attach_image, attach_pending, close_all_popovers, fmt_tokens, format_mention,
-    format_session_ref_mention, history_key, model_nav_cell, model_option_row,
-    model_query_rank,
+    CmdPopupKind, CmdPopupSelect, ModelMenuPane, QuestionCard, State, StatsPopover, UploadStatus,
+    Waterfall, active_at_token, attach_image, attach_pending, close_all_popovers, fmt_tokens,
+    format_mention, format_session_ref_mention, history_key, model_nav_cell_in, model_option_row,
+    model_query_rank, normalize_slash_command, rel_time_compact_in, show_toast,
 };
 use rune::tok;
 use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text, text_input};
@@ -17,10 +17,61 @@ use rune_kit::{Checkbox, Placement, Popover};
 
 #[derive(Clone)]
 enum TriggerCandidate {
-    Command { name: String, desc: String },
-    Skill { name: String, desc: String },
-    File { path: String, is_dir: bool },
-    Session { id: String, title: String, same_workspace: bool },
+    Command {
+        name: String,
+        display_alias: Option<String>,
+        desc: String,
+    },
+    Skill {
+        name: String,
+        desc: String,
+        model_invocable: bool,
+    },
+    File {
+        path: String,
+        is_dir: bool,
+    },
+    Session {
+        id: String,
+        title: String,
+        same_workspace: bool,
+        is_subagent: bool,
+        updated_at: u64,
+        cwd: String,
+    },
+}
+
+fn command_zh_alias(name: &str) -> Option<&'static str> {
+    match name {
+        "plan" => Some("计划"),
+        "goal" => Some("目标"),
+        "feedback" => Some("反馈"),
+        "compact" => Some("压缩"),
+        "permission" => Some("权限"),
+        "export" => Some("导出"),
+        "model" => Some("模型"),
+        _ => None,
+    }
+}
+
+fn builtin_commands(locale: &str) -> Vec<(String, String)> {
+    [
+        ("plan", "切换计划模式", "Toggle plan mode"),
+        ("goal", "设置或查看会话目标", "Set or show session goal"),
+        ("compact", "压缩会话上下文", "Compact session context"),
+        ("permission", "切换权限模式", "Switch permission mode"),
+        ("model", "切换模型与推理等级", "Switch model & reasoning effort"),
+        ("export", "导出会话日志", "Export chat log"),
+        ("feedback", "提交意见反馈", "Send feedback"),
+    ]
+    .into_iter()
+    .map(|(n, zh, en_desc)| {
+        (
+            n.to_string(),
+            crate::i18n::tr(locale, zh, en_desc).to_string(),
+        )
+    })
+    .collect()
 }
 
 fn collect_trigger_candidates(s: &State) -> (Vec<TriggerCandidate>, bool) {
@@ -34,44 +85,87 @@ fn collect_trigger_candidates(s: &State) -> (Vec<TriggerCandidate>, bool) {
         return (out, true);
     }
 
-    if slash_mode && let Some(id) = s.selected.as_deref() {
+    if slash_mode {
+        let en = crate::i18n::is_en(&s.locale);
         let prefix = input_text.trim_start_matches('/').to_lowercase();
-        if let Some(cmds) = s.command_catalogs.get(id) {
-            for (name, desc) in cmds
-                .iter()
-                .filter(|(n, _)| prefix.is_empty() || n.to_lowercase().starts_with(&prefix))
-                .take(8)
-            {
-                out.push(TriggerCandidate::Command {
-                    name: name.clone(),
-                    desc: desc.clone(),
-                });
-            }
+        let mut raw_cmds: Vec<(String, String)> = s
+            .selected
+            .as_deref()
+            .and_then(|id| s.command_catalogs.get(id))
+            .cloned()
+            .unwrap_or_else(|| builtin_commands(&s.locale));
+        if !raw_cmds.iter().any(|(n, _)| n.eq_ignore_ascii_case("model")) {
+            raw_cmds.push((
+                "model".to_string(),
+                crate::i18n::tr(&s.locale, "切换模型与推理等级", "Switch model & reasoning effort").to_string(),
+            ));
         }
-        let is_subagent = s
-            .sessions
-            .iter()
-            .find(|x| x.id == id)
-            .is_some_and(|x| !x.parent_id.is_empty());
-        if !is_subagent && let Some(skills) = s.skill_catalogs.get(id) {
-            for (name, desc) in skills
+        for (name, desc) in raw_cmds
+            .into_iter()
+            .filter(|(n, dsc)| {
+                if prefix.is_empty() {
+                    return true;
+                }
+                let alias = command_zh_alias(&n.to_lowercase());
+                n.to_lowercase().starts_with(&prefix)
+                    || alias.is_some_and(|a| a.starts_with(&prefix))
+                    || ((!prefix.is_ascii() || prefix.len() >= 3)
+                        && dsc.to_lowercase().contains(&prefix))
+            })
+            .take(8)
+        {
+            let display_alias = (!en)
+                .then(|| command_zh_alias(&name.to_lowercase()).map(str::to_string))
+                .flatten();
+            out.push(TriggerCandidate::Command {
+                name,
+                display_alias,
+                desc,
+            });
+        }
+        if let Some(id) = s.selected.as_deref() {
+            let is_subagent = s
+                .sessions
                 .iter()
-                .filter(|(n, _)| prefix.is_empty() || n.to_lowercase().starts_with(&prefix))
-                .take(6)
-            {
-                out.push(TriggerCandidate::Skill {
-                    name: name.clone(),
-                    desc: desc.clone(),
-                });
+                .find(|x| x.id == id)
+                .is_some_and(|x| x.is_subagent());
+            if !is_subagent && let Some(skills) = s.skill_catalogs.get(id) {
+                for (name, desc, model_invocable) in skills
+                    .iter()
+                    .filter(|(n, dsc, _)| {
+                        prefix.is_empty()
+                            || n.to_lowercase().starts_with(&prefix)
+                            || ((!prefix.is_ascii() || prefix.len() >= 3)
+                                && dsc.to_lowercase().contains(&prefix))
+                    })
+                    .take(6)
+                {
+                    out.push(TriggerCandidate::Skill {
+                        name: name.clone(),
+                        desc: desc.clone(),
+                        model_invocable: *model_invocable,
+                    });
+                }
             }
         }
         return (out, true);
     }
 
     if !s.at_token.is_empty() {
-        let q = s.at_token.trim_start_matches('@').to_lowercase();
+        for (path, is_dir) in s.at_candidates.iter().take(8) {
+            out.push(TriggerCandidate::File {
+                path: path.clone(),
+                is_dir: *is_dir,
+            });
+        }
+        let q = s
+            .at_token
+            .trim_start_matches('@')
+            .trim_start_matches('"')
+            .to_lowercase();
         if !s.session_ref_candidates.is_empty() {
-            for c in s.session_ref_candidates.iter().take(3) {
+            for c in s.session_ref_candidates.iter().take(4) {
+                let info = s.sessions.iter().find(|x| x.id == c.session_id);
                 let title = c
                     .display_title
                     .as_deref()
@@ -82,20 +176,27 @@ fn collect_trigger_candidates(s: &State) -> (Vec<TriggerCandidate>, bool) {
                     id: c.session_id.clone(),
                     title,
                     same_workspace: c.same_workspace,
+                    is_subagent: info.is_some_and(|x| x.is_subagent()),
+                    updated_at: info.map_or(0, |x| x.updated_at),
+                    cwd: c
+                        .cwd
+                        .clone()
+                        .unwrap_or_else(|| info.map(|x| x.cwd.clone()).unwrap_or_default()),
                 });
             }
         } else {
-            let local: Vec<(String, String)> = s
+            let cur_cwd = s.current_cwd();
+            let local: Vec<TriggerCandidate> = s
                 .sessions
                 .iter()
-                .filter(|x| Some(&x.id) != s.selected.as_ref())
+                .filter(|x| !x.blank && Some(&x.id) != s.selected.as_ref())
                 .filter(|x| !s.archived.contains(&x.id))
                 .filter(|x| {
                     q.is_empty()
                         || x.title.to_lowercase().contains(&q)
                         || x.id.to_lowercase().contains(&q)
                 })
-                .take(3)
+                .take(4)
                 .map(|x| {
                     let t = if x.title.is_empty() {
                         format!(
@@ -106,22 +207,17 @@ fn collect_trigger_candidates(s: &State) -> (Vec<TriggerCandidate>, bool) {
                     } else {
                         x.title.clone()
                     };
-                    (x.id.clone(), t)
+                    TriggerCandidate::Session {
+                        id: x.id.clone(),
+                        title: t,
+                        same_workspace: !cur_cwd.is_empty() && x.cwd == cur_cwd,
+                        is_subagent: x.is_subagent(),
+                        updated_at: x.updated_at,
+                        cwd: x.cwd.clone(),
+                    }
                 })
                 .collect();
-            for (id, title) in local {
-                out.push(TriggerCandidate::Session {
-                    id,
-                    title,
-                    same_workspace: false,
-                });
-            }
-        }
-        for (path, is_dir) in s.at_candidates.iter().take(8) {
-            out.push(TriggerCandidate::File {
-                path: path.clone(),
-                is_dir: *is_dir,
-            });
+            out.extend(local);
         }
         return (out, false);
     }
@@ -129,31 +225,65 @@ fn collect_trigger_candidates(s: &State) -> (Vec<TriggerCandidate>, bool) {
     (out, false)
 }
 
-fn apply_trigger_candidate(s: &mut State, cand: &TriggerCandidate) {
+fn replace_at_prefix<'a>(text: &'a str, at_token: &str) -> &'a str {
+    if !at_token.is_empty() && text.ends_with(at_token) {
+        &text[..text.len() - at_token.len()]
+    } else if let Some(start) = text.rfind(|c: char| c.is_whitespace()) {
+        &text[..=start]
+    } else {
+        ""
+    }
+}
+
+fn apply_trigger_candidate(s: &mut State, cand: &TriggerCandidate, drill_dir: bool) {
     match cand {
-        TriggerCandidate::Command { name, .. } | TriggerCandidate::Skill { name, .. } => {
+        TriggerCandidate::Command { name, .. } => {
             let mut edit = TextEdit::default();
             edit.insert(&format!("/{name} "));
             s.input = edit;
+            s.slash_dismissed_text = None;
+            if name == "model" {
+                s.cmd_popup = Some(CmdPopupSelect {
+                    kind: CmdPopupKind::Model,
+                    search: TextEdit::default(),
+                    highlight: 0,
+                });
+                s.pending_focus_key = Some("cmd-popup-search".into());
+            } else if name == "permission" {
+                s.cmd_popup = Some(CmdPopupSelect {
+                    kind: CmdPopupKind::Permission,
+                    search: TextEdit::default(),
+                    highlight: 0,
+                });
+                s.pending_focus_key = Some("cmd-popup-search".into());
+            }
+        }
+        TriggerCandidate::Skill { name, .. } => {
+            let mut edit = TextEdit::default();
+            edit.insert(&format!("/{name} "));
+            s.input = edit;
+            s.slash_dismissed_text = None;
         }
         TriggerCandidate::File { path, is_dir } => {
             let mention = format_mention(path, *is_dir);
             let is_dir_pick = *is_dir || mention.ends_with('/');
-            let suffix = if is_dir_pick { "" } else { " " };
-            let new_text = if let Some(start) = s.input.text.rfind(|c: char| c.is_whitespace()) {
-                format!("{}{}{}", &s.input.text[..=start], mention, suffix)
-            } else {
-                format!("{mention}{suffix}")
-            };
+            let will_drill = is_dir_pick && drill_dir;
+            let suffix = if will_drill { "" } else { " " };
+            let prefix = replace_at_prefix(&s.input.text, &s.at_token);
+            let new_text = format!("{prefix}{mention}{suffix}");
             let mut edit = TextEdit::default();
             edit.insert(&new_text);
             s.input = edit;
-            if is_dir_pick {
+            if will_drill {
                 s.at_token = mention;
                 s.at_candidates.clear();
                 s.session_ref_candidates.clear();
                 if let Some(id) = s.selected.clone() {
-                    let q = s.at_token.trim_start_matches('@').to_string();
+                    let q = s
+                        .at_token
+                        .trim_start_matches('@')
+                        .trim_start_matches('"')
+                        .to_string();
                     s.send(Cmd::FileRefs {
                         session_id: id,
                         query: q,
@@ -167,13 +297,9 @@ fn apply_trigger_candidate(s: &mut State, cand: &TriggerCandidate) {
         }
         TriggerCandidate::Session { id, title, .. } => {
             let mention = format_session_ref_mention(id, title);
-            let new_text = if let Some(start) = s.input.text.rfind(|c: char| c.is_whitespace()) {
-                format!("{}{} ", &s.input.text[..=start], mention)
-            } else {
-                format!("{mention} ")
-            };
+            let prefix = replace_at_prefix(&s.input.text, &s.at_token);
             let mut edit = TextEdit::default();
-            edit.insert(&new_text);
+            edit.insert(&format!("{prefix}{mention} "));
             s.input = edit;
             s.at_token.clear();
             s.at_candidates.clear();
@@ -183,7 +309,7 @@ fn apply_trigger_candidate(s: &mut State, cand: &TriggerCandidate) {
     s.trigger_highlight = 0;
 }
 
-fn extract_plan_summary(detail: &str) -> (String, String) {
+fn extract_plan_summary(detail: &str, locale: &str) -> (String, String) {
     let mut lines = detail.lines().map(str::trim);
     let mut title = String::new();
     for line in &mut lines {
@@ -194,7 +320,7 @@ fn extract_plan_summary(detail: &str) -> (String, String) {
         }
     }
     if title.is_empty() {
-        title = "计划方案".to_string();
+        title = crate::i18n::tr(locale, "计划方案", "Plan").to_string();
     }
     let mut para = Vec::new();
     for line in lines {
@@ -223,10 +349,7 @@ fn plan_review_panel(s: &State, card: &QuestionCard, layers: &mut Vec<El>) -> Op
     })?;
     let intent = review_q.intent.as_ref()?;
     let detail = review_q.detail.as_deref().unwrap_or("");
-    let (mut summary_title, summary_desc) = extract_plan_summary(detail);
-    if summary_title == "计划方案" && crate::i18n::is_en(&s.locale) {
-        summary_title = "Plan".to_string();
-    }
+    let (summary_title, summary_desc) = extract_plan_summary(detail, &s.locale);
     let _ = layers;
     let d = dsw(s.dark);
 
@@ -240,7 +363,7 @@ fn plan_review_panel(s: &State, card: &QuestionCard, layers: &mut Vec<El>) -> Op
     let mut card_box = col()
         .key(format!("plan-review-{}", card.event_id))
         .w_full()
-        .max_w(748.0)
+        .max_w(s.content_width)
         .radius(16.0)
         .fill(d.input)
         .border(0.5, d.border_l2)
@@ -432,7 +555,7 @@ fn question_flow_panel(s: &State, card: &QuestionCard) -> El {
     let mut card_box = col()
         .key(format!("qa-card-{}", card.event_id))
         .w_full()
-        .max_w(748.0)
+        .max_w(s.content_width)
         .radius(16.0)
         .fill(d.input)
         .border(0.5, d.border_l2)
@@ -628,7 +751,7 @@ fn question_flow_panel(s: &State, card: &QuestionCard) -> El {
                         .radius(12.0)
                         .center()
                         .hover_fill(d.hover)
-                        .child(icon(&icons::CHEVRON_UP, 12.0).color(if qi > 0 { d.secondary } else { d.dimmed }))
+                        .child(icon(&icons::CHEVRON_UP, 12.0).color(if qi > 0 { d.secondary } else { d.caption }))
                         .on_press(move |s: &mut State| {
                             if let Some(c) = s.question_cards.iter_mut().find(|c| c.event_id == eid_prev)
                                 && c.current_index > 0
@@ -653,7 +776,7 @@ fn question_flow_panel(s: &State, card: &QuestionCard) -> El {
                         .radius(12.0)
                         .center()
                         .hover_fill(d.hover)
-                        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(if qi + 1 < total { d.secondary } else { d.dimmed }))
+                        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(if qi + 1 < total { d.secondary } else { d.caption }))
                         .on_press(move |s: &mut State| {
                             if let Some(c) = s.question_cards.iter_mut().find(|c| c.event_id == eid_next)
                                 && c.current_index + 1 < c.questions.len()
@@ -746,7 +869,7 @@ fn approval_panel(s: &State, w: &Waterfall) -> El {
         .key(format!("approval-panel-{}", w.event_id))
         .focusable(!answered)
         .w_full()
-        .max_w(748.0)
+        .max_w(s.content_width)
         .radius(16.0)
         .fill(d.input)
         .border(0.5, d.border_l2)
@@ -846,7 +969,7 @@ fn subagent_readonly_banner(s: &State) -> El {
     let d = dsw(s.dark);
     let card = col()
         .w_full()
-        .max_w(748.0)
+        .max_w(s.content_width)
         .radius(12.0)
         .fill(d.module_platform)
         .border(0.5, d.border_l2)
@@ -885,7 +1008,7 @@ fn goal_bar(s: &State) -> Option<El> {
         let bar = row()
             .key("goal-bar-edit")
             .w_full()
-            .max_w(748.0)
+            .max_w(s.content_width)
             .px(12.0)
             .py(6.0)
             .gap(8.0)
@@ -980,7 +1103,7 @@ fn goal_bar(s: &State) -> Option<El> {
     let mut bar = row()
         .key("goal-bar")
         .w_full()
-        .max_w(748.0)
+        .max_w(s.content_width)
         .px(12.0)
         .py(6.0)
         .gap(8.0)
@@ -1116,6 +1239,7 @@ fn todo_panel(s: &State) -> Option<El> {
         return None;
     }
     let d = dsw(s.dark);
+    let en = crate::i18n::is_en(&s.locale);
     let mut done = 0usize;
     let mut active = 0usize;
     let mut pending = 0usize;
@@ -1126,10 +1250,20 @@ fn todo_panel(s: &State) -> Option<El> {
             _ => pending += 1,
         }
     }
-    let summary = if crate::i18n::is_en(&s.locale) {
-        format!("Tasks · {done} done · {active} in progress · {pending} pending")
+    let mut parts: Vec<String> = Vec::new();
+    if done > 0 {
+        parts.push(if en { format!("{done} done") } else { format!("{done} 已完成") });
+    }
+    if active > 0 {
+        parts.push(if en { format!("{active} in progress") } else { format!("{active} 进行中") });
+    }
+    if pending > 0 {
+        parts.push(if en { format!("{pending} pending") } else { format!("{pending} 待处理") });
+    }
+    let summary = if parts.is_empty() {
+        crate::i18n::tr(&s.locale, "任务", "Tasks").to_string()
     } else {
-        format!("任务 · {done} 已完成 · {active} 进行中 · {pending} 待处理")
+        format!("{} · {}", crate::i18n::tr(&s.locale, "任务", "Tasks"), parts.join(" · "))
     };
     let head = row()
         .key("todo-panel-toggle")
@@ -1145,35 +1279,38 @@ fn todo_panel(s: &State) -> Option<El> {
         .child(icon(&icons::CHECKLIST, 13.0).color(d.secondary))
         .child(text(summary).font(type_xxs12(500.0)).color(d.secondary))
         .child(spacer())
-        .child(icon(
-            if s.todo_collapsed { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_UP },
-            11.0,
-        ).color(d.tertiary))
+        .child(
+            icon(
+                if s.todo_collapsed { &icons::CHEVRON_UP } else { &icons::CHEVRON_DOWN },
+                11.0,
+            )
+            .color(d.tertiary),
+        )
         .on_press(|s: &mut State| s.todo_collapsed = !s.todo_collapsed);
 
     let mut card = col()
         .key("todo-panel")
         .w_full()
-        .max_w(748.0)
+        .max_w(s.content_width)
         .radius(10.0)
         .fill(d.module_platform)
         .border(0.5, d.border_l2)
         .child(head);
 
     if !s.todo_collapsed {
-        let mut list = col().w_full().px(10.0).pb(8.0).gap(3.0);
+        let mut list = col().w_full().px(10.0).pb(8.0).gap(4.0);
         for (i, (content, status)) in s.timeline.todos.iter().enumerate() {
-            let (glyph, col_tint) = match status.as_str() {
-                "completed" => ("✓", d.success),
-                "in_progress" => ("●", d.blue),
-                _ => ("○", d.tertiary),
+            let dot_el: El = match status.as_str() {
+                "completed" => icon(&icons::CHECK, 12.0).color(d.success).into(),
+                "in_progress" => el().w(7.0).h(7.0).radius(3.5).fill(d.blue).into(),
+                _ => el().w(7.0).h(7.0).radius(3.5).border(1.2, d.tertiary).into(),
             };
             list = list.child(
                 row()
                     .key(format!("todo-{i}"))
-                    .gap(6.0)
+                    .gap(8.0)
                     .center_y()
-                    .child(text(glyph).font(type_xxs12(600.0)).color(col_tint))
+                    .child(row().w(14.0).h(14.0).center().child(dot_el))
                     .child(
                         text(content.clone())
                             .font(type_xxs12(400.0))
@@ -1207,186 +1344,217 @@ fn queue_dock(s: &State) -> Option<El> {
         return None;
     }
     let d = dsw(s.dark);
+    let en = crate::i18n::is_en(&s.locale);
+    let running = s.current_session_running();
+    let multi = queued.len() > 1;
     let mut dock = col()
         .key("queue-dock")
         .w_full()
-        .max_w(748.0)
+        .max_w(s.content_width)
         .radius(10.0)
         .fill(d.module_platform)
         .border(0.5, d.border_l2)
         .px(8.0)
-        .py(8.0)
+        .py(6.0)
         .gap(4.0);
 
-    for (item_id, preview, is_next_step) in queued {
-        let id_str = item_id.to_string();
-        if s.queue_editing.as_deref() == Some(item_id) {
-            let id_save = id_str.clone();
-            let id_save2 = id_str.clone();
-            let edit_row = col()
+    if multi {
+        let hdr_lbl = if en {
+            format!("{} queued messages", queued.len())
+        } else {
+            format!("已排队 {} 条消息", queued.len())
+        };
+        dock = dock.child(
+            row()
+                .key("queue-dock-toggle")
+                .role("button")
+                .label(hdr_lbl.clone())
+                .focusable(true)
+                .w_full()
+                .h(24.0)
+                .px(6.0)
+                .gap(6.0)
+                .radius(6.0)
+                .center_y()
+                .hover_fill(d.hover)
+                .child(icon(&icons::QUEUE, 13.0).color(d.tertiary))
+                .child(text(hdr_lbl).font(type_xxs12(500.0)).color(d.secondary))
+                .child(spacer())
+                .child(
+                    icon(
+                        if s.queue_collapsed { &icons::CHEVRON_UP } else { &icons::CHEVRON_DOWN },
+                        11.0,
+                    )
+                    .color(d.tertiary),
+                )
+                .on_press(|s: &mut State| s.queue_collapsed = !s.queue_collapsed),
+        );
+    }
+
+    if !multi || !s.queue_collapsed {
+        let mut items_col = col()
+            .w_full()
+            .max_h(180.0)
+            .gap(4.0)
+            .scroll(ScrollSpec { stick_bottom: false });
+
+        for (item_id, preview, is_next_step) in queued {
+            let id_str = item_id.to_string();
+            if s.queue_editing.as_deref() == Some(item_id) {
+                let id_save = id_str.clone();
+                let id_save2 = id_str.clone();
+                let edit_row = col()
+                    .key(format!("queued-{item_id}"))
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        text_input(&s.queue_edit, type_xs13(400.0))
+                            .key(format!("queue-edit-{item_id}"))
+                            .label(crate::i18n::tr(&s.locale, "编辑排队消息", "Edit queued message"))
+                            .w_full()
+                            .min_w(0.0)
+                            .color(d.text)
+                            .on_edit(|s: &mut State| &mut s.queue_edit)
+                            .on_submit(move |s: &mut State, _| {
+                                let txt = s.queue_edit.text.trim().to_string();
+                                s.queue_editing = None;
+                                if !txt.is_empty() && let Some(sid) = s.selected.clone() {
+                                    s.send(Cmd::EditQueued {
+                                        session_id: sid,
+                                        item_id: id_save.clone(),
+                                        text: txt,
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(spacer())
+                            .child(
+                                row()
+                                    .key(format!("queue-edit-confirm-{item_id}"))
+                                    .role("button")
+                                    .label(crate::i18n::tr(&s.locale, "保存修改", "Save changes"))
+                                    .focusable(true)
+                                    .h(24.0)
+                                    .px(8.0)
+                                    .radius(5.0)
+                                    .center_y()
+                                    .fill(d.blue)
+                                    .child(text(crate::i18n::tr(&s.locale, "保存", "Save")).font(type_xxs12(500.0)).color(d.inverted_fg))
+                                    .on_press(move |s: &mut State| {
+                                        let txt = s.queue_edit.text.trim().to_string();
+                                        s.queue_editing = None;
+                                        if !txt.is_empty() && let Some(sid) = s.selected.clone() {
+                                            s.send(Cmd::EditQueued {
+                                                session_id: sid,
+                                                item_id: id_save2.clone(),
+                                                text: txt,
+                                            });
+                                        }
+                                    }),
+                            )
+                            .child(
+                                row()
+                                    .key(format!("queue-edit-cancel-{item_id}"))
+                                    .role("button")
+                                    .label(crate::i18n::tr(&s.locale, "取消编辑", "Cancel edit"))
+                                    .focusable(true)
+                                    .h(24.0)
+                                    .px(8.0)
+                                    .radius(5.0)
+                                    .center_y()
+                                    .hover_fill(d.hover)
+                                    .child(text(crate::i18n::tr(&s.locale, "取消", "Cancel")).font(type_xxs12(400.0)).color(d.secondary))
+                                    .on_press(|s: &mut State| s.queue_editing = None),
+                            ),
+                    );
+                items_col = items_col.child(edit_row);
+                continue;
+            }
+
+            let prev_for_edit = preview.to_string();
+            let id_steer = id_str.clone();
+            let id_edit = id_str.clone();
+            let id_rm = id_str.clone();
+            let mut q_row = row()
                 .key(format!("queued-{item_id}"))
                 .w_full()
+                .h(28.0)
+                .px(6.0)
                 .gap(6.0)
+                .radius(6.0)
+                .center_y()
+                .child(icon(&icons::QUEUE, 13.0).color(d.tertiary))
                 .child(
-                    text_input(&s.queue_edit, type_xs13(400.0))
-                        .key(format!("queue-edit-{item_id}"))
-                        .label(crate::i18n::tr(&s.locale, "编辑排队消息", "Edit queued message"))
-                        .w_full()
+                    row()
+                        .key(format!("queued-edit-{item_id}"))
+                        .role("button")
+                        .label(crate::i18n::tr(&s.locale, "编辑排队输入", "Edit queued input"))
+                        .focusable(true)
+                        .grow(1.0)
                         .min_w(0.0)
-                        .color(d.text)
-                        .on_edit(|s: &mut State| &mut s.queue_edit)
-                        .on_submit(move |s: &mut State, _| {
-                            let txt = s.queue_edit.text.trim().to_string();
-                            s.queue_editing = None;
-                            if !txt.is_empty() && let Some(sid) = s.selected.clone() {
-                                s.send(Cmd::EditQueued {
+                        .center_y()
+                        .child(text(prev_for_edit.clone()).font(type_xs13(400.0)).color(d.text).truncate())
+                        .on_press(move |s: &mut State| {
+                            let mut ed = TextEdit::default();
+                            ed.insert(&prev_for_edit);
+                            s.queue_edit = ed;
+                            s.queue_editing = Some(id_edit.clone());
+                            s.pending_focus_key = Some(format!("queue-edit-{id_edit}"));
+                        }),
+                );
+            if !is_next_step && running {
+                q_row = q_row.child(
+                    row()
+                        .key(format!("queued-steer-{item_id}"))
+                        .role("button")
+                        .label(crate::i18n::tr(&s.locale, "插话发送", "Steer now"))
+                        .focusable(true)
+                        .h(22.0)
+                        .px(7.0)
+                        .radius(5.0)
+                        .center_y()
+                        .hover_fill(d.hover)
+                        .child(text(crate::i18n::tr(&s.locale, "插话", "Steer")).font(type_xxs12(500.0)).color(d.blue))
+                        .on_press(move |s: &mut State| {
+                            if let Some(sid) = s.selected.clone() {
+                                s.send(Cmd::SteerQueued {
                                     session_id: sid,
-                                    item_id: id_save.clone(),
-                                    text: txt,
+                                    item_id: id_steer.clone(),
                                 });
                             }
                         }),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(spacer())
-                        .child(
-                            row()
-                                .key(format!("queue-edit-confirm-{item_id}"))
-                                .role("button")
-                                .label(crate::i18n::tr(&s.locale, "保存修改", "Save changes"))
-                                .focusable(true)
-                                .h(24.0)
-                                .px(8.0)
-                                .radius(5.0)
-                                .center_y()
-                                .fill(d.blue)
-                                .child(text(crate::i18n::tr(&s.locale, "保存", "Save")).font(type_xxs12(500.0)).color(d.inverted_fg))
-                                .on_press(move |s: &mut State| {
-                                    let txt = s.queue_edit.text.trim().to_string();
-                                    s.queue_editing = None;
-                                    if !txt.is_empty() && let Some(sid) = s.selected.clone() {
-                                        s.send(Cmd::EditQueued {
-                                            session_id: sid,
-                                            item_id: id_save2.clone(),
-                                            text: txt,
-                                        });
-                                    }
-                                }),
-                        )
-                        .child(
-                            row()
-                                .key(format!("queue-edit-cancel-{item_id}"))
-                                .role("button")
-                                .label(crate::i18n::tr(&s.locale, "取消编辑", "Cancel edit"))
-                                .focusable(true)
-                                .h(24.0)
-                                .px(8.0)
-                                .radius(5.0)
-                                .center_y()
-                                .hover_fill(d.hover)
-                                .child(text(crate::i18n::tr(&s.locale, "取消", "Cancel")).font(type_xxs12(400.0)).color(d.secondary))
-                                .on_press(|s: &mut State| s.queue_editing = None),
-                        ),
                 );
-            dock = dock.child(edit_row);
-            continue;
-        }
-
-        let prev_for_edit = preview.to_string();
-        let id_steer = id_str.clone();
-        let id_edit = id_str.clone();
-        let id_rm = id_str.clone();
-        let target_badge = row()
-            .px(5.0)
-            .py(1.0)
-            .radius(4.0)
-            .fill(if is_next_step { d.warn_bg } else { d.layer_2 })
-            .child(
-                text(if is_next_step {
-                    crate::i18n::tr(&s.locale, "下步", "Next step")
-                } else {
-                    crate::i18n::tr(&s.locale, "下一轮", "Next turn")
-                })
-                    .font(type_t10(500.0))
-                    .color(if is_next_step { d.warn_label } else { d.tertiary }),
-            );
-        let mut q_row = row()
-            .key(format!("queued-{item_id}"))
-            .w_full()
-            .h(28.0)
-            .px(6.0)
-            .gap(6.0)
-            .radius(6.0)
-            .center_y()
-            .child(icon(&icons::QUEUE, 13.0).color(d.tertiary))
-            .child(target_badge)
-            .child(
-                row()
-                    .key(format!("queued-edit-{item_id}"))
-                    .role("button")
-                    .label(crate::i18n::tr(&s.locale, "编辑排队输入", "Edit queued input"))
-                    .focusable(true)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .center_y()
-                    .child(text(prev_for_edit.clone()).font(type_xs13(400.0)).color(d.text).truncate())
-                    .on_press(move |s: &mut State| {
-                        let mut ed = TextEdit::default();
-                        ed.insert(&prev_for_edit);
-                        s.queue_edit = ed;
-                        s.queue_editing = Some(id_edit.clone());
-                    }),
-            );
-        if !is_next_step {
-            q_row = q_row.child(
-                row()
-                    .key(format!("queued-steer-{item_id}"))
-                    .role("button")
-                    .label(crate::i18n::tr(&s.locale, "插话发送", "Steer now"))
-                    .focusable(true)
-                    .h(22.0)
-                    .px(7.0)
-                    .radius(5.0)
-                    .center_y()
-                    .hover_fill(d.hover)
-                    .child(text(crate::i18n::tr(&s.locale, "插话", "Steer")).font(type_xxs12(500.0)).color(d.blue))
-                    .on_press(move |s: &mut State| {
-                        if let Some(sid) = s.selected.clone() {
-                            s.send(Cmd::SteerQueued {
-                                session_id: sid,
-                                item_id: id_steer.clone(),
-                            });
-                        }
-                    }),
+            }
+            items_col = items_col.child(
+                q_row.child(
+                    row()
+                        .key(format!("queued-x-{item_id}"))
+                        .role("button")
+                        .label(crate::i18n::tr(&s.locale, "移除排队消息", "Remove queued message"))
+                        .focusable(true)
+                        .w(22.0)
+                        .h(22.0)
+                        .radius(5.0)
+                        .center()
+                        .hover_fill(d.hover)
+                        .child(icon(&icons::CLOSE, 11.0).color(d.tertiary))
+                        .on_press(move |s: &mut State| {
+                            if let Some(sid) = s.selected.clone() {
+                                s.send(Cmd::RemoveQueued {
+                                    session_id: sid,
+                                    item_id: id_rm.clone(),
+                                });
+                            }
+                        }),
+                ),
             );
         }
-        dock = dock.child(
-            q_row.child(
-                row()
-                    .key(format!("queued-x-{item_id}"))
-                    .role("button")
-                    .label(crate::i18n::tr(&s.locale, "移除排队消息", "Remove queued message"))
-                    .focusable(true)
-                    .w(22.0)
-                    .h(22.0)
-                    .radius(5.0)
-                    .center()
-                    .hover_fill(d.hover)
-                    .child(icon(&icons::CLOSE, 11.0).color(d.tertiary))
-                    .on_press(move |s: &mut State| {
-                        if let Some(sid) = s.selected.clone() {
-                            s.send(Cmd::RemoveQueued {
-                                session_id: sid,
-                                item_id: id_rm.clone(),
-                            });
-                        }
-                    }),
-            ),
-        );
+        dock = dock.child(items_col);
     }
 
     Some(row().w_full().center().px(16.0).pb(6.0).child(dock).into())
@@ -1405,7 +1573,7 @@ fn deliverables_strip(s: &State) -> Option<El> {
     };
     let mut strip = row()
         .w_full()
-        .max_w(748.0)
+        .max_w(s.content_width)
         .px(4.0)
         .gap(6.0)
         .center_y()
@@ -1449,11 +1617,11 @@ fn attachment_rail(s: &State) -> Option<El> {
     }
     let d = dsw(s.dark);
     let en = crate::i18n::is_en(&s.locale);
-    let mut rail = row().w_full().min_w(0.0).pb(6.0).gap(8.0).center_y().scroll_x();
+    let mut rail = row().w_full().min_w(0.0).pb(6.0).gap(8.0).flex_wrap().center_y();
 
     for (i, pi) in s.pending_images.iter().enumerate() {
         let mut thumb = el()
-            .size(64.0, 64.0)
+            .size(54.0, 54.0)
             .radius(10.0)
             .clip_rounded(10.0)
             .fill(d.module_platform)
@@ -1473,7 +1641,7 @@ fn attachment_rail(s: &State) -> Option<El> {
         };
         rail = rail.child(
             el().key(format!("pimg-{i}"))
-                .size(64.0, 64.0)
+                .size(54.0, 54.0)
                 .shrink()
                 .child(
                     row()
@@ -1481,7 +1649,7 @@ fn attachment_rail(s: &State) -> Option<El> {
                         .role("button")
                         .label(open_img_lbl)
                         .focusable(true)
-                        .size(64.0, 64.0)
+                        .size(54.0, 54.0)
                         .radius(10.0)
                         .child(thumb)
                         .on_press(move |s: &mut State| s.image_lightbox = Some(i)),
@@ -1537,9 +1705,9 @@ fn attachment_rail(s: &State) -> Option<El> {
         };
         let mut chip = row()
             .key(format!("pfile-{i}"))
-            .min_w(128.0)
-            .max_w(240.0)
-            .h(64.0)
+            .min_w(116.0)
+            .max_w(210.0)
+            .h(54.0)
             .px(10.0)
             .gap(8.0)
             .radius(10.0)
@@ -1606,8 +1774,8 @@ fn trigger_menu_panel(s: &State, cands: &[TriggerCandidate]) -> Option<El> {
     let mut list = col()
         .key("trigger-menu")
         .w_full()
-        .max_w(748.0)
-        .max_h(220.0)
+        .max_w(s.content_width)
+        .max_h(240.0)
         .radius(12.0)
         .fill(d.elevated_fill)
         .border(0.5, d.border_l2)
@@ -1617,24 +1785,121 @@ fn trigger_menu_panel(s: &State, cands: &[TriggerCandidate]) -> Option<El> {
         .gap(2.0)
         .scroll(ScrollSpec { stick_bottom: false });
 
+    let at_raw = s.at_token.trim_start_matches('@').trim_start_matches('"');
+    if !s.at_token.is_empty() && at_raw.contains('/') {
+        let cur_dir = if let Some(pos) = at_raw.rfind('/') {
+            &at_raw[..=pos]
+        } else {
+            ""
+        };
+        if !cur_dir.is_empty() {
+            let trimmed = cur_dir.trim_end_matches('/');
+            let parent_dir = if let Some(pos) = trimmed.rfind('/') {
+                format!("{}/", &trimmed[..pos])
+            } else {
+                String::new()
+            };
+            let at_tok_now = s.at_token.clone();
+            list = list.child(
+                row()
+                    .key("at-drill-breadcrumb")
+                    .w_full()
+                    .h(24.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(&icons::FOLDER_OPEN, 12.0).color(d.blue))
+                    .child(
+                        text(cur_dir.to_string())
+                            .font(type_xxs12(500.0))
+                            .color(d.secondary)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        row()
+                            .key("at-drill-up")
+                            .role("button")
+                            .label(crate::i18n::tr(&s.locale, "返回上级目录", "Up one folder"))
+                            .focusable(true)
+                            .h(20.0)
+                            .px(6.0)
+                            .radius(4.0)
+                            .center_y()
+                            .hover_fill(d.floating_hover)
+                            .child(text("..").font(type_xxs12(500.0)).color(d.blue))
+                            .on_press(move |s: &mut State| {
+                                let new_mention = if parent_dir.is_empty() {
+                                    "@".to_string()
+                                } else {
+                                    format_mention(&parent_dir, true)
+                                };
+                                let prefix = replace_at_prefix(&s.input.text, &at_tok_now);
+                                let mut edit = TextEdit::default();
+                                edit.insert(&format!("{prefix}{new_mention}"));
+                                s.input = edit;
+                                s.at_token = new_mention;
+                                s.at_candidates.clear();
+                                s.session_ref_candidates.clear();
+                                if let Some(id) = s.selected.clone() {
+                                    s.send(Cmd::FileRefs {
+                                        session_id: id,
+                                        query: parent_dir.clone(),
+                                    });
+                                }
+                            }),
+                    ),
+            );
+        }
+    }
+
     for (idx, c) in cands.iter().enumerate() {
         let active = idx == hl;
         let cand_clone = c.clone();
         let (key, label, left_el, title_txt, right_txt) = match c {
-            TriggerCandidate::Command { name, desc } => (
-                format!("cmd-sug-{name}"),
-                if en { format!("Complete /{name}") } else { format!("补全 /{name}") },
-                icon(&icons::CODE, 13.0).color(d.secondary).into(),
-                format!("/{name}"),
-                desc.clone(),
-            ),
-            TriggerCandidate::Skill { name, desc } => (
-                format!("skill-sug-{name}"),
-                if en { format!("Complete skill /{name}") } else { format!("补全 skill /{name}") },
-                icon(&icons::SKILL, 13.0).color(d.blue).into(),
-                format!("/{name}"),
-                if en { format!("Skill · {desc}") } else { format!("技能 · {desc}") },
-            ),
+            TriggerCandidate::Command {
+                name,
+                display_alias,
+                desc,
+            } => {
+                let title_disp = if let Some(alias) = display_alias {
+                    format!("/{name}  /{alias}")
+                } else {
+                    format!("/{name}")
+                };
+                (
+                    format!("cmd-sug-{name}"),
+                    if en { format!("Complete /{name}") } else { format!("补全 /{name}") },
+                    icon(&icons::CODE, 13.0).color(d.secondary).into(),
+                    title_disp,
+                    desc.clone(),
+                )
+            }
+            TriggerCandidate::Skill {
+                name,
+                desc,
+                model_invocable,
+            } => {
+                let tag = if !*model_invocable {
+                    crate::i18n::tr(&s.locale, "仅用户 · ", "user-only · ")
+                } else {
+                    ""
+                };
+                let kind_lbl = if en { "Skill" } else { "技能" };
+                let right = if desc.is_empty() {
+                    format!("{tag}{kind_lbl}")
+                } else {
+                    format!("{tag}{kind_lbl} · {desc}")
+                };
+                (
+                    format!("skill-sug-{name}"),
+                    if en { format!("Complete skill /{name}") } else { format!("补全 skill /{name}") },
+                    icon(&icons::SKILL, 13.0).color(d.blue).into(),
+                    format!("/{name}"),
+                    right,
+                )
+            }
             TriggerCandidate::File { path, is_dir } => (
                 format!("at-sug-{idx}"),
                 if en { format!("Mention {path}") } else { format!("引用 {path}") },
@@ -1651,19 +1916,41 @@ fn trigger_menu_panel(s: &State, cands: &[TriggerCandidate]) -> Option<El> {
                     crate::i18n::tr(&s.locale, "文件", "File").to_string()
                 },
             ),
-            TriggerCandidate::Session { id, title, same_workspace } => (
-                format!("at-sess-{id}"),
-                if en { format!("Reference chat {title}") } else { format!("引用会话 {title}") },
-                icon(&icons::QUEUE, 13.0).color(d.blue).into(),
-                title.clone(),
-                if *same_workspace {
-                    crate::i18n::tr(&s.locale, "当前工作区对话", "Current workspace chat").to_string()
+            TriggerCandidate::Session {
+                id,
+                title,
+                same_workspace,
+                is_subagent,
+                updated_at,
+                cwd,
+            } => {
+                let mut meta_parts: Vec<String> = Vec::new();
+                if *is_subagent {
+                    meta_parts.push(crate::i18n::tr(&s.locale, "子智能体", "Subagent").to_string());
+                } else if *same_workspace {
+                    meta_parts.push(crate::i18n::tr(&s.locale, "当前工作区对话", "Current workspace chat").to_string());
+                } else if !cwd.is_empty() {
+                    let norm = cwd.replace('\\', "/");
+                    let tail = norm.rsplit('/').find(|p| !p.is_empty()).unwrap_or(&norm);
+                    meta_parts.push(tail.to_string());
                 } else {
-                    crate::i18n::tr(&s.locale, "会话", "Chat").to_string()
-                },
-            ),
+                    meta_parts.push(crate::i18n::tr(&s.locale, "会话", "Chat").to_string());
+                }
+                if *updated_at > 0 {
+                    let t = rel_time_compact_in(*updated_at, &s.locale);
+                    if !t.is_empty() {
+                        meta_parts.push(t);
+                    }
+                }
+                (
+                    format!("at-sess-{id}"),
+                    if en { format!("Reference chat {title}") } else { format!("引用会话 {title}") },
+                    icon(&icons::QUEUE, 13.0).color(d.blue).into(),
+                    title.clone(),
+                    meta_parts.join(" · "),
+                )
+            }
         };
-        let _ = idx;
         let row_btn: El = row()
             .key(key)
             .role("button")
@@ -1680,7 +1967,7 @@ fn trigger_menu_panel(s: &State, cands: &[TriggerCandidate]) -> Option<El> {
             .child(left_el)
             .child(text(title_txt).font(type_xs13(500.0)).color(d.text))
             .child(text(right_txt).font(type_xxs12(400.0)).color(d.tertiary).truncate().grow(1.0).min_w(0.0))
-            .on_press(move |s: &mut State| apply_trigger_candidate(s, &cand_clone))
+            .on_press(move |s: &mut State| apply_trigger_candidate(s, &cand_clone, true))
             .into();
         list = list.child(row_btn);
     }
@@ -1688,59 +1975,37 @@ fn trigger_menu_panel(s: &State, cands: &[TriggerCandidate]) -> Option<El> {
     Some(row().w_full().center().px(16.0).pb(6.0).child(list).into())
 }
 
-fn permission_chip(s: &State, layers: &mut Vec<El>) -> El {
-    let d = dsw(s.dark);
-    let kit = dsw_kit(s.dark);
-    let has_session = s.selected.is_some();
-    let cur = if has_session {
-        s.timeline
-            .permission_preset()
-            .unwrap_or(&s.default_permission)
-            .to_string()
-    } else {
-        s.default_permission.clone()
-    };
-
-    let perm_name = |val: &str| -> String {
-        let translated = match val {
-            "read-only" => Some(crate::i18n::tr(&s.locale, "仅可查看", "Read-only")),
-            "workspace-write" => Some(crate::i18n::tr(&s.locale, "工作区内修改", "Workspace access")),
-            "danger-full-access" => Some(crate::i18n::tr(&s.locale, "完全权限", "Full access")),
-            "auto" => Some("Auto review"),
-            _ => None,
-        };
-        if let Some(lbl) = translated {
-            return lbl.to_string();
-        }
-        if let Some(cat) = &s.perm_catalog
-            && let Some(opt) = cat.options.iter().find(|o| o.value == val)
-        {
-            return opt.name.clone();
-        }
-        val.to_string()
-    };
-
-    let compact_chip = s.center_width > 0.0 && s.center_width <= 460.0;
-    let cur_label = perm_name(&cur);
-    let cur_danger = cur == "danger-full-access" || cur == "auto";
-    let mut trigger = row()
-        .key("perm-chip-vis")
-        .h(28.0)
-        .px(if compact_chip { 6.0 } else { 8.0 })
-        .gap(if compact_chip { 3.0 } else { 5.0 })
-        .radius(8.0)
-        .center_y()
-        .shrink()
-        .hover_fill(d.hover)
-        .fill(if s.perm_menu_open { d.hover } else { Color::TRANSPARENT })
-        .help(cur_label.clone())
-        .child(icon(&icons::SHIELD, 13.0).color(if cur_danger { d.warn_label } else { d.secondary }));
-    if !compact_chip {
-        trigger = trigger.child(text(cur_label.clone()).font(type_xs13(500.0)).color(d.secondary).truncate());
+fn permission_mode_icon(val: &str) -> &'static rune::Icon {
+    match val {
+        "read-only" => &icons::EYE,
+        "workspace-write" => &icons::EDIT,
+        "auto" => &icons::SPARKLE,
+        "danger-full-access" => &icons::WARNING_TRIANGLE,
+        _ => &icons::SHIELD,
     }
-    trigger = trigger.child(icon(&icons::CHEVRON_DOWN, 11.0).color(d.tertiary));
+}
 
-    let items: Vec<(String, String, Option<String>, bool, bool)> = if let Some(cat) = &s.perm_catalog
+fn permission_display_name(s: &State, val: &str) -> String {
+    let translated = match val {
+        "read-only" => Some(crate::i18n::tr(&s.locale, "仅可查看", "Read Only")),
+        "workspace-write" => Some(crate::i18n::tr(&s.locale, "工作区内修改", "Workspace Write")),
+        "danger-full-access" => Some(crate::i18n::tr(&s.locale, "完全权限", "Full Access")),
+        "auto" => Some("Auto review"),
+        _ => None,
+    };
+    if let Some(lbl) = translated {
+        return lbl.to_string();
+    }
+    if let Some(cat) = &s.perm_catalog
+        && let Some(opt) = cat.options.iter().find(|o| o.value == val)
+    {
+        return opt.name.clone();
+    }
+    val.to_string()
+}
+
+fn permission_items(s: &State) -> Vec<(String, String, Option<String>, bool, bool)> {
+    if let Some(cat) = &s.perm_catalog
         && !cat.options.is_empty()
     {
         cat.options
@@ -1760,21 +2025,21 @@ fn permission_chip(s: &State, layers: &mut Vec<El>) -> El {
                 } else {
                     o.description.clone()
                 };
-                (o.value.clone(), perm_name(&o.value), desc, danger, is_auto)
+                (o.value.clone(), permission_display_name(s, &o.value), desc, danger, is_auto)
             })
             .collect()
     } else {
         vec![
             (
                 "read-only".into(),
-                crate::i18n::tr(&s.locale, "仅可查看", "Read-only").into(),
+                crate::i18n::tr(&s.locale, "仅可查看", "Read Only").into(),
                 Some(crate::i18n::tr(&s.locale, "只读查看文件与状态", "Read files and status only").into()),
                 false,
                 false,
             ),
             (
                 "workspace-write".into(),
-                crate::i18n::tr(&s.locale, "工作区内修改", "Workspace access").into(),
+                crate::i18n::tr(&s.locale, "工作区内修改", "Workspace Write").into(),
                 Some(crate::i18n::tr(&s.locale, "允许编辑当前工作区内文件", "Allow edits within current workspace").into()),
                 false,
                 false,
@@ -1795,36 +2060,125 @@ fn permission_chip(s: &State, layers: &mut Vec<El>) -> El {
             ),
             (
                 "danger-full-access".into(),
-                crate::i18n::tr(&s.locale, "完全权限", "Full access").into(),
+                crate::i18n::tr(&s.locale, "完全权限", "Full Access").into(),
                 Some(crate::i18n::tr(&s.locale, "减少确认步骤，允许跨区修改与外部命令", "Fewer confirmations; allows external writes and commands").into()),
                 true,
                 false,
             ),
         ]
+    }
+}
+
+fn select_permission_preset(s: &mut State, val: &str, danger: bool, is_auto: bool) {
+    let sid = s.selected.clone().unwrap_or_default();
+    if sid.is_empty() {
+        if danger {
+            s.perm_risk_ack = false;
+            s.perm_risk_pending = Some(if is_auto {
+                "__default_auto__".to_string()
+            } else {
+                "__default__".to_string()
+            });
+        } else {
+            s.default_permission = val.to_string();
+            crate::save_settings(s);
+            let rev = s
+                .settings_ui
+                .snapshot
+                .as_ref()
+                .and_then(|sn| sn.namespaces.get("permission"))
+                .map(|n| n.revision);
+            s.send(Cmd::MutateSettings {
+                ns: "permission".into(),
+                ops: serde_json::json!([{"op": "set", "path": ["defaultPreset"], "value": val}]),
+                expected_revision: rev,
+            });
+        }
+    } else if danger {
+        s.perm_risk_ack = false;
+        s.perm_risk_pending = Some(format!("/permission {val}"));
+    } else {
+        s.send(Cmd::RunCommand {
+            session_id: sid,
+            line: format!("/permission {val}"),
+        });
+    }
+}
+
+fn exp_badge(d: crate::theme::Dsw) -> El {
+    row()
+        .px(4.0)
+        .h(15.0)
+        .radius(4.0)
+        .center()
+        .fill(d.warn_bg)
+        .child(text("EXP").font(type_t10(600.0)).color(d.warn_label))
+        .into()
+}
+
+fn permission_chip(s: &State, layers: &mut Vec<El>) -> El {
+    let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
+    let has_session = s.selected.is_some();
+    let locked = s.timeline.subagent_mode.is_some();
+    let cur = if has_session {
+        s.timeline
+            .permission_preset()
+            .unwrap_or(&s.default_permission)
+            .to_string()
+    } else {
+        s.default_permission.clone()
     };
 
-    let sid = s.selected.clone().unwrap_or_default();
+    let compact_chip = s.center_width > 0.0 && s.center_width <= 460.0;
+    let cur_label = permission_display_name(s, &cur);
+    let cur_danger = cur == "danger-full-access" || cur == "auto";
+    let cur_icon_tint = if locked {
+        d.caption
+    } else if cur_danger {
+        d.warn_label
+    } else {
+        d.secondary
+    };
+    let mut trigger = row()
+        .key("perm-chip-vis")
+        .h(28.0)
+        .px(if compact_chip { 6.0 } else { 8.0 })
+        .gap(if compact_chip { 3.0 } else { 5.0 })
+        .radius(8.0)
+        .center_y()
+        .shrink()
+        .hover_fill(if locked { Color::TRANSPARENT } else { d.hover })
+        .fill(if s.perm_menu_open && !locked { d.hover } else { Color::TRANSPARENT })
+        .help(cur_label.clone())
+        .child(icon(permission_mode_icon(&cur), 13.0).color(cur_icon_tint));
+    if !compact_chip {
+        trigger = trigger.child(
+            text(cur_label.clone())
+                .font(type_xs13(500.0))
+                .color(if locked { d.caption } else { d.secondary })
+                .truncate(),
+        );
+        if cur == "auto" {
+            trigger = trigger.child(exp_badge(d));
+        }
+    }
+    if !locked {
+        trigger = trigger.child(icon(&icons::CHEVRON_DOWN, 11.0).color(d.tertiary));
+    }
+
+    let items = permission_items(s);
     let mut menu = col().w(268.0).py(4.0).gap(2.0);
     for (val, label, desc, danger, is_auto) in items {
         let on = cur == val;
-        let line = format!("/permission {val}");
         let val_c = val.clone();
-        let sid_c = sid.clone();
         let mut title_row = row().gap(5.0).center_y().child(
             text(label.clone())
                 .font(type_xs13(500.0))
                 .color(if danger { d.warn_label } else { d.text }),
         );
         if is_auto {
-            title_row = title_row.child(
-                row()
-                    .px(4.0)
-                    .h(16.0)
-                    .radius(4.0)
-                    .center()
-                    .fill(d.warn_bg)
-                    .child(text("EXP").font(type_t11(600.0)).color(d.warn_label)),
-            );
+            title_row = title_row.child(exp_badge(d));
         }
         let opt_aria = if crate::i18n::is_en(&s.locale) {
             format!("{label} (permission mode)")
@@ -1845,6 +2199,13 @@ fn permission_chip(s: &State, layers: &mut Vec<El>) -> El {
             .hover_fill(d.floating_hover)
             .fill(if on { d.floating_hover } else { Color::TRANSPARENT })
             .child(
+                icon(
+                    permission_mode_icon(&val),
+                    13.0,
+                )
+                .color(if danger { d.warn_label } else { d.secondary }),
+            )
+            .child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
@@ -1863,48 +2224,20 @@ fn permission_chip(s: &State, layers: &mut Vec<El>) -> El {
             if on {
                 return;
             }
-            if sid_c.is_empty() {
-                if danger {
-                    s.perm_risk_ack = false;
-                    s.perm_risk_pending = Some(if is_auto {
-                        "__default_auto__".to_string()
-                    } else {
-                        "__default__".to_string()
-                    });
-                } else {
-                    s.default_permission = val_c.clone();
-                    crate::save_settings(s);
-                    let rev = s
-                        .settings_ui
-                        .snapshot
-                        .as_ref()
-                        .and_then(|sn| sn.namespaces.get("permission"))
-                        .map(|n| n.revision);
-                    s.send(Cmd::MutateSettings {
-                        ns: "permission".into(),
-                        ops: serde_json::json!([{"op": "set", "path": ["defaultPreset"], "value": val_c}]),
-                        expected_revision: rev,
-                    });
-                }
-            } else if danger {
-                s.perm_risk_ack = false;
-                s.perm_risk_pending = Some(line.clone());
-            } else {
-                s.send(Cmd::RunCommand { session_id: sid_c.clone(), line: line.clone() });
-            }
+            select_permission_preset(s, &val_c, danger, is_auto);
         }));
     }
 
     Popover::new("perm-menu-pop")
         .label(crate::i18n::tr(&s.locale, "访问模式", "Access mode"))
         .trigger(trigger)
-        .open(s.perm_menu_open)
+        .open(s.perm_menu_open && !locked)
         .placement(Placement::TopStart)
         .gutter(8.0)
         .padding(4.0)
         .child(
             col()
-                .w(260.0)
+                .w(268.0)
                 .max_h(320.0)
                 .shrink()
                 .min_h(0.0)
@@ -1918,10 +2251,13 @@ fn permission_chip(s: &State, layers: &mut Vec<El>) -> El {
         } else {
             format!("访问模式，当前：{cur_label}")
         })
-        .focusable(true)
+        .focusable(!locked)
         .focus_ring_radius(8.0)
         .shrink()
-        .on_press(|s: &mut State| {
+        .on_press(move |s: &mut State| {
+            if locked {
+                return;
+            }
             let next = !s.perm_menu_open;
             close_all_popovers(s);
             s.perm_menu_open = next;
@@ -2257,7 +2593,7 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
 
     row()
         .w_full()
-        .max_w(748.0)
+        .max_w(s.content_width)
         .min_h(24.0)
         .px(4.0)
         .pt(4.0)
@@ -2289,9 +2625,393 @@ fn context_row(label: &str, tint: Color, value: &str, d: crate::theme::Dsw) -> E
         .into()
 }
 
+fn apply_cmd_popup_model(
+    s: &mut State,
+    provider: &str,
+    model: &str,
+    effort: Option<String>,
+) {
+    if let Some(session_id) = s.selected.clone() {
+        s.send(Cmd::SelectModel {
+            session_id,
+            provider: provider.to_string(),
+            model: model.to_string(),
+            effort,
+        });
+    }
+    if normalize_slash_command(&s.input.text).is_some_and(|(c, _)| c == "model") {
+        s.input.clear();
+        s.slash_dismissed_text = None;
+    }
+    s.cmd_popup = None;
+}
+
+fn apply_cmd_popup_permission(s: &mut State, val: &str, danger: bool, is_auto: bool) {
+    s.cmd_popup = None;
+    if normalize_slash_command(&s.input.text).is_some_and(|(c, _)| c == "permission") {
+        s.input.clear();
+        s.slash_dismissed_text = None;
+    }
+    select_permission_preset(s, val, danger, is_auto);
+}
+
+fn cmd_popup_panel(s: &State) -> Option<El> {
+    let pop = s.cmd_popup.as_ref()?;
+    let d = dsw(s.dark);
+    let en = crate::i18n::is_en(&s.locale);
+    let q = pop.search.text.trim().to_lowercase();
+
+    let (title_lbl, placeholder_lbl) = match pop.kind {
+        CmdPopupKind::Model => (
+            crate::i18n::tr(&s.locale, "选择模型", "Select model"),
+            crate::i18n::tr(&s.locale, "搜索模型…", "Search models…"),
+        ),
+        CmdPopupKind::Permission => (
+            crate::i18n::tr(&s.locale, "切换权限模式", "Switch permission mode"),
+            crate::i18n::tr(&s.locale, "筛选权限模式…", "Filter permission modes…"),
+        ),
+    };
+
+    #[derive(Clone)]
+    enum PopupAction {
+        Model {
+            provider: String,
+            model: String,
+            effort: Option<String>,
+            display: String,
+            group: String,
+            checked: bool,
+        },
+        Permission {
+            val: String,
+            label: String,
+            desc: Option<String>,
+            danger: bool,
+            is_auto: bool,
+            checked: bool,
+        },
+    }
+
+    let mut actions: Vec<PopupAction> = Vec::new();
+    match pop.kind {
+        CmdPopupKind::Model => {
+            if let Some(cat) = &s.catalog {
+                let current_spec = s
+                    .timeline
+                    .model_spec
+                    .as_deref()
+                    .or(cat.default_spec.as_deref())
+                    .unwrap_or("");
+                let mut ordered_groups: Vec<(usize, &net::CatalogGroup)> =
+                    cat.groups.iter().enumerate().collect();
+                ordered_groups.sort_by_key(|(idx, g)| match g.id.as_str() {
+                    "deepseek-account" => (0u8, *idx),
+                    "deepseek-official" => (1u8, *idx),
+                    _ => (2u8, *idx),
+                });
+                for (_, g) in ordered_groups {
+                    let g_label = if g.id == "deepseek-account" {
+                        crate::i18n::tr(&s.locale, "DeepSeek 账号", "DeepSeek Account").to_string()
+                    } else if !g.name.is_empty() {
+                        g.name.clone()
+                    } else {
+                        g.id.clone()
+                    };
+                    for m in &g.models {
+                        let mname = if m.name.is_empty() { m.id.clone() } else { m.name.clone() };
+                        if !q.is_empty()
+                            && !mname.to_lowercase().contains(&q)
+                            && !m.id.to_lowercase().contains(&q)
+                            && !g.id.to_lowercase().contains(&q)
+                            && !g_label.to_lowercase().contains(&q)
+                        {
+                            continue;
+                        }
+                        let checked = current_spec == format!("{}/{}", g.id, m.id);
+                        actions.push(PopupAction::Model {
+                            provider: g.id.clone(),
+                            model: m.id.clone(),
+                            effort: m.default_effort.clone(),
+                            display: mname,
+                            group: g_label.clone(),
+                            checked,
+                        });
+                    }
+                }
+            }
+        }
+        CmdPopupKind::Permission => {
+            let cur = if s.selected.is_some() {
+                s.timeline
+                    .permission_preset()
+                    .unwrap_or(&s.default_permission)
+                    .to_string()
+            } else {
+                s.default_permission.clone()
+            };
+            for (val, label, desc, danger, is_auto) in permission_items(s) {
+                if !q.is_empty()
+                    && !val.to_lowercase().contains(&q)
+                    && !label.to_lowercase().contains(&q)
+                    && !desc.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                actions.push(PopupAction::Permission {
+                    checked: cur == val,
+                    val,
+                    label,
+                    desc,
+                    danger,
+                    is_auto,
+                });
+            }
+        }
+    }
+
+    let count = actions.len();
+    let hl = if count == 0 { 0 } else { pop.highlight.min(count - 1) };
+    let key_actions = actions.clone();
+
+    let mut panel = col()
+        .key("cmd-popup")
+        .w_full()
+        .max_w(s.content_width)
+        .max_h(280.0)
+        .radius(12.0)
+        .fill(d.elevated_fill)
+        .border(0.5, d.border_l2)
+        .shadow(8.0, 20.0, hexrgb(0x000000, if s.dark { 0.35 } else { 0.12 }))
+        .px(6.0)
+        .py(6.0)
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .px(6.0)
+                .center_y()
+                .child(text(title_lbl).font(type_t11(500.0)).color(d.secondary))
+                .child(spacer())
+                .child(
+                    row()
+                        .key("cmd-popup-close")
+                        .role("button")
+                        .label(crate::i18n::tr(&s.locale, "关闭", "Close"))
+                        .focusable(true)
+                        .w(20.0)
+                        .h(20.0)
+                        .radius(5.0)
+                        .center()
+                        .hover_fill(d.floating_hover)
+                        .child(icon(&icons::CLOSE, 11.0).color(d.tertiary))
+                        .on_press(|s: &mut State| s.cmd_popup = None),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(6.0)
+                .radius(8.0)
+                .fill(d.module_platform)
+                .center_y()
+                .child(icon(&icons::SEARCH, 13.0).color(d.tertiary))
+                .child(
+                    text_input(&pop.search, type_xs13(400.0))
+                        .key("cmd-popup-search")
+                        .label(title_lbl)
+                        .single_line()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .color(d.text)
+                        .placeholder(placeholder_lbl, d.caption)
+                        .on_edit(|s: &mut State| {
+                            s.cmd_popup
+                                .as_mut()
+                                .map(|p| &mut p.search)
+                                .unwrap_or(&mut s.model_search_edit)
+                        })
+                        .on_input_change(|s: &mut State, _tx| {
+                            if let Some(p) = &mut s.cmd_popup {
+                                p.highlight = 0;
+                            }
+                        })
+                        .on_input_key(move |s: &mut State, ev: &rune::KeyEvent, _tx| {
+                            match ev.key {
+                                rune::Key::Escape => {
+                                    s.cmd_popup = None;
+                                    true
+                                }
+                                rune::Key::Up if !key_actions.is_empty() => {
+                                    if let Some(p) = &mut s.cmd_popup {
+                                        if p.highlight > 0 {
+                                            p.highlight -= 1;
+                                        } else {
+                                            p.highlight = key_actions.len() - 1;
+                                        }
+                                    }
+                                    true
+                                }
+                                rune::Key::Down if !key_actions.is_empty() => {
+                                    if let Some(p) = &mut s.cmd_popup {
+                                        p.highlight = (p.highlight + 1) % key_actions.len();
+                                    }
+                                    true
+                                }
+                                rune::Key::Enter if !ev.mods.ctrl && !ev.mods.cmd && !key_actions.is_empty() => {
+                                    let idx = s
+                                        .cmd_popup
+                                        .as_ref()
+                                        .map_or(0, |p| p.highlight.min(key_actions.len() - 1));
+                                    match &key_actions[idx] {
+                                        PopupAction::Model {
+                                            provider,
+                                            model,
+                                            effort,
+                                            ..
+                                        } => {
+                                            apply_cmd_popup_model(s, provider, model, effort.clone());
+                                        }
+                                        PopupAction::Permission {
+                                            val,
+                                            danger,
+                                            is_auto,
+                                            ..
+                                        } => {
+                                            apply_cmd_popup_permission(s, val, *danger, *is_auto);
+                                        }
+                                    }
+                                    true
+                                }
+                                _ => false,
+                            }
+                        }),
+                ),
+        );
+
+    let mut list = col()
+        .w_full()
+        .min_h(0.0)
+        .max_h(196.0)
+        .gap(2.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    if actions.is_empty() {
+        list = list.child(
+            row().px(8.0).py(10.0).child(
+                text(crate::i18n::tr(&s.locale, "无匹配项", "No matches"))
+                    .font(type_xxs12(400.0))
+                    .color(d.tertiary),
+            ),
+        );
+    } else {
+        for (idx, act) in actions.into_iter().enumerate() {
+            let active = idx == hl;
+            match act {
+                PopupAction::Model {
+                    provider,
+                    model,
+                    effort,
+                    display,
+                    group,
+                    checked,
+                } => {
+                    let aria = if en {
+                        format!("Select model {display}")
+                    } else {
+                        format!("选择模型 {display}")
+                    };
+                    let mut r = row()
+                        .key(format!("cmd-pop-model-{idx}"))
+                        .role("button")
+                        .label(aria)
+                        .focusable(true)
+                        .w_full()
+                        .h(30.0)
+                        .px(8.0)
+                        .gap(8.0)
+                        .radius(7.0)
+                        .center_y()
+                        .hover_fill(d.floating_hover)
+                        .fill(if active { d.floating_hover } else { Color::TRANSPARENT })
+                        .child(icon(&icons::SPARKLE, 13.0).color(if checked { d.blue } else { d.secondary }))
+                        .child(text(display).font(type_xs13(500.0)).color(d.text).truncate())
+                        .child(text(group).font(type_xxs12(400.0)).color(d.tertiary).truncate().grow(1.0).min_w(0.0));
+                    if checked {
+                        r = r.child(icon(&icons::CHECK, 13.0).color(d.blue));
+                    }
+                    list = list.child(r.on_press(move |s: &mut State| {
+                        apply_cmd_popup_model(s, &provider, &model, effort.clone());
+                    }));
+                }
+                PopupAction::Permission {
+                    val,
+                    label,
+                    desc,
+                    danger,
+                    is_auto,
+                    checked,
+                } => {
+                    let aria = if en {
+                        format!("{label} (permission mode)")
+                    } else {
+                        format!("{label}（权限模式）")
+                    };
+                    let mut title_row = row().gap(5.0).center_y().child(
+                        text(label)
+                            .font(type_xs13(500.0))
+                            .color(if danger { d.warn_label } else { d.text }),
+                    );
+                    if is_auto {
+                        title_row = title_row.child(exp_badge(d));
+                    }
+                    let mut r = row()
+                        .key(format!("cmd-pop-perm-{val}"))
+                        .role("button")
+                        .label(aria)
+                        .focusable(true)
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(7.0)
+                        .center_y()
+                        .hover_fill(d.floating_hover)
+                        .fill(if active { d.floating_hover } else { Color::TRANSPARENT })
+                        .child(
+                            icon(permission_mode_icon(&val), 13.0)
+                                .color(if danger { d.warn_label } else { d.secondary }),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(1.0)
+                                .child(title_row)
+                                .child(match desc {
+                                    Some(ds) if !ds.is_empty() => text(ds).font(type_xxs12(400.0)).color(d.caption).wrap(),
+                                    _ => el().w(0.0).h(0.0).into(),
+                                }),
+                        );
+                    if checked {
+                        r = r.child(icon(&icons::CHECK, 13.0).color(d.blue));
+                    }
+                    list = list.child(r.on_press(move |s: &mut State| {
+                        apply_cmd_popup_permission(s, &val, danger, is_auto);
+                    }));
+                }
+            }
+        }
+    }
+    panel = panel.child(list);
+
+    Some(row().w_full().center().px(16.0).pb(6.0).child(panel).into())
+}
+
 /// 底部/Hero 统一的 Composer 与覆盖交互栈入口。
 pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) -> El {
     let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
 
     // Takeover 栈（非 hero 且当前选中会话有高优先交互卡片时替换 composer）
     if !hero_mode && let Some(sid) = s.selected.as_deref() {
@@ -2308,9 +3028,83 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
         {
             return approval_panel(s, w);
         }
-        if s.timeline.subagent_mode.as_deref() == Some("one-shot") {
+        if s.timeline
+            .subagent_mode
+            .as_deref()
+            .is_some_and(|m| m != "continuable")
+        {
             return subagent_readonly_banner(s);
         }
+    }
+
+    if hero_mode
+        && s.selected.is_none()
+        && s.new_session_cwd.text.trim().is_empty()
+        && s.workspaces.is_empty()
+    {
+        return row()
+            .w_full()
+            .min_w(0.0)
+            .center()
+            .px(16.0)
+            .pb(18.0)
+            .child(
+                col()
+                    .key("hero-inert-workspace")
+                    .w_full()
+                    .max_w(s.content_width)
+                    .radius(24.0)
+                    .fill(d.module_platform)
+                    .border(1.0, d.border_l3)
+                    .px(20.0)
+                    .py(22.0)
+                    .gap(8.0)
+                    .center()
+                    .child(icon(&icons::FOLDER_CLOSE, 22.0).color(d.secondary))
+                    .child(
+                        text(crate::i18n::tr(
+                            &s.locale,
+                            "请先选择一个工作区",
+                            "Select a workspace to get started",
+                        ))
+                        .font(type_s14(500.0))
+                        .color(d.text),
+                    )
+                    .child(
+                        text(crate::i18n::tr(
+                            &s.locale,
+                            "添加项目目录后即可发起对话、引用文件或运行任务。",
+                            "Choose a project folder to start chatting, mentioning files, or running tasks.",
+                        ))
+                        .font(type_xs13(400.0))
+                        .color(d.secondary)
+                        .wrap(),
+                    )
+                    .child(
+                        row()
+                            .key("hero-choose-workspace-btn")
+                            .role("button")
+                            .label(crate::i18n::tr(&s.locale, "选择工作区", "Choose workspace"))
+                            .focusable(true)
+                            .mt(4.0)
+                            .h(32.0)
+                            .px(14.0)
+                            .gap(6.0)
+                            .radius(10.0)
+                            .center_y()
+                            .fill(d.brand_primary)
+                            .child(icon(&icons::PROJECT_ADD, 14.0).color(d.inverted_fg))
+                            .child(
+                                text(crate::i18n::tr(&s.locale, "选择工作区…", "Choose workspace…"))
+                                    .font(type_xs13(500.0))
+                                    .color(d.inverted_fg),
+                            )
+                            .on_press(|s: &mut State| {
+                                s.open_dir_picker(crate::settings_view::DirPickerTarget::SetNewSessionCwd);
+                            }),
+                    ),
+            )
+            .into();
     }
 
     let running = s.current_session_running();
@@ -2321,7 +3115,7 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
         && s.selected
             .as_deref()
             .and_then(|id| s.sessions.iter().find(|x| x.id == id))
-            .is_some_and(|x| !x.parent_id.is_empty() && !s.sessions.iter().any(|p| p.id == x.parent_id));
+            .is_some_and(|x| x.is_subagent() && !x.parent_id.is_empty() && !s.sessions.iter().any(|p| p.id == x.parent_id));
     let draft_empty = s.input.text.trim().is_empty() && s.pending_images.is_empty() && s.pending_uploads.is_empty();
     let uploads_pending = s
         .pending_uploads
@@ -2333,7 +3127,7 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
         .any(|u| matches!(u.status, UploadStatus::Failed(_)));
 
     let (trigger_cands, _is_slash) = collect_trigger_candidates(s);
-    let menu_open = !trigger_cands.is_empty();
+    let menu_open = !trigger_cands.is_empty() && s.cmd_popup.is_none();
 
     let en = crate::i18n::is_en(&s.locale);
     let placeholder = if parent_offline {
@@ -2370,6 +3164,7 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
     let field = text_input(&s.input, crate::theme::scaled_text(14.0, 400.0, 22.0, s.font_size))
         .key("composer")
         .label(if en { "Type a message" } else { "输入消息" })
+        .read_only(parent_offline)
         .w_full()
         .min_h(if hero_mode { 52.0 } else { 36.0 })
         .color(d.text)
@@ -2377,7 +3172,7 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
         .on_edit(|s: &mut State| &mut s.input)
         .on_input_key(move |s: &mut State, ev: &rune::KeyEvent, _tx| {
             // 触发菜单（/ 或 @）键盘仲裁
-            if !cands_for_keys.is_empty() {
+            if !cands_for_keys.is_empty() && s.cmd_popup.is_none() {
                 match ev.key {
                     rune::Key::Up => {
                         if s.trigger_highlight > 0 {
@@ -2391,9 +3186,21 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
                         s.trigger_highlight = (s.trigger_highlight + 1) % cands_for_keys.len();
                         return true;
                     }
-                    rune::Key::Tab | rune::Key::Enter if !ev.mods.ctrl && !ev.mods.cmd => {
+                    rune::Key::Tab if ev.mods.shift => {
+                        s.slash_dismissed_text = Some(s.input.text.clone());
+                        s.at_token.clear();
+                        s.at_candidates.clear();
+                        s.session_ref_candidates.clear();
+                        return true;
+                    }
+                    rune::Key::Tab if !ev.mods.ctrl && !ev.mods.cmd => {
                         let pick = s.trigger_highlight.min(cands_for_keys.len() - 1);
-                        apply_trigger_candidate(s, &cands_for_keys[pick]);
+                        apply_trigger_candidate(s, &cands_for_keys[pick], true);
+                        return true;
+                    }
+                    rune::Key::Enter if !ev.mods.ctrl && !ev.mods.cmd => {
+                        let pick = s.trigger_highlight.min(cands_for_keys.len() - 1);
+                        apply_trigger_candidate(s, &cands_for_keys[pick], false);
                         return true;
                     }
                     rune::Key::Escape => {
@@ -2417,6 +3224,13 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
             }
         })
         .on_input_paste(|s: &mut State, content: &rune::ClipboardContent, _tx| {
+            let files = content.files();
+            if !files.is_empty() {
+                for path in files {
+                    attach_pending(s, path);
+                }
+                return true;
+            }
             if let Some(img) = content.image() {
                 attach_image(s, img.png().to_vec(), img.size());
                 return true;
@@ -2427,6 +3241,8 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
             s.history_nav = None;
             s.trigger_highlight = 0;
             s.slash_dismissed_text = None;
+            s.plus_menu_open = false;
+            s.cmd_popup = None;
             let token = active_at_token(&s.input.text);
             match &token {
                 Some(t) if *t != s.at_token => {
@@ -2434,7 +3250,7 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
                     s.at_candidates.clear();
                     s.session_ref_candidates.clear();
                     if let Some(id) = s.selected.clone() {
-                        let q = t[1..].to_string();
+                        let q = t.trim_start_matches('@').trim_start_matches('"').to_string();
                         s.send(Cmd::FileRefs {
                             session_id: id.clone(),
                             query: q.clone(),
@@ -2452,7 +3268,7 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
                 }
                 _ => {}
             }
-            if s.input.text.starts_with('/')
+            if s.input.text.trim_start().starts_with('/')
                 && let Some(id) = s.selected.clone()
                 && !s.catalog_requested.contains(&id)
             {
@@ -2463,25 +3279,24 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
         })
         .on_submit(|s: &mut State, _tx| s.submit_prompt());
 
-    let primary_stops = running && subagent_mode.is_none() && draft_empty;
+    let interruptible = running && subagent_mode.is_none_or(|m| m == "continuable");
+    let primary_stops = interruptible && draft_empty;
     let trimmed = s.input.text.trim();
     let is_slash_cmd = s.pending_images.is_empty()
         && s.pending_uploads.is_empty()
-        && trimmed.starts_with('/')
-        && trimmed.len() > 1
-        && trimmed.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic());
+        && normalize_slash_command(trimmed).is_some();
     let can_send = !draft_empty && !uploads_pending && !has_upload_error && !parent_offline;
 
-    let action_btn = if primary_stops {
+    let stop_btn = |key: &str| {
         row()
-            .key("send-stop-btn")
-            .ml(8.0)
+            .key(key.to_string())
+            .ml(6.0)
             .role("button")
             .label(if en { "Stop generating" } else { "停止生成" })
             .focusable(true)
-            .w(32.0)
-            .h(32.0)
-            .radius(16.0)
+            .w(34.0)
+            .h(34.0)
+            .radius(17.0)
             .center()
             .fill(d.brand_primary)
             .child(icon(&icons::STOP, 13.0).color(d.inverted_fg))
@@ -2490,6 +3305,10 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
                     s.send(Cmd::CancelSession { session_id: sid });
                 }
             })
+    };
+
+    let action_btn = if primary_stops {
+        stop_btn("send-stop-btn")
     } else {
         let lbl = if running && !draft_empty && !is_slash_cmd {
             if s.busy_enter_mode == "steer" {
@@ -2506,18 +3325,255 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
         };
         row()
             .key("send")
-            .ml(8.0)
+            .ml(6.0)
             .role("button")
             .label(lbl)
             .focusable(can_send)
-            .w(32.0)
-            .h(32.0)
-            .radius(16.0)
+            .w(34.0)
+            .h(34.0)
+            .radius(17.0)
             .center()
             .fill(if can_send { d.blue } else { d.blue.alpha(0.35) })
             .child(icon(&icons::SEND, 14.0).color(d.inverted_fg))
             .on_press(|s: &mut State| s.submit_prompt())
     };
+
+    let plus_disabled = parent_offline || subagent_mode.is_some();
+    let plus_trigger = row()
+        .key("attach-file-vis")
+        .w(28.0)
+        .h(28.0)
+        .radius(14.0)
+        .center()
+        .hover_fill(if plus_disabled { Color::TRANSPARENT } else { d.hover })
+        .fill(if s.plus_menu_open && !plus_disabled { d.hover } else { Color::TRANSPARENT })
+        .child(icon(&icons::PLUS, 14.0).color(if plus_disabled { d.caption } else { d.text }));
+
+    let plus_item = |key: &str, ic: &'static rune::Icon, label: &str, tint: Color| {
+        row()
+            .key(key.to_string())
+            .role("button")
+            .label(label.to_string())
+            .focusable(true)
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .gap(8.0)
+            .radius(6.0)
+            .center_y()
+            .hover_fill(d.floating_hover)
+            .child(icon(ic, 14.0).color(tint))
+            .child(text(label.to_string()).font(type_xs13(400.0)).color(d.text))
+    };
+
+    let plus_menu = col()
+        .w(212.0)
+        .py(4.0)
+        .gap(1.0)
+        .child(
+            row()
+                .px(8.0)
+                .pt(2.0)
+                .pb(2.0)
+                .child(text(crate::i18n::tr(&s.locale, "添加", "Add")).font(type_t11(500.0)).color(d.tertiary)),
+        )
+        .child(
+            plus_item(
+                "plus-attach-files",
+                &icons::PAPERCLIP,
+                crate::i18n::tr(&s.locale, "添加文件", "Attach files"),
+                d.secondary,
+            )
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.plus_menu_open = false;
+                let options = rune::FileDialogOptions {
+                    title: if en { "Attach files" } else { "添加文件附件" }.into(),
+                    ..Default::default()
+                };
+                tx.open_files(options, |s: &mut State, result, _| {
+                    if let Ok(Some(paths)) = result {
+                        for path in paths {
+                            attach_pending(s, &path);
+                        }
+                    }
+                });
+            }),
+        )
+        .child(
+            plus_item(
+                "plus-goal",
+                &icons::GOAL,
+                crate::i18n::tr(&s.locale, "目标", "Goal"),
+                d.secondary,
+            )
+            .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                s.plus_menu_open = false;
+                let mut edit = TextEdit::default();
+                edit.insert("/goal ");
+                s.input = edit;
+                s.slash_dismissed_text = None;
+                tx.focus("composer", false);
+            }),
+        )
+        .child(
+            plus_item(
+                "plus-plan",
+                &icons::PLAN,
+                if s.timeline.plan_active {
+                    crate::i18n::tr(&s.locale, "关闭计划模式", "Exit plan mode")
+                } else {
+                    crate::i18n::tr(&s.locale, "计划模式", "Plan mode")
+                },
+                if s.timeline.plan_active { d.blue } else { d.secondary },
+            )
+            .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                s.plus_menu_open = false;
+                let line = if s.timeline.plan_active { "/plan off" } else { "/plan on" };
+                if let Some(sid) = s.selected.clone() {
+                    s.send(Cmd::RunCommand {
+                        session_id: sid,
+                        line: line.into(),
+                    });
+                } else {
+                    let mut edit = TextEdit::default();
+                    edit.insert("/plan ");
+                    s.input = edit;
+                    s.slash_dismissed_text = None;
+                    tx.focus("composer", false);
+                }
+            }),
+        )
+        .child(
+            plus_item(
+                "plus-feedback",
+                &icons::EDIT,
+                crate::i18n::tr(&s.locale, "意见反馈", "Feedback"),
+                d.secondary,
+            )
+            .on_press(|s: &mut State| {
+                s.plus_menu_open = false;
+                if s.selected.is_some() {
+                    s.feedback_dialog_open = true;
+                } else {
+                    show_toast(
+                        s,
+                        crate::i18n::tr(&s.locale, "请先打开一个会话再提交反馈", "Open a chat session first to submit feedback"),
+                    );
+                }
+            }),
+        )
+        .child(el().w_full().h(1.0).my(3.0).fill(d.border_l1))
+        .child(
+            row()
+                .px(8.0)
+                .pt(2.0)
+                .pb(2.0)
+                .child(text(crate::i18n::tr(&s.locale, "指令", "Commands")).font(type_t11(500.0)).color(d.tertiary)),
+        )
+        .child(
+            plus_item(
+                "plus-compact",
+                &icons::COMPACT,
+                crate::i18n::tr(&s.locale, "压缩上下文", "Compact context"),
+                d.secondary,
+            )
+            .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                s.plus_menu_open = false;
+                if let Some(sid) = s.selected.clone() {
+                    s.send(Cmd::RunCommand {
+                        session_id: sid,
+                        line: "/compact".into(),
+                    });
+                } else {
+                    let mut edit = TextEdit::default();
+                    edit.insert("/compact ");
+                    s.input = edit;
+                    s.slash_dismissed_text = None;
+                    tx.focus("composer", false);
+                }
+            }),
+        )
+        .child(
+            plus_item(
+                "plus-permission",
+                &icons::SHIELD,
+                crate::i18n::tr(&s.locale, "权限模式", "Permission mode"),
+                d.secondary,
+            )
+            .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                s.plus_menu_open = false;
+                s.cmd_popup = Some(CmdPopupSelect {
+                    kind: CmdPopupKind::Permission,
+                    search: TextEdit::default(),
+                    highlight: 0,
+                });
+                tx.focus("cmd-popup-search", false);
+            }),
+        )
+        .child(
+            plus_item(
+                "plus-model",
+                &icons::SPARKLE,
+                crate::i18n::tr(&s.locale, "切换模型", "Switch model"),
+                d.secondary,
+            )
+            .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                s.plus_menu_open = false;
+                s.cmd_popup = Some(CmdPopupSelect {
+                    kind: CmdPopupKind::Model,
+                    search: TextEdit::default(),
+                    highlight: 0,
+                });
+                tx.focus("cmd-popup-search", false);
+            }),
+        )
+        .child(
+            plus_item(
+                "plus-export",
+                &icons::DOWNLOAD,
+                crate::i18n::tr(&s.locale, "导出会话", "Export chat"),
+                d.secondary,
+            )
+            .on_press(|s: &mut State| {
+                s.plus_menu_open = false;
+                if let Some(sid) = s.selected.clone() {
+                    s.send(Cmd::RunCommand {
+                        session_id: sid,
+                        line: "/export".into(),
+                    });
+                } else {
+                    show_toast(
+                        s,
+                        crate::i18n::tr(&s.locale, "请先打开一个会话再导出", "Open a chat session first to export"),
+                    );
+                }
+            }),
+        );
+
+    let plus_btn = Popover::new("composer-plus-pop")
+        .label(if en { "Add or run command" } else { "添加内容或执行指令" })
+        .trigger(plus_trigger)
+        .open(s.plus_menu_open && !plus_disabled)
+        .placement(Placement::TopStart)
+        .gutter(8.0)
+        .padding(4.0)
+        .child(plus_menu)
+        .on_close(|s: &mut State| s.plus_menu_open = false)
+        .build(&kit, layers)
+        .key("attach-file")
+        .role("button")
+        .label(if en { "Add or run command" } else { "添加内容或执行指令" })
+        .focusable(!plus_disabled)
+        .focus_ring_radius(14.0)
+        .shrink()
+        .on_press(move |s: &mut State| {
+            if plus_disabled {
+                return;
+            }
+            let next = !s.plus_menu_open;
+            close_all_popovers(s);
+            s.plus_menu_open = next;
+        });
 
     let mut toolbar = row()
         .w_full()
@@ -2527,32 +3583,7 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
         .gap(6.0)
         .center_y()
         .flex_wrap()
-        .child(
-            row()
-                .key("attach-file")
-                .role("button")
-                .label(if en { "Attach files" } else { "添加文件附件" })
-                .focusable(!parent_offline && subagent_mode.is_none())
-                .w(28.0)
-                .h(28.0)
-                .radius(14.0)
-                .center()
-                .hover_fill(d.hover)
-                .child(icon(&icons::PLUS, 14.0).color(d.text))
-                .on_press_tx(move |_s: &mut State, tx: &mut Tx| {
-                    let options = rune::FileDialogOptions {
-                        title: if en { "Attach files" } else { "添加文件附件" }.into(),
-                        ..Default::default()
-                    };
-                    tx.open_files(options, |s: &mut State, result, _| {
-                        if let Ok(Some(paths)) = result {
-                            for path in paths {
-                                attach_pending(s, &path);
-                            }
-                        }
-                    });
-                }),
-        );
+        .child(plus_btn);
 
     if has_session || hero_mode {
         toolbar = toolbar.child(permission_chip(s, layers));
@@ -2601,13 +3632,16 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
 
     toolbar = toolbar
         .child(spacer())
-        .child(model_select(s, layers))
-        .child(action_btn);
+        .child(model_select(s, layers));
+    if interruptible && !primary_stops {
+        toolbar = toolbar.child(stop_btn("send-stop-secondary"));
+    }
+    toolbar = toolbar.child(action_btn);
 
     let mut card = col()
         .w_full()
         .min_w(0.0)
-        .max_w(748.0)
+        .max_w(s.content_width)
         .radius(24.0)
         .fill(d.input)
         .border(0.5, d.border_l2)
@@ -2635,7 +3669,9 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
             stack = stack.child(qd);
         }
     }
-    if let Some(tm) = trigger_menu_panel(s, &trigger_cands) {
+    if let Some(cp) = cmd_popup_panel(s) {
+        stack = stack.child(cp);
+    } else if let Some(tm) = trigger_menu_panel(s, &trigger_cands) {
         stack = stack.child(tm);
     }
     stack = stack.child(row().w_full().min_w(0.0).center().px(16.0).child(card));
@@ -2731,6 +3767,7 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
     let has_current = current.is_some() || !current_spec.is_empty();
     let has_session = s.selected.is_some();
     let d = dsw(s.dark);
+    let ultra_narrow = s.center_width > 0.0 && s.center_width <= 380.0;
     let narrow_model = s.center_width > 0.0 && s.center_width <= 460.0;
 
     let en = crate::i18n::is_en(&s.locale);
@@ -2746,30 +3783,46 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
             format!("{trigger_label}，推理等级 {eff}")
         };
     }
-    let mut trigger = row()
-        .key("model-select-visual")
-        .h(28.0)
-        .pl(8.0)
-        .pr(4.0)
-        .gap(4.0)
-        .radius(6.0)
-        .max_w(if narrow_model { 136.0 } else { 220.0 })
-        .shrink()
-        .min_w(0.0)
-        .center_y()
-        .hover_fill(d.hover)
-        .fill(if s.model_open { d.hover } else { Color::TRANSPARENT })
-        .child(
-            text(model_label.clone())
-                .font(type_xs13(400.0))
-                .color(if has_session { d.secondary } else { d.caption })
-                .truncate()
-                .min_w(0.0),
-        );
-    if let Some(eff) = &effort_label {
-        trigger = trigger.child(text(eff.clone()).font(type_xs13(400.0)).color(d.caption).truncate().min_w(0.0));
-    }
-    trigger = trigger.child(icon(&icons::CHEVRON_DOWN, 12.0).color(d.tertiary));
+    let trigger = if ultra_narrow {
+        row()
+            .key("model-select-visual")
+            .h(28.0)
+            .px(6.0)
+            .gap(3.0)
+            .radius(6.0)
+            .shrink()
+            .center_y()
+            .hover_fill(d.hover)
+            .fill(if s.model_open { d.hover } else { Color::TRANSPARENT })
+            .help(trigger_label.clone())
+            .child(icon(&icons::SPARKLE, 14.0).color(if has_session { d.secondary } else { d.caption }))
+            .child(icon(&icons::CHEVRON_DOWN, 12.0).color(d.tertiary))
+    } else {
+        let mut t = row()
+            .key("model-select-visual")
+            .h(28.0)
+            .pl(8.0)
+            .pr(4.0)
+            .gap(4.0)
+            .radius(6.0)
+            .max_w(if narrow_model { 136.0 } else { 220.0 })
+            .shrink()
+            .min_w(0.0)
+            .center_y()
+            .hover_fill(d.hover)
+            .fill(if s.model_open { d.hover } else { Color::TRANSPARENT })
+            .child(
+                text(model_label.clone())
+                    .font(type_xs13(400.0))
+                    .color(if has_session { d.secondary } else { d.caption })
+                    .truncate()
+                    .min_w(0.0),
+            );
+        if let Some(eff) = &effort_label {
+            t = t.child(text(eff.clone()).font(type_xs13(400.0)).color(d.caption).truncate().min_w(0.0));
+        }
+        t.child(icon(&icons::CHEVRON_DOWN, 12.0).color(d.tertiary))
+    };
 
     let mut body = col()
         .min_w(240.0)
@@ -2781,11 +3834,12 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
     match s.model_menu_pane {
         ModelMenuPane::Root => {
             body = body.child(
-                model_nav_cell(
+                model_nav_cell_in(
                     "model-root-model".into(),
                     if en { "Model" } else { "模型" },
                     &model_label,
                     s.dark,
+                    &s.locale,
                 )
                 .on_press_tx(move |s: &mut State, tx: &mut Tx| {
                     s.model_menu_pane = ModelMenuPane::Model;
@@ -2795,11 +3849,12 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
             );
             if let Some(eff) = &effort_label {
                 body = body.child(
-                    model_nav_cell(
+                    model_nav_cell_in(
                         "model-root-effort".into(),
-                        if en { "Reasoning effort" } else { "推理等级" },
+                        if en { "Effort" } else { "推理等级" },
                         eff,
                         s.dark,
+                        &s.locale,
                     )
                     .on_press(|s: &mut State| s.model_menu_pane = ModelMenuPane::Effort),
                 );
@@ -2873,6 +3928,12 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                                         s.model_highlight = 0;
                                     })
                                     .on_input_key(move |s: &mut State, ev: &rune::KeyEvent, _tx| {
+                                        if matches!(ev.key, rune::Key::Tab) && ev.mods.shift && has_current {
+                                            s.model_menu_pane = ModelMenuPane::Root;
+                                            s.model_search_edit = TextEdit::default();
+                                            s.model_highlight = 0;
+                                            return true;
+                                        }
                                         if flat_for_keys.is_empty() {
                                             return false;
                                         }
@@ -2910,7 +3971,28 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                                             _ => false,
                                         }
                                     }),
-                            ),
+                            )
+                            .child(if !query.is_empty() {
+                                row()
+                                    .key("model-search-clear")
+                                    .role("button")
+                                    .label(crate::i18n::tr(&s.locale, "清除搜索", "Clear search"))
+                                    .focusable(true)
+                                    .w(20.0)
+                                    .h(20.0)
+                                    .radius(5.0)
+                                    .center()
+                                    .hover_fill(d.hover)
+                                    .child(icon(&icons::CLOSE, 11.0).color(d.tertiary))
+                                    .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                                        s.model_search_edit = TextEdit::default();
+                                        s.model_highlight = 0;
+                                        tx.focus("model-menu-search", false);
+                                    })
+                                    .into()
+                            } else {
+                                el().w(0.0).h(0.0)
+                            }),
                     )
                     .child(el().w_full().h(1.0).mb(2.0).fill(d.border_l1));
             }
@@ -2949,10 +4031,10 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                 if group_ordinal > 0 {
                     groups_el = groups_el.child(el().w_full().h(1.0).mt(3.0).mb(3.0).fill(d.border_l1));
                 }
-                let g_label = if !g.name.is_empty() {
-                    g.name.clone()
-                } else if g.id == "deepseek-account" {
+                let g_label = if g.id == "deepseek-account" {
                     crate::i18n::tr(&s.locale, "DeepSeek 账号", "DeepSeek Account").to_string()
+                } else if !g.name.is_empty() {
+                    g.name.clone()
                 } else {
                     g.id.clone()
                 };

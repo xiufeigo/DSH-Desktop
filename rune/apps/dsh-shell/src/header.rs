@@ -4,11 +4,27 @@
 use crate::composer;
 use crate::icons;
 use crate::net::Cmd;
-use crate::theme::{dsw, dsw_kit, hexrgb, type_s14, type_xs13, type_xxs12};
+use crate::theme::{dsw, dsw_kit, mono_style, type_s14, type_xs13, type_xxs12};
 use crate::{Conn, State, ViewTab, close_all_popovers, conn_label};
 use rune::tok;
 use rune::{Color, El, col, el, icon, row, spacer, text};
 use rune_kit::{Placement, Popover};
+
+fn localized_preset_name(id: &str, name: &str, locale: &str) -> String {
+    match id.to_ascii_lowercase().as_str() {
+        "standard" => crate::i18n::tr(locale, "标准模式", "Standard mode").to_string(),
+        "ptc" => crate::i18n::tr(locale, "PTC 模式", "PTC mode").to_string(),
+        "minimal" => crate::i18n::tr(locale, "极简模式", "Minimal mode").to_string(),
+        "cordis" => crate::i18n::tr(locale, "创造模式", "Creator mode").to_string(),
+        _ => {
+            if !name.is_empty() {
+                name.to_string()
+            } else {
+                id.to_string()
+            }
+        }
+    }
+}
 
 fn session_title_for(s: &State, id: &str) -> String {
     if s.selected.as_deref() == Some(id) && !s.timeline.title.is_empty() {
@@ -39,7 +55,7 @@ fn ancestor_chain(s: &State, start_id: &str) -> Vec<(String, String)> {
     let mut cur = s
         .sessions
         .iter()
-        .find(|x| x.id == start_id)
+        .find(|x| x.id == start_id && x.is_subagent())
         .map(|x| x.parent_id.clone())
         .unwrap_or_default();
     let mut guard = 0usize;
@@ -49,7 +65,7 @@ fn ancestor_chain(s: &State, start_id: &str) -> Vec<(String, String)> {
         cur = s
             .sessions
             .iter()
-            .find(|x| x.id == cur)
+            .find(|x| x.id == cur && x.is_subagent())
             .map(|x| x.parent_id.clone())
             .unwrap_or_default();
     }
@@ -129,7 +145,17 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
         .center_y()
         .hover_fill(d.hover)
         .fill(if s.hero_workspace_open { d.hover } else { Color::TRANSPARENT })
-        .child(icon(&icons::FOLDER_OPEN, 16.0).color(d.blue))
+        .child(
+            icon(
+                if active_ws_id.is_some() {
+                    &icons::FOLDER_OPEN
+                } else {
+                    &icons::FOLDER_CLOSE
+                },
+                16.0,
+            )
+            .color(d.text),
+        )
         .child(text(ws_label).font(type_xs13(500.0)).color(d.text))
         .child(icon(&icons::CHEVRON_DOWN, 14.0).color(d.tertiary));
 
@@ -256,15 +282,15 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
     let preset_display = if !cur_preset.is_empty() {
         s.agent_presets
             .iter()
-            .find(|p| p.0 == cur_preset)
-            .map(|p| if p.1.is_empty() { p.0.clone() } else { p.1.clone() })
-            .unwrap_or_else(|| cur_preset.to_string())
+            .find(|p| p.id == cur_preset)
+            .map(|p| localized_preset_name(&p.id, &p.name, &s.locale))
+            .unwrap_or_else(|| localized_preset_name(cur_preset, cur_preset, &s.locale))
     } else {
         s.agent_presets
             .iter()
-            .find(|p| p.3)
-            .map(|p| if p.1.is_empty() { p.0.clone() } else { p.1.clone() })
-            .unwrap_or_else(|| "Standard mode".to_string())
+            .find(|p| p.is_default)
+            .map(|p| localized_preset_name(&p.id, &p.name, &s.locale))
+            .unwrap_or_else(|| localized_preset_name("standard", "Standard mode", &s.locale))
     };
     let preset_trigger = row()
         .key("hero-agent-preset-vis")
@@ -292,11 +318,22 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
                 ),
         );
     } else {
-        for (pid, pname, pdesc, is_default) in &s.agent_presets {
+        for p in &s.agent_presets {
+            let pid = &p.id;
+            let pname = &p.name;
+            let pdesc = &p.description;
+            let is_default = p.is_default;
+            let is_broken = p.broken.is_some();
             let pid_c = pid.clone();
-            let on = cur_preset == pid || (cur_preset.is_empty() && *is_default);
-            let title = if pname.is_empty() { pid.clone() } else { pname.clone() };
-            let aria = if crate::i18n::is_en(&s.locale) {
+            let on = cur_preset == pid || (cur_preset.is_empty() && is_default);
+            let title = localized_preset_name(pid, pname, &s.locale);
+            let aria = if is_broken {
+                if crate::i18n::is_en(&s.locale) {
+                    format!("{title} (broken agent preset)")
+                } else {
+                    format!("{title}（异常 agent 预设）")
+                }
+            } else if crate::i18n::is_en(&s.locale) {
                 format!("{title} (agent preset)")
             } else {
                 format!("{title}（agent 预设）")
@@ -305,37 +342,62 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
                 .key(format!("hero-preset-opt-{pid}"))
                 .role("button")
                 .label(aria)
-                .focusable(true)
+                .focusable(!is_broken)
                 .w_full()
                 .px(10.0)
                 .py(6.0)
                 .gap(8.0)
                 .radius(6.0)
                 .center_y()
-                .hover_fill(d.floating_hover)
-                .fill(if on { d.floating_hover } else { Color::TRANSPARENT })
+                .hover_fill(if is_broken { Color::TRANSPARENT } else { d.floating_hover })
+                .fill(if on && !is_broken { d.floating_hover } else { Color::TRANSPARENT })
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(1.0)
-                        .child(text(title).font(type_xs13(500.0)).color(d.text))
-                        .child(if pdesc.is_empty() {
+                        .child(
+                            text(title)
+                                .font(type_xs13(500.0))
+                                .color(if is_broken { d.tertiary } else { d.text }),
+                        )
+                        .child(if let Some(reason) = &p.broken {
+                            text(reason.clone()).font(type_xxs12(400.0)).color(d.error).wrap()
+                        } else if pdesc.is_empty() {
                             el().w(0.0).h(0.0).into()
                         } else {
                             text(pdesc.clone()).font(type_xxs12(400.0)).color(d.caption).wrap()
                         }),
                 );
-            if on {
+            if is_broken {
+                item = item.child(
+                    row()
+                        .h(18.0)
+                        .px(6.0)
+                        .radius(4.0)
+                        .center_y()
+                        .fill(d.error_bg)
+                        .child(
+                            text(crate::i18n::tr(&s.locale, "异常", "Broken"))
+                                .font(type_xxs12(500.0))
+                                .color(d.error),
+                        ),
+                );
+            } else if on {
                 item = item.child(icon(&icons::CHECK, 13.0).color(d.blue));
             }
-            preset_menu = preset_menu.child(item.on_press(move |s: &mut State| {
-                s.hero_preset_open = false;
-                s.staged_agent_preset = Some(pid_c.clone());
-                if let Some(sid) = s.selected.clone() {
-                    s.send(Cmd::SelectAgentPreset { session_id: sid, preset: pid_c.clone() });
-                }
-            }));
+            let item = if is_broken {
+                item
+            } else {
+                item.on_press(move |s: &mut State| {
+                    s.hero_preset_open = false;
+                    s.staged_agent_preset = Some(pid_c.clone());
+                    if let Some(sid) = s.selected.clone() {
+                        s.send(Cmd::SelectAgentPreset { session_id: sid, preset: pid_c.clone() });
+                    }
+                })
+            };
+            preset_menu = preset_menu.child(item);
         }
     }
 
@@ -371,6 +433,15 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
         });
 
     let composer_in_hero = composer::composer_area(s, layers, true);
+    let mut hero_row = row()
+        .w_full()
+        .max_w(s.content_width)
+        .gap(8.0)
+        .center_y()
+        .child(ws_chip);
+    if s.developer_tools {
+        hero_row = hero_row.child(preset_chip);
+    }
 
     col()
         .w_full()
@@ -387,7 +458,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
                 .center_y()
                 .child(el().w(34.0).h(25.0).pixels(&icons::deepseek_logo(s.dark)))
                 .child(
-                    text(crate::i18n::tr(&s.locale, "探索未至之境", "Explore the Uncharted"))
+                    text(crate::i18n::tr(&s.locale, "探索未至之境", "Into the Unknown"))
                         .font(tok::TextStyle {
                             size: 26.0,
                             weight: 500.0,
@@ -398,27 +469,21 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
                 )
                 .child(
                     row()
+                        .mt(2.0)
                         .px(7.0)
                         .h(20.0)
                         .radius(10.0)
-                        .center_y()
-                        .fill(if s.dark { hexrgb(0x4d7cfe, 0.20) } else { hexrgb(0xe4edfd, 1.0) })
+                        .center()
+                        .fill(d.blue_bg)
+                        .border(0.5, d.blue.alpha(0.35))
                         .child(
                             text(crate::i18n::tr(&s.locale, "预览版", "Preview"))
-                                .font(type_xxs12(500.0))
-                                .color(if s.dark { hexrgb(0x93c5fd, 1.0) } else { hexrgb(0x0e3074, 1.0) }),
+                                .font(mono_style(11.0, 14.0))
+                                .color(d.blue),
                         ),
                 ),
         )
-        .child(
-            row()
-                .w_full()
-                .max_w(748.0)
-                .gap(8.0)
-                .center_y()
-                .child(ws_chip)
-                .child(preset_chip),
-        )
+        .child(hero_row)
         .child(composer_in_hero)
         .into()
 }
@@ -459,10 +524,6 @@ pub(crate) fn launch_open_in_app(s: &mut State, app_id: &str, cwd: &str) {
         let native = cwd.replace('/', "\\");
         let _ = std::process::Command::new("explorer.exe").arg(&native).spawn();
     }
-}
-
-fn format_job_duration(status: &str, detail: Option<&str>) -> String {
-    format_job_duration_in(status, detail, "zh")
 }
 
 fn format_job_duration_in(status: &str, detail: Option<&str>, locale: &str) -> String {
@@ -656,7 +717,7 @@ fn render_job_row(s: &State, j: &crate::net::JobInfo) -> El {
     let d = dsw(s.dark);
     let expanded = s.job_expanded.as_deref() == Some(j.id.as_str());
     let is_live = j.status == "running" || j.status == "stopping";
-    let status_text = format_job_duration(&j.status, j.detail.as_deref());
+    let status_text = format_job_duration_in(&j.status, j.detail.as_deref(), &s.locale);
     let armed = s
         .job_kill_armed
         .as_ref()
@@ -871,7 +932,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                     .center_y()
                     .hover_fill(d.hover)
                     .child(text(atitle).font(type_xs13(400.0)).color(d.secondary).truncate())
-                    .child(icon(&icons::CHEVRON_RIGHT, 11.0).color(d.caption))
+                    .child(text("/").font(type_xs13(400.0)).color(d.caption))
                     .on_press(move |s: &mut State| s.select_session(aid.clone())),
             );
         }
@@ -902,7 +963,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
             child_rows.push((e.id.clone(), lbl, e.mode.clone(), running));
         }
         for x in &s.sessions {
-            if x.parent_id == *sid && !child_rows.iter().any(|c| c.0 == x.id) {
+            if x.is_subagent() && x.parent_id == *sid && !child_rows.iter().any(|c| c.0 == x.id) {
                 let lbl = if x.title.is_empty() {
                     fallback_sub_name(&x.id)
                 } else {
@@ -1042,9 +1103,9 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
         let pname = s
             .agent_presets
             .iter()
-            .find(|p| &p.0 == pid)
-            .map(|p| if p.1.is_empty() { p.0.clone() } else { p.1.clone() })
-            .unwrap_or_else(|| pid.clone());
+            .find(|p| &p.id == pid)
+            .map(|p| localized_preset_name(&p.id, &p.name, &s.locale))
+            .unwrap_or_else(|| localized_preset_name(pid, pid, &s.locale));
         left = left.child(
             row()
                 .h(22.0)
@@ -1058,145 +1119,162 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
 
     // 2. 右侧动作簇：连接状态 + JobList + OpenInApp + `...` 菜单 + 右侧栏开关
     let cwd = s.current_cwd();
-    let (default_app_id, default_app_label, default_app_icon) = open_app_trigger_view(s);
-    let cwd_main = cwd.clone();
-    let app_main = default_app_id.clone();
+    let show_open_in_app =
+        !cwd.is_empty() && (!matches!(s.conn, Conn::Ready(_)) || !s.open_in_apps.is_empty());
+    let open_in_app_el: Option<El> = if show_open_in_app {
+        let (default_app_id, default_app_label, default_app_icon) = open_app_trigger_view(s);
+        let cwd_main = cwd.clone();
+        let app_main = default_app_id.clone();
 
-    let open_in_lbl = if crate::i18n::is_en(&s.locale) {
-        format!("Open in {default_app_label}")
-    } else {
-        format!("用 {default_app_label} 打开")
-    };
-    let mut open_app_main = row()
-        .key("open-in-explorer")
-        .role("button")
-        .label(open_in_lbl)
-        .focusable(!cwd.is_empty())
-        .h(24.0)
-        .pl(7.0)
-        .pr(if right_open { 7.0 } else { 6.0 })
-        .gap(5.0)
-        .radius(4.0)
-        .center_y()
-        .hover_fill(d.hover)
-        .child(match &default_app_icon {
-            Some(px) => el().w(13.0).h(13.0).pixels(px).into(),
-            None => icon(&icons::FOLDER_CLOSE, 13.0).color(d.secondary).into(),
-        });
-    if !right_open {
-        open_app_main = open_app_main.child(text(default_app_label).font(type_xxs12(400.0)).color(d.text));
-    }
-    let open_in_app_split = row()
-        .key("open-in-app-split")
-        .h(24.0)
-        .center_y()
-        .radius(4.0)
-        .border(0.5, d.border_l4)
-        .child(open_app_main.on_press(move |s: &mut State| {
-            launch_open_in_app(s, &app_main, &cwd_main);
-        }))
-        .child(el().w(0.5).h(14.0).fill(d.border_l4))
-        .child({
-            let chev_trigger = row()
-                .key("open-in-app-more-vis")
-                .w(20.0)
+        let open_in_lbl = if crate::i18n::is_en(&s.locale) {
+            format!("Open in {default_app_label}")
+        } else {
+            format!("用 {default_app_label} 打开")
+        };
+        let open_app_main = row()
+            .key("open-in-explorer")
+            .role("button")
+            .label(open_in_lbl.clone())
+            .help(open_in_lbl)
+            .focusable(true)
+            .h(24.0)
+            .px(7.0)
+            .radius(4.0)
+            .center_y()
+            .hover_fill(d.hover)
+            .child(match &default_app_icon {
+                Some(px) => el().w(13.0).h(13.0).pixels(px).into(),
+                None => icon(&icons::FOLDER_CLOSE, 13.0).color(d.secondary).into(),
+            });
+        Some(
+            row()
+                .key("open-in-app-split")
                 .h(24.0)
+                .center_y()
                 .radius(4.0)
-                .center()
-                .hover_fill(d.hover)
-                .child(icon(&icons::CHEVRON_DOWN, 10.0).color(d.secondary));
+                .border(0.5, d.border_l4)
+                .child(open_app_main.on_press(move |s: &mut State| {
+                    launch_open_in_app(s, &app_main, &cwd_main);
+                }))
+                .child(el().w(0.5).h(14.0).fill(d.border_l4))
+                .child({
+                    let chev_trigger = row()
+                        .key("open-in-app-more-vis")
+                        .w(20.0)
+                        .h(24.0)
+                        .radius(4.0)
+                        .center()
+                        .hover_fill(d.hover)
+                        .child(icon(&icons::CHEVRON_DOWN, 10.0).color(d.secondary));
 
-            let mut app_menu = col().w(210.0).py(4.0).gap(1.0);
-            if s.open_in_apps.is_empty() {
-                for (aid, albl) in [
-                    ("explorer", crate::i18n::tr(&s.locale, "文件资源管理器", "File Explorer")),
-                    ("vscode", "VS Code"),
-                    ("cursor", "Cursor"),
-                    ("gitbash", "Git Bash"),
-                ] {
-                    let cwd_c = cwd.clone();
-                    app_menu = app_menu.child(
-                        row()
-                            .key(format!("open-app-{aid}"))
-                            .role("button")
-                            .label(albl)
-                            .focusable(true)
-                            .w_full()
-                            .h(28.0)
-                            .px(10.0)
-                            .gap(8.0)
-                            .radius(6.0)
-                            .center_y()
-                            .hover_fill(d.floating_hover)
-                            .child(icon(&icons::FOLDER_OPEN, 13.0).color(d.secondary))
-                            .child(text(albl).font(type_xs13(400.0)).color(d.text))
-                            .on_press(move |s: &mut State| {
+                    let mut app_menu = col().w(220.0).py(4.0).gap(1.0);
+                    if s.open_in_apps.is_empty() {
+                        for (aid, albl) in [
+                            ("explorer", crate::i18n::tr(&s.locale, "文件资源管理器", "File Explorer")),
+                            ("vscode", "VS Code"),
+                            ("cursor", "Cursor"),
+                            ("gitbash", "Git Bash"),
+                        ] {
+                            let cwd_c = cwd.clone();
+                            let on = default_app_id == aid;
+                            let disp = if on {
+                                format!("{albl}{}", crate::i18n::tr(&s.locale, "（默认）", " (Default)"))
+                            } else {
+                                albl.to_string()
+                            };
+                            let mut opt = row()
+                                .key(format!("open-app-{aid}"))
+                                .role("button")
+                                .label(albl)
+                                .focusable(true)
+                                .w_full()
+                                .h(28.0)
+                                .px(10.0)
+                                .gap(8.0)
+                                .radius(6.0)
+                                .center_y()
+                                .hover_fill(d.floating_hover)
+                                .child(icon(&icons::FOLDER_OPEN, 13.0).color(d.secondary))
+                                .child(text(disp).font(type_xs13(400.0)).color(d.text).grow(1.0).min_w(0.0));
+                            if on {
+                                opt = opt.child(icon(&icons::CHECK, 12.0).color(d.blue));
+                            }
+                            app_menu = app_menu.child(opt.on_press(move |s: &mut State| {
                                 s.open_in_app_open = false;
                                 s.open_in_app_choice = aid.to_string();
                                 launch_open_in_app(s, aid, &cwd_c);
-                            }),
-                    );
-                }
-            } else {
-                for app in &s.open_in_apps {
-                    let aid = app.id.clone();
-                    let albl = icons::open_in_app_label_for(&aid, &s.locale).to_string();
-                    let px = app
-                        .icon_png
-                        .as_deref()
-                        .and_then(|bytes| icons::cached_png_icon(&aid, bytes));
-                    let cwd_c = cwd.clone();
-                    let on = default_app_id == aid;
-                    let mut opt = row()
-                        .key(format!("open-app-{aid}"))
+                            }));
+                        }
+                    } else {
+                        for app in &s.open_in_apps {
+                            let aid = app.id.clone();
+                            let albl = icons::open_in_app_label_for(&aid, &s.locale).to_string();
+                            let px = app
+                                .icon_png
+                                .as_deref()
+                                .and_then(|bytes| icons::cached_png_icon(&aid, bytes));
+                            let cwd_c = cwd.clone();
+                            let on = default_app_id == aid;
+                            let disp = if on {
+                                format!("{albl}{}", crate::i18n::tr(&s.locale, "（默认）", " (Default)"))
+                            } else {
+                                albl.clone()
+                            };
+                            let mut opt = row()
+                                .key(format!("open-app-{aid}"))
+                                .role("button")
+                                .label(albl)
+                                .focusable(true)
+                                .w_full()
+                                .h(28.0)
+                                .px(10.0)
+                                .gap(8.0)
+                                .radius(6.0)
+                                .center_y()
+                                .hover_fill(d.floating_hover)
+                                .child(match &px {
+                                    Some(p) => el().w(14.0).h(14.0).pixels(p).into(),
+                                    None => icon(&icons::FOLDER_CLOSE, 13.0).color(d.secondary).into(),
+                                })
+                                .child(text(disp).font(type_xs13(400.0)).color(d.text).grow(1.0).min_w(0.0));
+                            if on {
+                                opt = opt.child(icon(&icons::CHECK, 12.0).color(d.blue));
+                            }
+                            app_menu = app_menu.child(opt.on_press(move |s: &mut State| {
+                                s.open_in_app_open = false;
+                                s.open_in_app_choice = aid.clone();
+                                save_and_launch(s, &aid, &cwd_c);
+                            }));
+                        }
+                    }
+                    Popover::new("open-in-app-pop")
+                        .label(crate::i18n::tr(&s.locale, "更多打开方式", "More open options"))
+                        .trigger(chev_trigger)
+                        .open(s.open_in_app_open)
+                        .placement(Placement::BottomEnd)
+                        .gutter(6.0)
+                        .padding(4.0)
+                        .child(rune_kit::popover::fit_scroll(app_menu))
+                        .on_close(|s: &mut State| s.open_in_app_open = false)
+                        .build(&kit, layers)
                         .role("button")
-                        .label(albl.clone())
+                        .label(crate::i18n::tr(&s.locale, "更多打开方式", "More open options"))
                         .focusable(true)
-                        .w_full()
-                        .h(28.0)
-                        .px(10.0)
-                        .gap(8.0)
-                        .radius(6.0)
-                        .center_y()
-                        .hover_fill(d.floating_hover)
-                        .child(match &px {
-                            Some(p) => el().w(14.0).h(14.0).pixels(p).into(),
-                            None => icon(&icons::FOLDER_CLOSE, 13.0).color(d.secondary).into(),
+                        .focus_ring_radius(6.0)
+                        .on_press(|s: &mut State| {
+                            let next = !s.open_in_app_open;
+                            close_all_popovers(s);
+                            s.open_in_app_open = next;
+                            if next && s.open_in_apps.is_empty() {
+                                s.send(Cmd::FetchOpenInApps);
+                            }
                         })
-                        .child(text(albl).font(type_xs13(400.0)).color(d.text).grow(1.0).min_w(0.0));
-                    if on {
-                        opt = opt.child(icon(&icons::CHECK, 12.0).color(d.blue));
-                    }
-                    app_menu = app_menu.child(opt.on_press(move |s: &mut State| {
-                        s.open_in_app_open = false;
-                        s.open_in_app_choice = aid.clone();
-                        save_and_launch(s, &aid, &cwd_c);
-                    }));
-                }
-            }
-            Popover::new("open-in-app-pop")
-                .label(crate::i18n::tr(&s.locale, "更多打开方式", "More open options"))
-                .trigger(chev_trigger)
-                .open(s.open_in_app_open)
-                .placement(Placement::BottomEnd)
-                .gutter(6.0)
-                .padding(4.0)
-                .child(rune_kit::popover::fit_scroll(app_menu))
-                .on_close(|s: &mut State| s.open_in_app_open = false)
-                .build(&kit, layers)
-                .role("button")
-                .label(crate::i18n::tr(&s.locale, "更多打开方式", "More open options"))
-                .focusable(true)
-                .focus_ring_radius(6.0)
-                .on_press(|s: &mut State| {
-                    let next = !s.open_in_app_open;
-                    close_all_popovers(s);
-                    s.open_in_app_open = next;
-                    if next && s.open_in_apps.is_empty() {
-                        s.send(Cmd::FetchOpenInApps);
-                    }
                 })
-        });
+                .into(),
+        )
+    } else {
+        None
+    };
 
     let more_trigger = row()
         .key("header-more-btn-vis")
@@ -1331,28 +1409,36 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
         text(conn_label(s)).font(type_xxs12(400.0)).color(d.tertiary)
     };
 
-    let top_row = row()
+    let mut top_row = row()
         .w_full()
         .h(46.0)
-        .px(if right_open { 12.0 } else { 18.0 })
+        .px(if right_open { 12.0 } else { 20.0 })
         .gap(if right_open { 6.0 } else { 8.0 })
         .center_y()
         .clip_rounded(0.0)
         .child(left)
         .child(status_el)
-        .child(jobs_popover_action(s, layers))
-        .child(open_in_app_split)
-        .child(more_btn)
-        .child(right_sidebar_btn);
+        .child(jobs_popover_action(s, layers));
+    if let Some(open_el) = open_in_app_el {
+        top_row = top_row.child(open_el);
+    }
+    top_row = top_row.child(more_btn).child(right_sidebar_btn);
+
+    if !s.developer_tools {
+        return top_row
+            .border_sides([0.0, 0.0, 0.5, 0.0], d.border_l3)
+            .into();
+    }
 
     let chat_tab_lbl = crate::i18n::tr(&s.locale, "对话", "Chat");
+    let traj_tab_lbl = crate::i18n::tr(&s.locale, "轨迹", "Trajectory");
     let tab_row = row()
         .w_full()
         .h(34.0)
-        .px(18.0)
-        .gap(18.0)
+        .px(20.0)
+        .gap(36.0)
         .center_y()
-        .border_sides([0.0, 0.0, 0.5, 0.0], d.border_l1)
+        .border_sides([0.0, 0.0, 0.5, 0.0], d.border_l3)
         .child(
             row()
                 .key("tab-chat")
@@ -1379,11 +1465,8 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                 .on_press(|s: &mut State| {
                     s.set_view_tab(ViewTab::Conversation);
                 }),
-        );
-    let mut tab_row = tab_row;
-    if s.developer_tools {
-        let traj_tab_lbl = crate::i18n::tr(&s.locale, "轨迹", "Trajectory");
-        tab_row = tab_row.child(
+        )
+        .child(
             row()
                 .key("tab-trajectory")
                 .role("button")
@@ -1410,7 +1493,6 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                     s.set_view_tab(ViewTab::Trajectory);
                 }),
         );
-    }
 
     col().w_full().child(top_row).child(tab_row).into()
 }

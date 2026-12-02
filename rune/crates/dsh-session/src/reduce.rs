@@ -188,6 +188,8 @@ pub struct ToolRowInfo {
     pub args_full: String,
     /// (result 全文, is_error)；None = 结果未达。
     pub result_full: Option<(String, bool)>,
+    pub result_meta: Option<Value>,
+    pub result_images: Vec<UserAttachment>,
     pub stage: ToolStage,
     pub sub_calls: Vec<ToolRowInfo>,
     pub start_ms: u64,
@@ -223,6 +225,7 @@ pub struct Row {
     pub step: Option<u64>,
     pub source_kind: String,
     pub attachments: Vec<UserAttachment>,
+    pub streaming: bool,
     pub stopped: bool,
     pub retry: Option<RetryInfo>,
     pub compaction: Option<CompactionInfo>,
@@ -248,6 +251,7 @@ impl Row {
             step: None,
             source_kind: String::new(),
             attachments: Vec::new(),
+            streaming: false,
             stopped: false,
             retry: None,
             compaction: None,
@@ -316,10 +320,18 @@ pub struct Timeline {
     /// callId → (结果摘要, is_error, full_text)：结果先存表，行重建（同 step 替换）时带出，
     /// 这样合并不因 assistant 重发丢失。
     tool_results: std::collections::BTreeMap<String, (String, bool, String)>,
+    tool_result_extras: std::collections::BTreeMap<String, (Option<Value>, Vec<UserAttachment>)>,
     ptc_subcalls: std::collections::BTreeMap<String, Vec<ToolRowInfo>>,
     tool_timings: std::collections::BTreeMap<String, (u64, u64, Option<String>)>,
     todo_prev_snapshots: std::collections::BTreeMap<String, Vec<(String, String)>>,
     workflow_rows: std::collections::BTreeMap<String, u64>,
+    live_attempt_id: Option<String>,
+    live_turn: u64,
+    live_step: u64,
+    live_text: String,
+    live_reasoning: String,
+    live_tools: Vec<(Option<u64>, String, String, String)>,
+    live_row_ids: Vec<u64>,
     /// token 用量：(turn,step) → (uncached_input, output, cache_read, cache_write)。
     /// host token-meter 同构——usage 按 step 替换式累计（同 step 重发覆盖，
     /// 跨 step 求和）；assistant/message 的 data.usage 直取（usageOf 实证路径）。
@@ -495,6 +507,132 @@ fn args_brief(args: &str) -> String {
     compact(&Value::String(args.to_string()), 80)
 }
 
+fn parse_attachment_block(b: &Value, default_kind: &str) -> UserAttachment {
+    let att = b.get("attachment").unwrap_or(b);
+    let kind = if default_kind == "image" {
+        "image".to_string()
+    } else {
+        "file".to_string()
+    };
+    let default_name = if kind == "image" { "image" } else { "attachment" };
+    let default_mime = if kind == "image" { "image/png" } else { "" };
+    let name = att
+        .get("name")
+        .or_else(|| att.get("filename"))
+        .or_else(|| att.get("path"))
+        .or_else(|| b.get("name"))
+        .or_else(|| b.get("filename"))
+        .or_else(|| b.get("path"))
+        .and_then(Value::as_str)
+        .unwrap_or(default_name)
+        .to_string();
+    let size = att
+        .get("bytes")
+        .or_else(|| att.get("size"))
+        .or_else(|| b.get("bytes"))
+        .or_else(|| b.get("size"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mime = att
+        .get("mediaType")
+        .or_else(|| att.get("mimeType"))
+        .or_else(|| b.get("mediaType"))
+        .or_else(|| b.get("mimeType"))
+        .and_then(Value::as_str)
+        .unwrap_or(default_mime)
+        .to_string();
+    let attachment_id = att
+        .get("attachmentId")
+        .or_else(|| att.get("id"))
+        .or_else(|| att.get("uri"))
+        .or_else(|| b.get("attachmentId"))
+        .or_else(|| b.get("id"))
+        .or_else(|| b.get("uri"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    UserAttachment { kind, name, size, mime, attachment_id }
+}
+
+fn is_token_delta(chunk: &Value) -> bool {
+    match chunk.get("type").and_then(Value::as_str).unwrap_or("") {
+        "text-delta" | "reasoning-delta" => !chunk
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty(),
+        "tool-call-delta" => {
+            !chunk
+                .get("argumentsDelta")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+                || chunk.get("name").and_then(Value::as_str).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn assistant_stream_first_token_time(stream: &Value) -> Option<u64> {
+    let arr = stream.as_array()?;
+    for rec in arr {
+        let rty = rec.get("type").and_then(Value::as_str).unwrap_or("");
+        if rty == "chunk" {
+            if is_token_delta(&rec["chunk"])
+                && let Some(t) = rec.get("time").and_then(Value::as_u64)
+            {
+                return Some(t);
+            }
+            continue;
+        }
+        if rty == "tool-call-chunks" && rec.get("name").and_then(Value::as_str).is_some() {
+            return rec.get("time0").and_then(Value::as_u64);
+        }
+        let fragments = rec
+            .get("args")
+            .or_else(|| rec.get("texts"))
+            .and_then(Value::as_array);
+        let dt = rec.get("dt").and_then(Value::as_array);
+        let Some(mut t) = rec.get("time0").and_then(Value::as_u64) else {
+            continue;
+        };
+        if let Some(frags) = fragments {
+            for (idx, frag) in frags.iter().enumerate() {
+                if idx > 0 {
+                    t += dt
+                        .and_then(|d| d.get(idx - 1))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                }
+                if !frag.as_str().unwrap_or("").is_empty() {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn shell_result_failed(tool_name: &str, text: &str) -> bool {
+    if !matches!(tool_name, "bash" | "pwsh" | "shell" | "terminal") {
+        return false;
+    }
+    let Some(last_line) = text.trim_end_matches(['\r', '\n']).lines().last() else {
+        return false;
+    };
+    if let Some(rest) = last_line.strip_prefix("[killed by signal: ")
+        && rest.ends_with(']')
+    {
+        return true;
+    }
+    if let Some(rest) = last_line.strip_prefix("[exit code: ")
+        && let Some(num_s) = rest.strip_suffix(']')
+        && let Ok(code) = num_s.trim().parse::<i64>()
+    {
+        return code != 0;
+    }
+    false
+}
+
 impl Timeline {
     /// token 用量汇总：(input 合计, output 合计)——input 侧全量 buckets 求和
     /// （uncached+cache_read+cache_write，host token-meter 同构口径）。
@@ -571,10 +709,18 @@ impl Timeline {
         self.seen_tool_calls.clear();
         self.tool_rows.clear();
         self.tool_results.clear();
+        self.tool_result_extras.clear();
         self.ptc_subcalls.clear();
         self.tool_timings.clear();
         self.todo_prev_snapshots.clear();
         self.workflow_rows.clear();
+        self.live_attempt_id = None;
+        self.live_turn = 0;
+        self.live_step = 0;
+        self.live_text.clear();
+        self.live_reasoning.clear();
+        self.live_tools.clear();
+        self.live_row_ids.clear();
         self.usage_steps.clear();
         self.reasoning_steps.clear();
         self.projected_token_usage = None;
@@ -884,6 +1030,177 @@ impl Timeline {
         self.open_step = None;
     }
 
+    fn clear_live_stream(&mut self) {
+        if !self.live_row_ids.is_empty() {
+            let drop_ids = &self.live_row_ids;
+            self.rows.retain(|r| !drop_ids.contains(&r.id));
+            self.live_row_ids.clear();
+        }
+        self.live_attempt_id = None;
+        self.live_text.clear();
+        self.live_reasoning.clear();
+        self.live_tools.clear();
+    }
+
+    fn sync_live_rows(&mut self) {
+        let prev_ids = std::mem::take(&mut self.live_row_ids);
+        if !prev_ids.is_empty() {
+            self.rows.retain(|r| !prev_ids.contains(&r.id));
+        }
+        let mut live_rows: Vec<Row> = Vec::new();
+        if !self.live_reasoning.is_empty() {
+            let mut r = Row::new(RowKind::Reasoning, self.live_reasoning.clone());
+            r.turn = Some(self.live_turn);
+            r.step = Some(self.live_step);
+            r.streaming = true;
+            live_rows.push(r);
+        }
+        if !self.live_text.is_empty() {
+            let mut r = Row::new(RowKind::Assistant, self.live_text.clone());
+            r.turn = Some(self.live_turn);
+            r.step = Some(self.live_step);
+            r.streaming = true;
+            live_rows.push(r);
+        }
+        for (_, cid, name, args) in &self.live_tools {
+            let disp_name = if name.is_empty() { "?" } else { name.as_str() };
+            let call_line = format!("→ {disp_name}  {}", args_brief(args));
+            let mut r = Row::new(RowKind::Tool, call_line);
+            r.turn = Some(self.live_turn);
+            r.step = Some(self.live_step);
+            r.streaming = true;
+            r.tool = Some(ToolRowInfo {
+                call_id: cid.clone(),
+                name: disp_name.to_string(),
+                args_full: cap_full(args),
+                result_full: None,
+                result_meta: None,
+                result_images: Vec::new(),
+                stage: ToolStage::Preparing,
+                sub_calls: Vec::new(),
+                start_ms: 0,
+                end_ms: 0,
+                prev_todos: None,
+                error_code: None,
+            });
+            live_rows.push(r);
+        }
+        for (i, r) in live_rows.iter_mut().enumerate() {
+            let rid = if i < prev_ids.len() { prev_ids[i] } else { self.alloc_id() };
+            r.id = rid;
+            self.live_row_ids.push(rid);
+        }
+        self.rows.extend(live_rows);
+    }
+
+    fn apply_live_chunk(&mut self, turn: u64, step: u64, time: u64, chunk: &Value) {
+        if turn > 0 {
+            self.live_turn = turn;
+        }
+        if step > 0 {
+            self.live_step = step;
+        }
+        let t_eff = if self.live_turn > 0 {
+            self.live_turn
+        } else {
+            self.active_turn.unwrap_or(0)
+        };
+        let s_eff = self.live_step;
+        if time > 0 && s_eff > 0 && is_token_delta(chunk) {
+            self.step_first_chunk_times.entry((t_eff, s_eff)).or_insert(time);
+        }
+        if self.working.is_none() && s_eff > 0 {
+            self.working = Some(Working::Generating { turn: t_eff, step: s_eff });
+        }
+        match chunk.get("type").and_then(Value::as_str).unwrap_or("") {
+            "text-delta" => {
+                if let Some(t) = chunk.get("text").and_then(Value::as_str) {
+                    self.live_text.push_str(t);
+                }
+            }
+            "reasoning-delta" => {
+                if let Some(t) = chunk.get("text").and_then(Value::as_str) {
+                    self.live_reasoning.push_str(t);
+                }
+            }
+            "tool-call-delta" => {
+                let idx = chunk.get("index").and_then(Value::as_u64);
+                let cid = chunk
+                    .get("id")
+                    .or_else(|| chunk.get("callId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let name = chunk.get("name").and_then(Value::as_str).unwrap_or("");
+                let delta = chunk.get("argumentsDelta").and_then(Value::as_str).unwrap_or("");
+                if let Some(slot) = self.live_tools.iter_mut().find(|t| {
+                    (!cid.is_empty() && t.1 == cid) || (idx.is_some() && t.0 == idx)
+                }) {
+                    if slot.1.is_empty() && !cid.is_empty() {
+                        slot.1 = cid.to_string();
+                    }
+                    if slot.2.is_empty() && !name.is_empty() {
+                        slot.2 = name.to_string();
+                    }
+                    slot.3.push_str(delta);
+                } else {
+                    self.live_tools.push((idx, cid.to_string(), name.to_string(), delta.to_string()));
+                }
+            }
+            _ => {}
+        }
+        self.sync_live_rows();
+    }
+
+    fn fold_assistant_stream_frame(&mut self, value: &Value) {
+        let frame = value.get("frame").unwrap_or(value);
+        let fty = frame.get("type").and_then(Value::as_str).unwrap_or("");
+        let (wt, ws) = match self.working {
+            Some(Working::Generating { turn, step }) | Some(Working::Tool { turn, step, .. }) => {
+                (turn, step)
+            }
+            None => (self.active_turn.unwrap_or(0), 0),
+        };
+        match fty {
+            "start" => {
+                self.clear_live_stream();
+                self.live_attempt_id = frame
+                    .get("attemptId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                self.live_turn = frame.get("turn").and_then(Value::as_u64).unwrap_or(wt);
+                self.live_step = frame.get("step").and_then(Value::as_u64).unwrap_or(ws);
+                self.working = Some(Working::Generating {
+                    turn: self.live_turn,
+                    step: self.live_step,
+                });
+            }
+            "chunk" => {
+                let attempt_ok = self.live_attempt_id.as_deref().is_none_or(|cur| {
+                    frame.get("attemptId").and_then(Value::as_str).is_none_or(|a| a == cur)
+                });
+                if !attempt_ok {
+                    return;
+                }
+                let turn = frame.get("turn").and_then(Value::as_u64).unwrap_or(self.live_turn.max(wt));
+                let step = frame.get("step").and_then(Value::as_u64).unwrap_or(self.live_step.max(ws));
+                let time = frame.get("time").and_then(Value::as_u64).unwrap_or(0);
+                self.apply_live_chunk(turn, step, time, &frame["chunk"]);
+            }
+            "end" => {
+                self.live_attempt_id = None;
+                let kind = frame
+                    .get("outcome")
+                    .and_then(|o| o.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(kind, "abandoned" | "failed") {
+                    self.clear_live_stream();
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// session/follow item 帧的内层 value（`{type:"snapshot"|"event",…}`）。
     pub fn fold(&mut self, value: &Value) {
         let ty = value.get("type").and_then(Value::as_str).unwrap_or("?");
@@ -897,6 +1214,7 @@ impl Timeline {
                 self.fold_snapshot(value);
             }
             "event" => self.fold_record(value),
+            "assistant-stream" => self.fold_assistant_stream_frame(value),
             "projection" => {
                 if let (Some(k), Some(val)) = (
                     value.get("key").and_then(Value::as_str),
@@ -980,6 +1298,90 @@ impl Timeline {
         {
             self.apply_projection_value("sessionStats", ss);
         }
+        // 重连实时流基线恢复：assistantStream.activeAttempt 携带进行中 attempt 的紧凑前缀。
+        if let Some(opening) = value
+            .get("assistantStream")
+            .and_then(|s| s.get("activeAttempt"))
+            .filter(|a| a.is_object())
+        {
+            self.clear_live_stream();
+            self.live_attempt_id = opening
+                .get("attemptId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let turn = opening
+                .get("turn")
+                .and_then(Value::as_u64)
+                .or(self.active_turn)
+                .unwrap_or(0);
+            let step = opening.get("step").and_then(Value::as_u64).unwrap_or(0);
+            self.live_turn = turn;
+            self.live_step = step;
+            let next_limit = opening.get("nextIndex").and_then(Value::as_u64).map(|n| n as usize);
+            let mut emitted = 0usize;
+            if let Some(records) = opening.get("stream").and_then(Value::as_array) {
+                for rec in records {
+                    if next_limit.is_some_and(|lim| emitted >= lim) {
+                        break;
+                    }
+                    let rty = rec.get("type").and_then(Value::as_str).unwrap_or("");
+                    if rty == "chunk" {
+                        let t = rec.get("time").and_then(Value::as_u64).unwrap_or(0);
+                        self.apply_live_chunk(turn, step, t, &rec["chunk"]);
+                        emitted += 1;
+                    } else if matches!(rty, "text-chunks" | "reasoning-chunks" | "tool-call-chunks") {
+                        let members = if rty == "tool-call-chunks" {
+                            rec.get("args").and_then(Value::as_array)
+                        } else {
+                            rec.get("texts").and_then(Value::as_array)
+                        };
+                        let dt = rec.get("dt").and_then(Value::as_array);
+                        let mut t = rec.get("time0").and_then(Value::as_u64).unwrap_or(0);
+                        let bidx = rec.get("index").and_then(Value::as_u64);
+                        if let Some(arr) = members {
+                            for (i, val) in arr.iter().enumerate() {
+                                if next_limit.is_some_and(|lim| emitted >= lim) {
+                                    break;
+                                }
+                                if i > 0 {
+                                    t += dt
+                                        .and_then(|d| d.get(i - 1))
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                }
+                                let s_frag = val.as_str().unwrap_or("");
+                                let syn = match rty {
+                                    "text-chunks" => serde_json::json!({
+                                        "type": "text-delta",
+                                        "index": bidx,
+                                        "text": s_frag,
+                                    }),
+                                    "reasoning-chunks" => serde_json::json!({
+                                        "type": "reasoning-delta",
+                                        "index": bidx,
+                                        "text": s_frag,
+                                    }),
+                                    _ => {
+                                        let mut obj = serde_json::json!({
+                                            "type": "tool-call-delta",
+                                            "index": bidx,
+                                            "id": rec.get("id").and_then(Value::as_str).unwrap_or(""),
+                                            "argumentsDelta": s_frag,
+                                        });
+                                        if let Some(nm) = rec.get("name").and_then(Value::as_str) {
+                                            obj["name"] = Value::String(nm.to_string());
+                                        }
+                                        obj
+                                    }
+                                };
+                                self.apply_live_chunk(turn, step, t, &syn);
+                                emitted += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// session/page 返回的更早一页：折叠后**前插**到现有行之前。
@@ -1015,6 +1417,9 @@ impl Timeline {
         self.seen_once.extend(sub.seen_once.iter().cloned());
         for (k, v) in sub.tool_results {
             self.tool_results.entry(k).or_insert(v);
+        }
+        for (k, v) in sub.tool_result_extras {
+            self.tool_result_extras.entry(k).or_insert(v);
         }
         for (k, old_rid) in sub.tool_rows {
             if let Some(&new_rid) = row_id_map.get(&old_rid) {
@@ -1145,74 +1550,22 @@ impl Timeline {
                     .or_else(|| data.get("message").and_then(|m| m.get("content")));
                 let text = blocks_text(content_val, "text");
                 let mut attachments: Vec<UserAttachment> = Vec::new();
-                let mut n_images = 0usize;
                 if let Some(Value::Array(blocks)) = content_val {
                     for b in blocks {
                         let bty = b.get("type").and_then(Value::as_str).unwrap_or("");
                         match bty {
-                            "image" => {
-                                n_images += 1;
-                                attachments.push(UserAttachment {
-                                    kind: "image".to_string(),
-                                    name: b
-                                        .get("name")
-                                        .or_else(|| b.get("filename"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("image")
-                                        .to_string(),
-                                    size: b.get("size").and_then(Value::as_u64).unwrap_or(0),
-                                    mime: b
-                                        .get("mediaType")
-                                        .or_else(|| b.get("mimeType"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("image/png")
-                                        .to_string(),
-                                    attachment_id: b
-                                        .get("attachmentId")
-                                        .or_else(|| b.get("id"))
-                                        .or_else(|| b.get("uri"))
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string),
-                                });
-                            }
-                            "file" | "attachment" | "document" => {
-                                attachments.push(UserAttachment {
-                                    kind: "file".to_string(),
-                                    name: b
-                                        .get("name")
-                                        .or_else(|| b.get("filename"))
-                                        .or_else(|| b.get("path"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("attachment")
-                                        .to_string(),
-                                    size: b.get("size").and_then(Value::as_u64).unwrap_or(0),
-                                    mime: b
-                                        .get("mediaType")
-                                        .or_else(|| b.get("mimeType"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    attachment_id: b
-                                        .get("attachmentId")
-                                        .or_else(|| b.get("id"))
-                                        .or_else(|| b.get("uri"))
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string),
-                                });
-                            }
+                            "image" => attachments.push(parse_attachment_block(b, "image")),
+                            "file" | "attachment" | "document" => attachments.push(parse_attachment_block(b, "file")),
                             _ => {}
                         }
                     }
                 }
                 let raw_text = text.clone();
-                let mut text = if text.is_empty() && n_images == 0 && attachments.is_empty() {
+                let text = if text.is_empty() && attachments.is_empty() {
                     compact(data, 200)
                 } else {
                     text
                 };
-                if n_images > 0 {
-                    text = format!("{text}\n[{} 张图片]", n_images);
-                }
                 if kind == "goal" {
                     if let Some(round) = data
                         .get("source")
@@ -1229,7 +1582,19 @@ impl Timeline {
                 let is_user_bubble = matches!(kind, "user" | "user-question-reply");
                 let is_trigger = matches!(
                     kind,
-                    "goal" | "schedule" | "webhook" | "github" | "subagent" | "job" | "plugin" | "team"
+                    "goal"
+                        | "schedule"
+                        | "webhook"
+                        | "github"
+                        | "agent-message"
+                        | "team-message"
+                        | "subagent-settled"
+                        | "tool-jobs"
+                        | "cordis-host-runner"
+                        | "subagent"
+                        | "job"
+                        | "plugin"
+                        | "team"
                 );
                 if is_user_bubble || is_trigger {
                     let row_kind = if is_user_bubble { RowKind::User } else { RowKind::Trigger };
@@ -1354,23 +1719,29 @@ impl Timeline {
             "request/header" => {
                 self.request_counter += 1;
                 let num = self.request_counter;
-                let model = data
-                    .get("model")
+                let hdr = data.get("header");
+                let cfg = hdr.and_then(|h| h.get("config"));
+                let model = cfg
+                    .and_then(|c| c.get("model"))
+                    .or_else(|| data.get("model"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let provider = data
-                    .get("provider")
+                let provider = cfg
+                    .and_then(|c| c.get("provider"))
+                    .or_else(|| data.get("provider"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
                 let messages_json = data
                     .get("messages")
+                    .or_else(|| hdr.and_then(|h| h.get("messages")))
                     .filter(|v| !v.is_null())
                     .map(|v| cap_full(&serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())))
                     .unwrap_or_default();
-                let tools_json = data
-                    .get("tools")
+                let tools_json = hdr
+                    .and_then(|h| h.get("tools"))
+                    .or_else(|| data.get("tools"))
                     .filter(|v| !v.is_null())
                     .map(|v| cap_full(&serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())))
                     .unwrap_or_default();
@@ -1380,6 +1751,14 @@ impl Timeline {
                     } else {
                         model.clone()
                     });
+                }
+                if self.model_effort.is_none()
+                    && let Some(eff) = cfg
+                        .and_then(|c| c.get("reasoningEffort"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                {
+                    self.model_effort = Some(eff.to_string());
                 }
                 let traj_id = self.alloc_id();
                 self.trajectory.push(TrajectoryEntry {
@@ -1417,17 +1796,20 @@ impl Timeline {
             }
             "assistant/message" => self.fold_assistant(data, seq, time),
             "assistant/live-chunk" => {
-                if time > 0 {
-                    let (wt, ws) = match self.working {
-                        Some(Working::Generating { turn, step })
-                        | Some(Working::Tool { turn, step, .. }) => (turn, step),
-                        None => (self.active_turn.unwrap_or(0), 0),
-                    };
-                    let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(wt);
-                    let step = data.get("step").and_then(Value::as_u64).unwrap_or(ws);
-                    if step > 0 {
-                        self.step_first_chunk_times.entry((turn, step)).or_insert(time);
-                    }
+                let (wt, ws) = match self.working {
+                    Some(Working::Generating { turn, step })
+                    | Some(Working::Tool { turn, step, .. }) => (turn, step),
+                    None => (self.active_turn.unwrap_or(0), 0),
+                };
+                let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(wt);
+                let step = data.get("step").and_then(Value::as_u64).unwrap_or(ws);
+                if let Some(chunk) = data.get("chunk") {
+                    self.apply_live_chunk(turn, step, time, chunk);
+                } else if let Some(t) = data.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    let syn = serde_json::json!({ "type": "text-delta", "text": t });
+                    self.apply_live_chunk(turn, step, time, &syn);
+                } else if time > 0 && step > 0 {
+                    self.step_first_chunk_times.entry((turn, step)).or_insert(time);
                 }
             }
             "tool/call" => {
@@ -1474,12 +1856,24 @@ impl Timeline {
             "tool/result" => {
                 self.close_step();
                 let msg = data.get("message").cloned().unwrap_or(Value::Null);
-                let is_error = msg.get("isError").and_then(Value::as_bool) == Some(true);
+                let is_error_raw = msg.get("isError").and_then(Value::as_bool) == Some(true)
+                    || data.get("error").is_some_and(|e| !e.is_null());
                 let text = blocks_text(msg.get("content"), "text");
+                let mut result_images: Vec<UserAttachment> = Vec::new();
+                if let Some(Value::Array(blocks)) = msg.get("content") {
+                    for b in blocks {
+                        if b.get("type").and_then(Value::as_str) == Some("image") {
+                            result_images.push(parse_attachment_block(b, "image"));
+                        }
+                    }
+                }
+                let result_meta = data.get("meta").filter(|m| !m.is_null()).cloned();
                 let brief = compact(&Value::String(text.clone()), 160);
-                let error_code = msg
-                    .get("errorCode")
-                    .or_else(|| msg.get("error").and_then(|e| e.get("code")))
+                let error_code = data
+                    .get("error")
+                    .and_then(|e| e.get("code").or_else(|| e.get("name")))
+                    .or_else(|| msg.get("errorCode"))
+                    .or_else(|| msg.get("error").and_then(|e| e.get("code").or_else(|| e.get("name"))))
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 let call_id = msg
@@ -1488,9 +1882,36 @@ impl Timeline {
                     .or_else(|| msg.get("source").and_then(|s| s.get("callId")).and_then(Value::as_str))
                     .unwrap_or("")
                     .to_string();
-                let is_denied = error_code.as_deref() == Some("approval-rejected")
-                    || error_code.as_deref() == Some("permission-denied")
-                    || text.contains("User rejected");
+                let existing_tool_name = if !call_id.is_empty() {
+                    self.tool_rows
+                        .get(&call_id)
+                        .and_then(|rid| self.rows.iter().find(|r| r.id == *rid))
+                        .and_then(|r| r.tool.as_ref().map(|t| t.name.clone()))
+                        .or_else(|| {
+                            self.traj_tool_ids
+                                .get(&call_id)
+                                .and_then(|tid| self.trajectory.iter().find(|t| t.id == *tid))
+                                .map(|t| t.label.clone())
+                        })
+                        .unwrap_or_default()
+                } else {
+                    msg.get("toolName")
+                        .or_else(|| data.get("toolName"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let is_error = is_error_raw || shell_result_failed(&existing_tool_name, &text);
+                let is_denied = matches!(
+                    error_code.as_deref(),
+                    Some(
+                        "AUTO_REVIEW_DENIED"
+                            | "approval-rejected"
+                            | "permission-denied"
+                            | "ASK_CANCELLED"
+                            | "ASK_ABORTED"
+                    )
+                ) || text.contains("User rejected");
                 let new_stage = if is_denied {
                     ToolStage::Denied
                 } else if is_error {
@@ -1501,6 +1922,10 @@ impl Timeline {
                 if !call_id.is_empty() {
                     let full = cap_full(&text);
                     self.tool_results.insert(call_id.clone(), (brief.clone(), is_error, full.clone()));
+                    if result_meta.is_some() || !result_images.is_empty() {
+                        self.tool_result_extras
+                            .insert(call_id.clone(), (result_meta.clone(), result_images.clone()));
+                    }
                     let entry = self.tool_timings.entry(call_id.clone()).or_insert((0, time, error_code.clone()));
                     if time > 0 {
                         entry.1 = time;
@@ -1524,6 +1949,12 @@ impl Timeline {
                             row.kind = if is_error { RowKind::Error } else { RowKind::Tool };
                             if let Some(ti) = row.tool.as_mut() {
                                 ti.result_full = Some((full, is_error));
+                                if result_meta.is_some() {
+                                    ti.result_meta = result_meta;
+                                }
+                                if !result_images.is_empty() {
+                                    ti.result_images = result_images;
+                                }
                                 if ti.stage != ToolStage::Denied {
                                     ti.stage = new_stage;
                                 }
@@ -1539,9 +1970,16 @@ impl Timeline {
                     }
                 }
                 if is_error {
-                    self.push(RowKind::Error, format!("工具错误: {brief}"));
-                } else {
+                    let msg_txt = if brief.is_empty() {
+                        error_code.as_deref().unwrap_or("error").to_string()
+                    } else {
+                        brief.clone()
+                    };
+                    self.push(RowKind::Error, format!("工具错误: {msg_txt}"));
+                } else if !brief.is_empty() {
                     self.push(RowKind::Tool, format!("← {brief}"));
+                } else {
+                    return;
                 }
                 if let Some(last) = self.rows.last_mut() {
                     last.turn = self.active_turn;
@@ -1618,6 +2056,8 @@ impl Timeline {
                             } else {
                                 ToolStage::Running
                             },
+                            result_meta: None,
+                            result_images: Vec::new(),
                             sub_calls: Vec::new(),
                             start_ms: time,
                             end_ms: if is_end { time } else { 0 },
@@ -2146,9 +2586,11 @@ impl Timeline {
                     .to_string();
                 let tokens = data.get("shadowedTokenCount").and_then(Value::as_u64).unwrap_or(0);
                 let items = data
-                    .get("shadowedItemCount")
-                    .or_else(|| data.get("count"))
-                    .and_then(Value::as_u64)
+                    .get("shadowedSeqs")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len() as u64)
+                    .or_else(|| data.get("shadowedItemCount").and_then(Value::as_u64))
+                    .or_else(|| data.get("count").and_then(Value::as_u64))
                     .unwrap_or(0);
                 let summary_text = blocks_text(data.get("summary"), "text");
                 let first_line = summary_text.lines().next().unwrap_or("");
@@ -2341,9 +2783,21 @@ impl Timeline {
     fn build_tool_info(&self, call_id: &str, name: &str, args: &str, fallback_start: u64) -> (String, bool, ToolRowInfo) {
         let call_line = format!("→ {name}  {}", args_brief(args));
         let (text, is_error, prior) = match self.tool_results.get(call_id) {
-            Some((brief, err, full)) => (Self::tool_row_text(&call_line, brief, *err), *err, Some((full.clone(), *err))),
+            Some((brief, err, full)) => {
+                let effective_err = *err || shell_result_failed(name, full);
+                (
+                    Self::tool_row_text(&call_line, brief, effective_err),
+                    effective_err,
+                    Some((full.clone(), effective_err)),
+                )
+            }
             None => (call_line, false, None),
         };
+        let (result_meta, result_images) = self
+            .tool_result_extras
+            .get(call_id)
+            .cloned()
+            .unwrap_or((None, Vec::new()));
         let (t_start, t_end, err_code) = self
             .tool_timings
             .get(call_id)
@@ -2352,7 +2806,16 @@ impl Timeline {
         let start_ms = if t_start > 0 { t_start } else { fallback_start };
         let stage = if let Some((_, err)) = &prior {
             if *err {
-                if matches!(err_code.as_deref(), Some("approval-rejected") | Some("permission-denied")) {
+                if matches!(
+                    err_code.as_deref(),
+                    Some(
+                        "AUTO_REVIEW_DENIED"
+                            | "approval-rejected"
+                            | "permission-denied"
+                            | "ASK_CANCELLED"
+                            | "ASK_ABORTED"
+                    )
+                ) {
                     ToolStage::Denied
                 } else {
                     ToolStage::Error
@@ -2368,6 +2831,8 @@ impl Timeline {
             name: name.to_string(),
             args_full: cap_full(args),
             result_full: prior,
+            result_meta,
+            result_images,
             stage,
             sub_calls: self.ptc_subcalls.get(call_id).cloned().unwrap_or_default(),
             start_ms,
@@ -2483,6 +2948,7 @@ impl Timeline {
         let mut first_tool_name = String::new();
         let mut combined_text = String::new();
         let mut combined_reasoning = String::new();
+        let mut asst_images: Vec<UserAttachment> = Vec::new();
         let mut tool_traj_items: Vec<(String, String, String, ToolRowInfo, bool)> = Vec::new();
         if let Some(Value::Array(blocks)) = content {
             for b in blocks {
@@ -2509,6 +2975,9 @@ impl Timeline {
                             }
                             out.push(r);
                         }
+                    }
+                    "image" => {
+                        asst_images.push(parse_attachment_block(b, "image"));
                     }
                     "reasoning" => {
                         if let Some(t) = b.get("text").and_then(Value::as_str)
@@ -2566,8 +3035,31 @@ impl Timeline {
                 }
             }
         }
+        if !asst_images.is_empty() {
+            if let Some(asst_row) = out.iter_mut().rev().find(|r| r.kind == RowKind::Assistant) {
+                asst_row.attachments.extend(asst_images);
+            } else {
+                let mut r = Row::new(RowKind::Assistant, String::new());
+                if !msg_id.is_empty() {
+                    r.message_id = Some(msg_id.clone());
+                }
+                r.usage_input = usage_input;
+                r.seq = Some(seq);
+                r.turn = Some(turn);
+                r.step = Some(step);
+                if time > 0 {
+                    r.time = Some(time);
+                }
+                r.attachments = asst_images;
+                out.push(r);
+            }
+        }
         let step_start = self.step_start_times.get(&(turn, step)).copied().unwrap_or(0);
-        let chunk_time = self.step_first_chunk_times.get(&(turn, step)).copied();
+        let chunk_time = self
+            .step_first_chunk_times
+            .get(&(turn, step))
+            .copied()
+            .or_else(|| data.get("stream").and_then(assistant_stream_first_token_time));
         let assistant_preview = if !combined_text.is_empty() {
             compact(&Value::String(combined_text.clone()), 120)
         } else if !combined_reasoning.is_empty() {
@@ -2579,14 +3071,11 @@ impl Timeline {
         };
         if let Some(&tid) = self.traj_step_ids.get(&(turn, step)) {
             if let Some(te) = self.trajectory.iter_mut().find(|t| t.id == tid) {
-                if te.start_ms > 0 {
-                    if let Some(ct) = chunk_time
-                        && ct >= te.start_ms
-                    {
-                        te.ttft_ms = Some(ct.saturating_sub(te.start_ms));
-                    } else if te.ttft_ms.is_none() && time > 0 {
-                        te.ttft_ms = Some(time.saturating_sub(te.start_ms));
-                    }
+                if te.start_ms > 0
+                    && let Some(ct) = chunk_time
+                    && ct >= te.start_ms
+                {
+                    te.ttft_ms = Some(ct.saturating_sub(te.start_ms));
                 }
                 if time > 0 {
                     te.end_ms = time;
@@ -2602,12 +3091,9 @@ impl Timeline {
         } else {
             let tid = self.alloc_id();
             let s0 = if step_start > 0 { step_start } else { time };
-            let ttft_at = chunk_time.unwrap_or(time);
-            let ttft = if ttft_at > 0 && s0 > 0 {
-                Some(ttft_at.saturating_sub(s0))
-            } else {
-                None
-            };
+            let ttft = chunk_time
+                .filter(|&ct| s0 > 0 && ct >= s0)
+                .map(|ct| ct.saturating_sub(s0));
             self.trajectory.push(TrajectoryEntry {
                 id: tid,
                 seq,
@@ -2688,6 +3174,7 @@ impl Timeline {
             }
         }
 
+        self.clear_live_stream();
         if out.is_empty() {
             return;
         }
@@ -2752,8 +3239,9 @@ mod tests {
             ]
         })));
         let row = tl.rows.iter().find(|r| matches!(r.kind, RowKind::User)).expect("user row");
-        assert!(row.text.contains("看图说话"), "text kept: {}", row.text);
-        assert!(row.text.contains("[1 张图片]"), "image annotated: {}", row.text);
+        assert_eq!(row.text, "看图说话");
+        assert_eq!(row.attachments.len(), 1);
+        assert_eq!(row.attachments[0].kind, "image");
     }
 
     #[test]
@@ -2764,7 +3252,9 @@ mod tests {
             "content": [{"type": "image", "mediaType": "image/png", "data": "aXY="}]
         })));
         let row = tl.rows.iter().find(|r| matches!(r.kind, RowKind::User)).expect("user row");
-        assert!(row.text.contains("[1 张图片]"), "image-only visible: {}", row.text);
+        assert_eq!(row.attachments.len(), 1);
+        assert_eq!(row.attachments[0].kind, "image");
+        assert!(!row.text.contains("[1 张图片]"));
     }
 
     fn event(ety: &str, data: Value) -> Value {
@@ -3739,7 +4229,7 @@ mod tests {
         assert_eq!(ti.sub_calls[0].stage, ToolStage::Done);
         assert_eq!(ti.sub_calls[0].end_ms, 1260);
         assert!(tl.trajectory.iter().any(|t| t.kind == TrajKind::Request && t.request_num == Some(1)));
-        assert!(tl.trajectory.iter().any(|t| t.kind == TrajKind::Assistant && t.ttft_ms == Some(140)));
+        assert!(tl.trajectory.iter().any(|t| t.kind == TrajKind::Assistant && t.ttft_ms.is_none()));
         assert!(tl.trajectory.iter().any(|t| t.kind == TrajKind::Subtool && t.parent_call_id.as_deref() == Some("call-ptc")));
 
         // Workflow lifecycle
@@ -3919,5 +4409,193 @@ mod tests {
             .find(|t| t.kind == TrajKind::Assistant)
             .expect("assistant entry");
         assert_eq!(asst.ttft_ms, Some(130));
+    }
+
+    #[test]
+    fn assistant_stream_live_chunks_project_and_settle_with_real_ttft() {
+        let mut tl = Timeline::default();
+        tl.fold(&event_at("turn/start", 1000, json!({ "turn": 1 })));
+        tl.fold(&event_at("step/start", 1010, json!({ "turn": 1, "step": 1 })));
+        tl.fold(&json!({
+            "type": "assistant-stream",
+            "frame": { "type": "start", "attemptId": "att-1", "turn": 1, "step": 1 }
+        }));
+        tl.fold(&json!({
+            "type": "assistant-stream",
+            "frame": {
+                "type": "chunk",
+                "attemptId": "att-1",
+                "time": 1090,
+                "chunk": { "type": "reasoning-delta", "index": 0, "text": "Think" }
+            }
+        }));
+        tl.fold(&json!({
+            "type": "assistant-stream",
+            "frame": {
+                "type": "chunk",
+                "attemptId": "att-1",
+                "time": 1120,
+                "chunk": { "type": "text-delta", "index": 1, "text": "Ans" }
+            }
+        }));
+        tl.fold(&json!({
+            "type": "assistant-stream",
+            "frame": {
+                "type": "chunk",
+                "attemptId": "att-1",
+                "time": 1150,
+                "chunk": { "type": "tool-call-delta", "index": 2, "id": "call-live-1", "name": "read", "argumentsDelta": "{\"file_path\":\"a.rs\"}" }
+            }
+        }));
+        assert!(tl.rows.iter().any(|r| r.kind == RowKind::Reasoning && r.streaming && r.text == "Think"));
+        assert!(tl.rows.iter().any(|r| r.kind == RowKind::Assistant && r.streaming && r.text == "Ans"));
+        assert!(tl.rows.iter().any(|r| r.kind == RowKind::Tool && r.streaming && r.tool.as_ref().is_some_and(|t| t.stage == ToolStage::Preparing)));
+
+        tl.fold(&event_at("assistant/message", 1300, json!({
+            "turn": 1,
+            "step": 1,
+            "message": {
+                "id": "m-settled-1",
+                "content": [
+                    { "type": "reasoning", "text": "Think" },
+                    { "type": "text", "text": "Ans" },
+                    { "type": "tool-call", "id": "call-live-1", "name": "read", "arguments": "{\"file_path\":\"a.rs\"}" }
+                ]
+            }
+        })));
+        assert_eq!(tl.rows.iter().filter(|r| r.kind == RowKind::Assistant).count(), 1);
+        assert!(tl.rows.iter().all(|r| !r.streaming));
+        let asst_traj = tl.trajectory.iter().find(|t| t.kind == TrajKind::Assistant).unwrap();
+        assert_eq!(asst_traj.ttft_ms, Some(80));
+    }
+
+    #[test]
+    fn settled_assistant_message_extracts_ttft_from_compact_stream() {
+        let mut tl = Timeline::default();
+        tl.fold(&event_at("step/start", 2000, json!({ "turn": 1, "step": 1 })));
+        tl.fold(&event_at("assistant/message", 2500, json!({
+            "turn": 1,
+            "step": 1,
+            "stream": [
+                { "type": "reasoning-chunks", "time0": 2120, "index": 0, "dt": [30], "texts": ["", "a"] },
+                { "type": "text-chunks", "time0": 2300, "index": 1, "dt": [], "texts": ["hi"] }
+            ],
+            "message": {
+                "id": "m-compact-1",
+                "content": [
+                    { "type": "reasoning", "text": "a" },
+                    { "type": "text", "text": "hi" }
+                ]
+            }
+        })));
+        let asst_traj = tl.trajectory.iter().find(|t| t.kind == TrajKind::Assistant).unwrap();
+        assert_eq!(asst_traj.ttft_ms, Some(150));
+    }
+
+    #[test]
+    fn request_header_parses_nested_config_and_tools() {
+        let mut tl = Timeline::default();
+        tl.fold(&event_at("request/header", 500, json!({
+            "header": {
+                "config": {
+                    "provider": "openai",
+                    "model": "gpt-6",
+                    "reasoningEffort": "high"
+                },
+                "tools": [{ "name": "bash" }]
+            },
+            "reason": "initial"
+        })));
+        assert_eq!(tl.model_spec.as_deref(), Some("openai/gpt-6"));
+        assert_eq!(tl.model_effort.as_deref(), Some("high"));
+        let req = tl.trajectory.iter().find(|t| t.kind == TrajKind::Request).unwrap();
+        assert_eq!(req.provider, "openai");
+        assert_eq!(req.model, "gpt-6");
+        assert!(req.tools_json.contains("\"bash\""));
+    }
+
+    #[test]
+    fn user_and_assistant_attachments_parse_nested_attachment_and_read_image() {
+        let mut tl = Timeline::default();
+        tl.fold(&event_at("user/message", 1000, json!({
+            "source": { "kind": "user" },
+            "message": {
+                "content": [
+                    {
+                        "type": "image",
+                        "attachment": { "attachmentId": "att-u1", "name": "shot.png", "mediaType": "image/png", "bytes": 4096 }
+                    },
+                    { "type": "text", "text": "look" }
+                ]
+            }
+        })));
+        let urow = tl.rows.iter().find(|r| r.kind == RowKind::User).unwrap();
+        assert_eq!(urow.attachments[0].attachment_id.as_deref(), Some("att-u1"));
+        assert_eq!(urow.attachments[0].size, 4096);
+
+        tl.fold(&event_at("assistant/message", 1100, json!({
+            "turn": 1,
+            "step": 1,
+            "message": {
+                "id": "m-img-1",
+                "content": [
+                    { "type": "text", "text": "Generated:" },
+                    { "type": "image", "attachment": { "attachmentId": "att-a1", "name": "chart.png", "mediaType": "image/png", "bytes": 2048 } },
+                    { "type": "tool-call", "id": "call-img", "name": "read_image", "arguments": "{\"path\":\"x.png\"}" },
+                    { "type": "tool-call", "id": "call-sh", "name": "bash", "arguments": "{\"command\":\"false\"}" }
+                ]
+            }
+        })));
+        let arow = tl.rows.iter().find(|r| r.kind == RowKind::Assistant).unwrap();
+        assert_eq!(arow.attachments.len(), 1);
+        assert_eq!(arow.attachments[0].attachment_id.as_deref(), Some("att-a1"));
+
+        tl.fold(&event_at("tool/result", 1200, json!({
+            "meta": { "kind": "image", "width": 100 },
+            "message": {
+                "toolCallId": "call-img",
+                "isError": false,
+                "content": [
+                    { "type": "text", "text": "ok" },
+                    { "type": "image", "attachment": { "attachmentId": "att-r1", "name": "x.png", "mediaType": "image/png", "bytes": 123 } }
+                ]
+            }
+        })));
+        let img_tool = tl.rows.iter().find(|r| r.tool.as_ref().is_some_and(|t| t.call_id == "call-img")).unwrap();
+        let iti = img_tool.tool.as_ref().unwrap();
+        assert_eq!(iti.result_images.len(), 1);
+        assert_eq!(iti.result_images[0].attachment_id.as_deref(), Some("att-r1"));
+        assert_eq!(iti.result_meta.as_ref().and_then(|m| m.get("width")).and_then(Value::as_u64), Some(100));
+
+        tl.fold(&event_at("tool/result", 1250, json!({
+            "error": { "code": "NONZERO_EXIT" },
+            "message": {
+                "toolCallId": "call-sh",
+                "isError": false,
+                "content": [{ "type": "text", "text": "err\n[exit code: 2]" }]
+            }
+        })));
+        let sh_row = tl.rows.iter().find(|r| r.tool.as_ref().is_some_and(|t| t.call_id == "call-sh")).unwrap();
+        assert_eq!(sh_row.kind, RowKind::Error);
+        assert_eq!(sh_row.tool.as_ref().unwrap().stage, ToolStage::Error);
+    }
+
+    #[test]
+    fn turn_trigger_and_compaction_shadowed_seqs_real_wire() {
+        let mut tl = Timeline::default();
+        tl.fold(&event_at("user/message", 100, json!({
+            "source": { "kind": "subagent-settled" },
+            "content": [{ "type": "text", "text": "Subagent done" }]
+        })));
+        assert!(tl.rows.iter().any(|r| r.kind == RowKind::Trigger && r.source_kind == "subagent-settled"));
+
+        tl.fold(&event_at("compaction/summary", 200, json!({
+            "id": "c-real",
+            "shadowedTokenCount": 9000,
+            "shadowedSeqs": [1, 2, 3, 4, 5],
+            "summary": [{ "type": "text", "text": "Compacted five items" }]
+        })));
+        let cmp = tl.rows.last().unwrap().compaction.as_ref().unwrap();
+        assert_eq!(cmp.shadowed_items, 5);
     }
 }

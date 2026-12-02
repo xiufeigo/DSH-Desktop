@@ -44,6 +44,7 @@ pub(crate) struct SubagentPreviewState {
     pub(crate) timeline: Timeline,
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
+    pub(crate) reply_edit: TextEdit,
 }
 
 impl std::fmt::Debug for SubagentPreviewState {
@@ -135,7 +136,7 @@ impl DockTab {
         match &self.panel {
             DockPanelKind::Guide => if en { "Start".to_string() } else { "开始".to_string() },
             DockPanelKind::Files => {
-                if en { "Workspace files".to_string() } else { "工作区文件".to_string() }
+                if en { "Files".to_string() } else { "文件".to_string() }
             }
             DockPanelKind::DocumentPreview(d) => d.title.clone(),
             DockPanelKind::ChangesReview(c) => {
@@ -148,10 +149,8 @@ impl DockTab {
             DockPanelKind::Plan(p) => {
                 if p.title.is_empty() {
                     if en { "Plan".to_string() } else { "计划".to_string() }
-                } else if en {
-                    format!("Plan · {}", p.title)
                 } else {
-                    format!("计划 · {}", p.title)
+                    p.title.clone()
                 }
             }
             DockPanelKind::Subagent(sub) => {
@@ -162,8 +161,8 @@ impl DockTab {
                 }
             }
             DockPanelKind::Terminal(t) => {
-                if en && t.title == "终端" {
-                    "Terminal".to_string()
+                if t.title.trim().is_empty() || t.title == "终端" {
+                    if en { "Terminal".to_string() } else { "终端".to_string() }
                 } else {
                     t.title.clone()
                 }
@@ -973,12 +972,10 @@ impl State {
                 session_id: sid.to_string(),
                 path: path.to_string(),
             });
-            if viewer == files_panel::DocViewerKind::HtmlSource {
-                self.send(Cmd::WorkspaceFilesWatch {
-                    session_id: sid.to_string(),
-                    path: path.to_string(),
-                });
-            }
+            self.send(Cmd::WorkspaceFilesWatch {
+                session_id: sid.to_string(),
+                path: path.to_string(),
+            });
         } else if viewer == files_panel::DocViewerKind::Fallback {
             self.send(Cmd::WorkspaceFilesStat {
                 session_id: sid.to_string(),
@@ -1046,6 +1043,7 @@ impl State {
                 timeline: Timeline::default(),
                 loading: true,
                 error: None,
+                reply_edit: TextEdit::default(),
             }))
         };
         self.auto_collapse_sidebar_if_narrow();
@@ -1419,7 +1417,7 @@ fn guide_panel_view(s: &State) -> El {
             capsule(
                 "guide-open-terminal",
                 &icons::TERMINAL,
-                if en { "Terminal" } else { "终端" },
+                if en { "New terminal" } else { "新建终端" },
                 if en { "Run commands in session workspace" } else { "在会话工作区运行命令" },
                 guide_key("new_terminal", "Ctrl+`"),
             )
@@ -1542,8 +1540,25 @@ fn render_diff_hunk(
     };
 
     if !split {
+        let mut old_ln = hunk.old_start;
+        let mut new_ln = hunk.new_start;
         for ln in &hunk.lines {
             let (body_txt, kind) = diff_line_pair(ln);
+            let (old_s, new_s) = if kind > 0 {
+                let s = format!("{new_ln:>3}");
+                new_ln += 1;
+                ("   ".to_string(), s)
+            } else if kind < 0 {
+                let s = format!("{old_ln:>3}");
+                old_ln += 1;
+                (s, "   ".to_string())
+            } else {
+                let so = format!("{old_ln:>3}");
+                let sn = format!("{new_ln:>3}");
+                old_ln += 1;
+                new_ln += 1;
+                (so, sn)
+            };
             let (bg, fg, bar_c) = if kind > 0 {
                 (d.success.alpha(0.11), d.text, d.success)
             } else if kind < 0 {
@@ -1561,9 +1576,11 @@ fn render_diff_hunk(
                         row()
                             .grow(1.0)
                             .min_w(0.0)
-                            .px(8.0)
+                            .px(6.0)
                             .py(1.5)
                             .gap(6.0)
+                            .child(text(old_s).font(mono.clone()).color(if kind < 0 { bar_c } else { d.caption }))
+                            .child(text(new_s).font(mono.clone()).color(if kind > 0 { bar_c } else { d.caption }))
                             .child(text(prefix).font(mono.clone()).color(if kind == 0 { d.caption } else { bar_c }))
                             .child(line_text(body_txt, fg, None)),
                     ),
@@ -1795,26 +1812,50 @@ fn changes_review_view(
         && let Some(f) = sum.files.get(selected)
     {
         let fpath = f.path.clone();
-        header = header.child(
-            row()
-                .key(format!("rev-open-file-{pane_idx}-{tab_idx}"))
-                .role("button")
-                .label(if en { "Open full file in sidebar" } else { "在侧边栏打开整个文件" })
-                .focusable(true)
-                .h(24.0)
-                .px(8.0)
-                .gap(4.0)
-                .radius(6.0)
-                .center_y()
-                .fill(d.layer_1)
-                .border(0.8, d.border_l1)
-                .hover_fill(d.hover)
-                .child(icon(&icons::FILE_TEXT, 11.5).color(d.secondary))
-                .child(text(if en { "Open file" } else { "打开文件" }).font(type_t11(500.0)).color(d.secondary))
-                .on_press(move |s: &mut State| {
-                    s.open_file_in_right_sidebar(&fpath);
-                }),
-        );
+        let fpath_ext = f.path.clone();
+        header = header
+            .child(
+                row()
+                    .key(format!("rev-open-file-{pane_idx}-{tab_idx}"))
+                    .role("button")
+                    .label(if en { "Open full file in sidebar" } else { "在侧边栏打开整个文件" })
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .gap(4.0)
+                    .radius(6.0)
+                    .center_y()
+                    .fill(d.layer_1)
+                    .border(0.8, d.border_l1)
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::FILE_TEXT, 11.5).color(d.secondary))
+                    .child(text(if en { "Open file" } else { "打开文件" }).font(type_t11(500.0)).color(d.secondary))
+                    .on_press(move |s: &mut State| {
+                        s.open_file_in_right_sidebar(&fpath);
+                    }),
+            )
+            .child(
+                row()
+                    .key(format!("rev-open-app-{pane_idx}-{tab_idx}"))
+                    .role("button")
+                    .label(if en { "Open in system app" } else { "在系统应用中打开" })
+                    .focusable(true)
+                    .w(24.0)
+                    .h(24.0)
+                    .radius(6.0)
+                    .center()
+                    .fill(d.layer_1)
+                    .border(0.8, d.border_l1)
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::RIGHT_UP, 11.5).color(d.secondary))
+                    .on_press(move |s: &mut State| {
+                        s.send(Cmd::OpenWorkspacePath {
+                            path: fpath_ext.clone(),
+                            application: None,
+                            reveal: false,
+                        });
+                    }),
+            );
     }
 
     let mut body = col().w_full().grow(1.0).min_h(0.0).fill(d.base).child(header);
@@ -1827,8 +1868,38 @@ fn changes_review_view(
         }
         Some(Err(err)) => {
             let emsg = if en { format!("Failed to load changes: {err}") } else { format!("无法读取改动：{err}") };
+            let retry_lbl = crate::i18n::tr(&s.locale, "重试", "Retry");
             return body
-                .child(col().w_full().grow(1.0).center().px(16.0).child(text(emsg).font(type_xxs12(400.0)).color(d.error).wrap()))
+                .child(
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .center()
+                        .px(16.0)
+                        .gap(8.0)
+                        .child(text(emsg).font(type_xxs12(400.0)).color(d.error).wrap())
+                        .child(
+                            row()
+                                .key(format!("rev-sum-retry-{pane_idx}-{tab_idx}"))
+                                .role("button")
+                                .label(retry_lbl)
+                                .focusable(true)
+                                .h(26.0)
+                                .px(12.0)
+                                .radius(6.0)
+                                .center()
+                                .fill(d.layer_1)
+                                .border(0.8, d.border_l2)
+                                .hover_fill(d.hover)
+                                .child(text(retry_lbl).font(type_xxs12(500.0)).color(d.text))
+                                .on_press(move |s: &mut State| {
+                                    if let Some(sid) = s.selected.clone() {
+                                        s.changes_loading.insert(seq);
+                                        s.send(Cmd::FetchChangesSummary { session_id: sid, seq });
+                                    }
+                                }),
+                        ),
+                )
                 .into();
         }
         Some(Ok(sum)) => {
@@ -1892,7 +1963,41 @@ fn changes_review_view(
                 }
                 Some(Err(err)) => {
                     let emsg = if en { format!("Failed to load diff: {err}") } else { format!("无法读取改动：{err}") };
-                    diff_area = diff_area.child(text(emsg).font(type_xxs12(400.0)).color(d.error).wrap());
+                    let retry_lbl = crate::i18n::tr(&s.locale, "重试", "Retry");
+                    diff_area = diff_area.child(
+                        col()
+                            .w_full()
+                            .gap(6.0)
+                            .child(text(emsg).font(type_xxs12(400.0)).color(d.error).wrap())
+                            .child(
+                                row()
+                                    .w_full()
+                                    .child(
+                                        row()
+                                            .key(format!("rev-diff-retry-{pane_idx}-{tab_idx}"))
+                                            .role("button")
+                                            .label(retry_lbl)
+                                            .focusable(true)
+                                            .h(24.0)
+                                            .px(10.0)
+                                            .radius(6.0)
+                                            .center()
+                                            .fill(d.layer_1)
+                                            .border(0.8, d.border_l2)
+                                            .hover_fill(d.hover)
+                                            .child(text(retry_lbl).font(type_t11(500.0)).color(d.text))
+                                            .on_press(move |s: &mut State| {
+                                                if let Some(sid) = s.selected.clone() {
+                                                    s.send(Cmd::FetchChangesDiff {
+                                                        session_id: sid,
+                                                        seq,
+                                                        index: selected,
+                                                    });
+                                                }
+                                            }),
+                                    ),
+                            ),
+                    );
                 }
                 Some(Ok(diff)) => {
                     let msg = match diff.kind.as_str() {
@@ -1918,8 +2023,9 @@ fn changes_review_view(
                     if let Some(m) = msg {
                         diff_area = diff_area.child(text(m).font(type_xxs12(400.0)).color(d.secondary));
                     } else {
+                        let effective_split = rev.split_mode && diff.before && diff.after;
                         for h in &diff.hunks {
-                            diff_area = diff_area.child(render_diff_hunk(&diff.display, h, rev.split_mode, rev.wrap, s.dark));
+                            diff_area = diff_area.child(render_diff_hunk(&diff.display, h, effective_split, rev.wrap, s.dark));
                         }
                     }
                 }
@@ -2154,15 +2260,10 @@ fn subagent_preview_view(s: &State, pane_idx: usize, tab_idx: usize, sub: &Subag
                 );
             }
             RowKind::Assistant => {
-                list = list.child(timeline::assistant_md(s, 0x5355_4200u64 ^ r.id, &r.text, false));
+                list = list.child(timeline::assistant_md(s, 0x5355_4200u64 ^ r.id, &r.text, r.streaming));
             }
             RowKind::Reasoning => {
-                let nchars = r.text.chars().count();
-                let r_lbl = if en {
-                    format!("Thinking ({nchars} chars)")
-                } else {
-                    format!("思考 ({nchars} 字)")
-                };
+                let r_lbl = if en { "Thinking" } else { "思考" };
                 list = list.child(
                     col()
                         .w_full()
@@ -2170,7 +2271,7 @@ fn subagent_preview_view(s: &State, pane_idx: usize, tab_idx: usize, sub: &Subag
                         .py(4.0)
                         .border_sides([0.0, 0.0, 0.0, 1.5], d.border_l2)
                         .child(text(r_lbl).font(type_t11(500.0)).color(d.tertiary))
-                        .child(timeline::assistant_md(s, 0x5355_5200u64 ^ r.id, &r.text, false)),
+                        .child(timeline::assistant_md(s, 0x5355_5200u64 ^ r.id, &r.text, r.streaming)),
                 );
             }
             RowKind::Tool => {
@@ -2191,15 +2292,150 @@ fn subagent_preview_view(s: &State, pane_idx: usize, tab_idx: usize, sub: &Subag
             _ => {}
         }
     }
-    body.child(
+    if is_running {
+        list = list.child(
+            row()
+                .w_full()
+                .py(6.0)
+                .gap(6.0)
+                .center_y()
+                .child(el().w(6.0).h(6.0).radius(3.0).fill(d.blue))
+                .child(
+                    text(if en { "Subagent streaming response…" } else { "子智能体正在响应…" })
+                        .font(type_t11(500.0))
+                        .color(d.secondary),
+                ),
+        );
+    }
+    let mut result_col = body.child(
         col()
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll(ScrollSpec { stick_bottom: true })
             .child(list),
-    )
-    .into()
+    );
+    if sub.mode == "continuable" {
+        let child_send = sub.child_id.clone();
+        let child_stop = sub.child_id.clone();
+        let parent_id_send = sid.clone();
+        let parent_id_stop = sid.clone();
+        let send_lbl = if en { "Send" } else { "发送" };
+        let stop_lbl = if en { "Stop" } else { "停止" };
+        let can_send_reply = !sub.reply_edit.text.trim().is_empty() && !parent_id_send.is_empty();
+        let dispatch_sub_reply = move |s: &mut State| {
+            let Some(pid) = s.selected.clone() else { return };
+            let txt = s
+                .right_dock
+                .sessions
+                .get_mut(&pid)
+                .and_then(|st| st.panes.get_mut(pane_idx))
+                .and_then(|p| p.tabs.get_mut(tab_idx))
+                .and_then(|tab| match &mut tab.panel {
+                    DockPanelKind::Subagent(sp) => {
+                        let t = sp.reply_edit.text.trim().to_string();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            sp.reply_edit = TextEdit::default();
+                            Some(t)
+                        }
+                    }
+                    _ => None,
+                });
+            if let Some(text) = txt {
+                let delivery = if is_running { "steer" } else { "queue" };
+                s.send(Cmd::SubagentPrompt {
+                    parent_session_id: pid,
+                    child_session_id: child_send.clone(),
+                    text,
+                    delivery: delivery.to_string(),
+                });
+            }
+        };
+        let dispatch_sub_submit = dispatch_sub_reply.clone();
+        let mut bar = row()
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(6.0)
+            .center_y()
+            .fill(d.layer_1)
+            .border_sides([0.8, 0.0, 0.0, 0.0], d.border_l1)
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(32.0)
+                    .px(10.0)
+                    .radius(8.0)
+                    .center_y()
+                    .fill(d.base)
+                    .border(0.6, d.border_l2)
+                    .child(
+                        text_input(&sub.reply_edit, type_xxs12(400.0))
+                            .key(format!("sub-reply-input-{pane_idx}-{tab_idx}"))
+                            .label(if en { "Message subagent" } else { "回复子智能体" })
+                            .color(d.text)
+                            .placeholder(
+                                if en { "Send follow-up to subagent…" } else { "继续向子智能体发消息…" },
+                                d.caption,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .on_edit(move |s: &mut State| {
+                                let sid = s.selected.clone().unwrap_or_default();
+                                if let Some(st) = s.right_dock.sessions.get_mut(&sid)
+                                    && let Some(tab) = st.panes.get_mut(pane_idx).and_then(|p| p.tabs.get_mut(tab_idx))
+                                    && let DockPanelKind::Subagent(sp) = &mut tab.panel
+                                {
+                                    &mut sp.reply_edit
+                                } else {
+                                    &mut s.orphan_edit
+                                }
+                            })
+                            .on_submit(move |s: &mut State, _tx| dispatch_sub_submit(s)),
+                    ),
+            );
+        if is_running && !parent_id_stop.is_empty() {
+            bar = bar.child(
+                row()
+                    .key(format!("sub-reply-stop-{pane_idx}-{tab_idx}"))
+                    .role("button")
+                    .label(stop_lbl)
+                    .focusable(true)
+                    .h(32.0)
+                    .px(10.0)
+                    .radius(8.0)
+                    .center()
+                    .fill(d.error_bg)
+                    .border(0.6, d.error.alpha(0.35))
+                    .child(text(stop_lbl).font(type_t11(500.0)).color(d.error))
+                    .on_press(move |s: &mut State| {
+                        s.send(Cmd::SubagentInterrupt {
+                            parent_session_id: parent_id_stop.clone(),
+                            child_session_id: child_stop.clone(),
+                        });
+                    }),
+            );
+        }
+        bar = bar.child(
+            row()
+                .key(format!("sub-reply-send-{pane_idx}-{tab_idx}"))
+                .role("button")
+                .label(send_lbl)
+                .focusable(can_send_reply)
+                .h(32.0)
+                .px(12.0)
+                .radius(8.0)
+                .center()
+                .fill(if can_send_reply { d.blue } else { d.blue.alpha(0.35) })
+                .child(text(send_lbl).font(type_t11(500.0)).color(d.inverted_fg))
+                .on_press(dispatch_sub_reply),
+        );
+        result_col = result_col.child(bar);
+    }
+    result_col.into()
 }
 
 fn submit_browser_url(s: &mut State, pane_idx: usize, tab_idx: usize) {
@@ -2566,6 +2802,24 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
     }
 
     if let Some(pop_note) = &b.popup_notice {
+        let display_note = if let Some(msg) = pop_note.strip_prefix("dialog:") {
+            let trimmed = msg.trim();
+            if crate::i18n::is_en(&s.locale) {
+                if trimmed.is_empty() {
+                    "Blocked page dialog".to_string()
+                } else {
+                    format!("Blocked page dialog: {trimmed}")
+                }
+            } else if trimmed.is_empty() {
+                "已拦截页面对话框".to_string()
+            } else {
+                format!("已拦截页面对话框：{trimmed}")
+            }
+        } else if crate::i18n::is_en(&s.locale) {
+            format!("Blocked popup: {pop_note}")
+        } else {
+            format!("已拦截弹窗：{pop_note}")
+        };
         body = body.child(
             row()
                 .w_full()
@@ -2577,11 +2831,7 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
                 .border_sides([0.0, 0.0, 0.8, 0.0], d.border_l1)
                 .child(icon(&icons::SHIELD, 12.0).color(d.secondary))
                 .child(
-                    text(if crate::i18n::is_en(&s.locale) {
-                        format!("Blocked: {pop_note}")
-                    } else {
-                        format!("已拦截：{pop_note}")
-                    })
+                    text(display_note)
                     .font(type_t11(400.0))
                     .color(d.secondary)
                     .grow(1.0)
@@ -2920,7 +3170,8 @@ fn pane_view(
     let active_tab_idx = pane.active_tab.min(pane.tabs.len().saturating_sub(1));
     let is_active_pane = st.active_pane == pane_idx;
     let is_split = st.panes.len() > 1;
-    let max_tab_w = if is_split { 128.0 } else { 164.0 };
+    let max_tab_w = if is_split { 108.0 } else { 156.0 };
+    let min_tab_w = if is_split { 54.0 } else { 68.0 };
     let has_guide = pane.tabs.iter().any(|t| matches!(t.panel, DockPanelKind::Guide));
 
     let mut tabs_row = row()
@@ -2930,6 +3181,7 @@ fn pane_view(
         .h(34.0)
         .gap(3.0)
         .center_y()
+        .clip_rounded(0.0)
         .scroll_x();
     for (ti, tab) in pane.tabs.iter().enumerate() {
         let on = ti == active_tab_idx;
@@ -3043,7 +3295,7 @@ fn pane_view(
 
         let mut tab_pill = row()
             .key(wrap_key)
-            .min_w(72.0)
+            .min_w(min_tab_w)
             .max_w(max_tab_w)
             .h(26.0)
             .pr(if show_close { 4.0 } else { 0.0 })
@@ -3204,7 +3456,7 @@ fn pane_view(
             .child(
                 ctrl_btn(
                     format!("rdock-collapse-{pane_idx}"),
-                    &icons::CLOSE,
+                    &icons::PANEL_RIGHT,
                     if en { "Collapse sidebar" } else { "收起侧边栏" },
                     false,
                     true,
@@ -3279,7 +3531,7 @@ pub(crate) fn right_sidebar_view(s: &State, layers: &mut Vec<El>) -> El {
             .on_drag(move |s: &mut State, drag: &mut Drag, _tx| {
                 let Some(sid) = s.selected.clone() else { return };
                 let dock_w = if s.right_dock.get(&sid).is_some_and(|x| x.fullscreen) {
-                    900.0
+                    s.window_width.max(400.0)
                 } else {
                     s.right_dock.width.max(300.0)
                 };
@@ -3417,5 +3669,50 @@ mod tests {
         assert!(validate_browser_url("data:text/html,hi", None).is_err());
         assert!(validate_browser_url("https://user:pass@example.com", None).is_err());
         assert!(validate_browser_url("http://127.0.0.1:57346/foo", Some("http://127.0.0.1:57346")).is_err());
+    }
+
+    #[test]
+    fn dock_tab_titles_match_official_locale() {
+        let files = DockTab { id: 1, panel: DockPanelKind::Files };
+        assert_eq!(files.title_for("zh"), "文件");
+        assert_eq!(files.title_for("en"), "Files");
+
+        let plan_named = DockTab {
+            id: 2,
+            panel: DockPanelKind::Plan(PlanPreviewState {
+                title: "Refactor".into(),
+                markdown: String::new(),
+            }),
+        };
+        assert_eq!(plan_named.title_for("zh"), "Refactor");
+        assert_eq!(plan_named.title_for("en"), "Refactor");
+
+        let plan_empty = DockTab {
+            id: 3,
+            panel: DockPanelKind::Plan(PlanPreviewState {
+                title: String::new(),
+                markdown: String::new(),
+            }),
+        };
+        assert_eq!(plan_empty.title_for("zh"), "计划");
+        assert_eq!(plan_empty.title_for("en"), "Plan");
+
+        let term_empty = DockTab {
+            id: 4,
+            panel: DockPanelKind::Terminal(TerminalTabState::new("t1".into(), "a1".into(), None)),
+        };
+        assert_eq!(term_empty.title_for("zh"), "终端");
+        assert_eq!(term_empty.title_for("en"), "Terminal");
+
+        let term_named = DockTab {
+            id: 5,
+            panel: DockPanelKind::Terminal(TerminalTabState::new(
+                "t2".into(),
+                "a2".into(),
+                Some(TerminalShell { path: "pwsh.exe".into(), args: vec![], name: "PowerShell 7".into() }),
+            )),
+        };
+        assert_eq!(term_named.title_for("zh"), "PowerShell 7");
+        assert_eq!(term_named.title_for("en"), "PowerShell 7");
     }
 }

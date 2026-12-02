@@ -253,7 +253,7 @@ fn ensure_chromium(inner: &Arc<Mutex<EngineInner>>) -> Result<(u16, String), Str
     }
 
     let bin = find_chromium_binary().ok_or_else(|| {
-        "未检测到 Microsoft Edge 或 Google Chrome，无法启动内嵌浏览器内核。".to_string()
+        "Microsoft Edge or Google Chrome not found; embedded browser unavailable.".to_string()
     })?;
 
     let profile_dir = std::env::temp_dir().join(format!("dsh-browser-profile-{}", std::process::id()));
@@ -281,11 +281,11 @@ fn ensure_chromium(inner: &Arc<Mutex<EngineInner>>) -> Result<(u16, String), Str
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("启动无头浏览器失败（{}）：{e}", bin.display()))?;
+        .map_err(|e| format!("Failed to launch headless browser ({}): {e}", bin.display()))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| "浏览器 stderr 不可用".to_string())?;
+        .ok_or_else(|| "Browser stderr unavailable".to_string())?;
 
     let (ws_tx, ws_rx) = mpsc::channel::<String>();
     thread::spawn(move || {
@@ -308,7 +308,7 @@ fn ensure_chromium(inner: &Arc<Mutex<EngineInner>>) -> Result<(u16, String), Str
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_dir_all(&profile_dir);
-            return Err("等待 Chromium DevTools 端口超时。".to_string());
+            return Err("Timed out waiting for Chromium DevTools port.".to_string());
         }
     };
 
@@ -317,7 +317,7 @@ fn ensure_chromium(inner: &Arc<Mutex<EngineInner>>) -> Result<(u16, String), Str
         .or_else(|| browser_ws.strip_prefix("ws://localhost:"))
         .and_then(|rest| rest.split('/').next())
         .and_then(|p| p.parse::<u16>().ok())
-        .ok_or_else(|| format!("无法解析 DevTools URL: {browser_ws}"))?;
+        .ok_or_else(|| format!("Invalid DevTools URL: {browser_ws}"))?;
 
     if let Ok(mut guard) = inner.lock() {
         if let Some(old) = guard.proc.as_mut()
@@ -340,14 +340,14 @@ fn ensure_chromium(inner: &Arc<Mutex<EngineInner>>) -> Result<(u16, String), Str
 
 fn create_page_target(port: u16, browser_ws: &str) -> Result<String, String> {
     let (mut ws, _) =
-        tungstenite::connect(browser_ws).map_err(|e| format!("连接浏览器控制通道失败：{e}"))?;
+        tungstenite::connect(browser_ws).map_err(|e| format!("Failed to connect browser CDP channel: {e}"))?;
     let req = json!({
         "id": 1,
         "method": "Target.createTarget",
         "params": { "url": "about:blank" }
     });
     ws.send(Message::Text(req.to_string().into()))
-        .map_err(|e| format!("发送 Target.createTarget 失败：{e}"))?;
+        .map_err(|e| format!("Failed to send Target.createTarget: {e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
@@ -369,14 +369,14 @@ fn create_page_target(port: u16, browser_ws: &str) -> Result<String, String> {
                         .and_then(|e| e.get("message"))
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
-                    return Err(format!("创建页面失败（port {port}）：{err}"));
+                    return Err(format!("Failed to create page target (port {port}): {err}"));
                 }
             }
             Ok(_) => {}
-            Err(e) => return Err(format!("读取 createTarget 响应失败：{e}")),
+            Err(e) => return Err(format!("Failed to read createTarget response: {e}")),
         }
     }
-    Err("创建浏览器页面超时。".to_string())
+    Err("Timed out creating browser page target.".to_string())
 }
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(100);
@@ -443,7 +443,7 @@ fn run_tab_worker(
             emit(
                 &event_tx,
                 &waker,
-                BrowserEvent::Error { tab_id, message: format!("连接页面 CDP 失败：{e}") },
+                BrowserEvent::Error { tab_id, message: format!("Failed to connect page CDP: {e}") },
             );
             return;
         }
@@ -458,8 +458,10 @@ fn run_tab_worker(
     let mut cur_dpr: f32 = 1.0;
     let mut frame_seq: u64 = 1;
     let mut hist_reqs: HashMap<u64, PendingHistAction> = HashMap::new();
+    let mut nav_reqs: HashMap<u64, String> = HashMap::new();
 
     send_cdp(&mut ws, "Page.enable", json!({}));
+    send_cdp(&mut ws, "Network.enable", json!({}));
     send_cdp(&mut ws, "Runtime.enable", json!({}));
     send_cdp(&mut ws, "Target.setDiscoverTargets", json!({"discover": true}));
     send_cdp(
@@ -488,13 +490,15 @@ fn run_tab_worker(
                 }
                 BrowserCmd::Navigate(url) => {
                     emit(&event_tx, &waker, BrowserEvent::Loading { tab_id, loading: true });
-                    send_cdp(&mut ws, "Page.navigate", json!({"url": url}));
+                    let id = send_cdp(&mut ws, "Page.navigate", json!({"url": url}));
+                    nav_reqs.insert(id, url);
                 }
                 BrowserCmd::SetHtml(html) => {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(html.as_bytes());
                     let data_url = format!("data:text/html;charset=utf-8;base64,{b64}");
                     emit(&event_tx, &waker, BrowserEvent::Loading { tab_id, loading: true });
-                    send_cdp(&mut ws, "Page.navigate", json!({"url": data_url}));
+                    let id = send_cdp(&mut ws, "Page.navigate", json!({"url": data_url}));
+                    nav_reqs.insert(id, "html".to_string());
                 }
                 BrowserCmd::Back => {
                     let id = send_cdp(&mut ws, "Page.getNavigationHistory", json!({}));
@@ -640,6 +644,40 @@ fn run_tab_worker(
                         continue;
                     };
                     if let Some(rid) = v.get("id").and_then(Value::as_u64) {
+                        if let Some(_nav_url) = nav_reqs.remove(&rid) {
+                            if let Some(err_txt) = v
+                                .get("result")
+                                .and_then(|r| r.get("errorText"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                emit(&event_tx, &waker, BrowserEvent::Loading { tab_id, loading: false });
+                                emit(
+                                    &event_tx,
+                                    &waker,
+                                    BrowserEvent::Error {
+                                        tab_id,
+                                        message: err_txt.to_string(),
+                                    },
+                                );
+                            } else if let Some(err_msg) = v
+                                .get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                emit(&event_tx, &waker, BrowserEvent::Loading { tab_id, loading: false });
+                                emit(
+                                    &event_tx,
+                                    &waker,
+                                    BrowserEvent::Error {
+                                        tab_id,
+                                        message: err_msg.to_string(),
+                                    },
+                                );
+                            }
+                            continue;
+                        }
                         if let Some(act) = hist_reqs.remove(&rid)
                             && let Some(res) = v.get("result")
                         {
@@ -743,17 +781,30 @@ fn run_tab_worker(
                                 }
                             }
                         }
+                        "Network.loadingFailed" => {
+                            let is_doc = params.get("type").and_then(Value::as_str) == Some("Document");
+                            let canceled = params.get("canceled").and_then(Value::as_bool) == Some(true);
+                            if is_doc && !canceled {
+                                let err_txt = params
+                                    .get("errorText")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("net::ERR_FAILED")
+                                    .to_string();
+                                emit(&event_tx, &waker, BrowserEvent::Loading { tab_id, loading: false });
+                                emit(&event_tx, &waker, BrowserEvent::Error { tab_id, message: err_txt });
+                            }
+                        }
                         "Page.javascriptDialogOpening" => {
                             // Always dismiss JS dialogs in headless engine to prevent CDP deadlock
                             send_cdp(&mut ws, "Page.handleJavaScriptDialog", json!({"accept": false}));
                             if sandbox {
-                                let msg = params.get("message").and_then(Value::as_str).unwrap_or("对话框");
+                                let msg = params.get("message").and_then(Value::as_str).unwrap_or("");
                                 emit(
                                     &event_tx,
                                     &waker,
                                     BrowserEvent::PopupBlocked {
                                         tab_id,
-                                        url: format!("已拦截页面对话框：{msg}"),
+                                        url: format!("dialog:{msg}"),
                                     },
                                 );
                             }

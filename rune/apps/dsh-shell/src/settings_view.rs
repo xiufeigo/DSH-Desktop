@@ -2,8 +2,8 @@
 //! 快捷键速查弹窗（480×600 headless modal）、工作区目录浏览器弹窗（680×500 Miller 视图 + 原生兜底）。
 
 use crate::net::{
-    AccountStateDto, Cmd, ConfigurableProvider, CredentialStatus, DirPickerListing,
-    DiscoveredModel, SettingsNamespaceView, SettingsSnapshot, derive_key_ref,
+    AccountStateDto, AgentPresetInfo, Cmd, ConfigurableProvider, CredentialStatus, DirPickerEntry,
+    DirPickerListing, DiscoveredModel, SettingsNamespaceView, SettingsSnapshot, derive_key_ref,
     is_valid_credential_ref,
 };
 use crate::right_sidebar::text_edit_from;
@@ -21,6 +21,15 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
+pub(crate) struct CustomModelDraft {
+    pub(crate) id: TextEdit,
+    pub(crate) name: TextEdit,
+    pub(crate) context_window: TextEdit,
+    pub(crate) max_tokens: TextEdit,
+    pub(crate) supports_image: bool,
+}
+
+#[derive(Default)]
 pub(crate) struct SettingsUiState {
     pub(crate) snapshot: Option<SettingsSnapshot>,
     pub(crate) loading: bool,
@@ -32,6 +41,8 @@ pub(crate) struct SettingsUiState {
     pub(crate) edit_advanced_open: bool,
     pub(crate) api_key_edit: TextEdit,
     pub(crate) base_url_edit: TextEdit,
+    pub(crate) edit_display_name: TextEdit,
+    pub(crate) edit_api: String,
     pub(crate) discovered_models: Vec<DiscoveredModel>,
     pub(crate) discovering: bool,
     pub(crate) discover_err: Option<String>,
@@ -55,8 +66,8 @@ pub(crate) struct SettingsUiState {
     pub(crate) preset_details: HashMap<String, Result<String, String>>,
     pub(crate) preset_loading: HashSet<String>,
     pub(crate) llm_providers: Vec<(String, String)>,
-    pub(crate) custom_models: Vec<(TextEdit, TextEdit, TextEdit)>,
-    pub(crate) edit_models: Vec<(TextEdit, TextEdit, TextEdit)>,
+    pub(crate) custom_models: Vec<CustomModelDraft>,
+    pub(crate) edit_models: Vec<CustomModelDraft>,
     pub(crate) edit_models_provider: Option<String>,
     pub(crate) delete_provider_confirm: Option<(String, String)>,
     pub(crate) status_notice: Option<String>,
@@ -85,6 +96,7 @@ pub(crate) struct ShortcutsUiState {
     pub(crate) search_edit: TextEdit,
     pub(crate) recording_id: Option<String>,
     pub(crate) conflict_msg: Option<String>,
+    pub(crate) confirm_reset_all: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,7 +112,8 @@ pub(crate) struct DirPickerUiState {
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
     pub(crate) selected_path: String,
-    pub(crate) preview_children: Option<(String, Vec<String>)>,
+    pub(crate) preview_children: Option<(String, Vec<DirPickerEntry>)>,
+    pub(crate) preview_loading: bool,
     pub(crate) show_hidden: bool,
     pub(crate) editing_path: bool,
     pub(crate) path_edit: TextEdit,
@@ -118,6 +131,7 @@ impl Default for DirPickerUiState {
             error: None,
             selected_path: String::new(),
             preview_children: None,
+            preview_loading: false,
             show_hidden: false,
             editing_path: false,
             path_edit: TextEdit::default(),
@@ -225,6 +239,7 @@ impl State {
         self.dir_picker.editing_path = false;
         self.dir_picker.creating_folder = false;
         self.dir_picker.preview_children = None;
+        self.dir_picker.preview_loading = false;
         self.dir_picker.new_folder_edit = TextEdit::default();
         let seed = if target == DirPickerTarget::SetNewSessionCwd {
             self.new_session_cwd.text.trim().to_string()
@@ -389,7 +404,7 @@ impl State {
             .unwrap_or_else(|| "deepseek".to_string());
         self.settings_ui.selected_provider = sel.clone();
 
-        let (base_url, seed_models) = self
+        let (base_url, disp_name, api_proto, seed_models) = self
             .settings_ui
             .configurable_providers
             .iter()
@@ -407,6 +422,16 @@ impl State {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let dname = cur
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&p.display_name)
+                    .to_string();
+                let api_p = cur
+                    .get("api")
+                    .and_then(Value::as_str)
+                    .unwrap_or("openai-completions")
+                    .to_string();
                 let models = cur
                     .get("models")
                     .and_then(Value::as_array)
@@ -420,23 +445,36 @@ impl State {
                                     .and_then(Value::as_u64)
                                     .map(format_capacity_tokens)
                                     .unwrap_or_default();
+                                let mt = m
+                                    .get("maxTokens")
+                                    .and_then(Value::as_u64)
+                                    .map(format_capacity_tokens)
+                                    .unwrap_or_default();
+                                let img = m
+                                    .get("input")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("image")));
                                 if id.is_empty() && name.is_empty() && cw.is_empty() {
                                     None
                                 } else {
-                                    Some((
-                                        text_edit_from(id),
-                                        text_edit_from(name),
-                                        text_edit_from(&cw),
-                                    ))
+                                    Some(CustomModelDraft {
+                                        id: text_edit_from(id),
+                                        name: text_edit_from(name),
+                                        context_window: text_edit_from(&cw),
+                                        max_tokens: text_edit_from(&mt),
+                                        supports_image: img,
+                                    })
                                 }
                             })
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                Some((url, models))
+                Some((url, dname, api_p, models))
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| (String::new(), sel.clone(), "openai-completions".to_string(), Vec::new()));
         self.settings_ui.base_url_edit = text_edit_from(&base_url);
+        self.settings_ui.edit_display_name = text_edit_from(&disp_name);
+        self.settings_ui.edit_api = api_proto;
         self.settings_ui.api_key_edit = TextEdit::default();
         self.settings_ui.edit_models = seed_models;
         self.settings_ui.edit_models_provider = Some(sel);
@@ -484,22 +522,33 @@ pub(crate) fn parse_capacity_tokens(raw: &str) -> Option<u64> {
     }
 }
 
-pub(crate) fn serialize_custom_models(rows: &[(TextEdit, TextEdit, TextEdit)]) -> Vec<Value> {
+pub(crate) fn serialize_custom_models(rows: &[CustomModelDraft]) -> Vec<Value> {
     let mut out = Vec::new();
-    for (id_ed, name_ed, cw_ed) in rows {
-        let id = id_ed.text.trim();
+    for m in rows {
+        let id = m.id.text.trim();
         if id.is_empty() {
             continue;
         }
         let mut obj = serde_json::Map::new();
         obj.insert("id".into(), Value::String(id.to_string()));
-        let name = name_ed.text.trim();
+        let name = m.name.text.trim();
         if !name.is_empty() {
             obj.insert("name".into(), Value::String(name.to_string()));
         }
-        if let Some(cw) = parse_capacity_tokens(&cw_ed.text) {
+        if let Some(cw) = parse_capacity_tokens(&m.context_window.text) {
             obj.insert("contextWindow".into(), json!(cw));
         }
+        if let Some(mt) = parse_capacity_tokens(&m.max_tokens.text) {
+            obj.insert("maxTokens".into(), json!(mt));
+        }
+        obj.insert(
+            "input".into(),
+            if m.supports_image {
+                json!(["text", "image"])
+            } else {
+                json!(["text"])
+            },
+        );
         out.push(Value::Object(obj));
     }
     out
@@ -507,7 +556,7 @@ pub(crate) fn serialize_custom_models(rows: &[(TextEdit, TextEdit, TextEdit)]) -
 
 fn models_editor_block(
     prefix: &str,
-    models: &[(TextEdit, TextEdit, TextEdit)],
+    models: &[CustomModelDraft],
     locale: &str,
     d: Dsw,
     is_edit: bool,
@@ -532,7 +581,7 @@ fn models_editor_block(
                     d,
                 )
                 .on_press(move |s: &mut State| {
-                    let blank = (TextEdit::default(), TextEdit::default(), TextEdit::default());
+                    let blank = CustomModelDraft::default();
                     if is_edit {
                         s.settings_ui.edit_models.push(blank);
                     } else {
@@ -553,7 +602,7 @@ fn models_editor_block(
         );
         return box_col.into();
     }
-    for (idx, (id_ed, name_ed, cw_ed)) in models.iter().enumerate() {
+    for (idx, mdl) in models.iter().enumerate() {
         let cell = |key_s: String, ed: &TextEdit, ph: &'static str, w_grow: f32, fixed_w: Option<f32>, field: u8| {
             let mut wrap = row()
                 .h(30.0)
@@ -578,16 +627,18 @@ fn models_editor_block(
                             &mut s.settings_ui.custom_models
                         };
                         while vec.len() <= idx {
-                            vec.push((TextEdit::default(), TextEdit::default(), TextEdit::default()));
+                            vec.push(CustomModelDraft::default());
                         }
                         match field {
-                            0 => &mut vec[idx].0,
-                            1 => &mut vec[idx].1,
-                            _ => &mut vec[idx].2,
+                            0 => &mut vec[idx].id,
+                            1 => &mut vec[idx].name,
+                            2 => &mut vec[idx].context_window,
+                            _ => &mut vec[idx].max_tokens,
                         }
                     }),
             )
         };
+        let img_on = mdl.supports_image;
         box_col = box_col.child(
             row()
                 .w_full()
@@ -595,7 +646,7 @@ fn models_editor_block(
                 .center_y()
                 .child(cell(
                     format!("{prefix}-id-{idx}"),
-                    id_ed,
+                    &mdl.id,
                     if en { "Model ID" } else { "模型 ID" },
                     1.2,
                     None,
@@ -603,20 +654,56 @@ fn models_editor_block(
                 ))
                 .child(cell(
                     format!("{prefix}-name-{idx}"),
-                    name_ed,
-                    if en { "Display name (optional)" } else { "显示名（可选）" },
-                    1.0,
+                    &mdl.name,
+                    if en { "Name (opt)" } else { "显示名" },
+                    0.9,
                     None,
                     1,
                 ))
                 .child(cell(
                     format!("{prefix}-cw-{idx}"),
-                    cw_ed,
-                    if en { "Context 256K" } else { "上下文 256K" },
+                    &mdl.context_window,
+                    if en { "Ctx 256K" } else { "上下文 256K" },
                     0.0,
-                    Some(92.0),
+                    Some(82.0),
                     2,
                 ))
+                .child(cell(
+                    format!("{prefix}-mt-{idx}"),
+                    &mdl.max_tokens,
+                    if en { "MaxOut 8K" } else { "输出 8K" },
+                    0.0,
+                    Some(78.0),
+                    3,
+                ))
+                .child(
+                    row()
+                        .key(format!("{prefix}-img-{idx}"))
+                        .role("button")
+                        .label(if en { "Toggle image input" } else { "切换图像输入支持" })
+                        .focusable(true)
+                        .h(26.0)
+                        .px(7.0)
+                        .radius(8.0)
+                        .center()
+                        .fill(if img_on { d.blue_bg } else { d.layer_1 })
+                        .border(0.5, if img_on { d.blue } else { d.border_l3 })
+                        .child(
+                            text(if en { "Img" } else { "图像" })
+                                .font(type_t11(500.0))
+                                .color(if img_on { d.blue } else { d.tertiary }),
+                        )
+                        .on_press(move |s: &mut State| {
+                            let vec = if is_edit {
+                                &mut s.settings_ui.edit_models
+                            } else {
+                                &mut s.settings_ui.custom_models
+                            };
+                            if let Some(m) = vec.get_mut(idx) {
+                                m.supports_image = !m.supports_image;
+                            }
+                        }),
+                )
                 .child(
                     row()
                         .key(format!("{prefix}-del-{idx}"))
@@ -899,6 +986,43 @@ fn render_account_section(s: &State, d: Dsw) -> El {
         };
         let more_info_lbl = crate::i18n::tr(&s.locale, "更多账号信息", "Account details");
 
+        let platform_url = if usage_url.is_empty() {
+            "https://platform.deepseek.com".to_string()
+        } else if let Some(rest) = usage_url.strip_prefix("https://") {
+            let host = rest.split('/').next().unwrap_or("platform.deepseek.com");
+            format!("https://{host}")
+        } else if let Some(rest) = usage_url.strip_prefix("http://") {
+            let host = rest.split('/').next().unwrap_or("platform.deepseek.com");
+            format!("http://{host}")
+        } else {
+            usage_url.clone()
+        };
+        let usage_fallback = if usage_url.is_empty() {
+            "https://platform.deepseek.com/usage".to_string()
+        } else {
+            usage_url.clone()
+        };
+
+        let avatar_badge: El = if let Some(img) = s.account_avatar_img.as_ref().filter(|i| i.is_ready()) {
+            el().w(32.0)
+                .h(32.0)
+                .radius(16.0)
+                .clip_rounded(16.0)
+                .border(0.5, d.border_l2)
+                .pixels(img.pixels())
+                .into()
+        } else {
+            row()
+                .w(32.0)
+                .h(32.0)
+                .radius(16.0)
+                .center()
+                .fill(d.module_platform)
+                .border(0.5, d.border_l2)
+                .child(text(initial).font(type_xs13(500.0)).color(d.secondary))
+                .into()
+        };
+
         c = c.child(
             row()
                 .w_full()
@@ -910,16 +1034,7 @@ fn render_account_section(s: &State, d: Dsw) -> El {
                 .center_y()
                 .fill(d.layer_2)
                 .border(0.5, d.border_l4)
-                .child(
-                    row()
-                        .w(32.0)
-                        .h(32.0)
-                        .radius(16.0)
-                        .center()
-                        .fill(d.module_platform)
-                        .border(0.5, d.border_l2)
-                        .child(text(initial).font(type_xs13(500.0)).color(d.secondary)),
-                )
+                .child(avatar_badge)
                 .child(
                     col()
                         .grow(1.0)
@@ -942,7 +1057,7 @@ fn render_account_section(s: &State, d: Dsw) -> El {
                         .hover_fill(d.hover)
                         .child(text(more_info_lbl).font(type_xs13(400.0)).color(d.secondary))
                         .child(icon(&icons::RIGHT_UP, 12.0).color(d.secondary))
-                        .on_press(|_s: &mut State| open_in_browser("https://platform.deepseek.com")),
+                        .on_press(move |_s: &mut State| open_in_browser(&platform_url)),
                 ),
         );
 
@@ -950,7 +1065,13 @@ fn render_account_section(s: &State, d: Dsw) -> El {
             .map(|x| x.wallets.clone())
             .unwrap_or_default();
         let bonus_wallets: Vec<crate::net::AccountWalletDto> = st_opt
-            .map(|x| x.bonus_wallets.clone())
+            .map(|x| {
+                x.bonus_wallets
+                    .iter()
+                    .filter(|w| w.balance.trim().parse::<f64>().unwrap_or(0.0) > 0.0)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         let bal_available = !wallets.is_empty() || !s.account_balance.is_empty();
         let currency_sym = |c: &str| if c.eq_ignore_ascii_case("USD") { "$" } else { "¥" };
@@ -1036,7 +1157,7 @@ fn render_account_section(s: &State, d: Dsw) -> El {
                             .hover_fill(d.hover)
                             .child(text(platform_lbl).font(type_xs13(400.0)).color(d.blue))
                             .on_press(move |_s: &mut State| {
-                                open_in_browser("https://platform.deepseek.com/usage");
+                                open_in_browser(&usage_fallback);
                             })
                             .into()
                     }),
@@ -1291,7 +1412,7 @@ fn render_general_section(
     }
 
     // 2. 语言 (order 0)
-    let lang_label = if s.locale == "en" { "English" } else { "简体中文" };
+    let lang_label = if en { "English" } else { "简体中文" };
     let lang_ctrl = selector_pill_menu(
         "set-lang-menu",
         if en { "Interface language" } else { "界面语言" },
@@ -1521,6 +1642,9 @@ fn render_general_section(
         .on_press(|s: &mut State| {
             s.settings_ui.open_menu = None;
             s.shortcuts_ui.open = true;
+            s.shortcuts_ui.recording_id = None;
+            s.shortcuts_ui.conflict_msg = None;
+            s.shortcuts_ui.confirm_reset_all = false;
             s.shortcuts_ui.search_edit = TextEdit::default();
         });
     c = c.child(flat_divider_row(
@@ -1862,13 +1986,45 @@ fn render_models_section(
         );
     }
 
-    let prov_list: Vec<(String, String, String, Vec<String>, bool, Option<String>)> =
+    let snap_ref = s.settings_ui.snapshot.as_ref();
+    let is_provider_configured = |pid: &str, pns: &str, ppath: &[String], is_custom: bool| -> bool {
+        if is_custom
+            || s.settings_ui.editing_provider.as_deref() == Some(pid)
+            || (!pns.is_empty() && pns != "llm-pi-ai")
+        {
+            return true;
+        }
+        let cred_k = resolve_provider_cred_ref(pid, pns, ppath, snap_ref);
+        if s.settings_ui.credentials.get(&cred_k).is_some_and(|st| st.configured) {
+            return true;
+        }
+        if let Some(sn) = snap_ref
+            && let Some(ns) = sn.namespaces.get(pns)
+            && let Some(mut cur) = ns.user.as_ref()
+        {
+            let mut ok = true;
+            for seg in ppath {
+                if let Some(next) = cur.get(seg) {
+                    cur = next;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && !cur.is_null() {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut all_provs: Vec<(String, String, String, Vec<String>, bool, Option<String>)> =
         if !s.settings_ui.configurable_providers.is_empty() {
             s.settings_ui
                 .configurable_providers
                 .iter()
                 .map(|p| {
-                    let is_custom = p.settings_ns == "llm-pi-ai" || !p.declared;
+                    let is_custom = p.declared;
                     (
                         p.provider.clone(),
                         p.display_name.clone(),
@@ -1897,7 +2053,18 @@ fn render_models_section(
             Vec::new()
         };
 
-    let snap_ref = s.settings_ui.snapshot.as_ref();
+    let configured_provs: Vec<_> = all_provs
+        .iter()
+        .filter(|(pid, _, pns, ppath, is_custom, _)| {
+            is_provider_configured(pid, pns, ppath, *is_custom)
+        })
+        .cloned()
+        .collect();
+    let prov_list = if !configured_provs.is_empty() {
+        configured_provs
+    } else {
+        std::mem::take(&mut all_provs)
+    };
     let mut rows_col = col().w_full().gap(8.0).pt(6.0);
 
     for (pid, ptitle, pns, ppath, is_custom, perr) in prov_list {
@@ -1997,6 +2164,8 @@ fn render_models_section(
         {
             let pid_yes = pid.clone();
             let pns_yes = pns.clone();
+            let cred_del = cred_key.clone();
+            let del_unset_ok = !readonly_env && is_valid_credential_ref(&cred_del);
             card = card.child(
                 row()
                     .key(format!("mdl-del-confirm-{pid}"))
@@ -2051,6 +2220,9 @@ fn render_models_section(
                                     &pns_yes,
                                     json!([{"op": "unset", "path": ["providers", pid_yes.clone()]}]),
                                 );
+                                if del_unset_ok {
+                                    s.send(Cmd::UnsetCredential { cred_ref: cred_del.clone() });
+                                }
                                 if s.settings_ui.editing_provider.as_deref() == Some(pid_yes.as_str()) {
                                     s.settings_ui.editing_provider = None;
                                 }
@@ -2146,6 +2318,7 @@ fn render_models_section(
                                                 .placeholder(key_placeholder, d.caption)
                                                 .grow(1.0)
                                                 .min_w(0.0)
+                                                .secure()
                                                 .on_edit(|s: &mut State| &mut s.settings_ui.api_key_edit),
                                         ),
                                 )
@@ -2195,6 +2368,56 @@ fn render_models_section(
 
             if s.settings_ui.edit_advanced_open {
                 let api_url_lbl = crate::i18n::tr(&s.locale, "API 地址", "API base URL");
+                if is_custom {
+                    let edit_api_label = match s.settings_ui.edit_api.as_str() {
+                        "anthropic-messages" => "Anthropic Messages",
+                        "openai-responses" => "OpenAI Responses",
+                        _ => "OpenAI Chat Completions",
+                    };
+                    let edit_api_menu = selector_pill_menu(
+                        "mdl-edit-api-menu",
+                        if en { "API protocol" } else { "API 协议" },
+                        edit_api_label.to_string(),
+                        vec![
+                            ("openai-completions".into(), "OpenAI Chat Completions".into()),
+                            ("openai-responses".into(), "OpenAI Responses".into()),
+                            ("anthropic-messages".into(), "Anthropic Messages".into()),
+                        ],
+                        s.settings_ui.edit_api.clone(),
+                        s.settings_ui.open_menu.as_deref() == Some("mdl-edit-api-menu"),
+                        |s, val| s.settings_ui.edit_api = val,
+                        d,
+                        kit,
+                        popups,
+                    );
+                    ed = ed.child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                row()
+                                    .grow(1.0)
+                                    .h(34.0)
+                                    .px(10.0)
+                                    .radius(12.0)
+                                    .center_y()
+                                    .fill(d.layer_1)
+                                    .border(0.5, d.border_l4)
+                                    .child(
+                                        text_input(&s.settings_ui.edit_display_name, type_xs13(400.0))
+                                            .key("mdl-edit-disp-name")
+                                            .label(if en { "Display name" } else { "显示名称" })
+                                            .color(d.text)
+                                            .placeholder(if en { "Display name" } else { "显示名称" }, d.caption)
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .on_edit(|s: &mut State| &mut s.settings_ui.edit_display_name),
+                                    ),
+                            )
+                            .child(edit_api_menu),
+                    );
+                }
                 ed = ed.child(
                     col()
                         .w_full()
@@ -2251,7 +2474,7 @@ fn render_models_section(
                                             settings_ns: pns_disc.clone(),
                                             provider: Some(pid_disc.clone()),
                                             base_url: if url.is_empty() { None } else { Some(url) },
-                                            api: None,
+                                            api: is_custom.then(|| s.settings_ui.edit_api.clone()),
                                             api_key: if key.is_empty() { None } else { Some(key) },
                                         });
                                     }),
@@ -2292,18 +2515,22 @@ fn render_models_section(
                                         .settings_ui
                                         .edit_models
                                         .iter()
-                                        .map(|(id, _, _)| id.text.trim().to_string())
+                                        .map(|m| m.id.text.trim().to_string())
                                         .collect();
                                     let mut seen = existing;
                                     for dm in s.settings_ui.discovered_models.clone() {
                                         if !dm.id.is_empty() && seen.insert(dm.id.clone()) {
                                             let name = dm.name.unwrap_or_else(|| dm.id.clone());
                                             let cw = dm.context_window.map(format_capacity_tokens).unwrap_or_default();
-                                            s.settings_ui.edit_models.push((
-                                                text_edit_from(&dm.id),
-                                                text_edit_from(&name),
-                                                text_edit_from(&cw),
-                                            ));
+                                            let mt = dm.max_tokens.map(format_capacity_tokens).unwrap_or_default();
+                                            let img = dm.input_modalities.iter().any(|x| x == "image");
+                                            s.settings_ui.edit_models.push(CustomModelDraft {
+                                                id: text_edit_from(&dm.id),
+                                                name: text_edit_from(&name),
+                                                context_window: text_edit_from(&cw),
+                                                max_tokens: text_edit_from(&mt),
+                                                supports_image: img,
+                                            });
                                             added += 1;
                                         }
                                     }
@@ -2335,11 +2562,13 @@ fn render_models_section(
                         let dm_id = dm.id.clone();
                         let dm_name = dm.name.clone().unwrap_or_else(|| dm.id.clone());
                         let dm_cw = dm.context_window.map(format_capacity_tokens).unwrap_or_default();
+                        let dm_mt = dm.max_tokens.map(format_capacity_tokens).unwrap_or_default();
+                        let dm_img = dm.input_modalities.iter().any(|x| x == "image");
                         let already = s
                             .settings_ui
                             .edit_models
                             .iter()
-                            .any(|(id, _, _)| id.text.trim() == dm_id);
+                            .any(|m| m.id.text.trim() == dm_id);
                         disc_box = disc_box.child(
                             row()
                                 .w_full()
@@ -2379,12 +2608,14 @@ fn render_models_section(
                                     )
                                     .focusable(!already)
                                     .on_press(move |s: &mut State| {
-                                        if !s.settings_ui.edit_models.iter().any(|(id, _, _)| id.text.trim() == dm_id) {
-                                            s.settings_ui.edit_models.push((
-                                                text_edit_from(&dm_id),
-                                                text_edit_from(&dm_name),
-                                                text_edit_from(&dm_cw),
-                                            ));
+                                        if !s.settings_ui.edit_models.iter().any(|m| m.id.text.trim() == dm_id) {
+                                            s.settings_ui.edit_models.push(CustomModelDraft {
+                                                id: text_edit_from(&dm_id),
+                                                name: text_edit_from(&dm_name),
+                                                context_window: text_edit_from(&dm_cw),
+                                                max_tokens: text_edit_from(&dm_mt),
+                                                supports_image: dm_img,
+                                            });
                                         }
                                     }),
                                 ),
@@ -2422,6 +2653,19 @@ fn render_models_section(
                                     } else {
                                         json!({"op": "set", "path": full_path, "value": url})
                                     }];
+                                    if is_custom {
+                                        let disp = s.settings_ui.edit_display_name.text.trim().to_string();
+                                        let mut dn_path = ppath_save.clone();
+                                        dn_path.push("displayName".to_string());
+                                        if disp.is_empty() {
+                                            ops.push(json!({"op": "unset", "path": dn_path}));
+                                        } else {
+                                            ops.push(json!({"op": "set", "path": dn_path, "value": disp}));
+                                        }
+                                        let mut api_path = ppath_save.clone();
+                                        api_path.push("api".to_string());
+                                        ops.push(json!({"op": "set", "path": api_path, "value": s.settings_ui.edit_api.clone()}));
+                                    }
                                     let had_models = s
                                         .settings_ui
                                         .snapshot
@@ -2529,25 +2773,55 @@ fn render_models_section(
         add_card = add_card.child(seg);
 
         if is_third {
-            let third_parties = vec![
-                ("openai".to_string(), "OpenAI".to_string()),
-                ("anthropic".to_string(), "Anthropic".to_string()),
-                ("google".to_string(), "Google Gemini".to_string()),
-                ("stepfun".to_string(), "StepFun".to_string()),
-                ("minimax-cn".to_string(), "MiniMax CN".to_string()),
-                ("kimi-coding".to_string(), "Kimi Coding".to_string()),
-            ];
+            let mut third_parties: Vec<(String, String)> = s
+                .settings_ui
+                .configurable_providers
+                .iter()
+                .filter(|p| {
+                    !p.declared
+                        && p.settings_ns == "llm-pi-ai"
+                        && !is_provider_configured(&p.provider, &p.settings_ns, &p.settings_path, false)
+                })
+                .map(|p| (p.provider.clone(), p.display_name.clone()))
+                .collect();
+            if third_parties.is_empty() && s.settings_ui.configurable_providers.is_empty() {
+                third_parties = vec![
+                    ("openai".to_string(), "OpenAI".to_string()),
+                    ("anthropic".to_string(), "Anthropic".to_string()),
+                    ("google".to_string(), "Google Gemini".to_string()),
+                    ("stepfun".to_string(), "StepFun".to_string()),
+                    ("minimax-cn".to_string(), "MiniMax CN".to_string()),
+                    ("kimi-coding".to_string(), "Kimi Coding".to_string()),
+                ];
+            }
+            let selected_tp = if third_parties
+                .iter()
+                .any(|(id, _)| id == &s.settings_ui.custom_third_party_provider)
+            {
+                s.settings_ui.custom_third_party_provider.clone()
+            } else {
+                third_parties
+                    .first()
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_else(|| s.settings_ui.custom_third_party_provider.clone())
+            };
             let cur_tp_lbl = third_parties
                 .iter()
-                .find(|(id, _)| id == &s.settings_ui.custom_third_party_provider)
+                .find(|(id, _)| id == &selected_tp)
                 .map(|(_, l)| l.clone())
-                .unwrap_or_else(|| s.settings_ui.custom_third_party_provider.clone());
+                .unwrap_or_else(|| {
+                    if third_parties.is_empty() {
+                        if en { "All providers configured" } else { "所有提供商已配置" }.to_string()
+                    } else {
+                        selected_tp.clone()
+                    }
+                });
             let tp_sel = selector_pill_menu(
                 "mdl-add-tp-menu",
                 if en { "Select 3rd-party provider" } else { "选择第三方提供商" },
                 cur_tp_lbl,
                 third_parties,
-                s.settings_ui.custom_third_party_provider.clone(),
+                selected_tp.clone(),
                 s.settings_ui.open_menu.as_deref() == Some("mdl-add-tp-menu"),
                 |s, val| s.settings_ui.custom_third_party_provider = val,
                 d,
@@ -2555,6 +2829,7 @@ fn render_models_section(
                 popups,
             );
             let tp_key_lbl = crate::i18n::tr(&s.locale, "API 密钥", "API key");
+            let selected_tp_save = selected_tp.clone();
             add_card = add_card
                 .child(
                     row()
@@ -2584,6 +2859,7 @@ fn render_models_section(
                                 )
                                 .grow(1.0)
                                 .min_w(0.0)
+                                .secure()
                                 .on_edit(|s: &mut State| &mut s.settings_ui.custom_key_edit),
                         ),
                 )
@@ -2598,23 +2874,44 @@ fn render_models_section(
                         )
                         .child(
                             btn_md("mdl-3p-save".into(), if en { "Save key" } else { "保存密钥" }, true, d).on_press(
-                                |s: &mut State| {
-                                    let pid = s.settings_ui.custom_third_party_provider.clone();
+                                move |s: &mut State| {
+                                    let pid = selected_tp_save.clone();
                                     let key = s.settings_ui.custom_key_edit.text.trim().to_string();
-                                    if key.is_empty() {
+                                    if pid.is_empty() || key.is_empty() {
                                         s.settings_ui.status_notice = Some(
                                             crate::i18n::tr(&s.locale, "请输入 API 密钥", "Enter an API key")
                                                 .to_string(),
                                         );
                                         return;
                                     }
+                                    let (pns, ppath) = s
+                                        .settings_ui
+                                        .configurable_providers
+                                        .iter()
+                                        .find(|p| p.provider == pid)
+                                        .map(|p| (p.settings_ns.clone(), p.settings_path.clone()))
+                                        .unwrap_or_else(|| ("llm-pi-ai".to_string(), vec!["providers".into(), pid.clone()]));
                                     let cred_ref = resolve_provider_cred_ref(
                                         &pid,
-                                        &format!("llm-{pid}"),
-                                        &[],
+                                        &pns,
+                                        &ppath,
                                         s.settings_ui.snapshot.as_ref(),
                                     );
-                                    s.send(Cmd::SetCredential { cred_ref, value: key });
+                                    s.send(Cmd::SetCredential {
+                                        cred_ref: cred_ref.clone(),
+                                        value: key,
+                                    });
+                                    if pns == "llm-pi-ai" {
+                                        s.mutate_host_setting(
+                                            "llm-pi-ai",
+                                            json!([{
+                                                "op": "set",
+                                                "path": ["providers", pid.clone()],
+                                                "value": {"apiKeyEnv": cred_ref}
+                                            }]),
+                                        );
+                                        s.send(Cmd::ListConfigurableProviders);
+                                    }
                                     s.settings_ui.custom_key_edit = TextEdit::default();
                                     s.settings_ui.custom_provider_open = false;
                                 },
@@ -2735,6 +3032,7 @@ fn render_models_section(
                                         .placeholder(crate::i18n::tr(&s.locale, "API Key（可选）", "API Key (optional)"), d.caption)
                                         .grow(1.0)
                                         .min_w(0.0)
+                                        .secure()
                                         .on_edit(|s: &mut State| &mut s.settings_ui.custom_key_edit),
                                 ),
                         ),
@@ -2770,54 +3068,97 @@ fn render_models_section(
                             .on_press(|s: &mut State| {
                                 let pid = s.settings_ui.custom_id_edit.text.trim().to_string();
                                 let url = s.settings_ui.custom_url_edit.text.trim().to_string();
-                                if pid.is_empty() || url.is_empty() {
+                                let id_ok = !pid.is_empty()
+                                    && pid
+                                        .as_bytes()
+                                        .first()
+                                        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                                    && pid
+                                        .bytes()
+                                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+                                if !id_ok {
                                     s.settings_ui.status_notice = Some(
                                         crate::i18n::tr(
                                             &s.locale,
-                                            "请填写 Provider ID 和 API 地址",
-                                            "Enter Provider ID and API base URL",
+                                            "Provider ID 须以小写字母或数字开头，仅含小写字母、数字和连字符（-）",
+                                            "Provider ID must start with a lowercase letter or digit and contain only [a-z0-9-]",
                                         )
                                         .to_string(),
                                     );
                                     return;
                                 }
-                                    let disp = if s.settings_ui.custom_name_edit.text.trim().is_empty() {
-                                        pid.clone()
-                                    } else {
-                                        s.settings_ui.custom_name_edit.text.trim().to_string()
-                                    };
-                                    let api = s.settings_ui.custom_api.clone();
-                                    let env_ref = derive_key_ref(&pid);
-                                    let models = serialize_custom_models(&s.settings_ui.custom_models);
-                                    s.mutate_host_setting(
-                                        "llm-pi-ai",
-                                        json!([{
-                                            "op": "set",
-                                            "path": ["providers", pid.clone()],
-                                            "value": {
-                                                "displayName": disp,
-                                                "baseURL": url,
-                                                "api": api,
-                                                "apiKeyEnv": env_ref,
-                                                "declared": false,
-                                                "models": models
-                                            }
-                                        }]),
+                                if s.settings_ui
+                                    .configurable_providers
+                                    .iter()
+                                    .any(|p| p.provider == pid)
+                                {
+                                    s.settings_ui.status_notice = Some(
+                                        crate::i18n::tr(
+                                            &s.locale,
+                                            "Provider ID 已存在，请更换名称或直接编辑现有提供商",
+                                            "Provider ID already exists; choose a different ID or edit the existing entry",
+                                        )
+                                        .to_string(),
                                     );
-                                    let key = s.settings_ui.custom_key_edit.text.trim().to_string();
-                                    if !key.is_empty() {
-                                        s.send(Cmd::SetCredential {
-                                            cred_ref: env_ref,
-                                            value: key,
-                                        });
-                                    }
-                                    s.settings_ui.custom_models.clear();
-                                    s.settings_ui.custom_provider_open = false;
-                                    s.settings_ui.editing_provider = Some(pid.clone());
-                                    s.settings_ui.selected_provider = pid;
-                                    s.send(Cmd::ListConfigurableProviders);
-                                },
-                            ),
+                                    return;
+                                }
+                                if !url.starts_with("http://") && !url.starts_with("https://") {
+                                    s.settings_ui.status_notice = Some(
+                                        crate::i18n::tr(
+                                            &s.locale,
+                                            "请填写以 http:// 或 https:// 开头的完整 API 地址",
+                                            "API base URL must start with http:// or https://",
+                                        )
+                                        .to_string(),
+                                    );
+                                    return;
+                                }
+                                let models = serialize_custom_models(&s.settings_ui.custom_models);
+                                if models.is_empty() {
+                                    s.settings_ui.status_notice = Some(
+                                        crate::i18n::tr(
+                                            &s.locale,
+                                            "请至少添加一个模型 ID",
+                                            "Add at least one model ID before creating the provider",
+                                        )
+                                        .to_string(),
+                                    );
+                                    return;
+                                }
+                                let disp = if s.settings_ui.custom_name_edit.text.trim().is_empty() {
+                                    pid.clone()
+                                } else {
+                                    s.settings_ui.custom_name_edit.text.trim().to_string()
+                                };
+                                let api = s.settings_ui.custom_api.clone();
+                                let env_ref = derive_key_ref(&pid);
+                                s.mutate_host_setting(
+                                    "llm-pi-ai",
+                                    json!([{
+                                        "op": "set",
+                                        "path": ["providers", pid.clone()],
+                                        "value": {
+                                            "displayName": disp,
+                                            "baseURL": url,
+                                            "api": api,
+                                            "apiKeyEnv": env_ref,
+                                            "models": models
+                                        }
+                                    }]),
+                                );
+                                let key = s.settings_ui.custom_key_edit.text.trim().to_string();
+                                if !key.is_empty() {
+                                    s.send(Cmd::SetCredential {
+                                        cred_ref: env_ref,
+                                        value: key,
+                                    });
+                                }
+                                s.settings_ui.custom_models.clear();
+                                s.settings_ui.custom_provider_open = false;
+                                s.settings_ui.editing_provider = Some(pid.clone());
+                                s.settings_ui.selected_provider = pid;
+                                s.send(Cmd::ListConfigurableProviders);
+                            }),
                         ),
                 );
         }
@@ -2839,6 +3180,7 @@ struct InventoryCardModel {
     source_desc: String,
     config_state: String,
     run_state: String,
+    jump_presets: bool,
 }
 
 fn render_inventory_grid(
@@ -2956,6 +3298,22 @@ fn render_inventory_grid(
                                 .child(text(v).font(type_xxs12(400.0)).color(d.secondary).grow(1.0).min_w(0.0).wrap()),
                         );
                     }
+                }
+                if item.jump_presets {
+                    let jump_lbl = crate::i18n::tr(locale, "前往 Agent 预设查看", "View in Agent presets");
+                    details = details.child(
+                        row().w_full().pt(2.0).child(
+                            chip_btn(
+                                format!("inv-jump-preset-{}", item.key_id),
+                                jump_lbl.into(),
+                                false,
+                                d,
+                            )
+                            .on_press(|s: &mut State| {
+                                s.settings_nav = "Agent 预设".to_string();
+                            }),
+                        ),
+                    );
                 }
                 card = card.child(details);
             }
@@ -3143,6 +3501,7 @@ fn render_plugins_settings_section(
                     run_state: r.fiber_phase.clone().unwrap_or_else(|| {
                         if en { "Running" } else { "运行中" }.into()
                     }),
+                    jump_presets: false,
                 });
             }
         }
@@ -3230,8 +3589,17 @@ fn render_plugins_settings_section(
         if p.error.is_some() {
             fail_count += 1;
         }
+        let preset_uses_entry = inv.agent_presets.iter().any(|ap| {
+            ap.rows.iter().any(|r| {
+                r.enabled != "false"
+                    && (r.entry_id.as_deref() == Some(p.entry_id.as_str())
+                        || r.module_name == p.module_name)
+            })
+        });
         let status_pill = if p.error.is_some() {
             Some((if en { "Failed" } else { "启动失败" }.into(), d.error_bg, d.error))
+        } else if !p.enabled && preset_uses_entry {
+            Some((if en { "Enabled by preset" } else { "由预设启用" }.into(), d.blue_bg, d.blue))
         } else if !p.enabled {
             Some((if en { "Disabled" } else { "已停用" }.into(), d.module_platform, d.secondary))
         } else {
@@ -3247,6 +3615,8 @@ fn render_plugins_settings_section(
             source_desc: if en { "Global inventory" } else { "全局清单" }.into(),
             config_state: if p.enabled {
                 if en { "Enabled" } else { "已启用" }.into()
+            } else if preset_uses_entry {
+                if en { "Enabled by preset" } else { "由预设启用" }.into()
             } else {
                 if en { "Disabled" } else { "已停用" }.into()
             },
@@ -3259,6 +3629,7 @@ fn render_plugins_settings_section(
             } else {
                 if en { "Disabled" } else { "已停用" }.into()
             },
+            jump_presets: !p.enabled && preset_uses_entry,
         });
     }
 
@@ -3333,7 +3704,7 @@ fn render_plugins_settings_section(
 // ── 5. Agent 预设 (dsh-client-ui-agent-preset) ──
 
 fn render_preset_cards_grid(
-    items: &[(String, String, String, bool)],
+    items: &[AgentPresetInfo],
     builtin: bool,
     selected_default: Option<&str>,
     s: &State,
@@ -3343,10 +3714,15 @@ fn render_preset_cards_grid(
     let mut grid = col().w_full().gap(12.0);
     for pair in items.chunks(2) {
         let mut r = row().w_full().gap(12.0);
-        for (id, name, raw_desc, is_def) in pair {
+        for p in pair {
+            let id = &p.id;
+            let name = &p.name;
+            let raw_desc = &p.description;
+            let is_def = p.is_default;
+            let is_broken = p.broken.is_some();
             let (title, loc_desc) = preset_display_in(id, name, &s.locale);
             let desc = if !loc_desc.is_empty() { loc_desc } else { raw_desc.clone() };
-            let effective_def = selected_default.map(|x| x == id.as_str()).unwrap_or(*is_def);
+            let effective_def = !is_broken && selected_default.map(|x| x == id.as_str()).unwrap_or(is_def);
             let expanded = s.settings_ui.preset_expanded.as_deref() == Some(id.as_str());
             let id_def = id.clone();
             let id_exp = id.clone();
@@ -3361,57 +3737,76 @@ fn render_preset_cards_grid(
                 .fill(if effective_def { d.module_platform } else { d.layer_2 })
                 .border(
                     if effective_def { 1.0 } else { 0.5 },
-                    if effective_def { d.selected_border } else { d.border_l4 },
+                    if is_broken {
+                        d.error.alpha(0.45)
+                    } else if effective_def {
+                        d.selected_border
+                    } else {
+                        d.border_l4
+                    },
                 );
 
-            let top_main = col()
+            let mut badge_row = row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(text(title.clone()).font(type_s14(600.0)).color(d.text));
+            if is_broken {
+                badge_row = badge_row.child(
+                    row()
+                        .px(8.0)
+                        .py(2.0)
+                        .radius(10.0)
+                        .fill(d.error_bg)
+                        .child(text(if en { "Broken" } else { "异常" }).font(type_t11(500.0)).color(d.error)),
+                );
+            } else if effective_def {
+                badge_row = badge_row.child(
+                    row()
+                        .px(8.0)
+                        .py(2.0)
+                        .radius(10.0)
+                        .fill(d.brand_primary)
+                        .child(
+                            text(if en { "Default for new tasks" } else { "新任务默认" })
+                                .font(type_t11(500.0))
+                                .color(d.inverted_fg),
+                        ),
+                );
+            } else {
+                badge_row = badge_row.child(
+                    row()
+                        .px(8.0)
+                        .py(2.0)
+                        .radius(10.0)
+                        .border(0.5, d.border_l4)
+                        .child(
+                            text(if builtin {
+                                if en { "Built-in" } else { "内置" }
+                            } else if en {
+                                "Custom"
+                            } else {
+                                "自定义"
+                            })
+                            .font(type_t11(500.0))
+                            .color(d.tertiary),
+                        ),
+                );
+            }
+            badge_row = badge_row
+                .child(spacer())
+                .child(text(id.clone()).font(mono_style(11.0, 14.0)).color(d.tertiary));
+
+            let mut top_main = col()
                 .role("button")
                 .label(if en { format!("Set default: {title}") } else { format!("设为默认：{title}") })
-                .focusable(true)
+                .focusable(!is_broken)
                 .w_full()
                 .px(16.0)
                 .pt(14.0)
                 .pb(12.0)
                 .gap(10.0)
-                .hover_fill(d.hover)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(text(title.clone()).font(type_s14(600.0)).color(d.text))
-                        .child(if effective_def {
-                            row()
-                                .px(8.0)
-                                .py(2.0)
-                                .radius(10.0)
-                                .fill(d.brand_primary)
-                                .child(
-                                    text(if en { "Default for new tasks" } else { "新任务默认" })
-                                        .font(type_t11(500.0))
-                                        .color(d.inverted_fg),
-                                )
-                        } else {
-                            row()
-                                .px(8.0)
-                                .py(2.0)
-                                .radius(10.0)
-                                .border(0.5, d.border_l4)
-                                .child(
-                                    text(if builtin {
-                                        if en { "Built-in" } else { "内置" }
-                                    } else if en {
-                                        "Custom"
-                                    } else {
-                                        "自定义"
-                                    })
-                                    .font(type_t11(500.0))
-                                    .color(d.tertiary),
-                                )
-                        })
-                        .child(spacer())
-                        .child(text(id.clone()).font(mono_style(11.0, 14.0)).color(d.tertiary)),
-                )
+                .child(badge_row)
                 .child(
                     text(if desc.is_empty() {
                         crate::i18n::tr(&s.locale, "标准工具配置与运行规则", "Standard tool configuration and rules")
@@ -3422,8 +3817,17 @@ fn render_preset_cards_grid(
                     .font(type_xs13(400.0))
                     .color(d.secondary)
                     .wrap(),
-                )
-                .on_press(move |s: &mut State| {
+                );
+            if let Some(err_msg) = &p.broken {
+                top_main = top_main.child(
+                    text(err_msg.clone())
+                        .font(type_t11(400.0))
+                        .color(d.error)
+                        .wrap(),
+                );
+            }
+            if !is_broken {
+                top_main = top_main.hover_fill(d.hover).on_press(move |s: &mut State| {
                     let rev = s
                         .settings_ui
                         .snapshot
@@ -3436,6 +3840,7 @@ fn render_preset_cards_grid(
                         expected_revision: rev,
                     });
                 });
+            }
 
             let guide_lbl = crate::i18n::tr(&s.locale, "模式说明", "Guide");
             card = card.child(top_main).child(
@@ -3608,7 +4013,7 @@ fn render_agent_presets_section(s: &State, d: Dsw) -> El {
     let mut builtin_list = Vec::new();
     let mut custom_list = Vec::new();
     for item in &s.agent_presets {
-        if matches!(item.0.as_str(), "standard" | "ptc" | "minimal" | "cordis") {
+        if matches!(item.id.as_str(), "standard" | "ptc" | "minimal" | "cordis") {
             builtin_list.push(item.clone());
         } else {
             custom_list.push(item.clone());
@@ -3663,14 +4068,34 @@ fn render_agent_presets_section(s: &State, d: Dsw) -> El {
                 .font(type_s14(400.0))
                 .color(d.secondary),
             )
-            .on_press(|s: &mut State| {
+            .on_press_tx(|s: &mut State, tx| {
                 s.settings_open = false;
+                let has_cordis = s.agent_presets.iter().any(|p| p.id == "cordis" && p.broken.is_none());
+                if has_cordis {
+                    s.staged_agent_preset = Some("cordis".to_string());
+                }
+                let cwd = s.current_cwd();
+                let on_blank = s
+                    .selected
+                    .as_ref()
+                    .is_some_and(|sid| s.sessions.iter().any(|x| &x.id == sid && x.blank));
+                if s.selected.is_some() && !on_blank {
+                    s.create_or_reuse_blank_session(cwd);
+                } else if let Some(sid) = s.selected.clone()
+                    && has_cordis
+                {
+                    s.send(Cmd::SelectAgentPreset {
+                        session_id: sid,
+                        preset: "cordis".to_string(),
+                    });
+                }
                 let prompt = crate::i18n::tr(
                     &s.locale,
                     "请帮我创建一个新的自定义 Agent 预设模式：",
                     "Please help me create a new custom Agent preset: ",
                 );
                 s.input = text_edit_from(prompt);
+                tx.focus("composer", false);
             }),
     );
     c = c.child(custom_sec);
@@ -3881,8 +4306,6 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
     let q = s.shortcuts_ui.search_edit.text.trim().to_lowercase();
     let modified_count = s.custom_shortcuts.len();
 
-    let groups: [(&str, &[(&Option<&str>, &str, &[&str])]); 0] = [];
-    let _ = groups;
     let groups: [(&str, &[(Option<&str>, &str, &[&str])]); 4] = [
         (
             "",
@@ -3980,6 +4403,7 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
             .on_press(|s: &mut State| {
                 s.shortcuts_ui.recording_id = None;
                 s.shortcuts_ui.conflict_msg = None;
+                s.shortcuts_ui.confirm_reset_all = false;
                 s.shortcuts_ui.open = false;
             }),
     );
@@ -4009,7 +4433,10 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
                         .placeholder(search_ph, d.caption)
                         .grow(1.0)
                         .min_w(0.0)
-                        .on_edit(|s: &mut State| &mut s.shortcuts_ui.search_edit),
+                        .on_edit(|s: &mut State| &mut s.shortcuts_ui.search_edit)
+                        .on_input_change(|s: &mut State, _tx| {
+                            s.shortcuts_ui.confirm_reset_all = false;
+                        }),
                 )
                 .child(if !q.is_empty() {
                     row()
@@ -4023,7 +4450,10 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
                         .center()
                         .hover_fill(d.hover)
                         .child(icon(&icons::CLOSE, 10.0).color(d.secondary))
-                        .on_press(|s: &mut State| s.shortcuts_ui.search_edit = TextEdit::default())
+                        .on_press(|s: &mut State| {
+                            s.shortcuts_ui.search_edit = TextEdit::default();
+                            s.shortcuts_ui.confirm_reset_all = false;
+                        })
                         .into()
                 } else {
                     el().w(0.0).h(0.0).into()
@@ -4165,6 +4595,7 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
                         .child(caps)
                         .on_press(move |s: &mut State| {
                             s.shortcuts_ui.conflict_msg = None;
+                            s.shortcuts_ui.confirm_reset_all = false;
                             s.shortcuts_ui.recording_id =
                                 if s.shortcuts_ui.recording_id.as_deref() == Some(id_rec.as_str()) {
                                     None
@@ -4203,39 +4634,91 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
         );
     }
 
-    let reset_all_lbl = if en { "Reset all defaults" } else { "恢复全部默认" };
-    let mut reset_btn = row()
-        .key("shortcuts-reset-hint")
-        .role("button")
-        .label(reset_all_lbl)
-        .focusable(modified_count > 0)
-        .h(28.0)
-        .px(8.0)
-        .gap(6.0)
-        .radius(8.0)
-        .center_y()
-        .child(icon(&icons::REFRESH, 12.0).color(if modified_count > 0 { d.secondary } else { d.dimmed }))
-        .child(text(reset_all_lbl).font(type_xxs12(400.0)).color(if modified_count > 0 { d.secondary } else { d.dimmed }));
-    if modified_count > 0 {
-        reset_btn = reset_btn.hover_fill(d.hover).on_press(|s: &mut State| {
-            s.custom_shortcuts.clear();
-            s.shortcuts_ui.recording_id = None;
-            s.shortcuts_ui.conflict_msg = None;
-            crate::save_settings(s);
-            let msg = crate::i18n::tr(&s.locale, "已恢复全部默认快捷键", "All shortcuts reset to defaults");
-            crate::show_toast(s, msg);
-        });
-    }
-
-    let footer = row()
-        .w_full()
-        .min_h(52.0)
-        .px(24.0)
-        .center_y()
-        .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l2)
-        .child(reset_btn)
-        .child(spacer())
-        .child(text(if en { "Click a shortcut badge to record custom binding" } else { "点击键位可录制自定义快捷键" }).font(type_xxs12(400.0)).color(d.caption));
+    let footer = if modified_count > 0 && s.shortcuts_ui.confirm_reset_all {
+        row()
+            .w_full()
+            .min_h(52.0)
+            .px(24.0)
+            .gap(8.0)
+            .center_y()
+            .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l2)
+            .child(
+                text(if en { "Reset all shortcuts?" } else { "确认恢复全部默认？" })
+                    .font(type_xxs12(500.0))
+                    .color(d.text),
+            )
+            .child(spacer())
+            .child(
+                row()
+                    .key("shortcuts-reset-cancel")
+                    .role("button")
+                    .label(if en { "Cancel" } else { "取消" })
+                    .focusable(true)
+                    .h(28.0)
+                    .px(10.0)
+                    .radius(8.0)
+                    .center()
+                    .border(0.5, d.border_l3)
+                    .hover_fill(d.hover)
+                    .child(text(if en { "Cancel" } else { "取消" }).font(type_xxs12(400.0)).color(d.text))
+                    .on_press(|s: &mut State| s.shortcuts_ui.confirm_reset_all = false),
+            )
+            .child(
+                row()
+                    .key("shortcuts-reset-confirm")
+                    .role("button")
+                    .label(if en { "Confirm" } else { "确认" })
+                    .focusable(true)
+                    .h(28.0)
+                    .px(12.0)
+                    .radius(8.0)
+                    .center()
+                    .fill(d.brand_primary)
+                    .hover_fill(d.brand_primary_hover)
+                    .child(text(if en { "Confirm" } else { "确认" }).font(type_xxs12(500.0)).color(d.inverted_fg))
+                    .on_press(|s: &mut State| {
+                        s.custom_shortcuts.clear();
+                        s.shortcuts_ui.recording_id = None;
+                        s.shortcuts_ui.conflict_msg = None;
+                        s.shortcuts_ui.confirm_reset_all = false;
+                        crate::save_settings(s);
+                        let msg = crate::i18n::tr(&s.locale, "已恢复全部默认快捷键", "All shortcuts reset to defaults");
+                        crate::show_toast(s, msg);
+                    }),
+            )
+    } else {
+        let reset_all_lbl = if en { "Reset all defaults" } else { "恢复全部默认" };
+        let mut reset_btn = row()
+            .key("shortcuts-reset-hint")
+            .role("button")
+            .label(reset_all_lbl)
+            .focusable(modified_count > 0)
+            .h(28.0)
+            .px(8.0)
+            .gap(6.0)
+            .radius(8.0)
+            .center_y()
+            .child(icon(&icons::REFRESH, 12.0).color(if modified_count > 0 { d.secondary } else { d.dimmed }))
+            .child(text(reset_all_lbl).font(type_xxs12(400.0)).color(if modified_count > 0 { d.secondary } else { d.dimmed }));
+        if modified_count > 0 {
+            reset_btn = reset_btn.hover_fill(d.hover).on_press(|s: &mut State| {
+                s.shortcuts_ui.confirm_reset_all = true;
+            });
+        }
+        row()
+            .w_full()
+            .min_h(52.0)
+            .px(24.0)
+            .center_y()
+            .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l2)
+            .child(reset_btn)
+            .child(spacer())
+            .child(
+                text(if en { "Click a shortcut badge to record custom binding" } else { "点击键位可录制自定义快捷键" })
+                    .font(type_xxs12(400.0))
+                    .color(d.caption),
+            )
+    };
 
     let mut body = col()
         .w_full()
@@ -4285,6 +4768,7 @@ pub(crate) fn shortcuts_dialog(s: &State, layers: &mut Vec<El>) {
         |s: &mut State| {
             s.shortcuts_ui.recording_id = None;
             s.shortcuts_ui.conflict_msg = None;
+            s.shortcuts_ui.confirm_reset_all = false;
             s.shortcuts_ui.open = false;
         },
         s.dark,
@@ -4338,6 +4822,13 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                         .grow(1.0)
                         .min_w(0.0)
                         .on_edit(|s: &mut State| &mut s.dir_picker.path_edit)
+                        .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx| {
+                            if matches!(ev.key, rune::Key::Escape) {
+                                s.dir_picker.editing_path = false;
+                                return true;
+                            }
+                            false
+                        })
                         .on_submit(|s: &mut State, _tx| {
                             let p = s.dir_picker.path_edit.text.trim().to_string();
                             if !p.is_empty() {
@@ -4372,6 +4863,18 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
             .hover_fill(d.hover);
         if let Some(listing) = &dp.listing {
             let home_p = listing.home.clone();
+            let norm_p = |s: &str| {
+                s.trim_end_matches(['/', '\\'])
+                    .replace('\\', "/")
+                    .to_ascii_lowercase()
+            };
+            let home_norm = norm_p(&listing.home);
+            let path_norm = norm_p(&listing.path);
+            let under_home = !home_norm.is_empty()
+                && (path_norm == home_norm
+                    || path_norm
+                        .strip_prefix(&home_norm)
+                        .is_some_and(|rest| rest.starts_with('/')));
             let home_lbl = if en { "Home" } else { "主目录" };
             crumb_bar = crumb_bar.child(
                 row()
@@ -4388,6 +4891,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                     .on_press(move |s: &mut State| {
                         s.dir_picker.loading = true;
                         s.dir_picker.preview_children = None;
+                        s.dir_picker.preview_loading = false;
                         s.send(Cmd::DirPickerList {
                             path: if home_p.is_empty() { None } else { Some(home_p.clone()) },
                         });
@@ -4396,6 +4900,16 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
             for (ci, c) in listing.crumbs.iter().enumerate() {
                 if c.hidden && !dp.show_hidden {
                     continue;
+                }
+                if under_home {
+                    let cn = norm_p(&c.path);
+                    if cn == home_norm
+                        || home_norm
+                            .strip_prefix(&cn)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    {
+                        continue;
+                    }
                 }
                 let p_go = c.path.clone();
                 crumb_bar = crumb_bar
@@ -4415,6 +4929,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                             .on_press(move |s: &mut State| {
                                 s.dir_picker.loading = true;
                                 s.dir_picker.preview_children = None;
+                                s.dir_picker.preview_loading = false;
                                 s.send(Cmd::DirPickerList { path: Some(p_go.clone()) });
                             }),
                     );
@@ -4448,7 +4963,11 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
 
     let mut miller_area = col().w_full().grow(1.0).min_h(0.0).px(20.0).py(12.0).gap(8.0);
     if dp.creating_folder {
-        let parent_mkdir = dp.listing.as_ref().map(|l| l.path.clone()).unwrap_or_default();
+        let parent_mkdir = if !dp.selected_path.is_empty() {
+            dp.selected_path.clone()
+        } else {
+            dp.listing.as_ref().map(|l| l.path.clone()).unwrap_or_default()
+        };
         let parent_mkdir_sub = parent_mkdir.clone();
         miller_area = miller_area.child(
             row()
@@ -4569,21 +5088,13 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                         if s.dir_picker.selected_path == p_sel {
                             s.dir_picker.loading = true;
                             s.dir_picker.preview_children = None;
+                            s.dir_picker.preview_loading = false;
                             s.send(Cmd::DirPickerList { path: Some(p_sel.clone()) });
                         } else {
                             s.dir_picker.selected_path = p_sel.clone();
-                            s.dir_picker.preview_children = crate::net::dir_picker_list_local(Some(&p_sel))
-                                .ok()
-                                .map(|sub| {
-                                    let show_h = s.dir_picker.show_hidden;
-                                    let names = sub
-                                        .entries
-                                        .into_iter()
-                                        .filter(|e| show_h || !e.hidden)
-                                        .map(|e| e.name)
-                                        .collect();
-                                    (p_sel.clone(), names)
-                                });
+                            s.dir_picker.preview_children = None;
+                            s.dir_picker.preview_loading = true;
+                            s.send(Cmd::DirPickerPreview { path: p_sel.clone() });
                         }
                     }),
             );
@@ -4619,10 +5130,26 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
             .child(left_list);
 
         let mut right_list = col().w_full().gap(2.0);
-        if let Some((parent_p, child_names)) = &dp.preview_children
+        if dp.preview_loading {
+            right_list = right_list.child(
+                col()
+                    .w_full()
+                    .py(36.0)
+                    .center()
+                    .child(
+                        text(if en { "Loading preview…" } else { "正在加载子目录预览…" })
+                            .font(type_t11(400.0))
+                            .color(d.tertiary),
+                    ),
+            );
+        } else if let Some((parent_p, child_entries)) = &dp.preview_children
             && parent_p == &dp.selected_path
         {
-            if child_names.is_empty() {
+            let visible: Vec<&DirPickerEntry> = child_entries
+                .iter()
+                .filter(|e| dp.show_hidden || !e.hidden)
+                .collect();
+            if visible.is_empty() {
                 right_list = right_list.child(
                     col()
                         .w_full()
@@ -4635,16 +5162,13 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                         ),
                 );
             } else {
-                for (ci, child_name) in child_names.iter().enumerate() {
-                    let next_p = std::path::PathBuf::from(parent_p)
-                        .join(child_name)
-                        .to_string_lossy()
-                        .to_string();
+                for (ci, entry) in visible.into_iter().enumerate() {
+                    let next_p = entry.path.clone();
                     right_list = right_list.child(
                         row()
                             .key(format!("dp-col2-row-{ci}"))
                             .role("button")
-                            .label(child_name.clone())
+                            .label(entry.name.clone())
                             .focusable(true)
                             .w_full()
                             .h(30.0)
@@ -4655,7 +5179,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                             .hover_fill(d.hover)
                             .child(icon(&icons::FOLDER, 15.0).color(d.secondary))
                             .child(
-                                text(child_name.clone())
+                                text(entry.name.clone())
                                     .font(type_xs13(400.0))
                                     .color(d.text)
                                     .truncate()
@@ -4666,6 +5190,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                                 s.dir_picker.selected_path = next_p.clone();
                                 s.dir_picker.loading = true;
                                 s.dir_picker.preview_children = None;
+                                s.dir_picker.preview_loading = false;
                                 s.send(Cmd::DirPickerList { path: Some(next_p.clone()) });
                             }),
                     );
@@ -4848,5 +5373,32 @@ mod tests {
         assert_eq!(module_short_name("@deepseek-ai/dsh-tool-bash"), "tool-bash");
         assert_eq!(module_short_name("@deepseek-ai/dsh-host-plugin-inventory"), "plugin-inventory");
         assert_eq!(module_short_name("cordis-plugin-demo"), "demo");
+    }
+
+    #[test]
+    fn serialize_custom_models_preserves_limits_and_modalities() {
+        let rows = vec![
+            CustomModelDraft {
+                id: text_edit_from("gpt-4o"),
+                name: text_edit_from("GPT 4o"),
+                context_window: text_edit_from("128K"),
+                max_tokens: text_edit_from("16K"),
+                supports_image: true,
+            },
+            CustomModelDraft {
+                id: text_edit_from("text-only"),
+                name: TextEdit::default(),
+                context_window: TextEdit::default(),
+                max_tokens: TextEdit::default(),
+                supports_image: false,
+            },
+        ];
+        let val = serialize_custom_models(&rows);
+        assert_eq!(val.len(), 2);
+        assert_eq!(val[0]["id"], "gpt-4o");
+        assert_eq!(val[0]["contextWindow"], 128_000);
+        assert_eq!(val[0]["maxTokens"], 16_000);
+        assert_eq!(val[0]["input"], json!(["text", "image"]));
+        assert_eq!(val[1]["input"], json!(["text"]));
     }
 }

@@ -131,13 +131,13 @@ pub fn dsw(dark: bool) -> Dsw {
             mask_1: hexrgb(0x000000, 0.50),
             sidebar_nav_hover: hexrgb(0x2c2c2e, 1.0),
             sidebar_nav_active: hexrgb(0x43454a, 1.0),
-            selected_border: hexrgb(0x64748b, 1.0),
+            selected_border: hexrgb(0xadb2b8, 1.0),
             switch_thumb_off: hexrgb(0xadb2b8, 1.0),
-            doc_preview_bg: hexrgb(0x1e1f22, 1.0),
-            file_diff_add_bg: hexrgb(0x22c55e, 0.14),
-            file_diff_del_bg: hexrgb(0xf25a5a, 0.14),
-            file_diff_add_text: hexrgb(0x4ade80, 1.0),
-            file_diff_del_text: hexrgb(0xf87171, 1.0),
+            doc_preview_bg: hexrgb(0x151517, 1.0),
+            file_diff_add_bg: hexrgb(0x1f3124, 1.0),
+            file_diff_del_bg: hexrgb(0x3c1f1b, 1.0),
+            file_diff_add_text: hexrgb(0x41c977, 1.0),
+            file_diff_del_text: hexrgb(0xfa423e, 1.0),
         }
     } else {
         Dsw {
@@ -173,7 +173,7 @@ pub fn dsw(dark: bool) -> Dsw {
             success: hexrgb(0x22c55e, 1.0),
             success_bg: hexrgb(0xe6faed, 1.0),
             warn: hexrgb(0xf59e0b, 1.0),
-            warn_label: hexrgb(0xdd8629, 1.0),
+            warn_label: hexrgb(0xb45309, 1.0),
             warn_bg: hexrgb(0xfef5e7, 1.0),
             error: hexrgb(0xec1313, 1.0),
             error_bg: hexrgb(0xec1313, 0.08),
@@ -189,13 +189,13 @@ pub fn dsw(dark: bool) -> Dsw {
             mask_1: hexrgb(0x000000, 0.24),
             sidebar_nav_hover: hexrgb(0xf1f3f5, 1.0),
             sidebar_nav_active: hexrgb(0xebeef2, 1.0),
-            selected_border: hexrgb(0x94a3b8, 1.0),
+            selected_border: hexrgb(0xadb2b8, 1.0),
             switch_thumb_off: hexrgb(0xffffff, 1.0),
-            doc_preview_bg: hexrgb(0xffffff, 1.0),
-            file_diff_add_bg: hexrgb(0x22c55e, 0.11),
-            file_diff_del_bg: hexrgb(0xec1313, 0.10),
-            file_diff_add_text: hexrgb(0x15803d, 1.0),
-            file_diff_del_text: hexrgb(0xb91c1c, 1.0),
+            doc_preview_bg: hexrgb(0xebeef2, 1.0),
+            file_diff_add_bg: hexrgb(0xe6f4e7, 1.0),
+            file_diff_del_bg: hexrgb(0xfce6e2, 1.0),
+            file_diff_add_text: hexrgb(0x01a241, 1.0),
+            file_diff_del_text: hexrgb(0xba2723, 1.0),
         }
     }
 }
@@ -285,7 +285,7 @@ pub fn dsw_kit(dark: bool) -> Kit {
     k.c.std_icon_strong = d.text;
     k.c.std_text = d.text;
 
-    k.radius = Radius { xs: 4.0, sm: 4.0, md: 12.0, lg: 16.0, xl: 20.0 };
+    k.radius = Radius { xs: 4.0, sm: 8.0, md: 12.0, lg: 16.0, xl: 20.0 };
     k.metrics.dialog = Some(DialogMetrics {
         radius: 28.0,
         padding: 20.0,
@@ -300,12 +300,12 @@ pub fn dsw_kit(dark: bool) -> Kit {
         ..MenuMetrics::kit(&k)
     });
     k.metrics.popup_backdrop = Some(PopupBackdrop {
-        sigma: 24.0,
+        sigma: 32.0,
         fill_alpha: 1.0,
         fill: Some(if dark {
-            hexrgb(0x2c2c2e, 0.90)
+            hexrgb(0x43454a, 0.82)
         } else {
-            hexrgb(0xf8f9fa, 0.90)
+            hexrgb(0xf8f9fa, 0.88)
         }),
     });
 
@@ -349,11 +349,11 @@ pub fn type_t10(weight: f32) -> TextStyle {
 }
 
 pub fn scaled_text(base_size: f32, weight: f32, lh: f32, font_scale: f32) -> TextStyle {
-    let scale = (font_scale / 14.0).clamp(10.0 / 14.0, 22.0 / 14.0);
+    let delta = font_scale.clamp(10.0, 22.0) - 14.0;
     TextStyle {
-        size: (base_size * scale * 2.0).round() / 2.0,
+        size: ((base_size + delta).max(8.0) * 2.0).round() / 2.0,
         weight,
-        line_height: (lh * scale * 2.0).round() / 2.0,
+        line_height: ((lh + delta).max(12.0) * 2.0).round() / 2.0,
         ..type_::BODY
     }
 }

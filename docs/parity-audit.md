@@ -594,4 +594,30 @@ composer（官方布局全选择器/附件/拖拽/粘贴/历史召回）、侧�
 - **`python rune/scripts/uia-verify/run_batch.py`**: **`BATCH RESULT: 4/4`** (`PASS build`, `PASS pin/archive roundtrip` 8/8, `PASS @session reference` S1+S2, `PASS interact_full regression` 16/16 passed).
 - **Live Smoke (`DSH_SHELL_SMOKE=1`, `DSH_SHELL_SMOKE_MODEL="stepfun/step-5"`)**: `SMOKE_RC=0`, `ICU4X=0`, captured `session-a20101a3-ec67-4540-a75e-7f7f79ec88ca` reaching `turn/end` (`reason.kind="completed"`, 30 capture lines).
 
+## Wave 8 — Deep 1:1 Parity Sweep (Waves 8A–8E)
+
+### Implemented Wave 8 Parity Closures
+- **Wave 8A (Core Protocol & Color Tokens)**: Aligned `dsh-session` streaming/turn-lifecycle state machine projections, tool result merges, and `theme.rs` palette/surface/semantic color tokens (`warn_label` dark contrast & surface hairlines).
+- **Wave 8B (Left Sidebar, Header, Hero & View Options)**: Matched collapsible 56px icon rail, resizable workspace sidebar, workspace group/session sorting & archive filters, header agent/job/open-in-app chips, hero empty states, and bilingual `zh`/`en` localization across `sidebar.rs`, `header.rs`, and `main.rs`.
+- **Wave 8C (Composer, Menus, Search & Shortcuts)**: Aligned built-in slash commands (`/` + `/skill`), `@file`/`@session` mention popovers, folder drilldown breadcrumb, attachment/image strip & queue/steer composer bar, in-chat search (`Ctrl+F`), and custom shortcut recording/conflict validation across `composer.rs` and `main.rs`.
+- **Wave 8D (Timeline, Tools, Deliverables, Workflow & Trajectory)**: Implemented 20+ official tool title/summary mappings, ANSI stripping (`strip_ansi`), unified/split diff renderers (`compute_unified_diff`), clickable file links (`parse_local_file_link` with UTF-8 `%20` decoding & invalid range guards), borderless user bubbles & attachment cards, collapsible workflow phase summaries, 2-tier activity drawer headers with DeepSeek whale indicator, Like/Dislike message feedback modal, 3-lane Trajectory view with >1.5s gap compression (`compress_timeline_coords`) + brush selection + enriched Inspector, and HTTP(S) Markdown image fetching via `Cmd::FetchRemoteImage` (`tools.rs`, `timeline.rs`, `trajectory.rs`, `net.rs`).
+- **Wave 8E (Right Sidebar, Terminal, Shortcuts, Account Avatar & UIA Resilience)**:
+  - Aligned right sidebar tab titles (`Files`/`文件`, `Plan` without redundant `"计划 · "` prefix, localized `Terminal`), Guide panel `"新建终端"`/`"New terminal"` card, Subagent thinking header without character count suffix, and `&icons::PANEL_RIGHT` dock-collapse button (`right_sidebar.rs`).
+  - Removed hardcoded `"终端"` default title in `TerminalTabState::new` (`terminal_panel.rs`) and `parse_terminal_info` (`net.rs`), localizing dynamically in the active locale.
+  - Added inline `"确认恢复全部默认？"` confirmation flow before clearing custom shortcuts in `shortcuts_dialog` (`settings_view.rs`).
+  - Wired remote user `avatarUrl` fetching via `Cmd::FetchRemoteImage` + `rune::ImageCache` into both `sidebar.rs` (24px footer/rail badges) and `settings_view.rs` (32px account card), preserving initial-letter fallback.
+  - Preserved tri-state `Option<Option<bool>>` on `account/hasRunningAccountTasks` (`net.rs`, `main.rs`) to surface the official unknown-tasks warning banner when RPC check fails, and added `localize_net_status` for worker-thread settings/plugin/schedule/dir-picker status notices.
+  - Refactored `rune/scripts/uia-verify/interact_full.py` (`find_in_unlocked_session`) so both `B1` (`/`) and `C1` (`@`) automatically switch to the first unlocked writable session when a concurrent official `DeepSeek Harness` instance holds `session/writer-held` on `rows[0]`.
+
+### Updated Native Boundaries
+- Remote user avatars (`avatarUrl`) and HTTP(S) Markdown images are now natively fetched via `curl.exe` + `rune::ImageCache`.
+- Remaining intentional Rune widget boundaries are editable-input inline `@mention` pills and intra-group drag-reorder.
+
+### Wave 8 Post-Final-Edit Verification Ledger
+- **`cargo test --manifest-path rune\Cargo.toml -p dsh-session -p dsh-shell`**: **`52 passed; 0 failed`** (`dsh-session`) + **`54 passed; 0 failed`** (`dsh-shell`), **0 compiler warnings**.
+- **`cargo build --manifest-path rune\Cargo.toml -p dsh-shell`**: succeeded (`BUILD_RC=0`, **0 compiler warnings**); PE enumeration confirmed `RT_GROUP_ICON_IDS=[1]`.
+- **Headless `--snap` Visual Regression (`--settle --scale 1`)**: **19/19** Wave 8E scenes (`demo` light/dark, `en` light/dark, `settings` light/dark, `settings-account`, `settings-models`, `settings-plugins`, `settings-presets`, `plugins`, `schedules`, `shortcuts`, `dirpicker`, `rightbar`, `rightbar-guide`, `rightbar-diff` dark, `rightbar-term` dark, `subagent`) passed with **`FAILS=0`**, **`TOTAL_ICU4X=0`**, and 16 key PNGs visually verified via `read_file`.
+- **`python rune\scripts\uia-verify\run_batch.py`**: **`BATCH RESULT: 4/4`** (`PASS build`, `PASS pin/archive roundtrip` `8/8`, `PASS @session reference` `S1+S2`, `PASS interact_full regression` `16/16 passed`).
+- **Live Smoke (`DSH_SHELL_SMOKE=1`, `DSH_SHELL_SMOKE_MODEL="stepfun/step-5-preview"`)**: **`SMOKE_RC=0`**, **`ICU4X=0`**, `172` capture lines in `dsh-shell-capture.jsonl`, captured `session-20a42850-8c98-4756-8a1d-825d4bb70437` reaching `turn/end` (`reason.kind="completed"`).
+
 

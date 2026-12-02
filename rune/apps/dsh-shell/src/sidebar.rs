@@ -21,6 +21,7 @@ enum DotState {
     Ongoing,
     WarningApproval,
     WarningQuestion,
+    WarningPlanReview,
     Done,
 }
 
@@ -28,11 +29,24 @@ fn session_dot_state(s: &State, info: &SessionInfo) -> DotState {
     if s.archived.contains(&info.id) || info.blank {
         return DotState::Idle;
     }
-    if s.question_cards
+    if let Some(card) = s
+        .question_cards
         .iter()
-        .any(|c| c.session_id == info.id && !c.submitted)
+        .find(|c| c.session_id == info.id && !c.submitted)
     {
-        return DotState::WarningQuestion;
+        let is_plan_review = card.questions.iter().any(|q| {
+            q.intent
+                .as_ref()
+                .is_some_and(|i| i.kind == "plan-review")
+                || q.header
+                    .as_deref()
+                    .is_some_and(|h| h.to_lowercase().contains("plan"))
+        });
+        return if is_plan_review {
+            DotState::WarningPlanReview
+        } else {
+            DotState::WarningQuestion
+        };
     }
     if s.waterfalls
         .iter()
@@ -43,7 +57,7 @@ fn session_dot_state(s: &State, info: &SessionInfo) -> DotState {
     let child_running = s
         .sessions
         .iter()
-        .any(|c| c.parent_id == info.id && c.running);
+        .any(|c| c.is_subagent() && c.parent_id == info.id && c.running);
     if info.running || child_running {
         return DotState::Ongoing;
     }
@@ -62,7 +76,7 @@ fn state_dot_el(dot: DotState, dark: bool) -> El {
                 .color(d.tertiary)
                 .looping(LoopSpec::rotation(1.0)),
         ),
-        DotState::WarningApproval | DotState::WarningQuestion => el()
+        DotState::WarningApproval | DotState::WarningQuestion | DotState::WarningPlanReview => el()
             .w(16.0)
             .h(20.0)
             .center()
@@ -164,11 +178,57 @@ pub(crate) fn workspace_tree_layout(
     (order, depth, children_map)
 }
 
+fn swap_manual_order(
+    order: &mut Vec<String>,
+    seed_ids: Vec<String>,
+    target_id: &str,
+    neighbor_id: &str,
+) {
+    for id in seed_ids {
+        if !order.iter().any(|x| x == &id) {
+            order.push(id);
+        }
+    }
+    if let (Some(i), Some(j)) = (
+        order.iter().position(|x| x == target_id),
+        order.iter().position(|x| x == neighbor_id),
+    ) {
+        order.swap(i, j);
+    }
+}
+
+fn manual_session_rank(
+    s: &State,
+    ws: Option<&net::WorkspaceInfo>,
+    info: &SessionInfo,
+) -> (usize, usize) {
+    if let Some(pos) = s.manual_session_order.iter().position(|x| x == &info.id) {
+        return (0, pos);
+    }
+    if let Some(w) = ws
+        && let Some(pos) = w
+            .session_ids
+            .iter()
+            .position(|x| x == &info.id)
+            .or_else(|| {
+                if info.parent_id.is_empty() {
+                    None
+                } else {
+                    w.session_ids.iter().position(|x| x == &info.parent_id)
+                }
+            })
+    {
+        return (1, pos);
+    }
+    (2, usize::MAX)
+}
+
 fn session_row(
     s: &State,
     info: &SessionInfo,
     index: usize,
     indent: f32,
+    manual_neighbors: Option<(Option<String>, Option<String>)>,
     layers: &mut Vec<El>,
 ) -> El {
     let d = dsw(s.dark);
@@ -205,6 +265,7 @@ fn session_row(
                     .child(text(crate::i18n::tr(&s.locale, "归档", "Archive")).font(type_xxs12(500.0)).color(Color::WHITE))
                     .on_press(move |s: &mut State| {
                         s.archive_armed = None;
+                        s.pending_archive_stopped = true;
                         s.pending_archive_toast = Some(id_yes.clone());
                         s.send(Cmd::ArchiveSession {
                             session_id: id_yes.clone(),
@@ -234,7 +295,7 @@ fn session_row(
         let id_commit = info.id.clone();
         let id_commit2 = info.id.clone();
         let field = text_input(&s.rename_edit, type_s14_row(400.0))
-            .key(format!("rename-input-{index}"))
+            .key(format!("rename-input-{}", info.id))
             .label(crate::i18n::tr(&s.locale, "重命名会话", "Rename chat"))
             .single_line()
             .grow(1.0)
@@ -305,9 +366,22 @@ fn session_row(
     let actions_visible = !info.blank && (hovered || menu_open);
     let is_pinned = s.pinned.iter().any(|x| x == &info.id);
     let is_archived = s.archived.contains(&info.id);
-    let running = info.running;
-    let is_child = !info.parent_id.is_empty();
+    let has_active_work = info.running
+        || s.sessions
+            .iter()
+            .any(|c| c.is_subagent() && c.parent_id == info.id && c.running)
+        || (on
+            && s.jobs
+                .iter()
+                .any(|j| j.status == "running" || j.status == "stopping"));
+    let is_child = info.is_subagent();
     let dot = session_dot_state(s, info);
+    let is_scheduled = !is_archived
+        && s.schedule_ui.items.as_ref().is_some_and(|items| {
+            items
+                .iter()
+                .any(|it| it.status == "active" && it.session_id == info.id)
+        });
 
     let mut r = row()
         .key(format!("session-{index}"))
@@ -322,7 +396,11 @@ fn session_row(
         .center_y()
         .fill(if on { d.hover } else { Color::TRANSPARENT })
         .hover_fill(d.hover)
-        .child(state_dot_el(dot, s.dark));
+        .child(if is_archived {
+            el().w(16.0).h(20.0)
+        } else {
+            state_dot_el(dot, s.dark)
+        });
 
     if is_child {
         r = r.child(
@@ -365,13 +443,22 @@ fn session_row(
             .into();
     }
 
-    // 静止态右侧：时间戳 / 待审批标签 + 非交互 pinned 指示图标
+    // 静止态右侧：时间戳 / 待审批标签 + 自动化时钟 + 非交互 pinned 指示图标
     if !actions_visible {
         let (trailing_text, trailing_color) = match dot {
             DotState::WarningApproval => (crate::i18n::tr(&s.locale, "待审批", "Approval").to_string(), d.warn_label),
             DotState::WarningQuestion => (crate::i18n::tr(&s.locale, "待回答", "Question").to_string(), d.warn_label),
+            DotState::WarningPlanReview => (crate::i18n::tr(&s.locale, "计划待审", "Plan review").to_string(), d.warn_label),
             _ => (rel_time_compact_in(info.updated_at, &s.locale), d.tertiary),
         };
+        if is_scheduled && dot == DotState::Idle {
+            r = r.child(
+                row()
+                    .pr(4.0)
+                    .center_y()
+                    .child(icon(&icons::CLOCK, 11.0).color(d.caption)),
+            );
+        }
         if !trailing_text.is_empty() {
             r = r.child(
                 text(trailing_text)
@@ -435,9 +522,9 @@ fn session_row(
                 .lead(
                     icon(
                         if is_pinned {
-                            &icons::PIN_OUTLINE
-                        } else {
                             &icons::PIN_FILL
+                        } else {
+                            &icons::PIN_OUTLINE
                         },
                         14.0,
                     )
@@ -457,6 +544,49 @@ fn session_row(
                 }),
         );
     }
+    if s.order_by == SessionOrderBy::Manual
+        && !is_archived
+        && let Some((prev_id, next_id)) = manual_neighbors
+    {
+        if let Some(prev) = prev_id {
+            let sid_up = info.id.clone();
+            menu = menu.item(
+                MenuItem::new(crate::i18n::tr(&s.locale, "上移", "Move up"))
+                    .key(format!("move-up-item-{index}"))
+                    .lead(icon(&icons::CHEVRON_UP, 14.0).color(d.menu_icon))
+                    .on_select(move |s: &mut State| {
+                        s.session_menu_open = None;
+                        let mut seed: Vec<String> = s
+                            .workspaces
+                            .iter()
+                            .flat_map(|w| w.session_ids.iter().cloned())
+                            .collect();
+                        seed.extend(s.sessions.iter().map(|x| x.id.clone()));
+                        swap_manual_order(&mut s.manual_session_order, seed, &sid_up, &prev);
+                        save_settings(s);
+                    }),
+            );
+        }
+        if let Some(next) = next_id {
+            let sid_down = info.id.clone();
+            menu = menu.item(
+                MenuItem::new(crate::i18n::tr(&s.locale, "下移", "Move down"))
+                    .key(format!("move-down-item-{index}"))
+                    .lead(icon(&icons::CHEVRON_DOWN, 14.0).color(d.menu_icon))
+                    .on_select(move |s: &mut State| {
+                        s.session_menu_open = None;
+                        let mut seed: Vec<String> = s
+                            .workspaces
+                            .iter()
+                            .flat_map(|w| w.session_ids.iter().cloned())
+                            .collect();
+                        seed.extend(s.sessions.iter().map(|x| x.id.clone()));
+                        swap_manual_order(&mut s.manual_session_order, seed, &sid_down, &next);
+                        save_settings(s);
+                    }),
+            );
+        }
+    }
     menu = menu
         .item(
             MenuItem::new(crate::i18n::tr(&s.locale, "重命名", "Rename"))
@@ -472,7 +602,7 @@ fn session_row(
                     let len = edit.text.len();
                     edit.set_selection(0, len);
                     s.rename_edit = edit;
-                    s.pending_focus_key = Some(format!("rename-input-{index}"));
+                    s.pending_focus_key = Some(format!("rename-input-{id_ren_menu}"));
                 }),
         )
         .item(
@@ -511,9 +641,10 @@ fn session_row(
                         s.send(Cmd::UnarchiveSession {
                             session_id: id_arch_menu.clone(),
                         });
-                    } else if running {
+                    } else if has_active_work {
                         s.archive_armed = Some(id_arch_menu.clone());
                     } else {
+                        s.pending_archive_stopped = false;
                         s.pending_archive_toast = Some(id_arch_menu.clone());
                         s.send(Cmd::ArchiveSession {
                             session_id: id_arch_menu.clone(),
@@ -569,9 +700,10 @@ fn session_row(
                     s.send(Cmd::UnarchiveSession {
                         session_id: id_arch_quick.clone(),
                     });
-                } else if running {
+                } else if has_active_work {
                     s.archive_armed = Some(id_arch_quick.clone());
                 } else {
+                    s.pending_archive_stopped = false;
                     s.pending_archive_toast = Some(id_arch_quick.clone());
                     s.send(Cmd::ArchiveSession {
                         session_id: id_arch_quick.clone(),
@@ -639,6 +771,14 @@ fn session_row(
         })
         .on_press(move |s: &mut State| {
             if is_archived {
+                crate::show_toast(
+                    s,
+                    crate::i18n::tr(
+                        &s.locale,
+                        "已归档对话暂时无法查看，请取消归档后查看",
+                        "Archived chats cannot be viewed; unarchive it first",
+                    ),
+                );
                 return;
             }
             let now = std::time::Instant::now();
@@ -655,7 +795,7 @@ fn session_row(
                 let len = edit.text.len();
                 edit.set_selection(0, len);
                 s.rename_edit = edit;
-                s.pending_focus_key = Some(format!("rename-input-{index}"));
+                s.pending_focus_key = Some(format!("rename-input-{id_sel}"));
             } else {
                 s.last_session_click = Some((id_sel.clone(), now));
                 s.select_session(id_sel.clone());
@@ -669,6 +809,30 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
     let kit = dsw_kit(s.dark);
     let signed_in = !s.account_name.is_empty() || !s.account_contact.is_empty();
 
+    let collapsed = s.is_sidebar_collapsed();
+
+    let account_avatar = |initial: String| -> El {
+        if let Some(img) = s.account_avatar_img.as_ref().filter(|i| i.is_ready()) {
+            el().w(24.0)
+                .h(24.0)
+                .radius(12.0)
+                .clip_rounded(12.0)
+                .border(0.5, d.border_l2)
+                .pixels(img.pixels())
+                .into()
+        } else {
+            row()
+                .w(24.0)
+                .h(24.0)
+                .radius(12.0)
+                .center()
+                .fill(d.module_platform)
+                .border(0.5, d.border_l2)
+                .child(text(initial).font(type_t11(500.0)).color(d.secondary))
+                .into()
+        }
+    };
+
     // 构建底部 AccountMenu（wide 与 56px rail 共享同一菜单模型）。
     let footer_widget = |layers: &mut Vec<El>| -> El {
         let display = if s.account_name.is_empty() {
@@ -678,7 +842,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
         };
         let initial = display.chars().next().unwrap_or('?').to_string();
 
-        let trigger = if s.sidebar_collapsed {
+        let trigger = if collapsed {
             if signed_in {
                 row()
                     .key("rail-account-trigger")
@@ -687,16 +851,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     .radius(12.0)
                     .center()
                     .hover_fill(d.hover)
-                    .child(
-                        row()
-                            .w(24.0)
-                            .h(24.0)
-                            .radius(12.0)
-                            .center()
-                            .fill(d.module_platform)
-                            .border(0.5, d.border_l2)
-                            .child(text(initial).font(type_t11(500.0)).color(d.secondary)),
-                    )
+                    .child(account_avatar(initial))
             } else {
                 row()
                     .key("rail-settings-trigger")
@@ -717,16 +872,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .radius(12.0)
                 .center_y()
                 .hover_fill(d.hover)
-                .child(
-                    row()
-                        .w(24.0)
-                        .h(24.0)
-                        .radius(12.0)
-                        .center()
-                        .fill(d.module_platform)
-                        .border(0.5, d.border_l2)
-                        .child(text(initial).font(type_t11(500.0)).color(d.secondary)),
-                )
+                .child(account_avatar(initial))
                 .child(
                     text(display.clone())
                         .font(type_s14_row(400.0))
@@ -801,7 +947,11 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .lead(icon(&icons::RIGHT_UP, 16.0).color(d.menu_icon))
                         .on_select(|s: &mut State| {
                             s.account_menu_open = false;
-                            s.feedback_dialog_open = true;
+                            if s.selected.is_some() {
+                                s.feedback_dialog_open = true;
+                            } else {
+                                crate::open_in_browser("https://chat.deepseek.com");
+                            }
                         }),
                 )
                 .item(
@@ -821,19 +971,53 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .on_press(|s: &mut State| s.account_menu_open = !s.account_menu_open)
                 .into()
         } else {
-            trigger
+            let signed_out_lbl = crate::i18n::tr(&s.locale, "账号 菜单", "Account menu");
+            Menu::new("account-menu-signed-out")
+                .label(signed_out_lbl)
+                .trigger(trigger)
+                .open(s.account_menu_open)
+                .placement(Placement::TopStart)
+                .min_width(184.0)
+                .item(
+                    MenuItem::new(crate::i18n::tr(&s.locale, "设置", "Settings"))
+                        .key("signed-out-menu-settings")
+                        .lead(icon(&icons::SETTINGS_REGULAR, 16.0).color(d.menu_icon))
+                        .shortcut("Ctrl+,")
+                        .on_select(|s: &mut State| {
+                            s.account_menu_open = false;
+                            s.open_settings("通用设置");
+                        }),
+                )
+                .item(
+                    MenuItem::new(crate::i18n::tr(&s.locale, "联系我们", "Contact us"))
+                        .key("signed-out-menu-contact")
+                        .lead(icon(&icons::RIGHT_UP, 16.0).color(d.menu_icon))
+                        .on_select(|s: &mut State| {
+                            s.account_menu_open = false;
+                            crate::open_in_browser("https://chat.deepseek.com");
+                        }),
+                )
+                .item(
+                    MenuItem::new(crate::i18n::tr(&s.locale, "登录", "Sign in"))
+                        .key("signed-out-menu-signin")
+                        .lead(icon(&icons::USER, 16.0).color(d.menu_icon))
+                        .on_select(|s: &mut State| {
+                            s.account_menu_open = false;
+                            s.open_settings("账号与余额");
+                        }),
+                )
+                .on_close(|s: &mut State| s.account_menu_open = false)
+                .build(&kit, layers)
                 .role("button")
-                .label(crate::i18n::tr(&s.locale, "设置", "Settings"))
+                .label(signed_out_lbl)
                 .focusable(true)
-                .on_press(|s: &mut State| {
-                    s.open_settings("通用设置");
-                })
+                .on_press(|s: &mut State| s.account_menu_open = !s.account_menu_open)
                 .into()
         };
 
         let mut bar = row().w_full().gap(6.0).center_y().child(el().grow(1.0).min_w(0.0).child(footer_btn));
         if let Some(pill) = conn_pill
-            && !s.sidebar_collapsed
+            && !collapsed
         {
             bar = bar.child(pill);
         }
@@ -841,12 +1025,12 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
     };
 
     // 56px 折叠态 icon rail（官方 collapsed sidebar）
-    if s.sidebar_collapsed {
+    if collapsed {
         return col()
             .w(56.0)
             .h_full()
             .fill(d.sidebar)
-            .border_sides([0.0, 0.5, 0.0, 0.0], d.border_l2)
+            .border_sides([0.0, 0.5, 0.0, 0.0], d.border_l3)
             .px(10.0)
             .pt(18.0)
             .pb(6.0)
@@ -870,7 +1054,10 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .on_hover_change(|s: &mut State, inside, _tx| {
                             s.rail_brand_hovered = inside;
                         })
-                        .on_press(|s: &mut State| s.sidebar_collapsed = false),
+                        .on_press(|s: &mut State| {
+                            s.sidebar_collapsed = false;
+                            s.narrow_sidebar_expanded = true;
+                        }),
                 ),
             )
             .child(
@@ -974,6 +1161,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .child(icon(&icons::SEARCH, 18.0).color(d.text))
                         .on_press_tx(|s: &mut State, tx| {
                             s.sidebar_collapsed = false;
+                            s.narrow_sidebar_expanded = true;
                             s.workspace_search_open = true;
                             tx.focus("session-search", false);
                         }),
@@ -988,12 +1176,30 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
     let mut list = col().w_full().pb(16.0).gap(2.0);
     let mut visible = 0usize;
     let query_trimmed = s.search_edit.text.trim().to_string();
-    let search_mode = s.workspace_search_open && (!query_trimmed.is_empty() || s.search_results.is_some());
+    let search_mode = s.workspace_search_open
+        && (!query_trimmed.is_empty() || s.search_results.is_some() || s.search_loading);
+
+    let session_visible = |id: &str| {
+        let Some(info) = s.sessions.iter().find(|x| x.id == id) else {
+            return false;
+        };
+        if info.is_subagent() {
+            return false;
+        }
+        if info.blank && Some(&info.id) != s.selected.as_ref() {
+            return false;
+        }
+        match s.archived_filter {
+            ArchivedFilter::Default => !s.archived.contains(id),
+            ArchivedFilter::Show => true,
+            ArchivedFilter::Only => s.archived.contains(id),
+        }
+    };
 
     if search_mode {
         // 合并即时本地匹配（标题/工作区）+ 远端 session/search 结果
         let q_lower = query_trimmed.to_lowercase();
-        let ws_title_of = |sid: &str| -> String {
+        let ws_key_of = |sid: &str| -> String {
             let pid = s
                 .sessions
                 .iter()
@@ -1006,8 +1212,20 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     w.session_ids.iter().any(|id| id == sid)
                         || (!pid.is_empty() && w.session_ids.iter().any(|id| id == pid))
                 })
-                .map(|w| display_ws_title_for(w, &s.locale))
+                .map(|w| w.id.clone())
                 .unwrap_or_default()
+        };
+        let ws_title_of = |sid: &str| -> String {
+            let key = ws_key_of(sid);
+            if key.is_empty() {
+                String::new()
+            } else {
+                s.workspaces
+                    .iter()
+                    .find(|w| w.id == key)
+                    .map(|w| display_ws_title_for(w, &s.locale))
+                    .unwrap_or_default()
+            }
         };
 
         let mut remote_snips: HashMap<String, String> = HashMap::new();
@@ -1021,24 +1239,38 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
         }
         // 1. 本地匹配优先
         for info in &s.sessions {
-            if info.blank {
+            if !session_visible(&info.id) {
                 continue;
             }
             let title = display_title_for(info, &s.locale);
-            let ws_name = ws_title_of(&info.id);
+            let ws_raw = ws_title_of(&info.id);
+            let ws_disp = if ws_raw.is_empty() {
+                crate::i18n::tr(&s.locale, "未分组", "Ungrouped").to_string()
+            } else {
+                ws_raw
+            };
             if !q_lower.is_empty()
                 && (title.to_lowercase().contains(&q_lower)
-                    || ws_name.to_lowercase().contains(&q_lower))
+                    || ws_disp.to_lowercase().contains(&q_lower))
             {
                 seen.insert(info.id.clone());
                 let snip = remote_snips.get(&info.id).cloned().unwrap_or_default();
                 combined.push((info.id.clone(), snip));
             }
         }
-        // 2. 补充远端全文内容命中
+        // 2. 补充远端全文内容命中（同样遵循过滤规则）
         if let Some((_, items)) = &s.search_results {
             for (sid, snip) in items {
-                if seen.insert(sid.clone()) {
+                let remote_allowed = if s.sessions.iter().any(|x| x.id == *sid) {
+                    session_visible(sid)
+                } else {
+                    match s.archived_filter {
+                        ArchivedFilter::Default => !s.archived.contains(sid),
+                        ArchivedFilter::Show => true,
+                        ArchivedFilter::Only => s.archived.contains(sid),
+                    }
+                };
+                if remote_allowed && seen.insert(sid.clone()) {
                     combined.push((sid.clone(), snip.clone()));
                 }
             }
@@ -1050,7 +1282,13 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
             let title = info_opt
                 .map(|info| display_title_for(info, &s.locale))
                 .unwrap_or_else(|| sid.clone());
-            let ws_name = ws_title_of(sid);
+            let ws_key = ws_key_of(sid);
+            let ws_raw = ws_title_of(sid);
+            let ws_name = if ws_raw.is_empty() {
+                crate::i18n::tr(&s.locale, "未分组", "Ungrouped").to_string()
+            } else {
+                ws_raw
+            };
             let is_archived = s.archived.contains(sid);
             let on = s.selected.as_deref() == Some(sid.as_str());
             let dot = info_opt
@@ -1063,7 +1301,11 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
             let mut top_line = row()
                 .w_full()
                 .center_y()
-                .child(state_dot_el(dot, s.dark))
+                .child(if is_archived {
+                    el().w(16.0).h(20.0)
+                } else {
+                    state_dot_el(dot, s.dark)
+                })
                 .child(
                     text(title)
                         .font(type_s14_row(400.0))
@@ -1114,65 +1356,96 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .hover_fill(d.hover)
                 .child(top_line);
 
-            if !ws_name.is_empty() || !snip.is_empty() {
-                let mut meta = row().w_full().pl(20.0).gap(6.0).center_y();
-                if !ws_name.is_empty() {
-                    meta = meta.child(
-                        text(ws_name)
-                            .font(type_xxs12(400.0))
-                            .color(d.tertiary)
-                            .truncate(),
-                    );
-                }
-                if !snip.is_empty() {
-                    meta = meta.child(
-                        text(snip)
-                            .font(type_xxs12(400.0))
-                            .color(d.secondary)
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    );
-                }
-                item_col = item_col.child(meta);
+            let mut meta = row().w_full().pl(20.0).gap(6.0).center_y();
+            meta = meta.child(
+                text(ws_name)
+                    .font(type_xxs12(400.0))
+                    .color(d.tertiary)
+                    .truncate(),
+            );
+            if !snip.is_empty() {
+                meta = meta.child(
+                    text(snip)
+                        .font(type_xxs12(400.0))
+                        .color(d.secondary)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                );
             }
+            item_col = item_col.child(meta);
             list = list.child(item_col.on_press(move |s: &mut State| {
-                if !is_archived {
-                    s.select_session(id_sel.clone());
+                if is_archived {
+                    crate::show_toast(
+                        s,
+                        crate::i18n::tr(
+                            &s.locale,
+                            "已归档对话暂时无法查看，请取消归档后查看",
+                            "Archived chats cannot be viewed; unarchive it first",
+                        ),
+                    );
+                    return;
                 }
+                s.workspace_search_open = false;
+                s.search_edit = TextEdit::default();
+                s.search_results = None;
+                s.search_loading = false;
+                s.search_has_more = false;
+                s.collapsed_groups.remove(&ws_key);
+                s.open_groups.insert(ws_key.clone());
+                s.select_session(id_sel.clone());
             }));
         }
 
         if visible == 0 {
+            if s.search_loading {
+                for sk_i in 0..3 {
+                    list = list.child(
+                        col()
+                            .key(format!("search-skeleton-{sk_i}"))
+                            .w_full()
+                            .h(48.0)
+                            .px(12.0)
+                            .py(8.0)
+                            .gap(6.0)
+                            .radius(16.0)
+                            .fill(d.module_platform)
+                            .child(el().w(160.0).h(12.0).radius(6.0).fill(d.hover))
+                            .child(el().w(110.0).h(10.0).radius(5.0).fill(d.hover)),
+                    );
+                }
+            } else {
+                list = list.child(
+                    col()
+                        .w_full()
+                        .pt(60.0)
+                        .center()
+                        .child(text(crate::i18n::tr(&s.locale, "无匹配会话", "No matching chats")).font(type_xs13(400.0)).color(d.tertiary)),
+                );
+            }
+        } else if s.search_has_more {
             list = list.child(
-                col()
+                row()
+                    .key("search-has-more")
                     .w_full()
-                    .pt(60.0)
+                    .px(12.0)
+                    .py(8.0)
                     .center()
-                    .child(text(crate::i18n::tr(&s.locale, "无匹配会话", "No matching chats")).font(type_xs13(400.0)).color(d.tertiary)),
+                    .child(
+                        text(crate::i18n::tr(
+                            &s.locale,
+                            "仅显示部分结果，请输入更精确关键词",
+                            "Showing top results; refine search for more",
+                        ))
+                        .font(type_xxs12(400.0))
+                        .color(d.tertiary),
+                    ),
             );
         }
     } else {
         // 正常分组/树/单列表渲染
         let mut order: Vec<usize> = (0..s.sessions.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(s.sessions[i].updated_at));
-
-        let session_visible = |id: &str| {
-            let Some(info) = s.sessions.iter().find(|x| x.id == id) else {
-                return false;
-            };
-            if !info.parent_id.is_empty() {
-                return false;
-            }
-            if info.blank && Some(&info.id) != s.selected.as_ref() {
-                return false;
-            }
-            match s.archived_filter {
-                ArchivedFilter::Default => !s.archived.contains(id),
-                ArchivedFilter::Show => true,
-                ArchivedFilter::Only => s.archived.contains(id),
-            }
-        };
 
         let grouped: Vec<usize> = order
             .iter()
@@ -1181,16 +1454,29 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
             .collect();
 
         let mut row_i = 0usize;
+        let owner_ws_for = |session_id: &str| -> Option<&net::WorkspaceInfo> {
+            s.workspaces
+                .iter()
+                .find(|w| w.session_ids.iter().any(|id| id == session_id))
+        };
 
         if s.group_by == WorkspaceGroupBy::Flat {
             let mut members = grouped.clone();
             if s.order_by == SessionOrderBy::Manual {
                 let mut manual_pos: HashMap<String, usize> = HashMap::new();
                 let mut next = 0usize;
-                for ws in &s.workspaces {
-                    for id in &ws.session_ids {
+                for id in &s.manual_session_order {
+                    if !manual_pos.contains_key(id) {
                         manual_pos.insert(id.clone(), next);
                         next += 1;
+                    }
+                }
+                for ws in &s.workspaces {
+                    for id in &ws.session_ids {
+                        if !manual_pos.contains_key(id) {
+                            manual_pos.insert(id.clone(), next);
+                            next += 1;
+                        }
                     }
                 }
                 for info in &s.sessions {
@@ -1200,7 +1486,9 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     }
                 }
                 members.sort_by_key(|&i| {
-                    manual_pos.get(&s.sessions[i].id).copied().unwrap_or(usize::MAX)
+                    let info = &s.sessions[i];
+                    let mr = manual_session_rank(s, owner_ws_for(&info.id), info);
+                    (mr.0, mr.1, manual_pos.get(&info.id).copied().unwrap_or(usize::MAX))
                 });
             }
             let blank_or_selected: Vec<usize> = members
@@ -1222,13 +1510,37 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .copied()
                 .filter(|&i| !blank_or_selected.contains(&i) && !pinned_members.contains(&i))
                 .collect();
-            for i in blank_or_selected
-                .into_iter()
-                .chain(pinned_members)
-                .chain(ordinary_members)
-            {
+            for i in blank_or_selected {
                 visible += 1;
-                list = list.child(session_row(s, &s.sessions[i], row_i, 0.0, layers));
+                list = list.child(session_row(s, &s.sessions[i], row_i, 0.0, None, layers));
+                row_i += 1;
+            }
+            for (pos, &i) in pinned_members.iter().enumerate() {
+                let prev = pos.checked_sub(1).map(|p| s.sessions[pinned_members[p]].id.clone());
+                let next = pinned_members.get(pos + 1).map(|&idx| s.sessions[idx].id.clone());
+                visible += 1;
+                list = list.child(session_row(
+                    s,
+                    &s.sessions[i],
+                    row_i,
+                    0.0,
+                    Some((prev, next)),
+                    layers,
+                ));
+                row_i += 1;
+            }
+            for (pos, &i) in ordinary_members.iter().enumerate() {
+                let prev = pos.checked_sub(1).map(|p| s.sessions[ordinary_members[p]].id.clone());
+                let next = ordinary_members.get(pos + 1).map(|&idx| s.sessions[idx].id.clone());
+                visible += 1;
+                list = list.child(session_row(
+                    s,
+                    &s.sessions[i],
+                    row_i,
+                    0.0,
+                    Some((prev, next)),
+                    layers,
+                ));
                 row_i += 1;
             }
         } else {
@@ -1254,7 +1566,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
             };
 
             let (tree_order, _tree_depth, children_map) = workspace_tree_layout(&s.workspaces);
-            let root_keys: Vec<String> = match s.group_by {
+            let mut root_keys: Vec<String> = match s.group_by {
                 WorkspaceGroupBy::Workspace => {
                     let mut ks: Vec<String> = s.workspaces.iter().map(|w| w.id.clone()).collect();
                     if grouped.iter().any(|&i| group_key(i).is_empty()) {
@@ -1279,6 +1591,22 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 }
                 WorkspaceGroupBy::Flat => Vec::new(),
             };
+            if s.order_by == SessionOrderBy::Manual && !s.manual_workspace_order.is_empty() {
+                let base_idx: HashMap<String, usize> = root_keys
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, k)| (k.clone(), idx))
+                    .collect();
+                root_keys.sort_by_key(|k| {
+                    if k.is_empty() {
+                        (2u8, 0usize, usize::MAX)
+                    } else if let Some(pos) = s.manual_workspace_order.iter().position(|x| x == k) {
+                        (0u8, pos, base_idx.get(k).copied().unwrap_or(usize::MAX))
+                    } else {
+                        (1u8, base_idx.get(k).copied().unwrap_or(usize::MAX), 0usize)
+                    }
+                });
+            }
 
             fn ws_for<'a>(s: &'a State, key: &str) -> Option<&'a net::WorkspaceInfo> {
                 s.workspaces.iter().find(|w| w.id == key)
@@ -1317,6 +1645,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 gk: &str,
                 depth: usize,
                 first_root: bool,
+                ws_siblings: &[String],
                 grouped: &[usize],
                 group_key: &dyn Fn(usize) -> String,
                 children_map: &HashMap<String, Vec<String>>,
@@ -1340,23 +1669,9 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     .filter(|&i| group_key(i) == gk)
                     .collect();
 
-                if s.order_by == SessionOrderBy::Manual
-                    && let Some(ws) = ws_for(s, gk)
-                {
-                    members.sort_by_key(|&i| {
-                        let info = &s.sessions[i];
-                        ws.session_ids
-                            .iter()
-                            .position(|x| x == &info.id)
-                            .or_else(|| {
-                                if info.parent_id.is_empty() {
-                                    None
-                                } else {
-                                    ws.session_ids.iter().position(|x| x == &info.parent_id)
-                                }
-                            })
-                            .unwrap_or(usize::MAX)
-                    });
+                if s.order_by == SessionOrderBy::Manual {
+                    let ws = ws_for(s, gk);
+                    members.sort_by_key(|&i| manual_session_rank(s, ws, &s.sessions[i]));
                 }
 
                 let blank_or_selected: Vec<usize> = members
@@ -1386,11 +1701,25 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     .chain(ordinary_members)
                     .collect();
 
-                let child_ws = if s.group_by == WorkspaceGroupBy::WorkspaceTree {
+                let mut child_ws = if s.group_by == WorkspaceGroupBy::WorkspaceTree {
                     children_map.get(gk).cloned().unwrap_or_default()
                 } else {
                     Vec::new()
                 };
+                if s.order_by == SessionOrderBy::Manual && !s.manual_workspace_order.is_empty() {
+                    let base: HashMap<String, usize> = child_ws
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, k)| (k.clone(), idx))
+                        .collect();
+                    child_ws.sort_by_key(|k| {
+                        s.manual_workspace_order
+                            .iter()
+                            .position(|x| x == k)
+                            .map(|p| (0u8, p))
+                            .unwrap_or_else(|| (1u8, base.get(k).copied().unwrap_or(usize::MAX)))
+                    });
+                }
 
                 if s.archived_filter == ArchivedFilter::Only && members.is_empty() && child_ws.is_empty() {
                     return;
@@ -1563,41 +1892,85 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         } else {
                             format!("工作区“{ws_title}”的操作")
                         };
+                        let mut ws_menu = Menu::new(format!("ws-menu-{gk}"))
+                            .label(ws_menu_aria.clone())
+                            .trigger(trigger)
+                            .open(menu_open)
+                            .placement(Placement::BottomEnd)
+                            .min_width(156.0);
+                        if s.order_by == SessionOrderBy::Manual {
+                            let non_empty_sibs: Vec<String> = ws_siblings
+                                .iter()
+                                .filter(|k| !k.is_empty())
+                                .cloned()
+                                .collect();
+                            if let Some(pos) = non_empty_sibs.iter().position(|k| k == ws_id) {
+                                if let Some(prev_ws) = pos.checked_sub(1).and_then(|p| non_empty_sibs.get(p).cloned()) {
+                                    let ws_up = ws_id.clone();
+                                    let sibs_up = non_empty_sibs.clone();
+                                    ws_menu = ws_menu.item(
+                                        MenuItem::new(crate::i18n::tr(&s.locale, "上移", "Move up"))
+                                            .key(format!("ws-move-up-{gk}"))
+                                            .lead(icon(&icons::CHEVRON_UP, 14.0).color(d.menu_icon))
+                                            .on_select(move |s: &mut State| {
+                                                s.workspace_menu_open = None;
+                                                let mut seed = sibs_up.clone();
+                                                seed.extend(s.workspaces.iter().map(|w| w.id.clone()));
+                                                swap_manual_order(&mut s.manual_workspace_order, seed, &ws_up, &prev_ws);
+                                                save_settings(s);
+                                            }),
+                                    );
+                                }
+                                if let Some(next_ws) = non_empty_sibs.get(pos + 1).cloned() {
+                                    let ws_down = ws_id.clone();
+                                    let sibs_down = non_empty_sibs;
+                                    ws_menu = ws_menu.item(
+                                        MenuItem::new(crate::i18n::tr(&s.locale, "下移", "Move down"))
+                                            .key(format!("ws-move-down-{gk}"))
+                                            .lead(icon(&icons::CHEVRON_DOWN, 14.0).color(d.menu_icon))
+                                            .on_select(move |s: &mut State| {
+                                                s.workspace_menu_open = None;
+                                                let mut seed = sibs_down.clone();
+                                                seed.extend(s.workspaces.iter().map(|w| w.id.clone()));
+                                                swap_manual_order(&mut s.manual_workspace_order, seed, &ws_down, &next_ws);
+                                                save_settings(s);
+                                            }),
+                                    );
+                                }
+                            }
+                        }
+                        ws_menu = ws_menu
+                            .item(
+                                MenuItem::new(crate::i18n::tr(&s.locale, "重命名", "Rename"))
+                                    .key(format!("wsrename-item-{gk}"))
+                                    .lead(icon(&icons::EDIT, 14.0).color(d.menu_icon))
+                                    .on_select(move |s: &mut State| {
+                                        s.workspace_menu_open = None;
+                                        s.renaming_ws = Some(ren_id.clone());
+                                        s.renaming = None;
+                                        let mut edit = TextEdit::default();
+                                        edit.insert(&ren_seed);
+                                        let len = edit.text.len();
+                                        edit.set_selection(0, len);
+                                        s.rename_edit = edit;
+                                        s.pending_focus_key = Some(format!("wsrename-input-{ren_id}"));
+                                    }),
+                            )
+                            .item(
+                                MenuItem::new(crate::i18n::tr(&s.locale, "删除工作区", "Remove workspace"))
+                                    .key(format!("wsdelete-item-{gk}"))
+                                    .danger(true)
+                                    .lead(icon(&icons::TRASH, 14.0).color(d.error))
+                                    .on_select(move |s: &mut State| {
+                                        s.workspace_menu_open = None;
+                                        s.delete_workspace =
+                                            Some((del_id.clone(), del_title.clone()));
+                                        s.delete_workspace_pending = false;
+                                        s.delete_workspace_error = None;
+                                    }),
+                            );
                         hdr = hdr.child(
-                            Menu::new(format!("ws-menu-{gk}"))
-                                .label(ws_menu_aria.clone())
-                                .trigger(trigger)
-                                .open(menu_open)
-                                .placement(Placement::BottomEnd)
-                                .min_width(156.0)
-                                .item(
-                                    MenuItem::new(crate::i18n::tr(&s.locale, "重命名", "Rename"))
-                                        .key(format!("wsrename-item-{gk}"))
-                                        .lead(icon(&icons::EDIT, 14.0).color(d.menu_icon))
-                                        .on_select(move |s: &mut State| {
-                                            s.workspace_menu_open = None;
-                                            s.renaming_ws = Some(ren_id.clone());
-                                            s.renaming = None;
-                                            let mut edit = TextEdit::default();
-                                            edit.insert(&ren_seed);
-                                            let len = edit.text.len();
-                                            edit.set_selection(0, len);
-                                            s.rename_edit = edit;
-                                        }),
-                                )
-                                .item(
-                                    MenuItem::new(crate::i18n::tr(&s.locale, "删除工作区", "Remove workspace"))
-                                        .key(format!("wsdelete-item-{gk}"))
-                                        .danger(true)
-                                        .lead(icon(&icons::TRASH, 14.0).color(d.error))
-                                        .on_select(move |s: &mut State| {
-                                            s.workspace_menu_open = None;
-                                            s.delete_workspace =
-                                                Some((del_id.clone(), del_title.clone()));
-                                            s.delete_workspace_pending = false;
-                                            s.delete_workspace_error = None;
-                                        }),
-                                )
+                            ws_menu
                                 .on_close(|s: &mut State| s.workspace_menu_open = None)
                                 .build(&kit, layers)
                                 .role("button")
@@ -1670,6 +2043,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                             c,
                             depth + 1,
                             false,
+                            &child_ws,
                             grouped,
                             group_key,
                             children_map,
@@ -1695,7 +2069,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         let child_running = s
                             .sessions
                             .iter()
-                            .any(|c| c.parent_id == info.id && c.running);
+                            .any(|c| c.is_subagent() && c.parent_id == info.id && c.running);
                         let exempt = info.blank || info.running || child_running;
                         if !exempt {
                             total_idle += 1;
@@ -1708,13 +2082,34 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         }
                     }
 
-                    for i in &shown_indices {
+                    let same_section = |idx: usize| -> (bool, bool) {
+                        let info = &s.sessions[idx];
+                        let bos = info.blank && Some(&info.id) == s.selected.as_ref();
+                        let pin = !bos
+                            && !s.archived.contains(&info.id)
+                            && s.pinned.iter().any(|x| x == &info.id);
+                        (bos, pin)
+                    };
+                    for (pos, &i) in shown_indices.iter().enumerate() {
+                        let sec = same_section(i);
+                        let prev = pos
+                            .checked_sub(1)
+                            .and_then(|p| shown_indices.get(p).copied())
+                            .filter(|&pi| !s.sessions[pi].blank && !s.archived.contains(&s.sessions[pi].id) && same_section(pi) == sec)
+                            .map(|pi| s.sessions[pi].id.clone());
+                        let next = shown_indices
+                            .get(pos + 1)
+                            .copied()
+                            .filter(|&ni| !s.sessions[ni].blank && !s.archived.contains(&s.sessions[ni].id) && same_section(ni) == sec)
+                            .map(|ni| s.sessions[ni].id.clone());
                         *visible += 1;
                         list_items.push(session_row(
                             s,
-                            &s.sessions[*i],
+                            &s.sessions[i],
                             *row_i,
                             indent,
+                            (!s.sessions[i].blank && !s.archived.contains(&s.sessions[i].id))
+                                .then_some((prev, next)),
                             layers,
                         ));
                         *row_i += 1;
@@ -1776,6 +2171,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     gk,
                     0,
                     gi == 0,
+                    &root_keys,
                     &grouped,
                     &group_key,
                     &children_map,
@@ -2078,6 +2474,8 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     .hover_fill(d.hover)
                     .child(icon(&icons::SEARCH, 16.0).color(d.secondary))
                     .on_press_tx(|s: &mut State, tx| {
+                        s.sidebar_collapsed = false;
+                        s.narrow_sidebar_expanded = true;
                         s.workspace_search_open = true;
                         tx.focus("session-search", false);
                     }),
@@ -2102,11 +2500,11 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
             .into()
     };
 
-    col()
+    let mut root = col()
         .w(s.sidebar_width)
         .h_full()
         .fill(d.sidebar)
-        .border_sides([0.0, 0.5, 0.0, 0.0], d.border_l2)
+        .border_sides([0.0, 0.5, 0.0, 0.0], d.border_l3)
         .px(12.0)
         .py(6.0)
         .child(
@@ -2147,7 +2545,10 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .center()
                         .hover_fill(d.hover)
                         .child(icon(&icons::PANEL_LEFT, 16.0).color(d.secondary))
-                        .on_press(|s: &mut State| s.sidebar_collapsed = true),
+                        .on_press(|s: &mut State| {
+                            s.sidebar_collapsed = true;
+                            s.narrow_sidebar_expanded = false;
+                        }),
                 ),
         )
         .child(
@@ -2155,7 +2556,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 row()
                     .key("new-session")
                     .role("button")
-                    .label(crate::i18n::tr(&s.locale, "新会话", "New chat"))
+                    .label(crate::i18n::tr(&s.locale, "新会话", "New Session"))
                     .focusable(true)
                     .w_full()
                     .h(38.0)
@@ -2171,8 +2572,8 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                             .min_w(0.0)
                             .center()
                             .gap(6.0)
-                            .child(icon(&icons::NEW_CHAT_MEDIUM, 16.0).color(d.text))
-                            .child(text(crate::i18n::tr(&s.locale, "新会话", "New chat")).font(type_s14(500.0)).color(d.text)),
+                            .child(icon(&icons::NEW_CHAT_MEDIUM, 14.0).color(d.text))
+                            .child(text(crate::i18n::tr(&s.locale, "新会话", "New Session")).font(type_s14(500.0)).color(d.text)),
                     )
                     .child(if s.new_session_hovered {
                         text("Ctrl+N").font(type_xxs12(400.0)).color(d.tertiary).into()
@@ -2262,7 +2663,61 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     stick_bottom: false,
                 })
                 .child(list),
-        )
-        .child(footer_widget(layers))
-        .into()
+        );
+
+    if signed_in
+        && let Some(acct) = &s.settings_ui.account_state
+    {
+        let pos_bonus: Vec<&net::AccountWalletDto> = acct
+            .bonus_wallets
+            .iter()
+            .filter(|w| w.balance.trim().parse::<f64>().unwrap_or(0.0) > 0.0)
+            .collect();
+        if !pos_bonus.is_empty() {
+            let show_cur = pos_bonus.len() > 1;
+            let summary = pos_bonus
+                .iter()
+                .map(|w| {
+                    let sym = if w.currency.eq_ignore_ascii_case("USD") { "$" } else { "¥" };
+                    if show_cur {
+                        format!("{}{sym}{}", w.currency, w.balance)
+                    } else {
+                        format!("{sym}{}", w.balance)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let title_lbl = crate::i18n::tr(&s.locale, "赠金可用", "Bonus balance");
+            root = root.child(
+                row()
+                    .key("account-bonus-notice")
+                    .role("button")
+                    .label(format!("{title_lbl} {summary}"))
+                    .focusable(true)
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .mb(6.0)
+                    .gap(8.0)
+                    .radius(10.0)
+                    .center_y()
+                    .fill(d.blue_bg)
+                    .border(0.5, d.blue.alpha(0.25))
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::SPARKLE, 14.0).color(d.blue))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(text(title_lbl).font(type_xxs12(500.0)).color(d.text))
+                            .child(text(summary).font(type_xxs12(400.0)).color(d.blue).truncate()),
+                    )
+                    .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(d.tertiary))
+                    .on_press(|s: &mut State| s.open_settings("账号与余额")),
+            );
+        }
+    }
+
+    root.child(footer_widget(layers)).into()
 }

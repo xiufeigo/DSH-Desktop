@@ -3,7 +3,7 @@
 
 use crate::net::{
     BundleInfoDto, Cmd, PluginEntryDto, PluginInventorySnapshotDto, PluginRegistriesDto,
-    ScheduleEntryDto, ScheduleHistoryPageDto, is_valid_credential_ref, resolve_localized_text,
+    ScheduleEntryDto, ScheduleHistoryPageDto, is_valid_credential_ref, resolve_localized_text_for,
 };
 use crate::right_sidebar::text_edit_from;
 use crate::settings_view::{btn_md, chip_btn, flat_divider_row, toggle_switch};
@@ -82,6 +82,27 @@ impl Default for PluginsUiState {
     }
 }
 
+pub(crate) fn local_timezone_fallback() -> String {
+    if let Ok(tz) = std::env::var("TZ")
+        && !tz.trim().is_empty()
+    {
+        return tz.trim().to_string();
+    }
+    if let Ok(off) = time::UtcOffset::current_local_offset() {
+        let secs = off.whole_seconds();
+        return match secs {
+            0 => "UTC".to_string(),
+            28_800 => "Asia/Shanghai".to_string(),
+            32_400 => "Asia/Tokyo".to_string(),
+            -18_000 => "America/New_York".to_string(),
+            -28_800 => "America/Los_Angeles".to_string(),
+            3_600 => "Europe/Berlin".to_string(),
+            _ => "Asia/Shanghai".to_string(),
+        };
+    }
+    "Asia/Shanghai".to_string()
+}
+
 pub(crate) struct ScheduleUiState {
     pub(crate) items: Option<Vec<ScheduleEntryDto>>,
     pub(crate) loading: bool,
@@ -89,6 +110,7 @@ pub(crate) struct ScheduleUiState {
     pub(crate) search_edit: TextEdit,
     pub(crate) status_filter: String,
     pub(crate) selected_id: Option<String>,
+    pub(crate) detail_dismissed: bool,
     pub(crate) detail_tab: String,
     pub(crate) editing: bool,
     pub(crate) edit_title: TextEdit,
@@ -115,14 +137,15 @@ impl Default for ScheduleUiState {
             search_edit: TextEdit::default(),
             status_filter: "all".to_string(),
             selected_id: None,
+            detail_dismissed: false,
             detail_tab: "rule".to_string(),
             editing: false,
             edit_title: TextEdit::default(),
             edit_prompt: TextEdit::default(),
             edit_kind: "every".to_string(),
-            edit_arg_edit: TextEdit::default(),
             edit_weekdays: vec![1, 3, 5],
-            edit_tz_edit: text_edit_from("Asia/Shanghai"),
+            edit_arg_edit: TextEdit::default(),
+            edit_tz_edit: text_edit_from(&local_timezone_fallback()),
             edit_error: None,
             delete_confirm_id: None,
             history: HashMap::new(),
@@ -152,6 +175,7 @@ impl State {
         self.view_schedules = true;
         self.view_plugins = false;
         self.schedule_ui.notice = None;
+        self.schedule_ui.detail_dismissed = false;
         self.schedule_ui.loading = self.schedule_ui.items.is_none();
         self.send(Cmd::FetchSchedules);
     }
@@ -169,7 +193,10 @@ impl State {
         self.schedule_ui.edit_weekdays = if item.weekdays.is_empty() {
             vec![1, 3, 5]
         } else {
-            item.weekdays.clone()
+            item.weekdays
+                .iter()
+                .map(|d| if *d == 0 { 7 } else { *d })
+                .collect()
         };
         let arg = match k {
             "every" => item
@@ -195,11 +222,12 @@ impl State {
             _ => String::new(),
         };
         self.schedule_ui.edit_arg_edit = text_edit_from(&arg);
-        self.schedule_ui.edit_tz_edit = text_edit_from(if item.time_zone.is_empty() {
-            "Asia/Shanghai"
+        let tz_str = if item.time_zone.is_empty() {
+            local_timezone_fallback()
         } else {
-            &item.time_zone
-        });
+            item.time_zone.clone()
+        };
+        self.schedule_ui.edit_tz_edit = text_edit_from(&tz_str);
     }
 }
 
@@ -332,15 +360,32 @@ fn open_official_plugin(s: &mut State, id: &str) {
     }
 }
 
-fn form_input_box(
+#[allow(clippy::too_many_arguments)]
+fn form_input_box_ex(
     key_s: &str,
     aria: &str,
     edit: &TextEdit,
     placeholder: &str,
+    secure: bool,
+    reset_info: Option<(&str, &str, Option<u64>, bool)>,
+    en_locale: &str,
+    field_slot: u8,
     d: Dsw,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
-    row()
+    let en = crate::i18n::is_en(en_locale);
+    let mut inp = text_input(edit, type_xs13(400.0))
+        .key(key_s.to_string())
+        .label(aria.to_string())
+        .color(d.text)
+        .placeholder(placeholder, d.caption)
+        .grow(1.0)
+        .min_w(0.0)
+        .on_edit(on_edit);
+    if secure {
+        inp = inp.secure();
+    }
+    let box_el = row()
         .w(240.0)
         .h(34.0)
         .px(10.0)
@@ -348,17 +393,57 @@ fn form_input_box(
         .center_y()
         .fill(d.layer_1)
         .border(0.5, d.border_l3)
-        .child(
-            text_input(edit, type_xs13(400.0))
-                .key(key_s.to_string())
-                .label(aria.to_string())
-                .color(d.text)
-                .placeholder(placeholder, d.caption)
-                .grow(1.0)
-                .min_w(0.0)
-                .on_edit(on_edit),
-        )
-        .into()
+        .child(inp);
+    if let Some((ns, key, rev, writable)) = reset_info {
+        let ns_o = ns.to_string();
+        let key_o = key.to_string();
+        let mut wrap = row()
+            .gap(6.0)
+            .center_y()
+            .child(
+                row()
+                    .h(20.0)
+                    .px(6.0)
+                    .radius(6.0)
+                    .center()
+                    .fill(d.blue_bg)
+                    .child(
+                        text(if en { "Overridden" } else { "已自定义" })
+                            .font(type_t11(500.0))
+                            .color(d.blue),
+                    ),
+            )
+            .child(box_el);
+        if writable {
+            wrap = wrap.child(
+                row()
+                    .key(format!("{key_s}-reset"))
+                    .role("button")
+                    .label(if en { "Reset field" } else { "重置该项" })
+                    .focusable(true)
+                    .w(24.0)
+                    .h(24.0)
+                    .radius(6.0)
+                    .center()
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::CLOSE, 11.0).color(d.secondary))
+                    .on_press(move |s: &mut State| {
+                        if field_slot == 1 {
+                            s.plugins_ui.official_f1_edit = TextEdit::default();
+                        } else if field_slot == 2 {
+                            s.plugins_ui.official_f2_edit = TextEdit::default();
+                        }
+                        s.send(Cmd::MutateSettings {
+                            ns: ns_o.clone(),
+                            ops: json!([{"op": "unset", "path": [key_o.clone()]}]),
+                            expected_revision: rev,
+                        });
+                    }),
+            );
+        }
+        return wrap.into();
+    }
+    box_el.into()
 }
 
 fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
@@ -474,6 +559,14 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
         .as_ref()
         .and_then(|sn| sn.namespaces.get(ns_for_rev))
         .map(|n| n.revision);
+    let user_obj = s
+        .settings_ui
+        .snapshot
+        .as_ref()
+        .and_then(|sn| sn.namespaces.get(ns_for_rev))
+        .and_then(|n| n.user.as_ref());
+    let is_ov = |key: &str| user_obj.and_then(|u| u.get(key)).is_some_and(|v| !v.is_null());
+    let ov_info = |key: &'static str| is_ov(key).then_some((ns_for_rev, key, rev, writable));
     let default_ph = if en { "Default" } else { "默认" };
 
     let mut fields = col().w_full().pt(4.0);
@@ -489,11 +582,15 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                     } else {
                         "单条命令允许运行多久，超时即终止。留空使用默认值。"
                     }),
-                    form_input_box(
+                    form_input_box_ex(
                         "plug-off-f1",
                         timeout_lbl,
                         &s.plugins_ui.official_f1_edit,
                         default_ph,
+                        false,
+                        ov_info("timeoutMs"),
+                        &s.locale,
+                        1,
                         d,
                         |s: &mut State| &mut s.plugins_ui.official_f1_edit,
                     ),
@@ -507,11 +604,15 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                     } else {
                         "单条命令捕获输出的最大字节数。留空使用默认值。"
                     }),
-                    form_input_box(
+                    form_input_box_ex(
                         "plug-off-f2",
                         max_out_lbl,
                         &s.plugins_ui.official_f2_edit,
                         default_ph,
+                        false,
+                        ov_info("maxOutputBytes"),
+                        &s.locale,
+                        2,
                         d,
                         |s: &mut State| &mut s.plugins_ui.official_f2_edit,
                     ),
@@ -528,11 +629,15 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                 } else {
                     "同一步内最多同时运行多少个可并行的调用。留空使用默认值。"
                 }),
-                form_input_box(
+                form_input_box_ex(
                     "plug-off-f1",
                     par_lbl,
                     &s.plugins_ui.official_f1_edit,
                     default_ph,
+                    false,
+                    ov_info("maxParallelToolCalls"),
+                    &s.locale,
+                    1,
                     d,
                     |s: &mut State| &mut s.plugins_ui.official_f1_edit,
                 ),
@@ -743,11 +848,15 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                     } else {
                         "限制 Agent 创建子智能体的递归层级（0 = 禁用，1 = 仅主 Agent）。"
                     }),
-                    form_input_box(
+                    form_input_box_ex(
                         "plug-off-f1",
                         depth_lbl,
                         &s.plugins_ui.official_f1_edit,
                         default_ph,
+                        false,
+                        ov_info("maxDepth"),
+                        &s.locale,
+                        1,
                         d,
                         |s: &mut State| &mut s.plugins_ui.official_f1_edit,
                     ),
@@ -761,11 +870,15 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                     } else {
                         "同一主 Agent 下同时存活的子智能体总数上限（不小于 1）。"
                     }),
-                    form_input_box(
+                    form_input_box_ex(
                         "plug-off-f2",
                         active_lbl,
                         &s.plugins_ui.official_f2_edit,
                         default_ph,
+                        false,
+                        ov_info("maxActiveSubagents"),
+                        &s.locale,
+                        2,
                         d,
                         |s: &mut State| &mut s.plugins_ui.official_f2_edit,
                     ),
@@ -790,7 +903,7 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                 "未配置密钥；仅使用 DeepSeek 账号模型的对话可以通过默认接口地址搜索。"
             };
             let cred_unset = cred_ref.clone();
-            let mut key_ctrl = row().gap(8.0).center_y().child(form_input_box(
+            let mut key_ctrl = row().gap(8.0).center_y().child(form_input_box_ex(
                 "plug-off-secret",
                 if en { "Web search API Key" } else { "网页搜索 API Key" },
                 &s.plugins_ui.official_secret_edit,
@@ -801,6 +914,10 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                 } else {
                     "输入 API Key"
                 },
+                true,
+                None,
+                &s.locale,
+                0,
                 d,
                 |s: &mut State| &mut s.plugins_ui.official_secret_edit,
             ));
@@ -832,11 +949,15 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                 .child(flat_divider_row(
                     if en { "Base URL" } else { "接口地址" },
                     Some(if en { "Leave empty to use provider default." } else { "留空则使用提供方默认地址。" }),
-                    form_input_box(
+                    form_input_box_ex(
                         "plug-off-f1",
                         if en { "Base URL" } else { "接口地址" },
                         &s.plugins_ui.official_f1_edit,
                         if en { "Default base URL" } else { "默认接口地址" },
+                        false,
+                        ov_info("baseURL"),
+                        &s.locale,
+                        1,
                         d,
                         |s: &mut State| &mut s.plugins_ui.official_f1_edit,
                     ),
@@ -850,11 +971,15 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                     } else {
                         "一次请求在必须作答前最多可以搜索多少次。留空使用默认值。"
                     }),
-                    form_input_box(
+                    form_input_box_ex(
                         "plug-off-f2",
                         if en { "Max searches per turn" } else { "单次请求最多搜索次数" },
                         &s.plugins_ui.official_f2_edit,
                         if en { "Default" } else { "默认" },
+                        false,
+                        ov_info("maxUses"),
+                        &s.locale,
+                        2,
                         d,
                         |s: &mut State| &mut s.plugins_ui.official_f2_edit,
                     ),
@@ -878,6 +1003,8 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
         );
     }
 
+    let id_reset = id.to_string();
+    let ns_reset = ns_for_rev.to_string();
     let id_save = id.to_string();
     let ns_save = ns_for_rev.to_string();
     c = c.child(
@@ -894,12 +1021,62 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                     false,
                     d,
                 )
-                .on_press(|s: &mut State| {
+                .on_press(move |s: &mut State| {
+                    let en = crate::i18n::is_en(&s.locale);
                     s.plugins_ui.official_f1_edit = TextEdit::default();
                     s.plugins_ui.official_f2_edit = TextEdit::default();
                     s.plugins_ui.official_secret_edit = TextEdit::default();
                     s.plugins_ui.subagent_model_sel_enabled = false;
                     s.plugins_ui.subagent_allowed_models.clear();
+                    let ops = match id_reset.as_str() {
+                        "shell" => vec![
+                            json!({"op": "unset", "path": ["timeoutMs"]}),
+                            json!({"op": "unset", "path": ["maxOutputBytes"]}),
+                        ],
+                        "agent-loop" => vec![
+                            json!({"op": "unset", "path": ["maxParallelToolCalls"]}),
+                        ],
+                        "subagent" => {
+                            let ms_ns = s.settings_ui.snapshot.as_ref().and_then(|sn| {
+                                if sn.namespaces.contains_key("subagent-model-selection-settings") {
+                                    Some(("subagent-model-selection-settings", sn.namespaces.get("subagent-model-selection-settings")?.revision))
+                                } else if sn.namespaces.contains_key("subagent-model-selection") {
+                                    Some(("subagent-model-selection", sn.namespaces.get("subagent-model-selection")?.revision))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some((ms_ns_name, ms_rev)) = ms_ns {
+                                s.send(Cmd::MutateSettings {
+                                    ns: ms_ns_name.to_string(),
+                                    ops: json!([
+                                        {"op": "unset", "path": ["enabled"]},
+                                        {"op": "unset", "path": ["allowedModels"]},
+                                    ]),
+                                    expected_revision: Some(ms_rev),
+                                });
+                            }
+                            vec![
+                                json!({"op": "unset", "path": ["maxDepth"]}),
+                                json!({"op": "unset", "path": ["maxActiveSubagents"]}),
+                            ]
+                        }
+                        _ => vec![
+                            json!({"op": "unset", "path": ["baseURL"]}),
+                            json!({"op": "unset", "path": ["maxUses"]}),
+                        ],
+                    };
+                    s.send(Cmd::MutateSettings {
+                        ns: ns_reset.clone(),
+                        ops: Value::Array(ops),
+                        expected_revision: rev,
+                    });
+                    s.plugins_ui.notice = Some(Ok(if en {
+                        "Overrides cleared; defaults restored."
+                    } else {
+                        "已清空自定义配置并恢复默认值。"
+                    }
+                    .into()));
                 }),
             )
             .child(btn_md("plug-off-save".into(), if en { "Save" } else { "保存" }, true, d).on_press(
@@ -908,13 +1085,13 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                     let f1 = s.plugins_ui.official_f1_edit.text.trim().to_string();
                     let f2 = s.plugins_ui.official_f2_edit.text.trim().to_string();
                     let secret = s.plugins_ui.official_secret_edit.text.trim().to_string();
-                    let mut map = serde_json::Map::new();
+                    let mut ops = Vec::new();
                     match id_save.as_str() {
                         "shell" => {
                             if f1.is_empty() {
-                                map.insert("timeoutMs".into(), Value::Null);
+                                ops.push(json!({"op": "unset", "path": ["timeoutMs"]}));
                             } else if let Ok(n) = f1.parse::<u64>() {
-                                map.insert("timeoutMs".into(), json!(n));
+                                ops.push(json!({"op": "set", "path": ["timeoutMs"], "value": n}));
                             } else {
                                 s.plugins_ui.notice = Some(Err(if en {
                                     "Timeout must be a positive integer."
@@ -925,9 +1102,9 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                                 return;
                             }
                             if f2.is_empty() {
-                                map.insert("maxOutputBytes".into(), Value::Null);
+                                ops.push(json!({"op": "unset", "path": ["maxOutputBytes"]}));
                             } else if let Ok(n) = f2.parse::<u64>() {
-                                map.insert("maxOutputBytes".into(), json!(n));
+                                ops.push(json!({"op": "set", "path": ["maxOutputBytes"], "value": n}));
                             } else {
                                 s.plugins_ui.notice = Some(Err(if en {
                                     "Max output bytes must be a positive integer."
@@ -940,11 +1117,11 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                         }
                         "agent-loop" => {
                             if f1.is_empty() {
-                                map.insert("maxParallelToolCalls".into(), Value::Null);
+                                ops.push(json!({"op": "unset", "path": ["maxParallelToolCalls"]}));
                             } else if let Ok(n) = f1.parse::<u64>()
                                 && n >= 1
                             {
-                                map.insert("maxParallelToolCalls".into(), json!(n));
+                                ops.push(json!({"op": "set", "path": ["maxParallelToolCalls"], "value": n}));
                             } else {
                                 s.plugins_ui.notice = Some(Err(if en {
                                     "Parallel tool calls must be an integer >= 1."
@@ -957,9 +1134,9 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                         }
                         "subagent" => {
                             if f1.is_empty() {
-                                map.insert("maxDepth".into(), Value::Null);
+                                ops.push(json!({"op": "unset", "path": ["maxDepth"]}));
                             } else if let Ok(n) = f1.parse::<u64>() {
-                                map.insert("maxDepth".into(), json!(n));
+                                ops.push(json!({"op": "set", "path": ["maxDepth"], "value": n}));
                             } else {
                                 s.plugins_ui.notice = Some(Err(if en {
                                     "Enter an integer >= 0."
@@ -970,11 +1147,11 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                                 return;
                             }
                             if f2.is_empty() {
-                                map.insert("maxActiveSubagents".into(), Value::Null);
+                                ops.push(json!({"op": "unset", "path": ["maxActiveSubagents"]}));
                             } else if let Ok(n) = f2.parse::<u64>()
                                 && n >= 1
                             {
-                                map.insert("maxActiveSubagents".into(), json!(n));
+                                ops.push(json!({"op": "set", "path": ["maxActiveSubagents"], "value": n}));
                             } else {
                                 s.plugins_ui.notice = Some(Err(if en {
                                     "Enter an integer >= 1."
@@ -1027,16 +1204,16 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                         }
                         _ => {
                             if f1.is_empty() {
-                                map.insert("baseURL".into(), Value::Null);
+                                ops.push(json!({"op": "unset", "path": ["baseURL"]}));
                             } else {
-                                map.insert("baseURL".into(), json!(f1));
+                                ops.push(json!({"op": "set", "path": ["baseURL"], "value": f1}));
                             }
                             if f2.is_empty() {
-                                map.insert("maxUses".into(), Value::Null);
+                                ops.push(json!({"op": "unset", "path": ["maxUses"]}));
                             } else if let Ok(n) = f2.parse::<u64>()
                                 && n >= 1
                             {
-                                map.insert("maxUses".into(), json!(n));
+                                ops.push(json!({"op": "set", "path": ["maxUses"], "value": n}));
                             } else {
                                 s.plugins_ui.notice = Some(Err(if en {
                                     "Max search count must be a positive integer."
@@ -1064,9 +1241,9 @@ fn render_official_detail(s: &State, id: &str, d: Dsw) -> El {
                         "已提交配置保存请求。"
                     }
                     .into()));
-                    s.send(Cmd::UpdateSettings {
+                    s.send(Cmd::MutateSettings {
                         ns: ns_save.clone(),
-                        patch: Value::Object(map),
+                        ops: Value::Array(ops),
                         expected_revision: rev,
                     });
                 },
@@ -1337,6 +1514,59 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                 .wrap(),
         );
     }
+    if let Some(ro) = &b.read_only_reason {
+        c = c.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(10.0)
+                .center_y()
+                .fill(d.module_platform)
+                .border(0.5, d.border_l2)
+                .child(icon(&icons::SHIELD, 13.0).color(d.secondary))
+                .child(text(ro.clone()).font(type_t11(400.0)).color(d.secondary).grow(1.0).wrap()),
+        );
+    }
+    if !b.overrides.is_empty() {
+        c = c.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(10.0)
+                .center_y()
+                .fill(d.warn_bg)
+                .child(icon(&icons::INFO, 13.0).color(d.warn_label))
+                .child(
+                    text(if is_en {
+                        format!("Overridden by higher-priority config: {}", b.overrides.join(", "))
+                    } else {
+                        format!("已被更高优先级配置覆盖：{}", b.overrides.join("、"))
+                    })
+                    .font(type_t11(400.0))
+                    .color(d.warn_label)
+                    .grow(1.0)
+                    .wrap(),
+                ),
+        );
+    }
+    if let Some(diag) = b.error_diagnostic.as_ref().or(b.meta_error.as_ref()) {
+        c = c.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(10.0)
+                .center_y()
+                .fill(d.error_bg)
+                .child(icon(&icons::WARNING_TRIANGLE, 13.0).color(d.error))
+                .child(text(diag.clone()).font(type_t11(400.0)).color(d.error).grow(1.0).wrap()),
+        );
+    }
 
     if b.removable {
         c = c.child(
@@ -1541,23 +1771,27 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                 && let Some(eid) = r.entry_id.clone()
             {
                 let cur_on = le.enabled;
-                row_el = row_el.child(
-                    toggle_switch(
-                        &format!("plug-comp-tog-{}", r.row_id),
-                        &format!(
-                            "{}{title}",
-                            if is_en { "Enable component " } else { "启用组件 " }
-                        ),
-                        cur_on,
-                        d,
-                    )
-                    .on_press(move |s: &mut State| {
+                let can_toggle = bundle_on;
+                let mut sw = toggle_switch(
+                    &format!("plug-comp-tog-{}", r.row_id),
+                    &format!(
+                        "{}{title}",
+                        if is_en { "Enable component " } else { "启用组件 " }
+                    ),
+                    cur_on,
+                    d,
+                );
+                if can_toggle {
+                    sw = sw.on_press(move |s: &mut State| {
                         s.send(Cmd::SetPluginEnabled {
                             id: eid.clone(),
                             enabled: !cur_on,
                         });
-                    }),
-                );
+                    });
+                } else {
+                    sw = sw.focusable(false);
+                }
+                row_el = row_el.child(sw);
             }
             c = c.child(row_el);
         }
@@ -1684,7 +1918,6 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
         }
 
         let mut tab_bar = row()
-            .w_full()
             .px(4.0)
             .py(4.0)
             .gap(4.0)
@@ -1717,7 +1950,7 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                     .on_press(move |s: &mut State| s.plugins_ui.active_tab = tid_s.clone()),
             );
         }
-        canvas = canvas.child(tab_bar);
+        canvas = canvas.child(row().w_full().child(tab_bar));
     }
 
     if let Some(res) = &s.plugins_ui.notice {
@@ -1783,7 +2016,7 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                 .w_full()
                 .px(16.0)
                 .py(16.0)
-                .gap(8.0)
+                .gap(10.0)
                 .radius(12.0)
                 .fill(d.error_bg)
                 .child(
@@ -1795,7 +2028,23 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                         .font(type_s14(500.0))
                         .color(d.error),
                 )
-                .child(text(err.clone()).font(type_t11(400.0)).color(d.secondary).wrap()),
+                .child(text(err.clone()).font(type_t11(400.0)).color(d.secondary).wrap())
+                .child(
+                    row().w_full().child(
+                        chip_btn(
+                            "plug-load-retry".into(),
+                            crate::i18n::tr(&s.locale, "重试", "Retry").into(),
+                            false,
+                            d,
+                        )
+                        .on_press(|s: &mut State| {
+                            s.plugins_ui.error = None;
+                            s.plugins_ui.loading = true;
+                            s.send(Cmd::FetchPluginsAll);
+                            s.send(Cmd::FetchSettings);
+                        }),
+                    ),
+                ),
         );
     } else {
         // 组一：官方插件（plugins.item slot 1:1 — 无框扁平悬停行，无右侧开关）
@@ -1900,12 +2149,18 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
         }
 
         if show_installed {
-            // 组二：已安装插件包
+            // 组二：已安装插件包 + 可选未安装插件包
             let installed: Vec<&BundleInfoDto> = s
                 .plugins_ui
                 .bundles
                 .as_ref()
-                .map(|bs| bs.iter().filter(|b| b.installed && b.removable).collect())
+                .map(|bs| bs.iter().filter(|b| b.installed).collect())
+                .unwrap_or_default();
+            let optional_avail: Vec<&BundleInfoDto> = s
+                .plugins_ui
+                .bundles
+                .as_ref()
+                .map(|bs| bs.iter().filter(|b| !b.installed).collect())
                 .unwrap_or_default();
 
             let mut installed_sec = col()
@@ -1936,6 +2191,70 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                 }
             }
             canvas = canvas.child(installed_sec);
+
+            if !optional_avail.is_empty() {
+                let mut opt_sec = col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        text(if en { "Optional" } else { "可选" })
+                            .font(type_xxs12(500.0))
+                            .color(d.tertiary)
+                            .px(12.0)
+                            .pb(4.0),
+                    );
+                for b in optional_avail {
+                    let b_spec = b.name.clone();
+                    opt_sec = opt_sec.child(
+                        row()
+                            .key(format!("plug-opt-{}", b.name))
+                            .w_full()
+                            .px(12.0)
+                            .py(12.0)
+                            .gap(12.0)
+                            .radius(20.0)
+                            .center_y()
+                            .hover_fill(d.hover)
+                            .child(
+                                row()
+                                    .w(48.0)
+                                    .h(48.0)
+                                    .radius(14.0)
+                                    .center()
+                                    .fill(d.module_platform)
+                                    .child(icon(&icons::PACKAGE, 20.0).color(d.secondary)),
+                            )
+                            .child(
+                                col()
+                                    .gap(3.0)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .child(text(b.title.clone()).font(type_s14(500.0)).color(d.text))
+                                    .child(
+                                        text(b.description.clone())
+                                            .font(type_xxs12(400.0))
+                                            .color(d.secondary)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                chip_btn(
+                                    format!("plug-opt-install-{}", b.name),
+                                    if en { "Install" } else { "安装" }.into(),
+                                    true,
+                                    d,
+                                )
+                                .on_press(move |s: &mut State| {
+                                    s.plugins_ui.install_open = true;
+                                    s.plugins_ui.install_spec_edit = text_edit_from(&b_spec);
+                                    s.plugins_ui.inspect_result = None;
+                                    s.plugins_ui.install_result = None;
+                                }),
+                            ),
+                    );
+                }
+                canvas = canvas.child(opt_sec);
+            }
         }
     }
 
@@ -2172,6 +2491,29 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
         }
     }
 
+    if p.installing {
+        body = body.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(10.0)
+                .center_y()
+                .fill(d.blue_bg)
+                .child(icon(&icons::PLUGIN_PINWHEEL, 13.0).color(d.blue))
+                .child(
+                    text(if en {
+                        "Downloading and installing plugin bundle…"
+                    } else {
+                        "正在下载并安装插件包…"
+                    })
+                    .font(type_xxs12(500.0))
+                    .color(d.blue),
+                ),
+        );
+    }
+
     if let Some(res) = &p.install_result {
         match res {
             Ok(v) => {
@@ -2237,9 +2579,12 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
                             ),
                     );
                 } else {
-                    let msg = resolve_localized_text(v.get("error").and_then(|e| e.get("diagnostic")))
-                        .trim()
-                        .to_string();
+                    let msg = resolve_localized_text_for(
+                        v.get("error").and_then(|e| e.get("diagnostic")),
+                        &s.locale,
+                    )
+                    .trim()
+                    .to_string();
                     let status = v
                         .get("application")
                         .and_then(Value::as_str)
@@ -2251,16 +2596,44 @@ pub(crate) fn install_plugin_dialog(s: &State, layers: &mut Vec<El>) {
                     } else {
                         format!("安装结果：{status}")
                     };
-                    body = body.child(
-                        text(show)
-                            .font(type_xxs12(400.0))
-                            .color(if status == "failed" {
-                                d.error
-                            } else {
-                                d.success
-                            })
-                            .wrap(),
-                    );
+                    let mut res_row = row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            text(show)
+                                .font(type_xxs12(400.0))
+                                .color(if status == "failed" { d.error } else { d.success })
+                                .grow(1.0)
+                                .wrap(),
+                        );
+                    if status != "failed" {
+                        let bname = v
+                            .get("bundleName")
+                            .or_else(|| v.get("name"))
+                            .and_then(Value::as_str)
+                            .filter(|x| !x.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| p.install_spec_edit.text.trim().to_string());
+                        if !bname.is_empty() {
+                            res_row = res_row.child(
+                                chip_btn(
+                                    "install-enable-now".into(),
+                                    if en { "Enable now" } else { "立即启用" }.into(),
+                                    true,
+                                    d,
+                                )
+                                .on_press(move |s: &mut State| {
+                                    s.send(Cmd::SetBundleEnabled {
+                                        name: bname.clone(),
+                                        enabled: true,
+                                    });
+                                    s.plugins_ui.install_open = false;
+                                }),
+                            );
+                        }
+                    }
+                    body = body.child(res_row);
                 }
             }
             Err(e) => {
@@ -2470,8 +2843,20 @@ pub(crate) fn filter_schedule_items<'a>(
             q.is_empty()
                 || it.title.to_lowercase().contains(&q)
                 || it.prompt.to_lowercase().contains(&q)
+                || it.session_id.to_lowercase().contains(&q)
         })
         .collect()
+}
+
+pub(crate) fn fmt_schedule_ts(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some((d, rest)) = t.split_once('T')
+        && d.len() == 10
+        && rest.len() >= 5
+    {
+        return format!("{d} {}", &rest[..5]);
+    }
+    t.to_string()
 }
 
 pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
@@ -2517,14 +2902,23 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
                     true,
                     d,
                 )
-                .on_press(|s: &mut State| {
+                .on_press_tx(|s: &mut State, tx| {
                     s.view_schedules = false;
+                    let on_blank = s
+                        .selected
+                        .as_ref()
+                        .is_some_and(|sid| s.sessions.iter().any(|x| &x.id == sid && x.blank));
+                    if s.selected.is_some() && !on_blank {
+                        let cwd = s.current_cwd();
+                        s.create_or_reuse_blank_session(cwd);
+                    }
                     let prompt = crate::i18n::tr(
                         &s.locale,
                         "请帮我创建一个定时自动化任务：",
                         "Please help me create a scheduled automation task: ",
                     );
                     s.input = text_edit_from(prompt);
+                    tx.focus("composer", false);
                 }),
             )
             .child(
@@ -2605,7 +2999,26 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
                             .grow(1.0)
                             .min_w(0.0)
                             .on_edit(|s: &mut State| &mut s.schedule_ui.search_edit),
-                    ),
+                    )
+                    .child(if !s.schedule_ui.search_edit.text.is_empty() {
+                        row()
+                            .key("sch-search-clear")
+                            .role("button")
+                            .label(if en { "Clear search" } else { "清空搜索" })
+                            .focusable(true)
+                            .w(20.0)
+                            .h(20.0)
+                            .radius(6.0)
+                            .center()
+                            .hover_fill(d.hover)
+                            .child(icon(&icons::CLOSE, 11.0).color(d.secondary))
+                            .on_press(|s: &mut State| {
+                                s.schedule_ui.search_edit = TextEdit::default();
+                            })
+                            .into()
+                    } else {
+                        el()
+                    }),
             ),
     );
 
@@ -2753,16 +3166,24 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
             .into();
     }
 
-    let selected_id = s
-        .schedule_ui
-        .selected_id
-        .as_deref()
-        .filter(|sid| filtered.iter().any(|x| x.id == *sid))
-        .unwrap_or_else(|| filtered[0].id.as_str());
+    let selected_id = if s.schedule_ui.detail_dismissed {
+        s.schedule_ui
+            .selected_id
+            .as_deref()
+            .filter(|sid| filtered.iter().any(|x| x.id == *sid))
+    } else {
+        Some(
+            s.schedule_ui
+                .selected_id
+                .as_deref()
+                .filter(|sid| filtered.iter().any(|x| x.id == *sid))
+                .unwrap_or_else(|| filtered[0].id.as_str()),
+        )
+    };
 
     let mut list_col = col().w_full().px(16.0).pb(20.0).gap(4.0);
     for it in &filtered {
-        let on = it.id == selected_id;
+        let on = selected_id == Some(it.id.as_str());
         let is_active = it.status == "active";
         let id_sel = it.id.clone();
         let sess_sel = it.session_id.clone();
@@ -2836,6 +3257,7 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
                 )
                 .on_press(move |s: &mut State| {
                     s.schedule_ui.selected_id = Some(id_sel.clone());
+                    s.schedule_ui.detail_dismissed = false;
                     s.schedule_ui.editing = false;
                     s.schedule_ui.delete_confirm_id = None;
                     if s.schedule_ui.detail_tab == "history"
@@ -2863,23 +3285,30 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
             .child(list_col),
     );
 
-    let item = filtered
-        .iter()
-        .copied()
-        .find(|x| x.id == selected_id)
-        .unwrap();
-    let detail_pane = render_schedule_detail(s, item, d);
-
-    row()
-        .key("schedules-page")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .fill(d.base)
-        .child(left_pane)
-        .child(el().w(0.5).h_full().fill(d.border_l2))
-        .child(detail_pane)
-        .into()
+    if let Some(sel_id) = selected_id
+        && let Some(item) = filtered.iter().copied().find(|x| x.id == sel_id)
+    {
+        let detail_pane = render_schedule_detail(s, item, d);
+        row()
+            .key("schedules-page")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .fill(d.base)
+            .child(left_pane)
+            .child(el().w(0.5).h_full().fill(d.border_l2))
+            .child(detail_pane)
+            .into()
+    } else {
+        row()
+            .key("schedules-page")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .fill(d.base)
+            .child(left_pane)
+            .into()
+    }
 }
 
 fn underline_tab(key_s: &str, label: &str, active: bool, d: Dsw) -> El {
@@ -2903,7 +3332,7 @@ fn underline_tab(key_s: &str, label: &str, active: bool, d: Dsw) -> El {
 }
 
 fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
-    let en = s.locale == "en";
+    let en = crate::i18n::is_en(&s.locale);
     let tab = s.schedule_ui.detail_tab.as_str();
     let id_hist = item.id.clone();
     let sess_hist = item.session_id.clone();
@@ -2956,6 +3385,25 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
             }),
         );
     }
+    header_bar = header_bar.child(
+        row()
+            .key("sch-detail-close")
+            .role("button")
+            .label(if en { "Close detail" } else { "关闭详情" })
+            .focusable(true)
+            .w(28.0)
+            .h(28.0)
+            .radius(8.0)
+            .center()
+            .hover_fill(d.hover)
+            .child(icon(&icons::CLOSE, 13.0).color(d.secondary))
+            .on_press(|s: &mut State| {
+                s.schedule_ui.detail_dismissed = true;
+                s.schedule_ui.selected_id = None;
+                s.schedule_ui.editing = false;
+                s.schedule_ui.delete_confirm_id = None;
+            }),
+    );
     pane = pane.child(header_bar);
 
     if tab == "history" {
@@ -3061,26 +3509,45 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
             .child(
                 row()
                     .w_full()
-                    .h(34.0)
+                    .min_h(56.0)
                     .px(10.0)
+                    .py(6.0)
                     .radius(10.0)
-                    .center_y()
                     .fill(d.base)
                     .border(0.5, d.border_l3)
-                    .child(
-                        text_input(&s.schedule_ui.edit_prompt, type_xxs12(400.0))
+                    .child(rune::auto_grow(
+                        text_input(&s.schedule_ui.edit_prompt, type_xxs12(400.0).lh(18.0))
                             .key("sch-edit-prompt")
                             .color(d.text)
                             .placeholder(if en { "Schedule prompt" } else { "自动化任务内容" }, d.caption)
                             .grow(1.0)
                             .min_w(0.0)
                             .on_edit(|s: &mut State| &mut s.schedule_ui.edit_prompt),
-                    ),
+                        2,
+                        6,
+                    )),
             )
             .child(kinds);
 
         if s.schedule_ui.edit_kind == "weekly" {
             let mut wd_row = row().w_full().gap(6.0).flex_wrap().center_y();
+            let is_workdays = {
+                let mut cur = s.schedule_ui.edit_weekdays.clone();
+                cur.sort();
+                cur == vec![1, 2, 3, 4, 5]
+            };
+            wd_row = wd_row.child(
+                chip_btn(
+                    "sch-ed-wd-weekdays".into(),
+                    if en { "Weekdays (Mon–Fri)" } else { "工作日" }.into(),
+                    is_workdays,
+                    d,
+                )
+                .on_press(|s: &mut State| {
+                    s.schedule_ui.edit_error = None;
+                    s.schedule_ui.edit_weekdays = vec![1, 2, 3, 4, 5];
+                }),
+            );
             for (wd_num, wd_lbl) in [
                 (1u8, if en { "Mon" } else { "周一" }),
                 (2, if en { "Tue" } else { "周二" }),
@@ -3088,7 +3555,7 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
                 (4, if en { "Thu" } else { "周四" }),
                 (5, if en { "Fri" } else { "周五" }),
                 (6, if en { "Sat" } else { "周六" }),
-                (0, if en { "Sun" } else { "周日" }),
+                (7, if en { "Sun" } else { "周日" }),
             ] {
                 let on = s.schedule_ui.edit_weekdays.contains(&wd_num);
                 wd_row = wd_row.child(
@@ -3172,13 +3639,13 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
                 )
                 .child(btn_md("sch-ed-save".into(), if en { "Save" } else { "保存" }, true, d).on_press(
                     move |s: &mut State| {
-                        let en = s.locale == "en";
+                        let en = crate::i18n::is_en(&s.locale);
                         let t = s.schedule_ui.edit_title.text.trim().to_string();
                         let p = s.schedule_ui.edit_prompt.text.trim().to_string();
                         let arg = s.schedule_ui.edit_arg_edit.text.trim().to_string();
                         let tz = s.schedule_ui.edit_tz_edit.text.trim().to_string();
                         let tz = if tz.is_empty() {
-                            "Asia/Shanghai".to_string()
+                            local_timezone_fallback()
                         } else {
                             tz
                         };
@@ -3234,7 +3701,8 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
                                     let parsed: Vec<u8> = ds
                                         .split(',')
                                         .filter_map(|x| x.trim().parse::<u8>().ok())
-                                        .filter(|d| *d <= 6)
+                                        .map(|d| if d == 0 { 7 } else { d })
+                                        .filter(|d| (1..=7).contains(d))
                                         .collect();
                                     (parsed, tm.trim())
                                 } else {
@@ -3534,10 +4002,12 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
 }
 
 fn render_schedule_history_tab(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
-    let en = s.locale == "en";
+    let en = crate::i18n::is_en(&s.locale);
     let mut c = col().w_full().grow(1.0).min_h(0.0).gap(10.0);
     let id_ref = item.id.clone();
     let sess_ref = item.session_id.clone();
+    let id_retry = item.id.clone();
+    let sess_retry = item.session_id.clone();
 
     c = c.child(
         row()
@@ -3582,13 +4052,40 @@ fn render_schedule_history_tab(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El
     if let Some(err) = &s.schedule_ui.history_error {
         return c
             .child(
-                text(if en {
-                    format!("Failed to load run history: {err}")
-                } else {
-                    format!("无法加载任务运行记录：{err}")
-                })
-                .font(type_xxs12(400.0))
-                .color(d.error),
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        text(if en {
+                            format!("Failed to load run history: {err}")
+                        } else {
+                            format!("无法加载任务运行记录：{err}")
+                        })
+                        .font(type_xxs12(400.0))
+                        .color(d.error)
+                        .wrap(),
+                    )
+                    .child(
+                        row().w_full().child(
+                            chip_btn(
+                                "sch-hist-retry".into(),
+                                if en { "Retry" } else { "重试" }.into(),
+                                false,
+                                d,
+                            )
+                            .on_press(move |s: &mut State| {
+                                s.schedule_ui.history_error = None;
+                                s.schedule_ui.history_loading = true;
+                                s.send(Cmd::FetchScheduleHistory {
+                                    session_id: sess_retry.clone(),
+                                    id: id_retry.clone(),
+                                    limit: 20,
+                                    before: None,
+                                    append: false,
+                                });
+                            }),
+                        ),
+                    ),
             )
             .into();
     }
@@ -3663,18 +4160,18 @@ fn render_schedule_history_tab(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El
                     .child(icon(&icons::HISTORY, 12.5).color(d.blue))
                     .child(
                         text(if en {
-                            format!("Delivered {}", rec.delivered_at)
+                            format!("Delivered {}", fmt_schedule_ts(&rec.delivered_at))
                         } else {
-                            format!("交付于 {}", rec.delivered_at)
+                            format!("交付于 {}", fmt_schedule_ts(&rec.delivered_at))
                         })
                         .font(type_xxs12(500.0))
                         .color(d.text),
                     )
                     .child(
                         text(if en {
-                            format!("Scheduled: {}", rec.scheduled_at)
+                            format!("Scheduled: {}", fmt_schedule_ts(&rec.scheduled_at))
                         } else {
-                            format!("计划：{}", rec.scheduled_at)
+                            format!("计划：{}", fmt_schedule_ts(&rec.scheduled_at))
                         })
                         .font(type_t11(400.0))
                         .color(d.tertiary),
@@ -3699,14 +4196,26 @@ fn render_schedule_history_tab(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El
                             }),
                     ),
             );
-        if exp && let Some(pr) = &rec.prompt {
-            r_card = r_card.child(
-                text(pr.clone())
-                    .font(type_t11(400.0))
-                    .color(d.secondary)
-                    .wrap()
-                    .selectable(true),
-            );
+        if let Some(pr) = &rec.prompt
+            && !pr.trim().is_empty()
+        {
+            if exp {
+                r_card = r_card.child(
+                    text(pr.clone())
+                        .font(type_t11(400.0))
+                        .color(d.secondary)
+                        .wrap()
+                        .selectable(true),
+                );
+            } else {
+                r_card = r_card.child(
+                    text(pr.clone())
+                        .font(type_t11(400.0))
+                        .color(d.secondary)
+                        .wrap()
+                        .max_lines(2),
+                );
+            }
         }
         list = list.child(r_card);
     }
@@ -3786,6 +4295,12 @@ mod tests {
             format_schedule_frequency(&dummy_sched("weekly", "active", "c")),
             "每周 周一、周五 09:30"
         );
+        let mut sun = dummy_sched("weekly", "active", "sun");
+        sun.weekdays = vec![1, 7];
+        assert_eq!(
+            format_schedule_frequency(&sun),
+            "每周 周一、周日 09:30"
+        );
         assert_eq!(
             format_schedule_frequency(&dummy_sched("cron", "active", "d")),
             "Cron 0 9 * * 1-5"
@@ -3806,6 +4321,7 @@ mod tests {
         assert_eq!(filter_schedule_items(&items, "active", "").len(), 1);
         assert_eq!(filter_schedule_items(&items, "inactive", "").len(), 1);
         assert_eq!(filter_schedule_items(&items, "all", "早报").len(), 1);
+        assert_eq!(filter_schedule_items(&items, "all", "sess-1").len(), 2);
     }
 
     #[test]

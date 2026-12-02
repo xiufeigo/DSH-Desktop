@@ -711,7 +711,7 @@ impl DocPreviewState {
         }
     }
 
-    pub(crate) fn sync_state(&mut self, dark: bool, engine: &BrowserEngine) {
+    pub(crate) fn sync_state(&mut self, dark: bool, developer_tools: bool, engine: &BrowserEngine) {
         let lang = ext_lang(&self.path);
         let desired_key = (self.path.clone(), self.text_content.len(), dark);
         if self.hl_cache_key != desired_key {
@@ -730,6 +730,7 @@ impl DocPreviewState {
             self.recompute_find();
         }
         if self.viewer == DocViewerKind::HtmlSource
+            && developer_tools
             && !self.source_mode
             && !self.text_content.is_empty()
             && !rune::is_headless()
@@ -748,6 +749,11 @@ impl DocPreviewState {
                 self.html_content_hash = h;
                 engine.send(self.html_tab_id, BrowserCmd::SetHtml(self.text_content.clone()));
             }
+        } else if self.html_tab_id != 0 && (!developer_tools || self.source_mode) {
+            engine.close_tab(self.html_tab_id);
+            self.html_tab_id = 0;
+            self.html_surface = None;
+            self.html_content_hash = 0;
         }
     }
 }
@@ -911,10 +917,9 @@ pub(crate) fn document_preview_view(
         );
 
     let is_svg = is_svg_path(&doc.path);
-    if matches!(
-        doc.viewer,
-        DocViewerKind::Markdown | DocViewerKind::CsvTable | DocViewerKind::HtmlSource
-    ) || is_svg
+    if matches!(doc.viewer, DocViewerKind::Markdown | DocViewerKind::CsvTable)
+        || (doc.viewer == DocViewerKind::HtmlSource && s.developer_tools)
+        || is_svg
     {
         let is_src = doc.source_mode;
         bar = bar.child(
@@ -1101,7 +1106,7 @@ pub(crate) fn document_preview_view(
     let can_find = matches!(
         doc.viewer,
         DocViewerKind::Code | DocViewerKind::PlainText | DocViewerKind::HtmlSource
-    ) || (doc.viewer == DocViewerKind::Markdown && doc.source_mode);
+    ) || ((doc.viewer == DocViewerKind::Markdown || doc.viewer == DocViewerKind::CsvTable || is_svg) && doc.source_mode);
     if can_find {
         bar = bar.child(
             row()
@@ -1391,6 +1396,17 @@ pub(crate) fn document_preview_view(
                                 None => &mut s.orphan_edit,
                             }
                         })
+                        .on_input_key(move |s: &mut State, ev: &rune::KeyEvent, _tx| {
+                            if matches!(ev.key, rune::Key::Escape) {
+                                if let Some(sid) = s.selected.clone()
+                                    && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                                {
+                                    dp.find_open = false;
+                                }
+                                return true;
+                            }
+                            false
+                        })
                         .on_submit(move |s: &mut State, tx| {
                             if let Some(sid) = s.selected.clone()
                                 && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
@@ -1524,7 +1540,7 @@ pub(crate) fn document_preview_view(
         );
     }
 
-    if doc.loading && doc.text_content.is_empty() && doc.image.is_none() {
+    if doc.loading && doc.text_content.is_empty() && doc.image.is_none() && doc.svg_pixels.is_none() {
         return root
             .child(
                 col()
@@ -1829,7 +1845,7 @@ pub(crate) fn document_preview_view(
                 )
                 .into()
         }
-        DocViewerKind::HtmlSource if !doc.source_mode => {
+        DocViewerKind::HtmlSource if !doc.source_mode && s.developer_tools => {
             if let Some(surface) = &doc.html_surface
                 && doc.html_tab_id != 0
             {

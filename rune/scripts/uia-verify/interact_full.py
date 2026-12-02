@@ -116,13 +116,11 @@ if rows:
         print('row nav err', e, flush=True)
     step('A2 timeline loads on select', len(texts(lambda n: len(n) > 30)) >= 2)
 
-def find_slash_commands(initial_name):
+def find_in_unlocked_session(initial_name, probe_fn):
     """若当前选中会话被外部 DSH 占用（session/writer-held），切换到首个未锁会话再测交互。"""
-    type_composer('/', settle=3.0)   # 触发懒拉取并等目录
-    type_composer('/per', settle=1.5)
-    cmds = buttons(lambda n: (n or '').startswith('补全 /'))
-    if cmds:
-        return cmds
+    hits = probe_fn()
+    if hits:
+        return hits
 
     tried_names = {initial_name} if initial_name else set()
 
@@ -138,7 +136,7 @@ def find_slash_commands(initial_name):
                     break
             if cand is None:
                 return []
-            row_el, rname = cand
+            _, rname = cand
             tried_names.add(rname)
             attempts += 1
             type_composer('', settle=0.3)
@@ -149,16 +147,14 @@ def find_slash_commands(initial_name):
                 continue
             time.sleep(2.0)
             refresh()
-            type_composer('/', settle=2.5)
-            type_composer('/per', settle=1.2)
-            found = buttons(lambda n: (n or '').startswith('补全 /'))
+            found = probe_fn()
             if found:
                 return found
         return []
 
-    cmds = try_visible_rows(max_tries=4)
-    if cmds:
-        return cmds
+    hits = try_visible_rows(max_tries=4)
+    if hits:
+        return hits
 
     tried_groups = set()
     for _ in range(6):
@@ -178,13 +174,23 @@ def find_slash_commands(initial_name):
             continue
         time.sleep(0.8)
         refresh()
-        cmds = try_visible_rows(max_tries=3)
-        if cmds:
-            return cmds
+        hits = try_visible_rows(max_tries=3)
+        if hits:
+            return hits
     return []
 
+def probe_slash_commands():
+    type_composer('/', settle=3.0)   # 触发懒拉取并等目录
+    type_composer('/per', settle=1.5)
+    return buttons(lambda n: (n or '').startswith('补全 /'))
+
+def probe_file_mentions():
+    type_composer('@', settle=2.0)
+    # 锁定文件候选（label 是「引用 <path>」，排除会话候选「引用会话 …」），不绑定特定工作区文件名。
+    return buttons(lambda n: (n or '').startswith('引用 ') and not (n or '').startswith('引用会话'))
+
 # ============ B. 斜杠命令面（等目录充分到达）============
-cmds = find_slash_commands(first_row_name)
+cmds = find_in_unlocked_session(first_row_name, probe_slash_commands)
 step('B1 slash command candidates', len(cmds) >= 1, [b.element_info.name[:34] for b in cmds[:3]] or 'none')
 if cmds:
     target = [b for b in cmds if 'permission' in (b.element_info.name or '')] or cmds
@@ -202,9 +208,7 @@ if sk:
     step('B4 skill completion refill', v.startswith('/') and ' ' in v, repr(v[:40]))
 
 # ============ C. @ 文件提及 ============
-type_composer('@', settle=2.0)
-# 锁定文件候选（label 是「引用 <path>」，排除会话候选「引用会话 …」），不绑定特定工作区文件名。
-atbtn = buttons(lambda n: (n or '').startswith('引用 ') and not (n or '').startswith('引用会话'))
+atbtn = find_in_unlocked_session(first_row_name, probe_file_mentions)
 step('C1 @mention candidates', len(atbtn) >= 1, [b.element_info.name[:40] for b in atbtn[:2]])
 # 回填闭环：文件补全以空格结尾，文件夹补全以 `/` 结尾继续下钻（非 @[](dsh-session:)）。
 if atbtn:
