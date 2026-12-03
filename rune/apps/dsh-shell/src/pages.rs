@@ -2,9 +2,9 @@
 //! 自动化任务（@deepseek-ai/dsh-client-ui-schedule 1:1）。
 
 use crate::net::{
-    BundleInfoDto, Cmd, DesktopProfilePluginDto, PluginEntryDto, PluginInventorySnapshotDto,
-    PluginRegistriesDto, ScheduleEntryDto, ScheduleHistoryPageDto, is_valid_credential_ref,
-    resolve_localized_text_for,
+    BundleInfoDto, BundleVersionsDto, Cmd, DesktopProfilePluginDto, MarketIndexSummaryDto,
+    MarketSearchResultDto, PluginEntryDto, PluginInventorySnapshotDto, PluginRegistriesDto,
+    ScheduleEntryDto, ScheduleHistoryPageDto, is_valid_credential_ref, resolve_localized_text_for,
 };
 use crate::right_sidebar::text_edit_from;
 use crate::settings_view::{btn_md, chip_btn, flat_divider_row, toggle_switch};
@@ -13,7 +13,7 @@ use crate::theme::{
 };
 use crate::{State, icons};
 use rune::{Color, El, ScrollSpec, TextEdit, col, el, icon, row, spacer, text, text_input};
-use rune_kit::Dialog;
+use rune_kit::{Dialog, Menu, MenuItem, Placement, Popover};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -47,6 +47,22 @@ pub(crate) struct PluginsUiState {
     pub(crate) install_result: Option<Result<Value, String>>,
     pub(crate) active_tab: String,
     pub(crate) notice: Option<Result<String, String>>,
+    pub(crate) bundle_details: HashMap<String, Result<Option<String>, String>>,
+    pub(crate) bundle_detail_loading: HashSet<String>,
+    pub(crate) bundle_versions: HashMap<String, Result<BundleVersionsDto, String>>,
+    pub(crate) bundle_version_loading: HashSet<String>,
+    pub(crate) add_menu_open: bool,
+    pub(crate) detail_more_open: bool,
+    pub(crate) market_indexes: Vec<MarketIndexSummaryDto>,
+    pub(crate) market_indexes_loaded: bool,
+    pub(crate) market_selected_url: Option<String>,
+    pub(crate) market_search_edit: TextEdit,
+    pub(crate) market_category: Option<String>,
+    pub(crate) market_results: Option<Result<MarketSearchResultDto, String>>,
+    pub(crate) market_loading: bool,
+    pub(crate) market_sources_open: bool,
+    pub(crate) market_new_url_edit: TextEdit,
+    pub(crate) market_error: Option<String>,
 }
 
 impl Default for PluginsUiState {
@@ -79,8 +95,24 @@ impl Default for PluginsUiState {
             installing: false,
             install_req_id: String::new(),
             install_result: None,
-            active_tab: "all".to_string(),
+            active_tab: "installed".to_string(),
             notice: None,
+            bundle_details: HashMap::new(),
+            bundle_detail_loading: HashSet::new(),
+            bundle_versions: HashMap::new(),
+            bundle_version_loading: HashSet::new(),
+            add_menu_open: false,
+            detail_more_open: false,
+            market_indexes: Vec::new(),
+            market_indexes_loaded: false,
+            market_selected_url: None,
+            market_search_edit: TextEdit::default(),
+            market_category: None,
+            market_results: None,
+            market_loading: false,
+            market_sources_open: false,
+            market_new_url_edit: TextEdit::default(),
+            market_error: None,
         }
     }
 }
@@ -129,6 +161,9 @@ pub(crate) struct ScheduleUiState {
     pub(crate) history_error: Option<String>,
     pub(crate) expanded_delivery_ids: HashSet<String>,
     pub(crate) notice: Option<Result<String, String>>,
+    pub(crate) create_menu_open: bool,
+    pub(crate) more_menu_open: bool,
+    pub(crate) clear_ended_confirm: bool,
 }
 
 impl Default for ScheduleUiState {
@@ -138,7 +173,7 @@ impl Default for ScheduleUiState {
             loading: false,
             error: None,
             search_edit: TextEdit::default(),
-            status_filter: "all".to_string(),
+            status_filter: "active".to_string(),
             selected_id: None,
             detail_dismissed: false,
             detail_tab: "rule".to_string(),
@@ -156,6 +191,9 @@ impl Default for ScheduleUiState {
             history_error: None,
             expanded_delivery_ids: HashSet::new(),
             notice: None,
+            create_menu_open: false,
+            more_menu_open: false,
+            clear_ended_confirm: false,
         }
     }
 }
@@ -1351,6 +1389,8 @@ fn render_installed_bundle_row(
         );
     }
 
+    let can_check_ver = b.update.as_deref() == Some("registry");
+    let locale_fetch = locale.to_string();
     let main_hit = row()
         .key(format!("plug-open-{}", b.name))
         .role("button")
@@ -1377,6 +1417,25 @@ fn render_installed_bundle_row(
         .on_press(move |s: &mut State| {
             s.plugins_ui.selected_bundle = Some(bname_open.clone());
             s.plugins_ui.selected_official = None;
+            s.plugins_ui.detail_more_open = false;
+            if !s.plugins_ui.bundle_details.contains_key(&bname_open)
+                && !s.plugins_ui.bundle_detail_loading.contains(&bname_open)
+            {
+                s.plugins_ui.bundle_detail_loading.insert(bname_open.clone());
+                s.send(Cmd::FetchBundleDetail {
+                    name: bname_open.clone(),
+                    language: locale_fetch.clone(),
+                });
+            }
+            if can_check_ver
+                && !s.plugins_ui.bundle_versions.contains_key(&bname_open)
+                && !s.plugins_ui.bundle_version_loading.contains(&bname_open)
+            {
+                s.plugins_ui.bundle_version_loading.insert(bname_open.clone());
+                s.send(Cmd::CheckBundleVersions {
+                    name: bname_open.clone(),
+                });
+            }
         });
 
     let mut outer = row()
@@ -1424,14 +1483,299 @@ fn render_installed_bundle_row(
     outer.into()
 }
 
-fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
+fn render_bundle_readme_section(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
     let is_en = crate::i18n::is_en(&s.locale);
+    let bname = b.name.clone();
+    let lang = s.locale.clone();
+    let loading = s.plugins_ui.bundle_detail_loading.contains(&bname);
+    let mut sec = col().w_full().gap(8.0).pt(4.0);
+    if loading && !s.plugins_ui.bundle_details.contains_key(&bname) {
+        return sec
+            .child(text(if is_en { "Detail" } else { "详情" }).font(type_xs13(600.0)).color(d.text))
+            .child(
+                text(if is_en { "Loading details…" } else { "正在加载说明…" })
+                    .font(type_xxs12(400.0))
+                    .color(d.tertiary),
+            )
+            .into();
+    }
+    match s.plugins_ui.bundle_details.get(&bname) {
+        Some(Ok(Some(md))) if !md.trim().is_empty() => {
+            sec = sec
+                .child(text(if is_en { "Detail" } else { "详情" }).font(type_xs13(600.0)).color(d.text))
+                .child(
+                    col()
+                        .w_full()
+                        .px(16.0)
+                        .py(14.0)
+                        .radius(16.0)
+                        .fill(d.layer_1)
+                        .border(0.5, d.border_l2)
+                        .child(crate::timeline::assistant_md_w(s, 991_001, md, false, 880.0)),
+                );
+        }
+        Some(Err(_)) => {
+            sec = sec
+                .child(text(if is_en { "Detail" } else { "详情" }).font(type_xs13(600.0)).color(d.text))
+                .child(
+                    row()
+                        .w_full()
+                        .px(12.0)
+                        .py(10.0)
+                        .gap(10.0)
+                        .radius(12.0)
+                        .center_y()
+                        .fill(d.layer_1)
+                        .border(0.5, d.border_l2)
+                        .child(
+                            text(if is_en { "Could not load details" } else { "无法加载详情" })
+                                .font(type_xxs12(400.0))
+                                .color(d.secondary)
+                                .grow(1.0),
+                        )
+                        .child(
+                            chip_btn(
+                                "plug-detail-retry".into(),
+                                if is_en { "Retry" } else { "重试" }.into(),
+                                false,
+                                d,
+                            )
+                            .on_press(move |s: &mut State| {
+                                s.plugins_ui.bundle_detail_loading.insert(bname.clone());
+                                s.send(Cmd::FetchBundleDetail {
+                                    name: bname.clone(),
+                                    language: lang.clone(),
+                                });
+                            }),
+                        ),
+                );
+        }
+        _ => {}
+    }
+    sec.into()
+}
+
+fn render_bundle_version_section(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
+    let is_en = crate::i18n::is_en(&s.locale);
+    let bname = b.name.clone();
+    let loading = s.plugins_ui.bundle_version_loading.contains(&bname);
+    let can_check = b.update.as_deref() == Some("registry") && b.installed;
+    let cur_ver = b.version.as_deref().unwrap_or("—");
+
+    let mut card = col()
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .radius(16.0)
+        .fill(d.layer_1)
+        .border(0.5, d.border_l2);
+
+    let bname_chk = bname.clone();
+    let mut head = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text(if is_en { "Versions" } else { "版本" }).font(type_xs13(600.0)).color(d.text))
+        .child(
+            text(format!("v{cur_ver}"))
+                .font(mono_style(11.5, 15.0))
+                .color(d.tertiary),
+        )
+        .child(spacer());
+
+    if can_check {
+        let chk_lbl = if loading {
+            if is_en { "Checking…" } else { "正在检查更新" }
+        } else if s.plugins_ui.bundle_versions.contains_key(&bname) {
+            if is_en { "Recheck" } else { "重新检查" }
+        } else if is_en {
+            "Check for updates"
+        } else {
+            "检查更新"
+        };
+        let mut chk_btn = chip_btn("plug-ver-check".into(), chk_lbl.into(), false, d);
+        if !loading {
+            chk_btn = chk_btn.on_press(move |s: &mut State| {
+                s.plugins_ui.bundle_version_loading.insert(bname_chk.clone());
+                s.send(Cmd::CheckBundleVersions {
+                    name: bname_chk.clone(),
+                });
+            });
+        }
+        head = head.child(chk_btn);
+    }
+    card = card.child(head);
+
+    if let Some(res) = s.plugins_ui.bundle_versions.get(&bname) {
+        match res {
+            Ok(info) => {
+                let newer = info
+                    .versions
+                    .iter()
+                    .find(|v| v.bundle && v.deprecated.is_none() && !v.prerelease && v.incompatible.is_none());
+                if let Some(nv) = newer {
+                    let bname_up = bname.clone();
+                    let ver_up = nv.version.clone();
+                    let reg_up = info.registry.clone();
+                    card = card.child(
+                        row()
+                            .w_full()
+                            .gap(10.0)
+                            .center_y()
+                            .child(
+                                text(if is_en {
+                                    format!("Update available: v{}", nv.version)
+                                } else {
+                                    format!("可更新到 v{}", nv.version)
+                                })
+                                .font(type_xxs12(500.0))
+                                .color(d.blue)
+                                .grow(1.0),
+                            )
+                            .child(
+                                chip_btn(
+                                    "plug-ver-update".into(),
+                                    if is_en { "Update" } else { "更新" }.into(),
+                                    true,
+                                    d,
+                                )
+                                .on_press(move |s: &mut State| {
+                                    s.send(Cmd::UpdatePluginBundle {
+                                        name: bname_up.clone(),
+                                        version: ver_up.clone(),
+                                        registry: reg_up.clone(),
+                                    });
+                                }),
+                            ),
+                    );
+                } else {
+                    card = card.child(
+                        text(if info.status == "listed" {
+                            if is_en { "Up to date" } else { "已是最新版本" }.to_string()
+                        } else if let Some(r) = &info.reason {
+                            if is_en { format!("Could not check updates: {r}") } else { format!("无法检查更新：{r}") }
+                        } else if is_en {
+                            "No newer compatible versions".to_string()
+                        } else {
+                            "暂无可安装的更新版本".to_string()
+                        })
+                        .font(type_xxs12(400.0))
+                        .color(d.secondary),
+                    );
+                }
+            }
+            Err(e) => {
+                card = card.child(
+                    text(if is_en {
+                        format!("Update check failed: {e}")
+                    } else {
+                        format!("无法检查更新：{e}")
+                    })
+                    .font(type_xxs12(400.0))
+                    .color(d.error)
+                    .wrap(),
+                );
+            }
+        }
+    }
+
+    let source_kind = if !b.installed {
+        if is_en { "Not installed" } else { "未安装" }
+    } else if b.removable {
+        if b.update.as_deref() == Some("git") { "Git" } else { "npm / Bundle" }
+    } else if is_en {
+        "Built-in"
+    } else {
+        "内置"
+    };
+    card = card.child(
+        row()
+            .w_full()
+            .pt(6.0)
+            .gap(12.0)
+            .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l1)
+            .child(text(if is_en { "Source" } else { "代码来源" }).font(type_t11(500.0)).color(d.tertiary))
+            .child(text(source_kind).font(type_t11(400.0)).color(d.secondary))
+            .child(spacer())
+            .child(text(if is_en { "Package" } else { "包名" }).font(type_t11(500.0)).color(d.tertiary))
+            .child(text(b.name.clone()).font(mono_style(11.0, 14.0)).color(d.secondary)),
+    );
+
+    card.into()
+}
+
+fn render_bundle_detail(s: &State, b: &BundleInfoDto, layers: &mut Vec<El>, d: Dsw) -> El {
+    let is_en = crate::i18n::is_en(&s.locale);
+    let kit = dsw_kit(s.dark);
     let mut c = col().w_full().gap(14.0);
     let bname = b.name.clone();
     let bname_toggle = b.name.clone();
+    let bname_copy = b.name.clone();
     let bname_rm_req = b.name.clone();
     let bname_rm_confirm = b.name.clone();
     let bundle_on = b.enabled;
+
+    let mut more_menu = Menu::new("plug-detail-more-menu")
+        .label(if is_en { "Plugin actions" } else { "更多插件操作" })
+        .trigger(
+            row()
+                .key("plug-detail-more-vis")
+                .w(30.0)
+                .h(30.0)
+                .radius(8.0)
+                .center()
+                .hover_fill(d.hover)
+                .fill(if s.plugins_ui.detail_more_open { d.hover } else { Color::TRANSPARENT })
+                .child(icon(&icons::ELLIPSIS, 15.0).color(d.secondary)),
+        )
+        .open(s.plugins_ui.detail_more_open)
+        .placement(Placement::BottomEnd)
+        .item(
+            MenuItem::new(if is_en { "Copy package name" } else { "复制包名" })
+                .key("plug-detail-copy-pkg")
+                .lead(icon(&icons::COPY, 14.0).color(d.menu_icon))
+                .on_select_tx(move |s: &mut State, tx| {
+                    s.plugins_ui.detail_more_open = false;
+                    tx.copy(bname_copy.clone());
+                    crate::show_toast(
+                        s,
+                        if is_en { "Copied package name" } else { "已复制包名" },
+                    );
+                }),
+        )
+        .item(
+            MenuItem::new(if is_en { "Built-in plugin settings" } else { "内置插件配置" })
+                .key("plug-detail-more-cfg")
+                .lead(icon(&icons::SETTINGS_REGULAR, 14.0).color(d.menu_icon))
+                .on_select(|s: &mut State| {
+                    s.plugins_ui.detail_more_open = false;
+                    s.open_settings("内置插件");
+                }),
+        );
+    if b.removable {
+        more_menu = more_menu.separator_keyed("plug-detail-more-sep").item(
+            MenuItem::new(if is_en { "Uninstall plugin" } else { "卸载插件" })
+                .key("plug-detail-more-rm")
+                .lead(icon(&icons::TRASH, 14.0).color(d.error))
+                .danger(true)
+                .on_select(move |s: &mut State| {
+                    s.plugins_ui.detail_more_open = false;
+                    s.plugins_ui.uninstall_confirm = Some(bname_rm_req.clone());
+                }),
+        );
+    }
+    let more_btn = more_menu
+        .on_close(|s: &mut State| s.plugins_ui.detail_more_open = false)
+        .build(&kit, layers)
+        .role("button")
+        .label(if is_en { "More plugin actions" } else { "更多插件操作" })
+        .focusable(true)
+        .on_press(|s: &mut State| {
+            let was = s.plugins_ui.detail_more_open;
+            crate::close_all_popovers(s);
+            s.plugins_ui.detail_more_open = !was;
+        });
 
     c = c.child(
         row()
@@ -1442,7 +1786,7 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                 row()
                     .key("plug-back-list")
                     .role("button")
-                    .label(if is_en { "Back to plugins" } else { "返回插件列表" })
+                    .label(if is_en { "Back to plugins" } else { "返回插件" })
                     .focusable(true)
                     .h(30.0)
                     .px(10.0)
@@ -1452,27 +1796,18 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                     .hover_fill(d.hover)
                     .child(icon(&icons::ARROW_LEFT, 13.0).color(d.secondary))
                     .child(
-                        text(if is_en { "Plugins" } else { "插件列表" })
+                        text(if is_en { "Plugins" } else { "插件" })
                             .font(type_xs13(500.0))
                             .color(d.secondary),
                     )
                     .on_press(|s: &mut State| {
                         s.plugins_ui.selected_bundle = None;
                         s.plugins_ui.uninstall_confirm = None;
+                        s.plugins_ui.detail_more_open = false;
                     }),
             )
             .child(spacer())
-            .child(
-                chip_btn(
-                    "plug-detail-cfg".into(),
-                    if is_en { "Built-in plugin settings" } else { "内置插件配置" }.into(),
-                    false,
-                    d,
-                )
-                .on_press(|s: &mut State| {
-                    s.open_settings("内置插件");
-                }),
-            ),
+            .child(more_btn),
     );
 
     c = c.child(
@@ -1592,38 +1927,6 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
         );
     }
 
-    if b.removable {
-        c = c.child(
-            row().w_full().child(spacer()).child(
-                row()
-                    .key("plug-detail-remove")
-                    .role("button")
-                    .label(if is_en {
-                        format!("Uninstall {}", b.title)
-                    } else {
-                        format!("卸载 {}", b.title)
-                    })
-                    .focusable(true)
-                    .h(30.0)
-                    .px(12.0)
-                    .gap(5.0)
-                    .radius(10.0)
-                    .center_y()
-                    .border(0.5, d.border_l3)
-                    .hover_fill(d.hover_danger)
-                    .child(icon(&icons::TRASH, 12.0).color(d.error))
-                    .child(
-                        text(if is_en { "Uninstall" } else { "卸载" })
-                            .font(type_xxs12(500.0))
-                            .color(d.error),
-                    )
-                    .on_press(move |s: &mut State| {
-                        s.plugins_ui.uninstall_confirm = Some(bname_rm_req.clone());
-                    }),
-            ),
-        );
-    }
-
     if s.plugins_ui.uninstall_confirm.as_deref() == Some(bname.as_str()) {
         let confirm_uninst = crate::i18n::tr(&s.locale, "确认卸载", "Confirm uninstall");
         c = c.child(
@@ -1676,6 +1979,9 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
                 ),
         );
     }
+
+    c = c.child(render_bundle_readme_section(s, b, d));
+    c = c.child(render_bundle_version_section(s, b, d));
 
     let q = s.plugins_ui.component_filter_edit.text.trim().to_lowercase();
     c = c.child(
@@ -1836,8 +2142,485 @@ fn render_bundle_detail(s: &State, b: &BundleInfoDto, d: Dsw) -> El {
     c.into()
 }
 
-pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
+fn open_create_plugin_session(s: &mut State) {
+    s.view_plugins = false;
+    s.plugins_ui.add_menu_open = false;
+    let has_cordis = s
+        .agent_presets
+        .iter()
+        .any(|p| p.id == "cordis" && p.broken.is_none());
+    let cwd = s.current_cwd();
+    let on_blank = s
+        .selected
+        .as_ref()
+        .is_some_and(|sid| s.sessions.iter().any(|x| &x.id == sid && x.blank));
+    if s.selected.is_some() && !on_blank {
+        s.create_or_reuse_blank_session(cwd);
+    }
+    if has_cordis {
+        s.staged_agent_preset = Some("cordis".to_string());
+        if let Some(sid) = s.selected.clone() {
+            s.send(Cmd::SelectAgentPreset {
+                session_id: sid,
+                preset: "cordis".to_string(),
+            });
+        }
+    }
+    let prompt = crate::i18n::tr(
+        &s.locale,
+        "创建一个 DSH 插件：",
+        "Create a DSH plugin: ",
+    );
+    s.input = text_edit_from(prompt);
+    s.pending_focus_key = Some("composer".into());
+}
+
+fn render_market_tab(s: &State, d: Dsw) -> El {
+    let en = crate::i18n::is_en(&s.locale);
+    let mut c = col().w_full().gap(14.0);
+
+    let mut top = row().w_full().gap(8.0).flex_wrap().center_y();
+    if !s.plugins_ui.market_indexes.is_empty() {
+        let mut idx_pills = row().gap(6.0).flex_wrap().center_y();
+        for idx in &s.plugins_ui.market_indexes {
+            let on = s.plugins_ui.market_selected_url.as_deref() == Some(idx.url.as_str());
+            let u_sel = idx.url.clone();
+            let title = if idx.title.is_empty() { idx.url.clone() } else { idx.title.clone() };
+            idx_pills = idx_pills.child(
+                chip_btn(format!("mkt-idx-{}", idx.url), title, on, d).on_press(move |s: &mut State| {
+                    s.plugins_ui.market_selected_url = Some(u_sel.clone());
+                    s.plugins_ui.market_category = None;
+                    s.plugins_ui.market_loading = true;
+                    s.send(Cmd::SearchPluginMarket {
+                        url: u_sel.clone(),
+                        text: s.plugins_ui.market_search_edit.text.clone(),
+                        category: None,
+                    });
+                }),
+            );
+        }
+        top = top.child(idx_pills);
+    }
+    top = top.child(spacer()).child(
+        chip_btn(
+            "mkt-manage-sources".into(),
+            if en { "Manage sources…" } else { "管理索引源…" }.into(),
+            false,
+            d,
+        )
+        .on_press(|s: &mut State| {
+            s.plugins_ui.market_sources_open = true;
+            s.plugins_ui.market_error = None;
+        }),
+    );
+    c = c.child(top);
+
+    if let Some(err) = &s.plugins_ui.market_error {
+        c = c.child(
+            text(err.clone())
+                .font(type_xxs12(400.0))
+                .color(d.error)
+                .wrap(),
+        );
+    }
+
+    if s.plugins_ui.market_indexes.is_empty() {
+        return c
+            .child(
+                col()
+                    .w_full()
+                    .py(48.0)
+                    .px(20.0)
+                    .gap(10.0)
+                    .radius(16.0)
+                    .fill(d.layer_1)
+                    .border(0.5, d.border_l2)
+                    .center()
+                    .child(icon(&icons::PLUGIN_PINWHEEL, 28.0).color(d.tertiary))
+                    .child(
+                        text(if en { "No plugin indexes yet" } else { "还没有插件索引" })
+                            .font(type_s16(600.0))
+                            .color(d.text),
+                    )
+                    .child(
+                        text(if en {
+                            "Add a plugin index URL to browse and install community plugins here."
+                        } else {
+                            "添加一个插件索引，即可在这里浏览和安装其中的插件"
+                        })
+                        .font(type_xxs12(400.0))
+                        .color(d.secondary)
+                        .wrap(),
+                    )
+                    .child(
+                        btn_md(
+                            "mkt-add-first-source".into(),
+                            if en { "Add index source" } else { "添加索引源" },
+                            true,
+                            d,
+                        )
+                        .on_press(|s: &mut State| {
+                            s.plugins_ui.market_sources_open = true;
+                            s.plugins_ui.market_error = None;
+                        }),
+                    ),
+            )
+            .into();
+    }
+
+    let sel_url = s.plugins_ui.market_selected_url.clone().unwrap_or_default();
+    let sel_url_s = sel_url.clone();
+    c = c.child(
+        row()
+            .w_full()
+            .h(36.0)
+            .px(12.0)
+            .gap(8.0)
+            .radius(10.0)
+            .center_y()
+            .fill(d.layer_1)
+            .border(0.5, d.border_l2)
+            .child(icon(&icons::SEARCH, 14.0).color(d.tertiary))
+            .child(
+                text_input(&s.plugins_ui.market_search_edit, type_xs13(400.0))
+                    .key("mkt-search-input")
+                    .single_line()
+                    .color(d.text)
+                    .placeholder(if en { "Search plugins" } else { "搜索插件" }, d.caption)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_edit(|s: &mut State| &mut s.plugins_ui.market_search_edit),
+            )
+            .child(
+                chip_btn(
+                    "mkt-search-go".into(),
+                    if en { "Search" } else { "搜索" }.into(),
+                    false,
+                    d,
+                )
+                .on_press(move |s: &mut State| {
+                    if !sel_url_s.is_empty() {
+                        s.plugins_ui.market_loading = true;
+                        s.send(Cmd::SearchPluginMarket {
+                            url: sel_url_s.clone(),
+                            text: s.plugins_ui.market_search_edit.text.clone(),
+                            category: s.plugins_ui.market_category.clone(),
+                        });
+                    }
+                }),
+            ),
+    );
+
+    if s.plugins_ui.market_loading && s.plugins_ui.market_results.is_none() {
+        return c
+            .child(
+                row().w_full().py(36.0).center().child(
+                    text(if en { "Loading index…" } else { "正在读取索引…" })
+                        .font(type_s14(400.0))
+                        .color(d.tertiary),
+                ),
+            )
+            .into();
+    }
+
+    match &s.plugins_ui.market_results {
+        Some(Ok(res)) => {
+            if !res.categories.is_empty() {
+                let mut cat_row = row().w_full().gap(6.0).flex_wrap().center_y();
+                let all_on = s.plugins_ui.market_category.is_none();
+                let u_all = res.url.clone();
+                cat_row = cat_row.child(
+                    chip_btn("mkt-cat-all".into(), if en { "All" } else { "全部" }.into(), all_on, d)
+                        .on_press(move |s: &mut State| {
+                            s.plugins_ui.market_category = None;
+                            s.plugins_ui.market_loading = true;
+                            s.send(Cmd::SearchPluginMarket {
+                                url: u_all.clone(),
+                                text: s.plugins_ui.market_search_edit.text.clone(),
+                                category: None,
+                            });
+                        }),
+                );
+                for (cid, clbl) in &res.categories {
+                    let on = s.plugins_ui.market_category.as_deref() == Some(cid.as_str());
+                    let cid_s = cid.clone();
+                    let u_cat = res.url.clone();
+                    cat_row = cat_row.child(
+                        chip_btn(format!("mkt-cat-{cid}"), clbl.clone(), on, d).on_press(move |s: &mut State| {
+                            s.plugins_ui.market_category = Some(cid_s.clone());
+                            s.plugins_ui.market_loading = true;
+                            s.send(Cmd::SearchPluginMarket {
+                                url: u_cat.clone(),
+                                text: s.plugins_ui.market_search_edit.text.clone(),
+                                category: Some(cid_s.clone()),
+                            });
+                        }),
+                    );
+                }
+                c = c.child(cat_row);
+            }
+
+            if res.entries.is_empty() {
+                c = c.child(
+                    row().w_full().py(32.0).center().child(
+                        text(if en { "No matching plugins" } else { "没有符合条件的插件" })
+                            .font(type_s14(400.0))
+                            .color(d.tertiary),
+                    ),
+                );
+            } else {
+                for entry in &res.entries {
+                    let status_lbl = match entry.install_status.as_str() {
+                        "installed" => Some((if en { "Installed" } else { "已安装" }, d.success, d.success_bg)),
+                        "update-available" => Some((if en { "Update" } else { "有新版本" }, d.blue, d.blue_bg)),
+                        "provided" => Some((if en { "Built-in" } else { "随 DSH 提供" }, d.secondary, d.module_platform)),
+                        _ => None,
+                    };
+                    let mut title_row = row().w_full().gap(8.0).center_y().child(
+                        text(entry.title.clone()).font(type_s14(500.0)).color(d.text),
+                    );
+                    if let Some(dv) = &entry.default_version {
+                        title_row = title_row.child(
+                            text(format!("v{dv}")).font(mono_style(11.0, 14.0)).color(d.tertiary),
+                        );
+                    }
+                    if let Some((slbl, sfg, sbg)) = status_lbl {
+                        title_row = title_row.child(
+                            row()
+                                .h(18.0)
+                                .px(6.0)
+                                .radius(6.0)
+                                .center()
+                                .fill(sbg)
+                                .child(text(slbl).font(type_t11(500.0)).color(sfg)),
+                        );
+                    }
+                    let spec = entry.install_spec.clone().unwrap_or_else(|| entry.name.clone());
+                    let is_inst = entry.install_status == "installed" || entry.install_status == "provided";
+                    let mut card = row()
+                        .key(format!("mkt-entry-{}", entry.name))
+                        .w_full()
+                        .px(12.0)
+                        .py(12.0)
+                        .gap(12.0)
+                        .radius(16.0)
+                        .center_y()
+                        .hover_fill(d.hover)
+                        .child(
+                            row()
+                                .w(44.0)
+                                .h(44.0)
+                                .radius(12.0)
+                                .center()
+                                .fill(d.module_platform)
+                                .child(icon(&icons::PACKAGE, 18.0).color(d.text)),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(title_row)
+                                .child(
+                                    text(if entry.description.is_empty() {
+                                        entry.name.clone()
+                                    } else {
+                                        entry.description.clone()
+                                    })
+                                    .font(type_xxs12(400.0))
+                                    .color(d.secondary)
+                                    .truncate(),
+                                ),
+                        );
+                    if !is_inst {
+                        card = card.child(
+                            chip_btn(
+                                format!("mkt-inst-{}", entry.name),
+                                if entry.install_status == "update-available" {
+                                    if en { "Update" } else { "更新" }
+                                } else if en {
+                                    "Install"
+                                } else {
+                                    "安装"
+                                }
+                                .into(),
+                                true,
+                                d,
+                            )
+                            .on_press(move |s: &mut State| {
+                                s.plugins_ui.install_open = true;
+                                s.plugins_ui.install_spec_edit = text_edit_from(&spec);
+                                s.plugins_ui.inspect_result = None;
+                                s.plugins_ui.install_result = None;
+                            }),
+                        );
+                    }
+                    c = c.child(card);
+                }
+            }
+        }
+        Some(Err(e)) => {
+            c = c.child(
+                text(if en {
+                    format!("Could not read index: {e}")
+                } else {
+                    format!("无法读取此索引：{e}")
+                })
+                .font(type_xxs12(400.0))
+                .color(d.error)
+                .wrap(),
+            );
+        }
+        None => {}
+    }
+    c.into()
+}
+
+fn market_sources_dialog(s: &State, layers: &mut Vec<El>) {
+    if !s.plugins_ui.market_sources_open {
+        return;
+    }
+    let en = crate::i18n::is_en(&s.locale);
     let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
+
+    let mut body = col().w_full().px(20.0).pb(20.0).gap(12.0);
+    body = body.child(
+        text(if en {
+            "Plugin indexes are index JSON URLs. Only add trusted third-party sources."
+        } else {
+            "插件索引以一个索引文件的 URL 提供，只添加你信任的来源。"
+        })
+        .font(type_xxs12(400.0))
+        .color(d.secondary)
+        .wrap(),
+    );
+
+    if s.plugins_ui.market_indexes.is_empty() {
+        body = body.child(
+            text(if en { "No index sources added yet." } else { "暂无已添加的索引源。" })
+                .font(type_xxs12(400.0))
+                .color(d.tertiary),
+        );
+    } else {
+        for idx in &s.plugins_ui.market_indexes {
+            let rm_url = idx.url.clone();
+            let remaining: Vec<String> = s
+                .plugins_ui
+                .market_indexes
+                .iter()
+                .filter(|x| x.url != rm_url)
+                .map(|x| x.url.clone())
+                .collect();
+            body = body.child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .radius(10.0)
+                    .center_y()
+                    .fill(d.layer_1)
+                    .border(0.5, d.border_l2)
+                    .child(
+                        text(idx.url.clone())
+                            .font(mono_style(11.5, 15.0))
+                            .color(d.text)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        chip_btn(
+                            format!("mkt-rm-{}", idx.url),
+                            if en { "Remove" } else { "移除" }.into(),
+                            false,
+                            d,
+                        )
+                        .on_press(move |s: &mut State| {
+                            s.send(Cmd::SetPluginMarketIndexes {
+                                urls: remaining.clone(),
+                            });
+                        }),
+                    ),
+            );
+        }
+    }
+
+    let mut next_urls: Vec<String> = s
+        .plugins_ui
+        .market_indexes
+        .iter()
+        .map(|x| x.url.clone())
+        .collect();
+    let new_url = s.plugins_ui.market_new_url_edit.text.trim().to_string();
+    let can_add = (new_url.starts_with("http://") || new_url.starts_with("https://"))
+        && !next_urls.iter().any(|u| u == &new_url);
+    if can_add {
+        next_urls.push(new_url);
+    }
+    let mut add_btn = btn_md(
+        "mkt-src-add".into(),
+        if en { "Add" } else { "添加" },
+        true,
+        d,
+    );
+    if can_add {
+        add_btn = add_btn.on_press(move |s: &mut State| {
+            s.plugins_ui.market_new_url_edit = TextEdit::default();
+            s.send(Cmd::SetPluginMarketIndexes {
+                urls: next_urls.clone(),
+            });
+        });
+    } else {
+        add_btn = add_btn.focusable(false);
+    }
+
+    body = body.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(34.0)
+                    .px(10.0)
+                    .radius(10.0)
+                    .center_y()
+                    .fill(d.layer_1)
+                    .border(0.5, d.border_l3)
+                    .child(
+                        text_input(&s.plugins_ui.market_new_url_edit, type_xxs12(400.0))
+                            .key("mkt-src-input")
+                            .single_line()
+                            .color(d.text)
+                            .placeholder("https://example.com/index.json", d.caption)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .on_edit(|s: &mut State| &mut s.plugins_ui.market_new_url_edit),
+                    ),
+            )
+            .child(add_btn),
+    );
+
+    Dialog::new(
+        "market-sources-dialog",
+        if en { "Index sources" } else { "索引源" },
+    )
+    .open(true)
+    .fit()
+    .width(500.0)
+    .close_label(if en { "Close" } else { "关闭" })
+    .on_close(|s: &mut State| s.plugins_ui.market_sources_open = false)
+    .child(body)
+    .build(&kit, layers);
+}
+
+pub(crate) fn plugins_page(s: &State, layers: &mut Vec<El>) -> El {
+    let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
     let mut canvas = col().w_full().max_w(960.0).gap(20.0);
 
     let showing_detail = s.plugins_ui.selected_official.is_some()
@@ -1853,82 +2636,38 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
             .is_some();
 
     let en = crate::i18n::is_en(&s.locale);
+    let active_tab = s.plugins_ui.active_tab.as_str();
+    let on_installed = active_tab != "discover";
     if !showing_detail {
-        canvas = canvas.child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(text(if en { "Plugins" } else { "插件" }).font(type_s20(600.0)).color(d.text))
-                .child(
-                    row()
-                        .key("plugins-info-btn")
-                        .role("button")
-                        .label(if en { "About plugins" } else { "关于插件" })
-                        .focusable(true)
-                        .w(24.0)
-                        .h(24.0)
-                        .radius(12.0)
-                        .center()
-                        .hover_fill(d.hover)
-                        .child(icon(&icons::INFO, 14.0).color(d.tertiary))
-                        .on_press(|s: &mut State| {
-                            s.plugins_ui.info_open = !s.plugins_ui.info_open;
-                        }),
-                )
-                .child(spacer())
-                .child(
-                    row()
-                        .key("plugins-refresh")
-                        .role("button")
-                        .label(if en { "Refresh" } else { "刷新" })
-                        .focusable(true)
-                        .w(32.0)
-                        .h(32.0)
-                        .radius(10.0)
-                        .center()
-                        .hover_fill(d.hover)
-                        .child(icon(&icons::REFRESH, 15.0).color(d.secondary))
-                        .on_press(|s: &mut State| {
-                            s.plugins_ui.loading = true;
-                            s.send(Cmd::FetchPluginsAll);
-                            s.send(Cmd::FetchSettings);
-                        }),
-                )
-                .child(btn_md("plugins-add-btn".into(), if en { "+ Add plugin" } else { "+ 添加插件" }, true, d).on_press(
-                    |s: &mut State| {
-                        s.plugins_ui.install_open = true;
-                        s.plugins_ui.inspect_result = None;
-                        s.plugins_ui.install_result = None;
-                    },
-                ))
-                .child(
-                    btn_md("plugins-close".into(), if en { "← Back" } else { "← 返回" }, false, d)
-                        .on_press(|s: &mut State| s.view_plugins = false),
-                ),
-        );
-
-        if s.plugins_ui.info_open {
-            canvas = canvas.child(
+        let info_pop = Popover::new("plugins-info-pop")
+            .label(if en { "About plugins" } else { "插件说明" })
+            .trigger(
                 row()
-                    .w_full()
-                    .px(14.0)
-                    .py(10.0)
-                    .gap(10.0)
-                    .radius(12.0)
-                    .center_y()
-                    .fill(d.layer_1)
-                    .border(0.5, d.border_l2)
+                    .key("plugins-info-btn")
+                    .w(22.0)
+                    .h(22.0)
+                    .radius(11.0)
+                    .center()
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::INFO, 13.0).color(d.tertiary)),
+            )
+            .open(s.plugins_ui.info_open)
+            .placement(Placement::BottomStart)
+            .gutter(6.0)
+            .padding(10.0)
+            .child(
+                col()
+                    .w(280.0)
+                    .gap(8.0)
                     .child(
                         text(if en {
-                            "Official plugins ship with the host and expose runtime configuration directly; built-in components can be toggled in Settings → Built-in Plugins."
+                            "Configure official plugins here, and install or manage third-party plugins. View built-in plugins in Settings → Built-in Plugins."
                         } else {
-                            "官方插件随宿主环境提供并直接配置运行参数；内置组件启停可在「设置 → 内置插件」中管理。"
+                            "在这里配置官方插件，安装和管理其他插件。内置插件列表及运行状态可在「设置 → 内置插件」中查看"
                         })
-                            .font(type_xxs12(400.0))
-                            .color(d.secondary)
-                            .grow(1.0)
-                            .wrap(),
+                        .font(type_t11(400.0))
+                        .color(d.secondary)
+                        .wrap(),
                     )
                     .child(
                         chip_btn(
@@ -1937,10 +2676,163 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                             false,
                             d,
                         )
-                            .on_press(|s: &mut State| s.open_settings("内置插件")),
+                        .on_press(|s: &mut State| {
+                            s.plugins_ui.info_open = false;
+                            s.open_settings("内置插件");
+                        }),
                     ),
-            );
+            )
+            .on_close(|s: &mut State| s.plugins_ui.info_open = false)
+            .build(&kit, layers)
+            .role("button")
+            .label(if en { "About plugins" } else { "插件说明" })
+            .focusable(true)
+            .on_press(|s: &mut State| {
+                let was = s.plugins_ui.info_open;
+                crate::close_all_popovers(s);
+                s.plugins_ui.info_open = !was;
+            });
+
+        let add_menu_btn = Menu::new("plugins-add-menu")
+            .label(if en { "Choose add plugin method" } else { "选择添加插件方式" })
+            .trigger(
+                row()
+                    .key("plugins-add-more-vis")
+                    .w(26.0)
+                    .h(32.0)
+                    .center()
+                    .corners([0.0, 10.0, 10.0, 0.0])
+                    .fill(d.brand_primary)
+                    .hover_fill(d.brand_primary_hover)
+                    .border_sides([0.0, 0.0, 0.0, 0.5], Color::WHITE.alpha(0.25))
+                    .child(icon(&icons::CHEVRON_DOWN, 12.0).color(d.inverted_fg)),
+            )
+            .open(s.plugins_ui.add_menu_open)
+            .placement(Placement::BottomEnd)
+            .min_width(210.0)
+            .item(
+                MenuItem::new(if en { "Install third-party plugin" } else { "安装第三方插件" })
+                    .key("plug-add-existing")
+                    .lead(icon(&icons::PACKAGE, 14.0).color(d.menu_icon))
+                    .on_select(|s: &mut State| {
+                        s.plugins_ui.add_menu_open = false;
+                        s.plugins_ui.install_open = true;
+                        s.plugins_ui.inspect_result = None;
+                        s.plugins_ui.install_result = None;
+                    }),
+            )
+            .item(
+                MenuItem::new(if en { "Create new plugin" } else { "创建新插件" })
+                    .key("plug-add-creator")
+                    .lead(icon(&icons::AGENT_PRESET, 14.0).color(d.menu_icon))
+                    .on_select(|s: &mut State| open_create_plugin_session(s)),
+            )
+            .separator_keyed("plug-add-sep")
+            .item(
+                MenuItem::new(if en { "Refresh" } else { "刷新" })
+                    .key("plug-add-refresh")
+                    .lead(icon(&icons::REFRESH, 14.0).color(d.menu_icon))
+                    .on_select(|s: &mut State| {
+                        s.plugins_ui.add_menu_open = false;
+                        s.plugins_ui.loading = true;
+                        s.send(Cmd::FetchPluginsAll);
+                        s.send(Cmd::FetchSettings);
+                    }),
+            )
+            .on_close(|s: &mut State| s.plugins_ui.add_menu_open = false)
+            .build(&kit, layers)
+            .role("button")
+            .label(if en { "More add plugin options" } else { "选择添加插件方式" })
+            .focusable(true)
+            .on_press(|s: &mut State| {
+                let was = s.plugins_ui.add_menu_open;
+                crate::close_all_popovers(s);
+                s.plugins_ui.add_menu_open = !was;
+            });
+
+        let split_add = row()
+            .center_y()
+            .child(
+                row()
+                    .key("plugins-add-btn")
+                    .role("button")
+                    .label(if en { "Add plugin" } else { "添加插件" })
+                    .focusable(true)
+                    .h(32.0)
+                    .px(12.0)
+                    .gap(5.0)
+                    .corners([10.0, 0.0, 0.0, 10.0])
+                    .center_y()
+                    .fill(d.brand_primary)
+                    .hover_fill(d.brand_primary_hover)
+                    .child(icon(&icons::PLUS, 13.0).color(d.inverted_fg))
+                    .child(
+                        text(if en { "Add plugin" } else { "添加插件" })
+                            .font(type_xxs12(500.0))
+                            .color(d.inverted_fg),
+                    )
+                    .on_press(|s: &mut State| {
+                        s.plugins_ui.add_menu_open = false;
+                        s.plugins_ui.install_open = true;
+                        s.plugins_ui.inspect_result = None;
+                        s.plugins_ui.install_result = None;
+                    }),
+            )
+            .child(add_menu_btn);
+
+        let mut hdr = row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(
+                col()
+                    .gap(4.0)
+                    .child(text(if en { "Plugins" } else { "插件" }).font(type_s20(600.0)).color(d.text))
+                    .child(
+                        row()
+                            .gap(4.0)
+                            .center_y()
+                            .child(
+                                text(if en { "Install, enable, and configure plugins" } else { "安装、启用和配置插件" })
+                                    .font(type_xxs12(400.0))
+                                    .color(d.secondary),
+                            )
+                            .child(info_pop),
+                    ),
+            )
+            .child(spacer());
+
+        if on_installed {
+            hdr = hdr
+                .child(
+                    row()
+                        .key("plugins-refresh")
+                        .role("button")
+                        .label(if en { "Refresh" } else { "刷新" })
+                        .focusable(true)
+                        .h(32.0)
+                        .px(10.0)
+                        .gap(5.0)
+                        .radius(10.0)
+                        .center_y()
+                        .fill(d.layer_1)
+                        .border(0.5, d.border_l3)
+                        .hover_fill(d.hover)
+                        .child(icon(&icons::REFRESH, 13.0).color(d.secondary))
+                        .child(text(if en { "Refresh" } else { "刷新" }).font(type_xxs12(500.0)).color(d.text))
+                        .on_press(|s: &mut State| {
+                            s.plugins_ui.loading = true;
+                            s.send(Cmd::FetchPluginsAll);
+                            s.send(Cmd::FetchSettings);
+                        }),
+                )
+                .child(split_add);
         }
+        hdr = hdr.child(
+            btn_md("plugins-close".into(), if en { "← Back" } else { "← 返回" }, false, d)
+                .on_press(|s: &mut State| s.view_plugins = false),
+        );
+        canvas = canvas.child(hdr);
 
         let mut tab_bar = row()
             .px(4.0)
@@ -1949,11 +2841,10 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
             .radius(12.0)
             .fill(d.module_platform);
         for (tid, tlbl) in [
-            ("all", if en { "All" } else { "全部" }),
-            ("official", if en { "Official" } else { "官方" }),
             ("installed", if en { "Installed" } else { "已安装" }),
+            ("discover", if en { "Discover" } else { "发现" }),
         ] {
-            let on = s.plugins_ui.active_tab == tid;
+            let on = active_tab == tid || (tid == "installed" && on_installed);
             let tid_s = tid.to_string();
             tab_bar = tab_bar.child(
                 row()
@@ -1972,7 +2863,14 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                             .font(type_xxs12(if on { 600.0 } else { 400.0 }))
                             .color(if on { d.text } else { d.secondary }),
                     )
-                    .on_press(move |s: &mut State| s.plugins_ui.active_tab = tid_s.clone()),
+                    .on_press(move |s: &mut State| {
+                        s.plugins_ui.active_tab = tid_s.clone();
+                        if tid_s == "discover" && !s.plugins_ui.market_indexes_loaded {
+                            s.plugins_ui.market_indexes_loaded = true;
+                            s.plugins_ui.market_loading = true;
+                            s.send(Cmd::FetchPluginMarketIndexes);
+                        }
+                    }),
             );
         }
         canvas = canvas.child(row().w_full().child(tab_bar));
@@ -2022,7 +2920,10 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
         && let Some(sel_name) = &s.plugins_ui.selected_bundle
         && let Some(b) = bundles.iter().find(|x| &x.name == sel_name)
     {
-        canvas = canvas.child(render_bundle_detail(s, b, d));
+        canvas = canvas.child(render_bundle_detail(s, b, layers, d));
+    } else if active_tab == "discover" {
+        canvas = canvas.child(render_market_tab(s, d));
+        market_sources_dialog(s, layers);
     } else if s.plugins_ui.loading && s.plugins_ui.bundles.is_none() {
         canvas = canvas.child(
             row()
@@ -2119,9 +3020,6 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
             "@deepseek-ai/dsh-web-app",
             "@deepseek-ai/dsh-desktop-app",
         ];
-        let active_tab = s.plugins_ui.active_tab.as_str();
-        let show_official = active_tab != "installed";
-        let show_installed = active_tab != "official";
         let installed: Vec<&BundleInfoDto> = s
             .plugins_ui
             .bundles
@@ -2143,61 +3041,73 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
             .as_deref()
             .or(s.right_dock.host_origin.as_deref());
 
-        if show_official {
-            let mut official_sec = col()
+        let mut official_sec = col()
+            .w_full()
+            .gap(4.0)
+            .child(
+                text(if en { "Built-in plugin settings" } else { "内置插件配置" })
+                    .font(type_xxs12(500.0))
+                    .color(d.tertiary)
+                    .px(12.0)
+                    .pb(4.0),
+            );
+        for (id, lbl, desc, ns_key, ic) in official_defs {
+            let show = !any_official_served
+                || snap.is_some_and(|sn| sn.namespaces.contains_key(ns_key));
+            if !show {
+                continue;
+            }
+            let id_owned = id.to_string();
+            official_sec = official_sec.child(
+                row()
+                    .key(format!("plug-official-{id}"))
+                    .role("button")
+                    .label(lbl.to_string())
+                    .focusable(true)
+                    .w_full()
+                    .px(12.0)
+                    .py(12.0)
+                    .gap(14.0)
+                    .radius(20.0)
+                    .center_y()
+                    .hover_fill(d.hover)
+                    .child(
+                        row()
+                            .w(48.0)
+                            .h(48.0)
+                            .radius(14.0)
+                            .center()
+                            .fill(d.module_platform)
+                            .child(icon(ic, 20.0).color(d.text)),
+                    )
+                    .child(
+                        col()
+                            .gap(3.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(text(lbl).font(type_s14(500.0)).color(d.text))
+                            .child(text(desc).font(type_xxs12(400.0)).color(d.secondary).truncate()),
+                    )
+                    .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(d.caption))
+                    .on_press(move |s: &mut State| open_official_plugin(s, &id_owned)),
+            );
+        }
+        canvas = canvas.child(official_sec);
+
+        if !optional_avail.is_empty() {
+            let mut ext_sec = col()
                 .w_full()
                 .gap(4.0)
                 .child(
-                    text(if en { "Official" } else { "官方" })
+                    text(if en { "Experimental plugins" } else { "实验性插件" })
                         .font(type_xxs12(500.0))
                         .color(d.tertiary)
                         .px(12.0)
                         .pb(4.0),
                 );
-            for (id, lbl, desc, ns_key, ic) in official_defs {
-                let show = !any_official_served
-                    || snap.is_some_and(|sn| sn.namespaces.contains_key(ns_key));
-                if !show {
-                    continue;
-                }
-                let id_owned = id.to_string();
-                official_sec = official_sec.child(
-                    row()
-                        .key(format!("plug-official-{id}"))
-                        .role("button")
-                        .label(lbl.to_string())
-                        .focusable(true)
-                        .w_full()
-                        .px(12.0)
-                        .py(12.0)
-                        .gap(14.0)
-                        .radius(20.0)
-                        .center_y()
-                        .hover_fill(d.hover)
-                        .child(
-                            row()
-                                .w(48.0)
-                                .h(48.0)
-                                .radius(14.0)
-                                .center()
-                                .fill(d.module_platform)
-                                .child(icon(ic, 20.0).color(d.text)),
-                        )
-                        .child(
-                            col()
-                                .gap(3.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(text(lbl).font(type_s14(500.0)).color(d.text))
-                                .child(text(desc).font(type_xxs12(400.0)).color(d.secondary).truncate()),
-                        )
-                        .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(d.caption))
-                        .on_press(move |s: &mut State| open_official_plugin(s, &id_owned)),
-                );
-            }
             for b in optional_avail {
                 let b_spec = b.name.clone();
-                official_sec = official_sec.child(
+                ext_sec = ext_sec.child(
                     row()
                         .key(format!("plug-opt-{}", b.name))
                         .w_full()
@@ -2245,15 +3155,15 @@ pub(crate) fn plugins_page(s: &State, _layers: &mut Vec<El>) -> El {
                         ),
                 );
             }
-            canvas = canvas.child(official_sec);
+            canvas = canvas.child(ext_sec);
         }
 
-        if show_installed {
+        {
             let mut installed_sec = col()
                 .w_full()
                 .gap(4.0)
                 .child(
-                    text(if en { "Installed" } else { "已安装" })
+                    text(if en { "Installed plugins" } else { "已安装插件" })
                         .font(type_xxs12(500.0))
                         .color(d.tertiary)
                         .px(12.0)
@@ -2987,6 +3897,8 @@ pub(crate) fn filter_schedule_items<'a>(
         .iter()
         .filter(|it| match status_filter {
             "active" => it.status == "active",
+            "paused" => it.status == "paused",
+            "ended" => it.status != "active" && it.status != "paused",
             "inactive" => it.status != "active",
             _ => true,
         })
@@ -2997,6 +3909,107 @@ pub(crate) fn filter_schedule_items<'a>(
                 || it.session_id.to_lowercase().contains(&q)
         })
         .collect()
+}
+
+fn schedule_status_meta(status: &str, en: bool, d: Dsw) -> (&'static str, Color, Color) {
+    match status {
+        "active" => (if en { "Enabled" } else { "已开启" }, d.success, d.success_bg),
+        "paused" => (if en { "Paused" } else { "已暂停" }, d.warn_label, d.warn_bg),
+        _ => (if en { "Ended" } else { "已结束" }, d.secondary, d.module_platform),
+    }
+}
+
+fn open_new_schedule_session(s: &mut State, tx: &mut rune::Tx) {
+    s.view_schedules = false;
+    s.schedule_ui.create_menu_open = false;
+    let on_blank = s
+        .selected
+        .as_ref()
+        .is_some_and(|sid| s.sessions.iter().any(|x| &x.id == sid && x.blank));
+    if s.selected.is_some() && !on_blank {
+        let cwd = s.current_cwd();
+        s.create_or_reuse_blank_session(cwd);
+    }
+    let prompt = crate::i18n::tr(
+        &s.locale,
+        "请根据需求创建一个自动化任务。",
+        "Please create an automation task based on the requirements.",
+    );
+    s.input = text_edit_from(prompt);
+    tx.focus("composer", false);
+}
+
+fn clear_ended_schedules_dialog(s: &State, ended_count: usize, layers: &mut Vec<El>) {
+    if !s.schedule_ui.clear_ended_confirm {
+        return;
+    }
+    let en = crate::i18n::is_en(&s.locale);
+    let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
+    let title = if en {
+        format!("Clear {ended_count} ended tasks?")
+    } else {
+        format!("清除 {ended_count} 个已结束任务？")
+    };
+    let body = col()
+        .w_full()
+        .px(20.0)
+        .pb(20.0)
+        .gap(16.0)
+        .child(
+            text(if en {
+                "These tasks and their run records will be permanently deleted. Active or paused tasks, original sessions, and queued messages are not affected."
+            } else {
+                "这些任务及其运行记录将被永久删除，已开启或已暂停的任务、原会话和已排队消息等不受影响。"
+            })
+            .font(type_xxs12(400.0))
+            .color(d.secondary)
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(spacer())
+                .child(
+                    chip_btn(
+                        "sch-clear-cancel".into(),
+                        if en { "Cancel" } else { "取消" }.into(),
+                        false,
+                        d,
+                    )
+                    .on_press(|s: &mut State| s.schedule_ui.clear_ended_confirm = false),
+                )
+                .child(
+                    row()
+                        .key("sch-clear-confirm")
+                        .role("button")
+                        .label(if en { "Confirm clear" } else { "确认清除" })
+                        .focusable(true)
+                        .h(30.0)
+                        .px(14.0)
+                        .radius(10.0)
+                        .center()
+                        .fill(d.error)
+                        .child(
+                            text(if en { "Confirm clear" } else { "确认清除" })
+                                .font(type_xxs12(500.0))
+                                .color(Color::WHITE),
+                        )
+                        .on_press(|s: &mut State| {
+                            s.schedule_ui.clear_ended_confirm = false;
+                            s.send(Cmd::ClearInactiveSchedules);
+                        }),
+                ),
+        );
+    Dialog::new("sch-clear-ended-dialog", title)
+        .open(true)
+        .fit()
+        .width(440.0)
+        .close_label(if en { "Close clear confirmation" } else { "关闭清理确认" })
+        .on_close(|s: &mut State| s.schedule_ui.clear_ended_confirm = false)
+        .child(body)
+        .build(&kit, layers);
 }
 
 pub(crate) fn fmt_schedule_ts(raw: &str) -> String {
@@ -3010,9 +4023,105 @@ pub(crate) fn fmt_schedule_ts(raw: &str) -> String {
     t.to_string()
 }
 
-pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
+pub(crate) fn schedule_page(s: &State, layers: &mut Vec<El>) -> El {
     let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
     let en = crate::i18n::is_en(&s.locale);
+    let ended_count = s
+        .schedule_ui
+        .items
+        .as_ref()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|it| it.status != "active" && it.status != "paused")
+                .count()
+        })
+        .unwrap_or(0);
+
+    clear_ended_schedules_dialog(s, ended_count, layers);
+
+    let mut create_menu = Menu::new("sch-create-menu")
+        .label(if en { "Choose a creation method" } else { "选择创建方式" })
+        .trigger(
+            row()
+                .key("sch-create-more-vis")
+                .w(26.0)
+                .h(32.0)
+                .center()
+                .corners([0.0, 10.0, 10.0, 0.0])
+                .fill(d.brand_primary)
+                .hover_fill(d.brand_primary_hover)
+                .border_sides([0.0, 0.0, 0.0, 0.5], Color::WHITE.alpha(0.25))
+                .child(icon(&icons::CHEVRON_DOWN, 12.0).color(d.inverted_fg)),
+        )
+        .open(s.schedule_ui.create_menu_open)
+        .placement(Placement::BottomEnd)
+        .min_width(196.0)
+        .item(
+            MenuItem::new(if en { "Create in a session" } else { "在会话中创建" })
+                .key("sch-create-in-chat")
+                .lead(icon(&icons::PLUS, 14.0).color(d.menu_icon))
+                .on_select_tx(|s: &mut State, tx| open_new_schedule_session(s, tx)),
+        )
+        .item(
+            MenuItem::new(if en { "Refresh" } else { "刷新" })
+                .key("sch-create-refresh")
+                .lead(icon(&icons::REFRESH, 14.0).color(d.menu_icon))
+                .on_select(|s: &mut State| {
+                    s.schedule_ui.create_menu_open = false;
+                    s.schedule_ui.loading = true;
+                    s.send(Cmd::FetchSchedules);
+                }),
+        );
+    if ended_count > 0 {
+        create_menu = create_menu.separator_keyed("sch-create-sep").item(
+            MenuItem::new(if en { "Clear all ended tasks" } else { "清除全部已结束任务" })
+                .key("sch-create-clear-ended")
+                .lead(icon(&icons::TRASH, 14.0).color(d.error))
+                .danger(true)
+                .on_select(|s: &mut State| {
+                    s.schedule_ui.create_menu_open = false;
+                    s.schedule_ui.clear_ended_confirm = true;
+                }),
+        );
+    }
+    let create_menu_btn = create_menu
+        .on_close(|s: &mut State| s.schedule_ui.create_menu_open = false)
+        .build(&kit, layers)
+        .role("button")
+        .label(if en { "Choose a creation method" } else { "选择创建方式" })
+        .focusable(true)
+        .on_press(|s: &mut State| {
+            let was = s.schedule_ui.create_menu_open;
+            crate::close_all_popovers(s);
+            s.schedule_ui.create_menu_open = !was;
+        });
+
+    let split_new = row()
+        .center_y()
+        .child(
+            row()
+                .key("sch-new-btn")
+                .role("button")
+                .label(crate::i18n::tr(&s.locale, "新建", "New"))
+                .focusable(true)
+                .h(32.0)
+                .px(12.0)
+                .gap(5.0)
+                .corners([10.0, 0.0, 0.0, 10.0])
+                .center_y()
+                .fill(d.brand_primary)
+                .hover_fill(d.brand_primary_hover)
+                .child(icon(&icons::PLUS, 13.0).color(d.inverted_fg))
+                .child(
+                    text(crate::i18n::tr(&s.locale, "新建", "New"))
+                        .font(type_xxs12(500.0))
+                        .color(d.inverted_fg),
+                )
+                .on_press_tx(|s: &mut State, tx| open_new_schedule_session(s, tx)),
+        )
+        .child(create_menu_btn);
 
     let mut left_pane = col().grow(11.0).min_w(0.0).h_full();
     left_pane = left_pane.child(
@@ -3024,7 +4133,7 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
             .gap(8.0)
             .center_y()
             .child(
-                text(if en { "Schedules" } else { "自动化任务" })
+                text(if en { "Automation tasks" } else { "自动化任务" })
                     .font(type_s20(600.0))
                     .color(d.text),
             )
@@ -3046,32 +4155,7 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
                         s.send(Cmd::FetchSchedules);
                     }),
             )
-            .child(
-                btn_md(
-                    "sch-new-btn".into(),
-                    crate::i18n::tr(&s.locale, "+ 新建自动化任务", "+ New schedule"),
-                    true,
-                    d,
-                )
-                .on_press_tx(|s: &mut State, tx| {
-                    s.view_schedules = false;
-                    let on_blank = s
-                        .selected
-                        .as_ref()
-                        .is_some_and(|sid| s.sessions.iter().any(|x| &x.id == sid && x.blank));
-                    if s.selected.is_some() && !on_blank {
-                        let cwd = s.current_cwd();
-                        s.create_or_reuse_blank_session(cwd);
-                    }
-                    let prompt = crate::i18n::tr(
-                        &s.locale,
-                        "请帮我创建一个定时自动化任务：",
-                        "Please help me create a scheduled automation task: ",
-                    );
-                    s.input = text_edit_from(prompt);
-                    tx.focus("composer", false);
-                }),
-            )
+            .child(split_new)
             .child(
                 btn_md(
                     "sch-close-btn".into(),
@@ -3083,7 +4167,7 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
             ),
     );
 
-    // Segmented filter tabs + 36px search input
+    // Segmented filter tabs + 36px search input (official order: active, paused, ended, all)
     let mut seg = row()
         .px(3.0)
         .py(3.0)
@@ -3092,9 +4176,10 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
         .fill(d.layer_1)
         .border(0.5, d.border_l2);
     for (st_id, st_lbl) in [
+        ("active", if en { "Enabled" } else { "已开启" }),
+        ("paused", if en { "Paused" } else { "已暂停" }),
+        ("ended", if en { "Ended" } else { "已结束" }),
         ("all", if en { "All" } else { "全部" }),
-        ("active", if en { "Active" } else { "已开启" }),
-        ("inactive", if en { "Inactive" } else { "已结束" }),
     ] {
         let on = s.schedule_ui.status_filter == st_id;
         let st_owned = st_id.to_string();
@@ -3121,58 +4206,97 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
         );
     }
 
-    left_pane = left_pane.child(
-        row()
-            .w_full()
-            .px(20.0)
-            .pb(12.0)
-            .gap(10.0)
-            .flex_wrap()
-            .center_y()
-            .child(seg)
-            .child(
+    let mut search_row = row()
+        .w_full()
+        .px(20.0)
+        .pb(12.0)
+        .gap(10.0)
+        .flex_wrap()
+        .center_y()
+        .child(seg)
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(180.0)
+                .h(36.0)
+                .px(10.0)
+                .gap(6.0)
+                .radius(10.0)
+                .center_y()
+                .fill(d.layer_1)
+                .border(0.5, d.border_l2)
+                .child(icon(&icons::SEARCH, 14.0).color(d.tertiary))
+                .child(
+                    text_input(&s.schedule_ui.search_edit, type_xs13(400.0))
+                        .key("sch-search-input")
+                        .single_line()
+                        .color(d.text)
+                        .placeholder(if en { "Search automation tasks" } else { "搜索自动化任务" }, d.caption)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_edit(|s: &mut State| &mut s.schedule_ui.search_edit),
+                )
+                .child(if !s.schedule_ui.search_edit.text.is_empty() {
+                    row()
+                        .key("sch-search-clear")
+                        .role("button")
+                        .label(if en { "Clear search" } else { "清空搜索" })
+                        .focusable(true)
+                        .w(20.0)
+                        .h(20.0)
+                        .radius(6.0)
+                        .center()
+                        .hover_fill(d.hover)
+                        .child(icon(&icons::CLOSE, 11.0).color(d.secondary))
+                        .on_press(|s: &mut State| {
+                            s.schedule_ui.search_edit = TextEdit::default();
+                        })
+                        .into()
+                } else {
+                    el()
+                }),
+        );
+    if s.schedule_ui.status_filter != "active" && ended_count > 0 {
+        let more_btn = Menu::new("sch-catalog-more-menu")
+            .label(if en { "More task actions" } else { "更多任务操作" })
+            .trigger(
                 row()
-                    .grow(1.0)
-                    .min_w(180.0)
+                    .key("sch-catalog-more-vis")
+                    .w(36.0)
                     .h(36.0)
-                    .px(10.0)
-                    .gap(6.0)
                     .radius(10.0)
-                    .center_y()
+                    .center()
                     .fill(d.layer_1)
                     .border(0.5, d.border_l2)
-                    .child(icon(&icons::SEARCH, 14.0).color(d.tertiary))
-                    .child(
-                        text_input(&s.schedule_ui.search_edit, type_xs13(400.0))
-                            .key("sch-search-input")
-                            .single_line()
-                            .color(d.text)
-                            .placeholder(if en { "Search schedules" } else { "搜索自动化任务" }, d.caption)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .on_edit(|s: &mut State| &mut s.schedule_ui.search_edit),
-                    )
-                    .child(if !s.schedule_ui.search_edit.text.is_empty() {
-                        row()
-                            .key("sch-search-clear")
-                            .role("button")
-                            .label(if en { "Clear search" } else { "清空搜索" })
-                            .focusable(true)
-                            .w(20.0)
-                            .h(20.0)
-                            .radius(6.0)
-                            .center()
-                            .hover_fill(d.hover)
-                            .child(icon(&icons::CLOSE, 11.0).color(d.secondary))
-                            .on_press(|s: &mut State| {
-                                s.schedule_ui.search_edit = TextEdit::default();
-                            })
-                            .into()
-                    } else {
-                        el()
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::ELLIPSIS, 15.0).color(d.secondary)),
+            )
+            .open(s.schedule_ui.more_menu_open)
+            .placement(Placement::BottomEnd)
+            .item(
+                MenuItem::new(if en { "Clear all ended tasks" } else { "清除全部已结束任务" })
+                    .key("sch-catalog-clear-ended")
+                    .lead(icon(&icons::TRASH, 14.0).color(d.error))
+                    .danger(true)
+                    .on_select(|s: &mut State| {
+                        s.schedule_ui.more_menu_open = false;
+                        s.schedule_ui.clear_ended_confirm = true;
                     }),
-            ),
-    );
+            )
+            .on_close(|s: &mut State| s.schedule_ui.more_menu_open = false)
+            .build(&kit, layers)
+            .role("button")
+            .label(if en { "More task actions" } else { "更多任务操作" })
+            .focusable(true)
+            .on_press(|s: &mut State| {
+                let was = s.schedule_ui.more_menu_open;
+                crate::close_all_popovers(s);
+                s.schedule_ui.more_menu_open = !was;
+            });
+        search_row = search_row.child(more_btn);
+    }
+
+    left_pane = left_pane.child(search_row);
 
     if let Some(res) = &s.schedule_ui.notice {
         let (ok, msg) = match res {
@@ -3258,18 +4382,21 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
     );
     if filtered.is_empty() {
         let is_truly_empty = items.is_empty();
-        let empty_msg = if is_truly_empty {
+        let empty_msg = if !s.schedule_ui.search_edit.text.trim().is_empty() {
+            if en { "No matching tasks" } else { "没有匹配的自动化任务" }
+        } else if is_truly_empty {
             if en {
-                "No scheduled automations yet — tasks created in a chat will appear here"
+                "No tasks yet. Tasks created in your sessions appear here."
             } else {
                 "还没有自动化任务，在会话中创建的任务会显示在这里"
             }
-        } else if s.schedule_ui.status_filter == "inactive" {
-            if en { "No inactive schedules" } else { "没有已结束的自动化任务" }
-        } else if en {
-            "No matching schedules"
         } else {
-            "没有匹配的自动化任务"
+            match s.schedule_ui.status_filter.as_str() {
+                "active" => if en { "No active automation tasks" } else { "没有已开启的自动化任务" },
+                "paused" => if en { "No paused automation tasks" } else { "没有已暂停的自动化任务" },
+                "ended" | "inactive" => if en { "No ended automation tasks" } else { "没有已结束的自动化任务" },
+                _ => if en { "No matching tasks" } else { "没有匹配的自动化任务" },
+            }
         };
         let mut empty_col = col()
             .w_full()
@@ -3336,7 +4463,7 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
     let mut list_col = col().w_full().px(16.0).pb(20.0).gap(4.0);
     for it in &filtered {
         let on = selected_id == Some(it.id.as_str());
-        let is_active = it.status == "active";
+        let (st_lbl, st_fg, st_bg) = schedule_status_meta(&it.status, en, d);
         let id_sel = it.id.clone();
         let sess_sel = it.session_id.clone();
         list_col = list_col.child(
@@ -3371,22 +4498,8 @@ pub(crate) fn schedule_page(s: &State, _layers: &mut Vec<El>) -> El {
                                 .px(8.0)
                                 .radius(10.0)
                                 .center()
-                                .fill(if is_active {
-                                    d.success_bg
-                                } else {
-                                    d.module_platform
-                                })
-                                .child(
-                                    text(if is_active {
-                                        if en { "Active" } else { "已开启" }
-                                    } else if en {
-                                        "Inactive"
-                                    } else {
-                                        "已结束"
-                                    })
-                                        .font(type_t11(500.0))
-                                        .color(if is_active { d.success } else { d.secondary }),
-                                ),
+                                .fill(st_bg)
+                                .child(text(st_lbl).font(type_t11(500.0)).color(st_fg)),
                         ),
                 )
                 .child(
@@ -3982,14 +5095,7 @@ fn render_schedule_detail(s: &State, item: &ScheduleEntryDto, d: Dsw) -> El {
         .border(0.5, d.border_l2)
         .child(kv(
             if en { "Status" } else { "状态" },
-            if is_active {
-                if en { "Active" } else { "已开启" }
-            } else if en {
-                "Inactive"
-            } else {
-                "已结束"
-            }
-            .into(),
+            schedule_status_meta(&item.status, en, d).0.into(),
             true,
         ))
         .child(kv(
@@ -4470,13 +5576,16 @@ mod tests {
     fn filter_schedule_items_by_status_and_query() {
         let items = vec![
             dummy_sched("daily", "active", "每日早报"),
-            dummy_sched("every", "inactive", "历史轮询"),
+            dummy_sched("every", "paused", "暂停检查"),
+            dummy_sched("at", "ended", "历史轮询"),
         ];
-        assert_eq!(filter_schedule_items(&items, "all", "").len(), 2);
+        assert_eq!(filter_schedule_items(&items, "all", "").len(), 3);
         assert_eq!(filter_schedule_items(&items, "active", "").len(), 1);
-        assert_eq!(filter_schedule_items(&items, "inactive", "").len(), 1);
+        assert_eq!(filter_schedule_items(&items, "paused", "").len(), 1);
+        assert_eq!(filter_schedule_items(&items, "ended", "").len(), 1);
+        assert_eq!(filter_schedule_items(&items, "inactive", "").len(), 2);
         assert_eq!(filter_schedule_items(&items, "all", "早报").len(), 1);
-        assert_eq!(filter_schedule_items(&items, "all", "sess-1").len(), 2);
+        assert_eq!(filter_schedule_items(&items, "all", "sess-1").len(), 3);
     }
 
     #[test]

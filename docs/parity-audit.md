@@ -683,5 +683,35 @@ Wave 9 resolves the remaining visual, functional, and plugin-surface parity gaps
   - `DSH_SHELL_SMOKE_MODEL="stepfun/step-5-preview"`: `selectModel` 返回 `session/model-unavailable` 后由宿主默认模型继续完成回合，`SMOKE_RC=0`, `ICU4X=0`, `HOVER_WARN=0`, `CAPTURE_LINES=216`, `turn/end` `seq=47` `reason.kind="completed"`.
   - `DSH_SHELL_SMOKE_MODEL="minimax-cn/MiniMax-M2.7"`: `model selected minimax-cn/MiniMax-M2.7`, **`SMOKE_RC=0`**, **`ICU4X=0`**, **`HOVER_WARN=0`**, `CAPTURE_LINES=129`, `turn/end` `seq=36` `reason.kind="completed"`.
 
+## Wave 11 — 六阶段 1:1 视觉/交互/逻辑全面对齐与回归验证
+
+### 修复与变更清单
+1. **Phase 1 — 宽幅释放、事件过滤与深色主题色阶**（`0f32620`）：
+   - 取消聊天内容区与右侧栏的人为最大宽度限制；修复 `job/registered`、`job/settled` 及非表层事件日志泄露；对齐深色主题中性灰阶与右侧栏画布底色。
+2. **Phase 2 — 桌面端 Profile 引导与设置插件页扩展**（`c644666`）：
+   - 接入 `boot-desktop-profile.mjs`，在「设置 → 内置插件」对齐插件列表、额度徽章与 DSH Remote 配置标签页。
+3. **Phase 3 — 右侧栏标签、纯画布终端与文档预览重构**（`89e7766`）：
+   - 对齐右侧栏标签栏、无边框终端画布与文件预览交互（Viewer 切换与外部应用打开菜单）。
+4. **Phase 4 — 对话流、交付物、顶栏与菜单对齐**（`ade35f6`）：
+   - 移除输入框上方冗余 `deliverables_strip`，在 `reduce.rs` 按轮去重 `RowKind::ChangedFiles`；`timeline.rs` 新增链接图标、16px 圆角变更文件卡片、HoverCard diff 预览、响应式 1/2 列交付物网格、24px 无边框推理/工具行与滚动联动 `TurnNavigator`；对齐 `76px` 双行会话顶栏与 `...` 菜单（含「在应用中打开」子菜单）、`288px` 侧栏、中性 3 项账号菜单与 `composer` 底部指标浮层 / 重试生成 / 语音输入入口。
+5. **Phase 5 — 设置弹窗全 5 个标签页重构**（`5665e83`）：
+   - 对齐导航图标与未登录自动回退「通用设置」；`deepseek-account` 账号状态点；API Key 帮助 Popover、明文眼睛切换与延迟清除；新增 `google-generative-ai`（Gemini API）协议与可折叠重试策略；单行裁切防折行模型编辑器、`↑`/`↓` 排序、模态删除确认、上下文/输出/多模态/推理等级编辑、`选择模型` 搜索弹窗与「恢复默认模型」；通用设置 5 项字体折叠与 `ui-chat` / `auto-update` 字段；Agent 预设过滤器、`PresetGuideDialog` 与 `PresetYamlDialog`。
+6. **Phase 6 — 插件页与自动化任务独立页对齐**（`pages.rs`, `net.rs`, `main.rs`）：
+   - **插件页**（`plugins_page`、`render_bundle_detail`）：副标题行内 `i` 说明 `Popover`、头部「刷新」与分段主按钮 `+ 添加插件 | v`（安装第三方插件 / Creator 创建新插件 / 刷新）、`已安装 | 发现` 分段标签；接入 `pluginMarket/listIndexes` / `search` / `setIndexes` 索引管理；详情页接入 `更多` 菜单（复制包名 / 内置插件配置 / 卸载插件）、`pluginManager/readBundleDetail` Markdown 详情渲染（复用 `assistant_md_w`）、`pluginManager/listVersions` 版本检查与 `updateBundle` 在线更新。
+   - **自动化任务页**（`schedule_page`、`render_schedule_detail`）：默认选中 `已开启`（`active`）并补全 `已开启 / 已暂停 / 已结束 / 全部` 四态筛选、`+ 新建 | v` 分段菜单、非已开启视图 `...`「清除全部已结束任务」菜单与确认弹窗（`schedule/deleteInactive`）以及列表/详情三态徽章。
+
+### Wave 11 Verification Ledger
+- `cargo test --manifest-path rune\Cargo.toml -p dsh-session -p dsh-shell`: **`54 passed; 0 failed`** (`dsh_session`) + **`64 passed; 0 failed`** (`dsh_shell`)，**0 警告** (`CARGO_TEST_RC=0`).
+- `npm test` (`scripts/payload-contract.test.mjs`): **`4/4` passed** (`NPM_TEST_RC=0`).
+- `python rune\scripts\uia-verify\run_batch.py`: **`BATCH RESULT: 4/4`**（`build`、`pin/archive roundtrip` `8 / 8`、`@session reference` `S1+S2`、`interact_full regression` `16 / 16 passed`，`BATCH_RC=0`）。
+- **Headless `--snap`（11 场景，`--settle --scale=1`）**:
+  - `demo` (`light`/`dark`)、`collapsed` (`light`/`dark`)、`hero` (`light`)、`settings-models` (`light`)、`settings-plugins` (`light`)、`rightbar` (`light`)、`rightbar-term` (`dark`)、`plugins` (`light`)、`schedules` (`light`) 全部 **`rc=0`**, **`TOTAL_ICU4X=0`**；目视检查 `demo-light`、`demo-dark`、`settings-models-light`、`settings-plugins-light`、`rightbar-term-dark`、`plugins-light`、`schedules-light` 均无折行错位与对比度异常。
+- **Live Follow Audit (`DSH_SHELL_FOLLOW`)**:
+  - `session-044991c1-3500-4d7a-9ab5-64df5604752d`（`304 records`）与 `session-cdbb4db7-a874-4615-ba27-5a516eb820bc`（`241 records`）：均 `job_reg=0 hover=0 icu=0 fb_fail=0`。
+- **Live Smoke (`DSH_SHELL_SMOKE=1`)**:
+  - `DSH_SHELL_SMOKE_MODEL="stepfun/step-5-preview"`: `selectModel` 返回 `session/model-unavailable` 后由宿主默认模型完成回合，`RC=0`, `ICU4X=0`, `HOVER_WARN=0`, `CAPTURE_LINES=114`, `turn/end seq=43 reason.kind="completed"`。
+  - `DSH_SHELL_SMOKE_MODEL="minimax-cn/MiniMax-M2.7"`: `model selected minimax-cn/MiniMax-M2.7`, `account: 又在睡觉的大笨猫 balance ¥57.74`, **`RC=0`**, **`ICU4X=0`**, **`HOVER_WARN=0`**, `CAPTURE_LINES=97`, `turn/end seq=37 reason.kind="completed"`。
+
+
 
 

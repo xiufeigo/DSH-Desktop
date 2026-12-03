@@ -1794,6 +1794,10 @@ pub(crate) fn close_all_popovers(s: &mut State) {
     s.turn_usage_popover = None;
     s.turn_nav_open = false;
     s.plus_menu_open = false;
+    s.plugins_ui.add_menu_open = false;
+    s.plugins_ui.detail_more_open = false;
+    s.schedule_ui.create_menu_open = false;
+    s.schedule_ui.more_menu_open = false;
     s.cmd_popup = None;
     s.right_dock.close_all_menus();
 }
@@ -3447,6 +3451,63 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     s.send(Cmd::FetchPluginsAll);
                 }
             }
+            NetEvent::BundleDetailLoaded { name, result } => {
+                s.plugins_ui.bundle_detail_loading.remove(&name);
+                s.plugins_ui.bundle_details.insert(name, result);
+            }
+            NetEvent::BundleVersionsLoaded { name, result } => {
+                s.plugins_ui.bundle_version_loading.remove(&name);
+                s.plugins_ui.bundle_versions.insert(name, result);
+            }
+            NetEvent::PluginMarketIndexesLoaded(res) => {
+                s.plugins_ui.market_loading = false;
+                match res {
+                    Ok(list) => {
+                        let valid_sel = s
+                            .plugins_ui
+                            .market_selected_url
+                            .as_ref()
+                            .is_some_and(|u| list.iter().any(|x| &x.url == u));
+                        if !valid_sel {
+                            s.plugins_ui.market_selected_url = list.first().map(|x| x.url.clone());
+                        }
+                        s.plugins_ui.market_indexes = list;
+                        s.plugins_ui.market_error = None;
+                        if let Some(url) = s.plugins_ui.market_selected_url.clone() {
+                            s.plugins_ui.market_loading = true;
+                            s.send(Cmd::SearchPluginMarket {
+                                url,
+                                text: s.plugins_ui.market_search_edit.text.clone(),
+                                category: s.plugins_ui.market_category.clone(),
+                            });
+                        } else {
+                            s.plugins_ui.market_results = None;
+                        }
+                    }
+                    Err(e) => {
+                        s.plugins_ui.market_error = Some(e);
+                    }
+                }
+            }
+            NetEvent::PluginMarketSearchLoaded { url, result } => {
+                if s.plugins_ui.market_selected_url.as_deref() == Some(url.as_str()) {
+                    s.plugins_ui.market_loading = false;
+                    s.plugins_ui.market_results = Some(result);
+                }
+            }
+            NetEvent::PluginMarketIndexesSaved(res) => {
+                match res {
+                    Ok(_) => {
+                        s.plugins_ui.market_sources_open = false;
+                        s.plugins_ui.market_error = None;
+                        s.plugins_ui.market_loading = true;
+                        s.send(Cmd::FetchPluginMarketIndexes);
+                    }
+                    Err(e) => {
+                        s.plugins_ui.market_error = Some(e);
+                    }
+                }
+            }
             NetEvent::SchedulesLoaded(res) => {
                 s.schedule_ui.loading = false;
                 match res {
@@ -3532,6 +3593,23 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             NetEvent::ScheduleChanged => {
                 if s.view_schedules {
                     s.send(Cmd::FetchSchedules);
+                }
+            }
+            NetEvent::SchedulesCleared(res) => {
+                s.schedule_ui.clear_ended_confirm = false;
+                match res {
+                    Ok(n) => {
+                        let msg = if i18n::is_en(&s.locale) {
+                            format!("Cleared {n} ended schedules")
+                        } else {
+                            format!("已清除 {n} 个已结束任务")
+                        };
+                        s.schedule_ui.notice = Some(Ok(msg));
+                        s.send(Cmd::FetchSchedules);
+                    }
+                    Err(e) => {
+                        s.schedule_ui.notice = Some(Err(localize_net_status(&s.locale, e)));
+                    }
                 }
             }
             NetEvent::DirPickerListed(res) => {
@@ -5720,6 +5798,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         || s.shortcuts_ui.open
         || s.dir_picker.open
         || s.plugins_ui.install_open
+        || s.plugins_ui.market_sources_open
+        || s.schedule_ui.clear_ended_confirm
         || s.sign_out_dialog_open
         || s.settings_ui.perm_danger_confirm
         || s.delete_workspace.is_some()
@@ -5904,6 +5984,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             s.preview = None;
                         } else if s.plugins_ui.install_open {
                             s.plugins_ui.install_open = false;
+                        } else if s.plugins_ui.market_sources_open {
+                            s.plugins_ui.market_sources_open = false;
+                        } else if s.schedule_ui.clear_ended_confirm {
+                            s.schedule_ui.clear_ended_confirm = false;
                         } else if s.dir_picker.open {
                             s.dir_picker.open = false;
                             s.dir_picker.creating_folder = false;
@@ -8451,6 +8535,8 @@ fn plugins_scene(s: &mut State) {
             installed: true,
             optional: false,
             removable: false,
+            update: None,
+            availability: Some("available".into()),
             read_only_reason: None,
             error_code: None,
             error_diagnostic: None,
@@ -8474,6 +8560,8 @@ fn plugins_scene(s: &mut State) {
             installed: true,
             optional: true,
             removable: true,
+            update: Some("registry".into()),
+            availability: Some("available".into()),
             read_only_reason: None,
             error_code: None,
             error_diagnostic: None,
@@ -8497,6 +8585,8 @@ fn plugins_scene(s: &mut State) {
             installed: true,
             optional: true,
             removable: true,
+            update: Some("registry".into()),
+            availability: Some("available".into()),
             read_only_reason: None,
             error_code: None,
             error_diagnostic: None,
@@ -8586,6 +8676,23 @@ fn schedules_scene(s: &mut State) {
             expression: String::new(),
             last_delivery: None,
             raw_record: json!({"id":"sch-pr-watch","revision":2}),
+        },
+        net::ScheduleEntryDto {
+            id: "sch-weekly-cleanup".into(),
+            session_id: "01JZX5WAVE500001".into(),
+            kind: "at".into(),
+            title: "历史日志归档".into(),
+            prompt: "清理 30 天前的过期日志与临时构建缓存。".into(),
+            scheduled_at: "2026-11-28T10:00:00Z".into(),
+            status: "ended".into(),
+            after_seconds: None,
+            every_seconds: None,
+            time: String::new(),
+            time_zone: "Asia/Shanghai".into(),
+            weekdays: vec![],
+            expression: String::new(),
+            last_delivery: None,
+            raw_record: json!({"id":"sch-weekly-cleanup","revision":1}),
         },
     ]);
     s.schedule_ui.selected_id = Some("sch-daily-audit".into());

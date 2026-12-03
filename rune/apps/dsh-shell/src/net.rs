@@ -433,6 +433,12 @@ pub enum Cmd {
     },
     CancelPluginInstall { request_id: String },
     RemovePluginBundle { name: String },
+    FetchBundleDetail { name: String, language: String },
+    CheckBundleVersions { name: String },
+    UpdatePluginBundle { name: String, version: String, registry: Option<String> },
+    FetchPluginMarketIndexes,
+    SearchPluginMarket { url: String, text: String, category: Option<String> },
+    SetPluginMarketIndexes { urls: Vec<String> },
     FetchSchedules,
     FetchScheduleHistory { session_id: String, id: String, limit: u32, before: Option<String>, append: bool },
     UpdateSchedule {
@@ -444,6 +450,7 @@ pub enum Cmd {
         change: Option<Value>,
     },
     DeleteSchedule { session_id: String, id: String },
+    ClearInactiveSchedules,
     DirPickerList { path: Option<String> },
     DirPickerPreview { path: String },
     DirPickerCreate { path: String, name: String },
@@ -638,9 +645,15 @@ pub enum NetEvent {
     PluginInspected(Result<Value, String>),
     PluginInstallFinished(Result<Value, String>),
     PluginManagerChanged,
+    BundleDetailLoaded { name: String, result: Result<Option<String>, String> },
+    BundleVersionsLoaded { name: String, result: Result<BundleVersionsDto, String> },
+    PluginMarketIndexesLoaded(Result<Vec<MarketIndexSummaryDto>, String>),
+    PluginMarketSearchLoaded { url: String, result: Result<MarketSearchResultDto, String> },
+    PluginMarketIndexesSaved(Result<Vec<String>, String>),
     SchedulesLoaded(Result<Vec<ScheduleEntryDto>, String>),
     ScheduleHistoryLoaded { id: String, append: bool, result: Result<ScheduleHistoryPageDto, String> },
     ScheduleMutated { id: String, result: Result<String, String> },
+    SchedulesCleared(Result<u64, String>),
     ScheduleChanged,
     DirPickerListed(Result<DirPickerListing, String>),
     DirPickerPreviewLoaded { path: String, result: Result<Vec<DirPickerEntry>, String> },
@@ -2328,6 +2341,8 @@ pub struct BundleInfoDto {
     pub installed: bool,
     pub optional: bool,
     pub removable: bool,
+    pub update: Option<String>,
+    pub availability: Option<String>,
     pub read_only_reason: Option<String>,
     pub error_code: Option<String>,
     pub error_diagnostic: Option<String>,
@@ -2386,6 +2401,63 @@ pub struct PluginRegistriesDto {
     pub registry: Option<String>,
     pub fallback_registries: Vec<String>,
     pub resolved: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct PluginVersionDto {
+    pub version: String,
+    pub published_at: Option<String>,
+    pub tags: Vec<String>,
+    pub prerelease: bool,
+    pub deprecated: Option<String>,
+    pub bundle: bool,
+    pub incompatible: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct BundleVersionsDto {
+    pub status: String,
+    pub installed: String,
+    pub registry: Option<String>,
+    pub versions: Vec<PluginVersionDto>,
+    pub omitted: usize,
+    pub reason: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct MarketIndexSummaryDto {
+    pub url: String,
+    pub title: String,
+    pub description: String,
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct MarketPluginEntryDto {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub author: String,
+    pub default_version: Option<String>,
+    pub latest_published: Option<String>,
+    pub install_status: String,
+    pub category: String,
+    pub labels: Vec<String>,
+    pub install_spec: Option<String>,
+    pub install_registry: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct MarketSearchResultDto {
+    pub url: String,
+    pub entries: Vec<MarketPluginEntryDto>,
+    pub categories: Vec<(String, String)>,
+    pub total: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -3121,6 +3193,8 @@ fn fetch_plugin_bundles(port: u16, cookie: &str, locale: &str) -> Result<Vec<Bun
                 installed: b.get("installed").and_then(Value::as_bool).unwrap_or(false),
                 optional: b.get("optional").and_then(Value::as_bool).unwrap_or(false),
                 removable: b.get("removable").and_then(Value::as_bool).unwrap_or(false),
+                update: b.get("update").and_then(Value::as_str).map(str::to_string),
+                availability: b.get("availability").and_then(Value::as_str).map(str::to_string),
                 read_only_reason: b.get("readOnlyReason").and_then(Value::as_str).map(str::to_string),
                 error_code: err_obj.and_then(|e| e.get("code")).and_then(Value::as_str).map(str::to_string),
                 error_diagnostic: err_obj.and_then(|e| e.get("diagnostic")).and_then(Value::as_str).map(str::to_string),
@@ -3204,6 +3278,217 @@ fn fetch_plugin_registries(port: u16, cookie: &str) -> Result<PluginRegistriesDt
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default(),
         resolved: v.get("resolved").and_then(Value::as_str).map(str::to_string),
+    })
+}
+
+fn fetch_bundle_detail(port: u16, cookie: &str, name: &str, language: &str) -> Result<Option<String>, String> {
+    let v = rpc(
+        port,
+        cookie,
+        "pluginManager/readBundleDetail",
+        json!({"args": {"name": name, "language": language, "options": {"npmFileSources": []}}}),
+    )
+    .map_err(|e| format!("pluginManager/readBundleDetail: {e}"))?;
+    if v.get("status").and_then(Value::as_str) == Some("found") {
+        Ok(v.get("markdown").and_then(Value::as_str).map(str::to_string))
+    } else {
+        Ok(None)
+    }
+}
+
+fn check_bundle_versions(port: u16, cookie: &str, name: &str) -> Result<BundleVersionsDto, String> {
+    let v = rpc(
+        port,
+        cookie,
+        "pluginManager/listVersions",
+        json!({"args": {"name": name, "options": {}}}),
+    )
+    .map_err(|e| format!("pluginManager/listVersions: {e}"))?;
+    let status = v.get("status").and_then(Value::as_str).unwrap_or("unknown").to_string();
+    let installed = v.get("installed").and_then(Value::as_str).unwrap_or("").to_string();
+    let registry = v.get("registry").and_then(Value::as_str).map(str::to_string);
+    let reason = v.get("reason").and_then(Value::as_str).map(str::to_string);
+    let omitted = v.get("omitted").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let versions = v
+        .get("versions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|it| {
+                    let version = it.get("version").and_then(Value::as_str)?.to_string();
+                    let tags = it
+                        .get("tags")
+                        .and_then(Value::as_array)
+                        .map(|ts| ts.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    let incomp = it.get("incompatible").and_then(|inc| {
+                        inc.get("runtimeVersion")
+                            .and_then(Value::as_str)
+                            .map(|rv| format!("DSH {rv}"))
+                    });
+                    Some(PluginVersionDto {
+                        version,
+                        published_at: it.get("publishedAt").and_then(Value::as_str).map(str::to_string),
+                        tags,
+                        prerelease: it.get("prerelease").and_then(Value::as_bool).unwrap_or(false),
+                        deprecated: it.get("deprecated").and_then(Value::as_str).map(str::to_string),
+                        bundle: it.get("bundle").and_then(Value::as_bool).unwrap_or(true),
+                        incompatible: incomp,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(BundleVersionsDto { status, installed, registry, versions, omitted, reason })
+}
+
+fn fetch_market_indexes(port: u16, cookie: &str, locale: &str) -> Result<Vec<MarketIndexSummaryDto>, String> {
+    let v = match rpc(port, cookie, "pluginMarket/listIndexes", json!({"args": {}})) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("not found") || msg.contains("Unknown method") || msg.contains("unavailable") {
+                return Ok(Vec::new());
+            }
+            return Err(format!("pluginMarket/listIndexes: {msg}"));
+        }
+    };
+    let Some(arr) = v.as_array() else {
+        return Ok(Vec::new());
+    };
+    Ok(arr
+        .iter()
+        .filter_map(|it| {
+            let url = it.get("url").and_then(Value::as_str)?.to_string();
+            let title_loc = resolve_localized_text_for(it.get("title"), locale);
+            let title = if title_loc.is_empty() { url.clone() } else { title_loc };
+            let description = resolve_localized_text_for(it.get("description"), locale);
+            Some(MarketIndexSummaryDto {
+                url,
+                title,
+                description,
+                error: it.get("error").and_then(Value::as_str).map(str::to_string),
+            })
+        })
+        .collect())
+}
+
+fn search_plugin_market(
+    port: u16,
+    cookie: &str,
+    url: &str,
+    text_q: &str,
+    category: Option<&str>,
+    locale: &str,
+) -> Result<MarketSearchResultDto, String> {
+    let mut query = json!({
+        "sort": if text_q.trim().is_empty() { json!({"kind": "index"}) } else { json!({"kind": "relevance"}) },
+        "offset": 0,
+        "limit": 50
+    });
+    if !text_q.trim().is_empty() {
+        query["text"] = json!(text_q.trim());
+    }
+    if let Some(cat) = category.filter(|c| !c.is_empty()) {
+        query["category"] = json!(cat);
+    }
+    let v = rpc(
+        port,
+        cookie,
+        "pluginMarket/search",
+        json!({"args": {"url": url, "query": query}}),
+    )
+    .map_err(|e| format!("pluginMarket/search: {e}"))?;
+    let categories = v
+        .get("metadata")
+        .and_then(|m| m.get("categories"))
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .map(|(id, decl)| {
+                    let t = resolve_localized_text_for(decl.get("title"), locale);
+                    (id.clone(), if t.is_empty() { id.clone() } else { t })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let entries: Vec<MarketPluginEntryDto> = v
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|it| {
+                    let name = it.get("name").and_then(Value::as_str)?.to_string();
+                    let t = resolve_localized_text_for(it.get("title"), locale);
+                    let title = if t.is_empty() { name.clone() } else { t };
+                    let description = resolve_localized_text_for(it.get("description"), locale);
+                    let author = it.get("author").and_then(Value::as_str).unwrap_or("").to_string();
+                    let default_version = it.get("defaultVersion").and_then(Value::as_str).map(str::to_string);
+                    let install_status = it
+                        .get("installation")
+                        .and_then(|ins| ins.get("status"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("not-installed")
+                        .to_string();
+                    let meta = it.get("metadata");
+                    let category = meta
+                        .and_then(|m| m.get("category"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let labels = meta
+                        .and_then(|m| m.get("labels"))
+                        .and_then(Value::as_array)
+                        .map(|ls| ls.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    let versions = it.get("versions").and_then(Value::as_array);
+                    let picked_ver = versions.and_then(|vs| {
+                        default_version
+                            .as_deref()
+                            .and_then(|dv| vs.iter().find(|v| v.get("version").and_then(Value::as_str) == Some(dv)))
+                            .or_else(|| vs.first())
+                    });
+                    let latest_published = picked_ver
+                        .and_then(|pv| pv.get("publishedAt"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let install_obj = picked_ver.and_then(|pv| pv.get("install"));
+                    let install_spec = install_obj.and_then(|io| match io.get("kind").and_then(Value::as_str) {
+                        Some("registry") => {
+                            let pkg = io.get("package").and_then(Value::as_str).unwrap_or(name.as_str());
+                            let ver = io.get("version").and_then(Value::as_str);
+                            Some(ver.map(|vv| format!("{pkg}@{vv}")).unwrap_or_else(|| pkg.to_string()))
+                        }
+                        Some("git") => io.get("url").and_then(Value::as_str).map(str::to_string),
+                        _ => None,
+                    });
+                    let install_registry = install_obj
+                        .and_then(|io| io.get("registry"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    Some(MarketPluginEntryDto {
+                        name,
+                        title,
+                        description,
+                        author,
+                        default_version,
+                        latest_published,
+                        install_status,
+                        category,
+                        labels,
+                        install_spec,
+                        install_registry,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let total = v.get("total").and_then(Value::as_u64).unwrap_or(entries.len() as u64) as usize;
+    Ok(MarketSearchResultDto {
+        url: url.to_string(),
+        entries,
+        categories,
+        total,
     })
 }
 
@@ -5037,6 +5322,83 @@ pub fn run(
                     .and_then(|v| format_plugin_change_result(&v, "已卸载插件"));
                     send(&ui, &waker, NetEvent::PluginOpDone { message });
                 }
+                Cmd::FetchBundleDetail { name, language } => {
+                    let result = fetch_bundle_detail(port, &cookie, &name, &language);
+                    send(&ui, &waker, NetEvent::BundleDetailLoaded { name, result });
+                }
+                Cmd::CheckBundleVersions { name } => {
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    std::thread::spawn(move || {
+                        let result = check_bundle_versions(port, &cookie_bg, &name);
+                        send(&ui_bg, &waker_bg, NetEvent::BundleVersionsLoaded { name, result });
+                    });
+                }
+                Cmd::UpdatePluginBundle { name, version, registry } => {
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    std::thread::spawn(move || {
+                        let mut opts = json!({});
+                        if let Some(reg) = registry.filter(|s| !s.is_empty()) {
+                            opts["registry"] = json!(reg);
+                        }
+                        let message = rpc(
+                            port,
+                            &cookie_bg,
+                            "pluginManager/updateBundle",
+                            json!({"args": {"name": name, "version": version, "options": opts}}),
+                        )
+                        .map_err(|e| format!("pluginManager/updateBundle: {e}"))
+                        .and_then(|v| {
+                            if let Some(res) = v.get("result") {
+                                format_plugin_change_result(res, "插件已更新")
+                            } else {
+                                let st = v.get("status").and_then(Value::as_str).unwrap_or("ok");
+                                if st == "updated" || st == "restart-required" || st == "ok" {
+                                    Ok("插件已更新".to_string())
+                                } else {
+                                    Err(format!("更新状态：{st}"))
+                                }
+                            }
+                        });
+                        send(&ui_bg, &waker_bg, NetEvent::PluginOpDone { message });
+                    });
+                }
+                Cmd::FetchPluginMarketIndexes => {
+                    let res = fetch_market_indexes(port, &cookie, &rpc_loc);
+                    send(&ui, &waker, NetEvent::PluginMarketIndexesLoaded(res));
+                }
+                Cmd::SearchPluginMarket { url, text, category } => {
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let loc_bg = rpc_loc.clone();
+                    std::thread::spawn(move || {
+                        let result = search_plugin_market(
+                            port,
+                            &cookie_bg,
+                            &url,
+                            &text,
+                            category.as_deref(),
+                            &loc_bg,
+                        );
+                        send(&ui_bg, &waker_bg, NetEvent::PluginMarketSearchLoaded { url, result });
+                    });
+                }
+                Cmd::SetPluginMarketIndexes { urls } => {
+                    let urls_ok = urls.clone();
+                    let res = rpc(
+                        port,
+                        &cookie,
+                        "pluginMarket/setIndexes",
+                        json!({"args": {"urls": urls}}),
+                    )
+                    .map(|_| urls_ok)
+                    .map_err(|e| format!("pluginMarket/setIndexes: {e}"));
+                    send(&ui, &waker, NetEvent::PluginMarketIndexesSaved(res));
+                }
                 Cmd::FetchSchedules => {
                     let res = fetch_schedule_catalog(port, &cookie);
                     send(&ui, &waker, NetEvent::SchedulesLoaded(res));
@@ -5093,6 +5455,12 @@ pub fn run(
                         }
                     });
                     send(&ui, &waker, NetEvent::ScheduleMutated { id, result });
+                }
+                Cmd::ClearInactiveSchedules => {
+                    let result = rpc(port, &cookie, "schedule/deleteInactive", json!({"args": {}}))
+                        .map_err(|e| format!("schedule/deleteInactive: {e}"))
+                        .map(|v| v.get("deleted").and_then(Value::as_u64).unwrap_or(0));
+                    send(&ui, &waker, NetEvent::SchedulesCleared(result));
                 }
                 Cmd::DirPickerList { path } => {
                     let res = dir_picker_list_rpc_or_local(port, &cookie, path.as_deref());
