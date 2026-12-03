@@ -2,13 +2,13 @@
 //! 变更文件摘要/Diff、交付物网格、单回合页脚 & 用量 Popover、TurnNavigator、消息差评弹窗。
 
 use crate::net::Cmd;
-use crate::theme::{dsw, dsw_kit, hexrgb, scaled_text, type_t11, type_xs13, type_xxs12};
-use crate::{State, abs_time, close_all_popovers, fmt_tokens, icons, open_in_browser, tools, waterfall_for};
+use crate::theme::{dsw, dsw_kit, hexrgb, mono_style, scaled_text, type_t11, type_xs13, type_xxs12};
+use crate::{State, abs_time, close_all_popovers, fmt_tokens, icons, open_in_browser, open_in_app_dispatch, tools, waterfall_for};
 use dsh_session::reduce::{ApprovalInfo, Row, RowKind, TurnBoundaryInfo};
 use rune::tok;
 use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, TextEdit, col, el, icon, row, spacer, text, text_input};
 use rune_kit::syntax::Syntax;
-use rune_kit::{Dialog, Markdown, MarkdownStyle, Placement, Popover, TableShrink};
+use rune_kit::{Dialog, HoverCard, Markdown, MarkdownStyle, Placement, Popover, TableShrink};
 use std::rc::Rc;
 
 const FEEDBACK_CATEGORIES: [(&str, &str); 7] = [
@@ -51,6 +51,7 @@ pub(crate) fn md_style_scaled_w(dark: bool, font_size: f32, max_w: f32) -> Markd
         .syntax(Syntax::Operator, if dark { hexrgb(0xced4da, 1.0) } else { hexrgb(0x495057, 1.0) })
         .syntax(Syntax::Variable, if dark { hexrgb(0xf9fafb, 1.0) } else { hexrgb(0x0f1115, 1.0) })
         .text_width(max_w)
+        .link_icons(13.0, 3.0)
         .table_outline(None)
         .table_header_fill(Color::TRANSPARENT)
         .table_header_rule(d.border_l3)
@@ -1231,29 +1232,26 @@ fn reasoning_row(s: &State, r: &Row) -> El {
     let show_preview = !expanded && !preview.is_empty() && (is_streaming || policy.settled_reasoning_preview);
     let reason_aria = crate::i18n::tr(&s.locale, "思考过程", "Thinking");
 
-    let hdr = row()
+    let mut hdr = row()
         .key(format!("reasoning-hdr-{rid}"))
         .role("button")
         .label(reason_aria)
         .focusable(true)
-        .w_full()
-        .h(26.0)
-        .px(8.0)
-        .gap(6.0)
+        .h(24.0)
+        .px(6.0)
+        .gap(5.0)
         .radius(6.0)
         .center_y()
         .hover_fill(d.hover)
-        .child(icon(&icons::THINK, 12.5).color(d.tertiary))
+        .child(icon(&icons::THINK, 12.0).color(d.tertiary))
         .child(text(reason_aria).font(scaled_text(12.0, 500.0, 18.0, s.font_size)).color(d.tertiary))
-        .child(if show_preview {
-            text(preview).font(type_t11(400.0)).color(d.caption).truncate().grow(1.0).min_w(0.0).into()
-        } else {
-            spacer().into()
-        })
-        .child(icon(if expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 11.5).color(d.tertiary))
-        .on_press(move |s: &mut State| {
-            s.toggle_tool_expanded(rid);
-        });
+        .child(icon(if expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 11.0).color(d.tertiary));
+    if show_preview {
+        hdr = hdr.child(text(preview).font(type_t11(400.0)).color(d.caption).truncate().grow(1.0).min_w(0.0));
+    }
+    let hdr = hdr.on_press(move |s: &mut State| {
+        s.toggle_tool_expanded(rid);
+    });
 
     let mut box_el = col().key(format!("reasoning-{rid}")).w_full().child(hdr);
     if expanded {
@@ -1737,11 +1735,85 @@ fn render_process_item(s: &State, r: &Row, streaming: bool) -> El {
     text(localize_reducer_text(&r.text, &s.locale)).font(type_xxs12(400.0)).color(d.tertiary).wrap().into()
 }
 
-fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El {
+fn resolve_deliverable_path(s: &State, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let p = std::path::Path::new(trimmed);
+    if p.is_absolute() {
+        return trimmed.to_string();
+    }
+    let cwd = s.current_cwd();
+    if cwd.is_empty() {
+        trimmed.to_string()
+    } else {
+        std::path::Path::new(&cwd)
+            .join(trimmed)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn deliverable_file_icon_tile(path: &str, dark: bool) -> El {
+    let ext = path
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .and_then(|n| n.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_uppercase())
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| "FILE".to_string());
+    let short: String = ext.chars().take(4).collect();
+    let (bg, fg) = match short.as_str() {
+        "MD" | "DOC" | "DOCX" | "TXT" => (
+            hexrgb(0x4176e6, if dark { 0.22 } else { 0.14 }),
+            hexrgb(if dark { 0x7aaaff } else { 0x3b6ee0 }, 1.0),
+        ),
+        "CSV" | "XLS" | "XLSX" => (
+            hexrgb(0x16a34a, if dark { 0.22 } else { 0.14 }),
+            hexrgb(if dark { 0x4ade80 } else { 0x15803d }, 1.0),
+        ),
+        "PDF" => (
+            hexrgb(0xef4444, if dark { 0.22 } else { 0.14 }),
+            hexrgb(if dark { 0xf87171 } else { 0xdc2626 }, 1.0),
+        ),
+        "PPT" | "PPTX" | "HTML" | "HTM" => (
+            hexrgb(0xea580c, if dark { 0.22 } else { 0.14 }),
+            hexrgb(if dark { 0xfb923c } else { 0xc2410c }, 1.0),
+        ),
+        "PNG" | "JPG" | "JPEG" | "WEBP" | "GIF" | "SVG" => (
+            hexrgb(0x0d9488, if dark { 0.22 } else { 0.14 }),
+            hexrgb(if dark { 0x2dd4bf } else { 0x0f766e }, 1.0),
+        ),
+        _ => (
+            hexrgb(0x8b5cf6, if dark { 0.22 } else { 0.14 }),
+            hexrgb(if dark { 0xa78bfa } else { 0x6d28d9 }, 1.0),
+        ),
+    };
+    row()
+        .w(40.0)
+        .h(40.0)
+        .radius(10.0)
+        .shrink()
+        .center()
+        .fill(bg)
+        .child(text(short).font(type_t11(700.0)).color(fg))
+        .into()
+}
+
+fn changed_files_card(
+    s: &State,
+    layers: &mut Vec<El>,
+    seq: u64,
+    turn: u64,
+    fallback_text: &str,
+) -> El {
     if !s.developer_tools {
         return el();
     }
     let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
     let en = crate::i18n::is_en(&s.locale);
     let summary = s.changes_summaries.get(&seq);
     let loading = s.changes_loading.contains(&seq);
@@ -1760,52 +1832,16 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
     let expanded = s.expanded_change_cards.contains(&seq);
     let fallback_loc = localize_reducer_text(fallback_text, &s.locale);
 
-    // 单文件紧凑模式（已编辑 foo.rs +12 -3）
-    if let Some(Ok(sum)) = summary
-        && sum.files.len() == 1
-    {
-        let f = &sum.files[0];
-        let title = if en {
-            format!("Edited {}", f.display)
-        } else {
-            format!("已编辑 {}", f.display)
-        };
-        return row()
-            .key(format!("changes-card-{seq}"))
-            .role("button")
-            .label(title.clone())
-            .focusable(true)
-            .w_full()
-            .h(36.0)
-            .px(12.0)
-            .gap(8.0)
-            .radius(10.0)
-            .center_y()
-            .fill(d.layer_1)
-            .hover_fill(d.hover)
-            .border(0.8, d.border_l2)
-            .child(icon(&icons::EDIT, 13.5).color(d.blue))
-            .child(text(title).font(type_xxs12(500.0)).color(d.text).truncate().grow(1.0).min_w(0.0))
-            .child(if f.binary {
-                text(crate::i18n::tr(&s.locale, "二进制", "binary")).font(type_t11(400.0)).color(d.caption).into()
-            } else {
-                row()
-                    .gap(6.0)
-                    .child(text(format!("+{}", f.added)).font(type_t11(500.0)).color(d.file_diff_add_text))
-                    .child(text(format!("-{}", f.deleted)).font(type_t11(500.0)).color(d.file_diff_del_text))
-                    .into()
-            })
-            .child(icon(&icons::PANEL_RIGHT, 12.0).color(d.tertiary))
-            .on_press(move |s: &mut State| {
-                s.open_changes_review_tab(seq, turn, 0);
-            })
-            .into();
-    }
-
     let header_title = match summary {
         Some(Ok(sum)) => {
             let n = sum.total.max(sum.files.len() as u64);
-            if en {
+            if n == 1 {
+                if en {
+                    format!("Edited {}", sum.files[0].display)
+                } else {
+                    format!("已编辑 {}", sum.files[0].display)
+                }
+            } else if en {
                 format!("Edited {n} files")
             } else {
                 format!("已编辑 {n} 个文件")
@@ -1817,89 +1853,85 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
         Some(Ok(sum)) => (Some(sum.added), Some(sum.deleted)),
         _ => (None, None),
     };
-    let side_lbl = crate::i18n::tr(&s.locale, "在侧边栏查看本轮改动", "Review this turn's changes in the sidebar");
+    let side_lbl = crate::i18n::tr(&s.locale, "在侧边栏预览", "Preview in sidebar");
 
-    let mut hdr = row()
-        .w_full()
-        .h(34.0)
-        .px(12.0)
-        .gap(8.0)
-        .center_y()
-        .child(icon(&icons::EDIT, 13.5).color(d.blue))
-        .child(text(header_title).font(type_xxs12(500.0)).color(d.text))
-        .child(if let (Some(a), Some(del)) = (add_sum, del_sum) {
+    let mut title_col = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(header_title)
+                .font(type_xs13(500.0))
+                .color(d.text)
+                .truncate()
+                .min_w(0.0),
+        );
+    if let (Some(a), Some(del)) = (add_sum, del_sum) {
+        title_col = title_col.child(
             row()
                 .gap(6.0)
+                .center_y()
                 .child(text(format!("+{a}")).font(type_t11(500.0)).color(d.file_diff_add_text))
-                .child(text(format!("-{del}")).font(type_t11(500.0)).color(d.file_diff_del_text))
-                .into()
-        } else {
-            el()
-        })
-        .child(spacer())
+                .child(text(format!("-{del}")).font(type_t11(500.0)).color(d.file_diff_del_text)),
+        );
+    }
+
+    let hdr = row()
+        .w_full()
+        .px(12.0)
+        .pt(12.0)
+        .pb(8.0)
+        .gap(10.0)
+        .center_y()
+        .hover_group()
+        .child(
+            row()
+                .w(40.0)
+                .h(40.0)
+                .radius(10.0)
+                .shrink()
+                .center()
+                .fill(d.card_tile_fill)
+                .child(icon(&icons::EDIT, 16.0).color(d.blue)),
+        )
+        .child(title_col)
         .child(
             row()
                 .key(format!("changes-card-side-{seq}"))
                 .role("button")
                 .label(side_lbl)
                 .focusable(true)
-                .h(24.0)
+                .h(26.0)
                 .px(8.0)
                 .gap(4.0)
                 .radius(6.0)
                 .center_y()
                 .hover_fill(d.hover)
+                .group_opacity(0.0, 1.0)
                 .child(icon(&icons::PANEL_RIGHT, 12.0).color(d.secondary))
-                .child(text(crate::i18n::tr(&s.locale, "在侧边栏查看", "View in sidebar")).font(type_t11(500.0)).color(d.secondary))
+                .child(text(side_lbl).font(type_t11(500.0)).color(d.secondary))
                 .on_press(move |s: &mut State| {
                     s.open_changes_review_tab(seq, turn, 0);
                 }),
         );
 
-    if let Some(Ok(sum)) = summary
-        && sum.files.len() > 4
-    {
-        let total_n = sum.files.len();
-        let toggle_lbl = if expanded {
-            crate::i18n::tr(&s.locale, "收起", "Collapse").to_string()
-        } else if en {
-            format!("All {total_n} files")
-        } else {
-            format!("全部 {total_n} 个文件")
-        };
-        hdr = hdr.child(
-            row()
-                .key(format!("changes-card-all-{seq}"))
-                .role("button")
-                .label(toggle_lbl.clone())
-                .focusable(true)
-                .h(24.0)
-                .px(8.0)
-                .gap(4.0)
-                .radius(6.0)
-                .center_y()
-                .hover_fill(d.hover)
-                .child(text(toggle_lbl).font(type_t11(500.0)).color(d.blue))
-                .on_press(move |s: &mut State| {
-                    if !s.expanded_change_cards.remove(&seq) {
-                        s.expanded_change_cards.insert(seq);
-                    }
-                }),
-        );
-    }
-
     let mut card = col()
         .key(format!("changes-card-{seq}"))
         .w_full()
-        .radius(10.0)
-        .fill(d.layer_1)
-        .border(0.8, d.border_l2)
+        .radius(16.0)
+        .fill(d.card_fill)
+        .border(0.5, d.border_l2)
         .child(hdr);
 
-    let mut body = col().w_full().px(8.0).pb(8.0).gap(3.0);
+    let mut body = col().w_full().px(10.0).pb(10.0).gap(2.0);
     match summary {
         None if loading => {
-            body = body.child(text(crate::i18n::tr(&s.locale, "正在加载变更文件列表…", "Loading changed files…")).font(type_t11(400.0)).color(d.tertiary).px(6.0));
+            body = body.child(
+                text(crate::i18n::tr(&s.locale, "正在加载变更文件列表…", "Loading changed files…"))
+                    .font(type_t11(400.0))
+                    .color(d.tertiary)
+                    .px(6.0),
+            );
         }
         None => {}
         Some(Err(err)) => {
@@ -1912,7 +1944,11 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
         }
         Some(Ok(sum)) => {
             const COLLAPSED_ROWS: usize = 4;
-            let limit = if expanded { sum.files.len() } else { COLLAPSED_ROWS.min(sum.files.len()) };
+            let limit = if expanded {
+                sum.files.len()
+            } else {
+                COLLAPSED_ROWS.min(sum.files.len())
+            };
             for (idx, f) in sum.files.iter().take(limit).enumerate() {
                 let tag = if f.binary {
                     Some(crate::i18n::tr(&s.locale, "二进制", "binary"))
@@ -1932,14 +1968,13 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
                     .label(view_lbl)
                     .focusable(true)
                     .w_full()
-                    .h(28.0)
+                    .h(26.0)
                     .px(8.0)
                     .gap(8.0)
                     .radius(6.0)
                     .center_y()
-                    .hover_fill(d.hover)
-                    .child(file_ext_badge(&f.display, s.dark))
-                    .child(text(f.display.clone()).font(type_xxs12(500.0)).color(d.text).truncate().grow(1.0).min_w(0.0));
+                    .hover_fill(d.card_fill_hover)
+                    .child(text(f.display.clone()).font(type_xxs12(400.0)).color(d.secondary).truncate().grow(1.0).min_w(0.0));
                 if let Some(tg) = tag {
                     f_row = f_row.child(text(tg).font(type_t11(400.0)).color(d.caption));
                 }
@@ -1972,10 +2007,128 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
                                 }
                             }),
                     )
+                    .on_hover_change(move |s: &mut State, inside, _tx| {
+                        if inside {
+                            s.hovered_change_diff = Some((seq, idx));
+                            if !s.changes_diffs.contains_key(&(seq, idx))
+                                && let Some(sid) = s.selected.clone()
+                            {
+                                s.send(Cmd::FetchChangesDiff { session_id: sid, seq, index: idx });
+                            }
+                        } else if s.hovered_change_diff == Some((seq, idx)) {
+                            s.hovered_change_diff = None;
+                        }
+                    })
                     .on_press(move |s: &mut State| {
+                        s.hovered_change_diff = None;
                         s.open_changes_review_tab(seq, turn, idx);
                     });
-                body = body.child(f_row);
+
+                let hover_open = s.hovered_change_diff == Some((seq, idx));
+                let mut diff_card_body = col().w(420.0).px(10.0).py(8.0).gap(4.0).child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(text(f.display.clone()).font(type_xxs12(600.0)).color(d.text).truncate().grow(1.0).min_w(0.0))
+                        .child(text(format!("+{}", f.added)).font(type_t11(500.0)).color(d.file_diff_add_text))
+                        .child(text(format!("-{}", f.deleted)).font(type_t11(500.0)).color(d.file_diff_del_text)),
+                );
+                match s.changes_diffs.get(&(seq, idx)) {
+                    None => {
+                        diff_card_body = diff_card_body.child(
+                            text(crate::i18n::tr(&s.locale, "正在加载 Diff 预览…", "Loading diff preview…"))
+                                .font(type_t11(400.0))
+                                .color(d.tertiary),
+                        );
+                    }
+                    Some(Err(e)) => {
+                        diff_card_body = diff_card_body.child(
+                            text(e.clone()).font(type_t11(400.0)).color(d.error).wrap(),
+                        );
+                    }
+                    Some(Ok(diff)) => {
+                        let mut preview_lines = col().w_full().gap(1.0);
+                        let mut shown = 0usize;
+                        'hunk_loop: for hunk in &diff.hunks {
+                            for raw in &hunk.lines {
+                                let (color, text_line) = if raw.starts_with('+') {
+                                    (d.file_diff_add_text, raw.as_str())
+                                } else if raw.starts_with('-') {
+                                    (d.file_diff_del_text, raw.as_str())
+                                } else {
+                                    (d.tertiary, raw.as_str())
+                                };
+                                preview_lines = preview_lines.child(
+                                    text(text_line.to_string())
+                                        .font(mono_style(11.0, 15.0))
+                                        .color(color)
+                                        .truncate(),
+                                );
+                                shown += 1;
+                                if shown >= 12 {
+                                    break 'hunk_loop;
+                                }
+                            }
+                        }
+                        if shown == 0 {
+                            preview_lines = preview_lines.child(
+                                text(crate::i18n::tr(&s.locale, "无文本差异", "No textual diff"))
+                                    .font(type_t11(400.0))
+                                    .color(d.caption),
+                            );
+                        }
+                        diff_card_body = diff_card_body.child(preview_lines);
+                    }
+                }
+                let f_wrapped = HoverCard::new(format!("chg-hover-{seq}-{idx}"))
+                    .label(f.display.clone())
+                    .trigger(f_row)
+                    .child(diff_card_body)
+                    .open(hover_open)
+                    .width(428.0)
+                    .placement(Placement::TopStart)
+                    .gutter(6.0)
+                    .build(&kit, layers);
+                body = body.child(f_wrapped);
+            }
+
+            if sum.files.len() > COLLAPSED_ROWS {
+                let total_n = sum.files.len();
+                let toggle_lbl = if expanded {
+                    crate::i18n::tr(&s.locale, "收起", "Collapse").to_string()
+                } else if en {
+                    format!("All {total_n} files")
+                } else {
+                    format!("全部 {total_n} 个文件")
+                };
+                body = body.child(
+                    row()
+                        .key(format!("changes-card-all-{seq}"))
+                        .role("button")
+                        .label(toggle_lbl.clone())
+                        .focusable(true)
+                        .h(24.0)
+                        .mt(2.0)
+                        .px(8.0)
+                        .gap(4.0)
+                        .radius(6.0)
+                        .center_y()
+                        .hover_fill(d.card_fill_hover)
+                        .child(text(toggle_lbl).font(type_t11(500.0)).color(d.secondary))
+                        .child(
+                            icon(
+                                if expanded { &icons::CHEVRON_UP } else { &icons::CHEVRON_DOWN },
+                                10.5,
+                            )
+                            .color(d.secondary),
+                        )
+                        .on_press(move |s: &mut State| {
+                            if !s.expanded_change_cards.remove(&seq) {
+                                s.expanded_change_cards.insert(seq);
+                            }
+                        }),
+                );
             }
         }
     }
@@ -1983,8 +2136,14 @@ fn changed_files_card(s: &State, seq: u64, turn: u64, fallback_text: &str) -> El
     card.into()
 }
 
-fn deliverables_grid_for(s: &State, items: &[(String, String)], key_prefix: &str) -> El {
+fn deliverables_grid_for(
+    s: &State,
+    layers: &mut Vec<El>,
+    items: &[(String, String)],
+    key_prefix: &str,
+) -> El {
     let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
     if items.is_empty() {
         return el();
     }
@@ -2001,12 +2160,183 @@ fn deliverables_grid_for(s: &State, items: &[(String, String)], key_prefix: &str
     } else {
         items.len().min(COLLAPSED_PRESENTED_COUNT)
     };
-    let is_single = visible_len == 1;
+    let one_col = visible_len == 1 || s.effective_content_width() < 620.0;
 
-    let make_card = |i: usize, path: &String, desc: &String| -> El {
+    let make_card = |layers: &mut Vec<El>, i: usize, path: &String, desc: &String| -> El {
         let p_click = path.clone();
-        let p_ext = path.clone();
+        let resolved_abs = resolve_deliverable_path(s, path);
         let name = path.replace('\\', "/").rsplit('/').next().unwrap_or(path).to_string();
+        let menu_id = format!("{key_prefix}-{i}");
+        let menu_open = s.open_deliverable_menu.as_deref() == Some(menu_id.as_str());
+
+        let cached_apps = s.path_apps.get(&resolved_abs);
+        let mut open_menu = col().min_w(196.0).py(4.0).gap(1.0);
+        {
+            let target = resolved_abs.clone();
+            let reveal_lbl = crate::i18n::tr(&s.locale, "在文件管理器中显示", "Reveal in file manager");
+            open_menu = open_menu.child(
+                row()
+                    .role("menuitem")
+                    .label(reveal_lbl)
+                    .focusable(true)
+                    .w_full()
+                    .h(28.0)
+                    .px(10.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::FOLDER_OPEN, 12.0).color(d.secondary))
+                    .child(text(reveal_lbl).font(type_xxs12(400.0)).color(d.text))
+                    .on_press(move |s: &mut State| {
+                        s.open_deliverable_menu = None;
+                        s.send(Cmd::OpenWorkspacePath {
+                            path: target.clone(),
+                            application: None,
+                            reveal: true,
+                        });
+                    }),
+            );
+        }
+        if let Some(apps) = cached_apps
+            && !apps.is_empty()
+        {
+            open_menu = open_menu.child(el().w_full().h(0.5).my(2.0).fill(d.border_l1));
+            for app in apps {
+                let aid = app.id.clone();
+                let aname = app.name.clone();
+                let target = resolved_abs.clone();
+                let mut item = row()
+                    .role("menuitem")
+                    .label(if en { format!("Open in {aname}") } else { format!("在 {aname} 中打开") })
+                    .focusable(true)
+                    .w_full()
+                    .h(28.0)
+                    .px(10.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::RIGHT_UP, 11.5).color(d.secondary))
+                    .child(text(aname).font(type_xxs12(400.0)).color(d.text).truncate().grow(1.0).min_w(0.0));
+                if app.is_default {
+                    item = item.child(
+                        text(crate::i18n::tr(&s.locale, "默认", "Default"))
+                            .font(type_t11(500.0))
+                            .color(d.tertiary),
+                    );
+                }
+                open_menu = open_menu.child(item.on_press(move |s: &mut State| {
+                    s.open_deliverable_menu = None;
+                    s.send(Cmd::OpenWorkspacePath {
+                        path: target.clone(),
+                        application: Some(aid.clone()),
+                        reveal: false,
+                    });
+                }));
+            }
+        } else if !s.open_in_apps.is_empty() {
+            open_menu = open_menu.child(el().w_full().h(0.5).my(2.0).fill(d.border_l1));
+            for app in &s.open_in_apps {
+                let aid = app.id.clone();
+                let lbl = icons::open_in_app_label_for(&aid, &s.locale);
+                let target = resolved_abs.clone();
+                open_menu = open_menu.child(
+                    row()
+                        .role("menuitem")
+                        .label(if en { format!("Open in {lbl}") } else { format!("在 {lbl} 中打开") })
+                        .focusable(true)
+                        .w_full()
+                        .h(28.0)
+                        .px(10.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(6.0)
+                        .hover_fill(d.hover)
+                        .child(icon(&icons::RIGHT_UP, 11.5).color(d.secondary))
+                        .child(text(lbl.to_string()).font(type_xxs12(400.0)).color(d.text))
+                        .on_press(move |s: &mut State| {
+                            s.open_deliverable_menu = None;
+                            open_in_app_dispatch(s, &aid, Some(target.clone()));
+                        }),
+                );
+            }
+        }
+
+        let menu_id_c = menu_id.clone();
+        let menu_id_close = menu_id.clone();
+        let fetch_target = resolved_abs.clone();
+        let chev_trigger = row()
+            .key(format!("{key_prefix}-ext-chev-{i}"))
+            .w(16.0)
+            .h(24.0)
+            .radius(5.0)
+            .center()
+            .hover_fill(d.hover)
+            .child(icon(&icons::CHEVRON_DOWN, 9.5).color(d.tertiary));
+        let open_pop = Popover::new(format!("{key_prefix}-ext-pop-{i}"))
+            .label(crate::i18n::tr(&s.locale, "选择应用打开交付物", "Open deliverable with app"))
+            .trigger(chev_trigger)
+            .open(menu_open)
+            .placement(Placement::BottomEnd)
+            .gutter(6.0)
+            .padding(4.0)
+            .child(rune_kit::popover::fit_scroll(open_menu).max_h(260.0))
+            .on_close(move |s: &mut State| {
+                if s.open_deliverable_menu.as_deref() == Some(menu_id_close.as_str()) {
+                    s.open_deliverable_menu = None;
+                }
+            })
+            .build(&kit, layers)
+            .role("button")
+            .label(crate::i18n::tr(&s.locale, "选择应用打开", "Choose app to open"))
+            .focusable(true)
+            .on_press(move |s: &mut State| {
+                let opening = s.open_deliverable_menu.as_deref() != Some(menu_id_c.as_str());
+                close_all_popovers(s);
+                if opening {
+                    s.open_deliverable_menu = Some(menu_id_c.clone());
+                    if !fetch_target.is_empty() && !s.path_apps.contains_key(&fetch_target) {
+                        s.send(Cmd::FetchPathApps { path: fetch_target.clone() });
+                    }
+                }
+            });
+
+        let default_target = resolved_abs.clone();
+        let split_btn = row()
+            .h(24.0)
+            .radius(6.0)
+            .fill(d.card_tile_fill)
+            .border(0.5, d.border_l2)
+            .center_y()
+            .child(
+                row()
+                    .key(format!("{key_prefix}-ext-{i}"))
+                    .role("button")
+                    .label(crate::i18n::tr(&s.locale, "使用默认应用打开", "Open with default app"))
+                    .focusable(true)
+                    .w(20.0)
+                    .h(24.0)
+                    .radius(5.0)
+                    .center()
+                    .hover_fill(d.hover)
+                    .child(icon(&icons::RIGHT_UP, 11.0).color(d.secondary))
+                    .on_press(move |s: &mut State| {
+                        let app_id = s
+                            .path_apps
+                            .get(&default_target)
+                            .and_then(|apps| apps.iter().find(|a| a.is_default).or_else(|| apps.first()))
+                            .map(|a| a.id.clone());
+                        s.send(Cmd::OpenWorkspacePath {
+                            path: default_target.clone(),
+                            application: app_id.clone(),
+                            reveal: app_id.is_none(),
+                        });
+                    }),
+            )
+            .child(el().w(0.5).h(12.0).fill(d.border_l2))
+            .child(open_pop);
+
         row()
             .key(format!("{key_prefix}-{i}"))
             .role("button")
@@ -2018,15 +2348,15 @@ fn deliverables_grid_for(s: &State, items: &[(String, String)], key_prefix: &str
             .focusable(true)
             .grow(1.0)
             .min_w(0.0)
-            .px(12.0)
-            .py(9.0)
+            .h(60.0)
+            .px(10.0)
             .gap(10.0)
-            .radius(10.0)
+            .radius(16.0)
             .center_y()
-            .fill(d.layer_1)
-            .hover_fill(d.hover)
-            .border(0.8, d.border_l2)
-            .child(file_ext_badge(path, s.dark))
+            .fill(d.card_fill)
+            .hover_fill(d.card_fill_hover)
+            .border(0.5, d.border_l2)
+            .child(deliverable_file_icon_tile(path, s.dark))
             .child(
                 col()
                     .grow(1.0)
@@ -2040,26 +2370,7 @@ fn deliverables_grid_for(s: &State, items: &[(String, String)], key_prefix: &str
                             .truncate(),
                     ),
             )
-            .child(
-                row()
-                    .key(format!("{key_prefix}-ext-{i}"))
-                    .role("button")
-                    .label(crate::i18n::tr(&s.locale, "在外部应用中打开", "Reveal in file manager"))
-                    .focusable(true)
-                    .w(24.0)
-                    .h(24.0)
-                    .radius(6.0)
-                    .center()
-                    .hover_fill(d.active)
-                    .child(icon(&icons::RIGHT_UP, 12.0).color(d.tertiary))
-                    .on_press(move |s: &mut State| {
-                        s.send(Cmd::OpenWorkspacePath {
-                            path: p_ext.clone(),
-                            application: None,
-                            reveal: true,
-                        });
-                    }),
-            )
+            .child(split_btn)
             .on_press(move |s: &mut State| {
                 s.open_file_in_right_sidebar(&p_click);
             })
@@ -2067,14 +2378,15 @@ fn deliverables_grid_for(s: &State, items: &[(String, String)], key_prefix: &str
     };
 
     let mut grid = col().w_full().gap(8.0);
-    if is_single {
-        let (path, desc) = &items[0];
-        grid = grid.child(make_card(0, path, desc));
+    if one_col {
+        for (i, (path, desc)) in items[..visible_len].iter().enumerate() {
+            grid = grid.child(make_card(layers, i, path, desc));
+        }
     } else {
         for (pair_idx, pair) in items[..visible_len].chunks(2).enumerate() {
             let mut r = row().w_full().gap(8.0);
             for (j, (path, desc)) in pair.iter().enumerate() {
-                r = r.child(make_card(pair_idx * 2 + j, path, desc));
+                r = r.child(make_card(layers, pair_idx * 2 + j, path, desc));
             }
             if pair.len() == 1 {
                 r = r.child(el().grow(1.0).min_w(0.0));
@@ -2111,9 +2423,8 @@ fn deliverables_grid_for(s: &State, items: &[(String, String)], key_prefix: &str
     grid.into()
 }
 
-#[allow(dead_code)]
-fn deliverables_grid(s: &State) -> El {
-    deliverables_grid_for(s, &s.timeline.deliverables, "deliverable-card")
+fn deliverables_grid(s: &State, layers: &mut Vec<El>) -> El {
+    deliverables_grid_for(s, layers, &s.timeline.deliverables, "deliverable-card")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2626,7 +2937,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 RowKind::Compaction => turn_col = turn_col.child(wrap_tl_row(s, r.id, compaction_item(s, r))),
                 RowKind::ChangedFiles => {
                     if let Some(cf) = r.changed_files {
-                        turn_col = turn_col.child(changed_files_card(s, cf.seq, cf.turn, &r.text));
+                        turn_col = turn_col.child(changed_files_card(s, layers, cf.seq, cf.turn, &r.text));
                     }
                 }
                 RowKind::Error => {
@@ -2728,6 +3039,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
         if let Some(list) = turn_deliv {
             turn_col = turn_col.child(deliverables_grid_for(
                 s,
+                layers,
                 list,
                 &format!("turn-deliv-{turn_key}"),
             ));
@@ -2735,7 +3047,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             && s.timeline.turn_deliverables.is_empty()
             && !s.timeline.deliverables.is_empty()
         {
-            turn_col = turn_col.child(deliverables_grid(s));
+            turn_col = turn_col.child(deliverables_grid(s, layers));
         }
 
         let copy_text = closing_asst_idx.map(|i| s.timeline.rows[i].text.clone()).unwrap_or_default();
@@ -3095,10 +3407,20 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
     if has_turn_nav {
         let is_busy = s.timeline.working.is_some();
         let total_turns = outline_entries.len();
+        let scroll_off = s.scroll_off.get();
+        let scroll_max = s.scroll_max.get();
         let active_idx = s
             .turn_nav_active
             .filter(|&i| i < total_turns)
-            .unwrap_or(total_turns.saturating_sub(1));
+            .unwrap_or_else(|| {
+                if scroll_max <= 1.0 || scroll_max - scroll_off <= 24.0 || total_turns <= 1 {
+                    total_turns.saturating_sub(1)
+                } else {
+                    let frac = (scroll_off / scroll_max).clamp(0.0, 1.0);
+                    ((frac * (total_turns.saturating_sub(1) as f32)).round() as usize)
+                        .min(total_turns.saturating_sub(1))
+                }
+            });
 
         // 右侧垂直居中透明刻度尺：10px 间距 / 2px 刻线，滚动渐隐与无边框。
         let mut tick_items = col().gap(0.0).items_end();
@@ -3179,7 +3501,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             .scroll_edge_fade(20.0)
             .child(tick_items);
 
-        // 悬停卡片独立置于不响应指针的 overlay 层，避免撑开刻度尺引发鼠标移入移出抖动。
+        // 悬停卡片独立置于不响应指针的 overlay 层，按 hovered tick 索引垂直跟随定位。
         if let Some(hidx) = s.turn_nav_hovered
             && let Some((_hturn, _hseq, hsum, hresp, hloaded)) = outline_entries.get(hidx)
         {
@@ -3206,13 +3528,21 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                         .color(d.caption),
                 );
             }
+            let rail_h = ((total_turns as f32 * 10.0) + 12.0).min(360.0);
+            let tick_y = (6.0 + (hidx as f32 + 0.5) * 10.0).min(rail_h - 6.0);
+            let y_shift = tick_y - rail_h * 0.5;
             container = container.child(
                 col()
                     .pin(None, Some(0.0), Some(42.0), Some(0.0))
                     .justify_center()
                     .items_end()
                     .inert()
-                    .child(card),
+                    .child(
+                        col()
+                            .pt(if y_shift > 0.0 { y_shift * 2.0 } else { 0.0 })
+                            .pb(if y_shift < 0.0 { -y_shift * 2.0 } else { 0.0 })
+                            .child(card),
+                    ),
             );
         }
 
@@ -3462,14 +3792,14 @@ fn render_process_drawer(
         .role("button")
         .label(format!("{title} {subtitle}"))
         .focusable(true)
-        .h(26.0)
-        .px(8.0)
-        .gap(6.0)
+        .h(24.0)
+        .px(6.0)
+        .gap(5.0)
         .radius(6.0)
         .center_y()
         .hover_fill(d.hover)
-        .child(icon(if expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 11.5).color(d.tertiary))
-        .child(text(title).font(type_xxs12(500.0)).color(d.tertiary));
+        .child(text(title).font(type_xxs12(400.0)).color(d.tertiary))
+        .child(icon(if expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 11.0).color(d.tertiary));
     if !subtitle.is_empty() {
         hdr = hdr
             .child(text("·").font(type_t11(400.0)).color(d.caption))

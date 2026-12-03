@@ -2506,12 +2506,25 @@ impl Timeline {
                         Some(n) => format!("文件变更（{n} 个文件）"),
                         None => "文件变更".to_string(),
                     };
-                    self.push(RowKind::ChangedFiles, label);
-                    if let Some(last) = self.rows.last_mut() {
-                        last.turn = Some(c_turn);
-                        last.seq = Some(seq);
-                        last.time = if time > 0 { Some(time) } else { None };
-                        last.changed_files = Some(ChangedFilesRef { turn: c_turn, seq });
+                    if c_turn > 0
+                        && let Some(existing) = self
+                            .rows
+                            .iter_mut()
+                            .rev()
+                            .find(|r| r.kind == RowKind::ChangedFiles && r.turn == Some(c_turn))
+                    {
+                        existing.text = label;
+                        existing.seq = Some(seq);
+                        existing.time = if time > 0 { Some(time) } else { None };
+                        existing.changed_files = Some(ChangedFilesRef { turn: c_turn, seq });
+                    } else {
+                        self.push(RowKind::ChangedFiles, label);
+                        if let Some(last) = self.rows.last_mut() {
+                            last.turn = Some(c_turn);
+                            last.seq = Some(seq);
+                            last.time = if time > 0 { Some(time) } else { None };
+                            last.changed_files = Some(ChangedFilesRef { turn: c_turn, seq });
+                        }
                     }
                 }
             }
@@ -4648,5 +4661,18 @@ mod tests {
         tl.fold(&event_at("llm/retry-started", 2001, json!({ "turn": 1, "retry": 1 })));
         assert_eq!(tl.rows.len(), 1);
         assert_eq!(tl.rows[0].retry.as_ref().unwrap().state, "started");
+    }
+
+    #[test]
+    fn wave11_workspace_changes_deduplicates_per_turn() {
+        let mut tl = Timeline::default();
+        tl.fold(&event_at("workspace/changes", 100, json!({ "turn": 3, "total": 2 })));
+        assert_eq!(tl.rows.len(), 1);
+        assert_eq!(tl.rows[0].text, "文件变更（2 个文件）");
+        tl.fold(&event_at("workspace/changes", 200, json!({ "turn": 3, "total": 5 })));
+        assert_eq!(tl.rows.len(), 1, "same turn should update ChangedFiles row in place");
+        assert_eq!(tl.rows[0].text, "文件变更（5 个文件）");
+        tl.fold(&event_at("workspace/changes", 300, json!({ "turn": 4, "total": 1 })));
+        assert_eq!(tl.rows.len(), 2, "different turn pushes a second ChangedFiles row");
     }
 }

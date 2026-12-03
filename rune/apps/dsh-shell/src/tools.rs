@@ -1904,8 +1904,8 @@ pub(crate) fn render_tool_row(s: &State, r: &Row, ti: &ToolRowInfo, depth: usize
         ),
         ToolStage::Done => (
             icon(&icons::CHECK, 12.0).color(d.tertiary).into(),
-            d.border_l1,
-            d.layer_1,
+            if expanded { d.border_l1 } else { Color::TRANSPARENT },
+            if expanded { d.layer_1 } else { Color::TRANSPARENT },
         ),
         ToolStage::Error => (
             icon(&icons::CLOSE_CIRCLE_FILL, 13.0).color(d.error).into(),
@@ -1928,15 +1928,16 @@ pub(crate) fn render_tool_row(s: &State, r: &Row, ti: &ToolRowInfo, depth: usize
         .label(format!("{action_label} {target}"))
         .focusable(true)
         .w_full()
-        .min_h(30.0)
-        .px(10.0)
-        .py(5.0)
-        .gap(7.0)
+        .min_h(24.0)
+        .px(if expanded { 10.0 } else { 6.0 })
+        .py(if expanded { 5.0 } else { 2.0 })
+        .gap(6.0)
+        .radius(6.0)
         .center_y()
         .hover_fill(d.hover)
         .child(stage_el)
-        .child(icon(sem_icon, 13.5).color(if ti.stage == ToolStage::Error { d.error } else { d.secondary }))
-        .child(text(action_label).font(scaled_text(12.0, 500.0, 18.0, s.font_size)).color(if ti.stage == ToolStage::Error { d.error } else { d.text }));
+        .child(icon(sem_icon, 13.0).color(if ti.stage == ToolStage::Error { d.error } else { d.tertiary }))
+        .child(text(action_label).font(scaled_text(12.0, 500.0, 18.0, s.font_size)).color(if ti.stage == ToolStage::Error { d.error } else { d.secondary }));
 
     if !target.is_empty() {
         if let Some(fp) = full_path.filter(|_| is_read_tool || is_edit_or_write) {
@@ -2049,12 +2050,13 @@ pub(crate) fn render_tool_row(s: &State, r: &Row, ti: &ToolRowInfo, depth: usize
             s.toggle_tool_expanded(expand_key);
         });
 
+    let frameless_done = ti.stage == ToolStage::Done && !expanded && ti.sub_calls.is_empty();
     let mut card = col()
         .key(format!("tool-card-{expand_key}"))
         .w_full()
-        .radius(8.0)
+        .radius(if frameless_done { 6.0 } else { 8.0 })
         .fill(bg_col)
-        .border(0.8, border_col)
+        .border(if frameless_done { 0.0 } else { 0.8 }, border_col)
         .child(hdr);
 
     if expanded {

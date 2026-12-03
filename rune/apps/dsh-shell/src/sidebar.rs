@@ -589,6 +589,8 @@ fn session_row(
             );
         }
     }
+    let id_copy_menu = info.id.clone();
+    let id_reveal_menu = info.cwd.clone();
     menu = menu
         .item(
             MenuItem::new(crate::i18n::tr(&s.locale, "重命名", "Rename"))
@@ -596,6 +598,7 @@ fn session_row(
                 .lead(icon(&icons::EDIT, 14.0).color(d.menu_icon))
                 .on_select(move |s: &mut State| {
                     s.session_menu_open = None;
+                    s.session_menu_open_app_sub = false;
                     s.renaming = Some(id_ren_menu.clone());
                     s.renaming_ws = None;
                     s.archive_armed = None;
@@ -613,12 +616,65 @@ fn session_row(
                 .lead(icon(&icons::BRANCH, 14.0).color(d.menu_icon))
                 .on_select(move |s: &mut State| {
                     s.session_menu_open = None;
+                    s.session_menu_open_app_sub = false;
                     s.send(Cmd::ForkSession {
                         session_id: id_fork_menu.clone(),
                         at_seq: None,
                     });
                 }),
         )
+        .item(
+            MenuItem::new(crate::i18n::tr(&s.locale, "复制 Session ID", "Copy Session ID"))
+                .key(format!("copy-id-item-{index}"))
+                .lead(icon(&icons::COPY, 14.0).color(d.menu_icon))
+                .on_select_tx(move |s: &mut State, tx| {
+                    s.session_menu_open = None;
+                    s.session_menu_open_app_sub = false;
+                    tx.copy(id_copy_menu.clone());
+                    crate::show_toast(
+                        s,
+                        crate::i18n::tr(&s.locale, "已复制 Session ID", "Copied Session ID"),
+                    );
+                }),
+        );
+    if !id_reveal_menu.is_empty() {
+        let sub_entries = crate::header::open_in_app_submenu_entries(
+            s,
+            d,
+            id_reveal_menu.clone(),
+            &format!("sess-open-{index}"),
+        );
+        menu = menu
+            .separator_keyed(format!("sess-menu-sep-app-{index}"))
+            .item(
+                MenuItem::new(crate::i18n::tr(&s.locale, "在应用中打开", "Open in app"))
+                    .key(format!("sess-open-app-item-{index}"))
+                    .lead(icon(&icons::FOLDER_OPEN, 14.0).color(d.menu_icon))
+                    .submenu(sub_entries, menu_open && s.session_menu_open_app_sub)
+                    .on_submenu(|s: &mut State, open| {
+                        s.session_menu_open_app_sub = open;
+                        if open && s.open_in_apps.is_empty() {
+                            s.send(Cmd::FetchOpenInApps);
+                        }
+                    }),
+            )
+            .item(
+                MenuItem::new(crate::i18n::tr(&s.locale, "在文件夹显示", "Reveal in folder"))
+                    .key(format!("sess-reveal-item-{index}"))
+                    .lead(icon(&icons::FOLDER_OPEN, 14.0).color(d.menu_icon))
+                    .on_select(move |s: &mut State| {
+                        s.session_menu_open = None;
+                        s.session_menu_open_app_sub = false;
+                        s.send(Cmd::OpenWorkspacePath {
+                            path: id_reveal_menu.clone(),
+                            application: None,
+                            reveal: true,
+                        });
+                    }),
+            );
+    }
+    menu = menu
+        .separator_keyed(format!("sess-menu-sep-arch-{index}"))
         .item(
             MenuItem::new(if is_archived {
                 crate::i18n::tr(&s.locale, "取消归档", "Unarchive")
@@ -639,6 +695,7 @@ fn session_row(
                 )
                 .on_select(move |s: &mut State| {
                     s.session_menu_open = None;
+                    s.session_menu_open_app_sub = false;
                     if is_archived {
                         s.send(Cmd::UnarchiveSession {
                             session_id: id_arch_menu.clone(),
@@ -657,7 +714,10 @@ fn session_row(
         );
 
     let menu_el = menu
-        .on_close(|s: &mut State| s.session_menu_open = None)
+        .on_close(|s: &mut State| {
+            s.session_menu_open = None;
+            s.session_menu_open_app_sub = false;
+        })
         .build(&kit, layers)
         .role("button")
         .label(menu_a11y)
@@ -665,8 +725,10 @@ fn session_row(
         .on_press(move |s: &mut State| {
             if s.session_menu_open.as_deref() == Some(id_menu.as_str()) {
                 s.session_menu_open = None;
+                s.session_menu_open_app_sub = false;
             } else {
                 s.session_menu_open = Some(id_menu.clone());
+                s.session_menu_open_app_sub = false;
             }
         });
 
@@ -924,16 +986,6 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .placement(Placement::TopStart)
                 .min_width(184.0)
                 .item(
-                    MenuItem::new(crate::i18n::tr(&s.locale, "设置", "Settings"))
-                        .key("account-menu-settings")
-                        .lead(icon(&icons::SETTINGS_REGULAR, 16.0).color(d.menu_icon))
-                        .shortcut("Ctrl+,")
-                        .on_select(|s: &mut State| {
-                            s.account_menu_open = false;
-                            s.open_settings("通用设置");
-                        }),
-                )
-                .item(
                     MenuItem::new(crate::i18n::tr(&s.locale, "账号与余额", "Account & Balance"))
                         .key("account-menu-account")
                         .lead(icon(&icons::USER, 16.0).color(d.menu_icon))
@@ -943,22 +995,20 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         }),
                 )
                 .item(
-                    MenuItem::new(crate::i18n::tr(&s.locale, "意见反馈", "Feedback"))
-                        .key("account-menu-feedback")
-                        .lead(icon(&icons::RIGHT_UP, 16.0).color(d.menu_icon))
+                    MenuItem::new(crate::i18n::tr(&s.locale, "设置", "Settings"))
+                        .key("account-menu-settings")
+                        .lead(icon(&icons::SETTINGS_REGULAR, 16.0).color(d.menu_icon))
+                        .shortcut("Ctrl+,")
                         .on_select(|s: &mut State| {
                             s.account_menu_open = false;
-                            if s.selected.is_some() {
-                                s.feedback_dialog_open = true;
-                            } else {
-                                crate::open_in_browser("https://chat.deepseek.com");
-                            }
+                            s.open_settings("通用设置");
                         }),
                 )
+                .separator_keyed("account-menu-sep")
                 .item(
                     MenuItem::new(crate::i18n::tr(&s.locale, "退出登录", "Sign out"))
                         .key("account-menu-signout")
-                        .lead(icon(&icons::POWER, 16.0).color(d.error))
+                        .lead(icon(&icons::POWER, 16.0).color(d.menu_icon))
                         .on_select(|s: &mut State| {
                             s.account_menu_open = false;
                             s.open_sign_out_dialog();
@@ -972,12 +1022,21 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .on_press(|s: &mut State| s.account_menu_open = !s.account_menu_open)
                 .into()
         } else {
-            let signed_out_lbl = crate::i18n::tr(&s.locale, "账号 菜单", "Account menu");
-            Menu::new("account-menu-signed-out")
+            let signed_out_lbl = crate::i18n::tr(&s.locale, "更多", "More");
+            let more_trigger = row()
+                .key("settings-footer-more-vis")
+                .w(32.0)
+                .h(32.0)
+                .radius(10.0)
+                .center()
+                .hover_fill(d.hover)
+                .fill(if s.account_menu_open { d.hover } else { Color::TRANSPARENT })
+                .child(icon(&icons::ELLIPSIS, 16.0).color(d.secondary));
+            let more_menu = Menu::new("account-menu-signed-out")
                 .label(signed_out_lbl)
-                .trigger(trigger)
+                .trigger(more_trigger)
                 .open(s.account_menu_open)
-                .placement(Placement::TopStart)
+                .placement(Placement::TopEnd)
                 .min_width(184.0)
                 .item(
                     MenuItem::new(crate::i18n::tr(&s.locale, "设置", "Settings"))
@@ -990,6 +1049,20 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         }),
                 )
                 .item(
+                    MenuItem::new(crate::i18n::tr(&s.locale, "登录 DeepSeek", "Sign in"))
+                        .key("signed-out-menu-signin")
+                        .lead(icon(&icons::USER, 16.0).color(d.menu_icon))
+                        .on_select(|s: &mut State| {
+                            s.account_menu_open = false;
+                            let origin = s
+                                .right_dock
+                                .host_origin
+                                .clone()
+                                .unwrap_or_else(|| "http://127.0.0.1".to_string());
+                            s.send(Cmd::AccountStartSignIn { callback_origin: origin });
+                        }),
+                )
+                .item(
                     MenuItem::new(crate::i18n::tr(&s.locale, "联系我们", "Contact us"))
                         .key("signed-out-menu-contact")
                         .lead(icon(&icons::RIGHT_UP, 16.0).color(d.menu_icon))
@@ -998,21 +1071,28 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                             crate::open_in_browser("https://chat.deepseek.com");
                         }),
                 )
-                .item(
-                    MenuItem::new(crate::i18n::tr(&s.locale, "登录", "Sign in"))
-                        .key("signed-out-menu-signin")
-                        .lead(icon(&icons::USER, 16.0).color(d.menu_icon))
-                        .on_select(|s: &mut State| {
-                            s.account_menu_open = false;
-                            s.open_settings("账号与余额");
-                        }),
-                )
                 .on_close(|s: &mut State| s.account_menu_open = false)
                 .build(&kit, layers)
                 .role("button")
                 .label(signed_out_lbl)
                 .focusable(true)
-                .on_press(|s: &mut State| s.account_menu_open = !s.account_menu_open)
+                .on_press(|s: &mut State| s.account_menu_open = !s.account_menu_open);
+
+            row()
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(trigger)
+                        .role("button")
+                        .label(crate::i18n::tr(&s.locale, "设置", "Settings"))
+                        .focusable(true)
+                        .on_press(|s: &mut State| s.open_settings("通用设置")),
+                )
+                .child(more_menu)
                 .into()
         };
 
@@ -1818,6 +1898,46 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                                 }
                             }
                         }
+                        if let Some(ws_obj) = ws_for(s, gk)
+                            && !ws_obj.path.is_empty()
+                        {
+                            let ws_path = ws_obj.path.clone();
+                            let ws_reveal = ws_path.clone();
+                            let sub_entries = crate::header::open_in_app_submenu_entries(
+                                s,
+                                d,
+                                ws_path,
+                                &format!("ws-open-{gk}"),
+                            );
+                            ws_menu = ws_menu
+                                .item(
+                                    MenuItem::new(crate::i18n::tr(&s.locale, "在应用中打开", "Open in app"))
+                                        .key(format!("ws-open-app-{gk}"))
+                                        .lead(icon(&icons::FOLDER_OPEN, 14.0).color(d.menu_icon))
+                                        .submenu(sub_entries, menu_open && s.workspace_menu_open_app_sub)
+                                        .on_submenu(|s: &mut State, open| {
+                                            s.workspace_menu_open_app_sub = open;
+                                            if open && s.open_in_apps.is_empty() {
+                                                s.send(Cmd::FetchOpenInApps);
+                                            }
+                                        }),
+                                )
+                                .item(
+                                    MenuItem::new(crate::i18n::tr(&s.locale, "在文件夹显示", "Reveal in folder"))
+                                        .key(format!("ws-reveal-{gk}"))
+                                        .lead(icon(&icons::FOLDER_OPEN, 14.0).color(d.menu_icon))
+                                        .on_select(move |s: &mut State| {
+                                            s.workspace_menu_open = None;
+                                            s.workspace_menu_open_app_sub = false;
+                                            s.send(Cmd::OpenWorkspacePath {
+                                                path: ws_reveal.clone(),
+                                                application: None,
+                                                reveal: true,
+                                            });
+                                        }),
+                                )
+                                .separator_keyed(format!("ws-sep-{gk}"));
+                        }
                         ws_menu = ws_menu
                             .item(
                                 MenuItem::new(crate::i18n::tr(&s.locale, "重命名", "Rename"))
@@ -1825,6 +1945,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                                     .lead(icon(&icons::EDIT, 14.0).color(d.menu_icon))
                                     .on_select(move |s: &mut State| {
                                         s.workspace_menu_open = None;
+                                        s.workspace_menu_open_app_sub = false;
                                         s.renaming_ws = Some(ren_id.clone());
                                         s.renaming = None;
                                         let mut edit = TextEdit::default();
@@ -1835,6 +1956,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                                         s.pending_focus_key = Some(format!("wsrename-input-{ren_id}"));
                                     }),
                             )
+                            .separator_keyed(format!("ws-del-sep-{gk}"))
                             .item(
                                 MenuItem::new(crate::i18n::tr(&s.locale, "删除工作区", "Remove workspace"))
                                     .key(format!("wsdelete-item-{gk}"))
@@ -1842,6 +1964,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                                     .lead(icon(&icons::TRASH, 14.0).color(d.error))
                                     .on_select(move |s: &mut State| {
                                         s.workspace_menu_open = None;
+                                        s.workspace_menu_open_app_sub = false;
                                         s.delete_workspace =
                                             Some((del_id.clone(), del_title.clone()));
                                         s.delete_workspace_pending = false;
@@ -1849,7 +1972,10 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                                     }),
                             );
                         let ws_menu_el = ws_menu
-                            .on_close(|s: &mut State| s.workspace_menu_open = None)
+                            .on_close(|s: &mut State| {
+                                s.workspace_menu_open = None;
+                                s.workspace_menu_open_app_sub = false;
+                            })
                             .build(&kit, layers)
                             .role("button")
                             .label(ws_menu_aria)
@@ -1857,8 +1983,10 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                             .on_press(move |s: &mut State| {
                                 if s.workspace_menu_open.as_deref() == Some(ws_menu_id.as_str()) {
                                     s.workspace_menu_open = None;
+                                    s.workspace_menu_open_app_sub = false;
                                 } else {
                                     s.workspace_menu_open = Some(ws_menu_id.clone());
+                                    s.workspace_menu_open_app_sub = false;
                                 }
                             });
                         let create_ws = ws_id.clone();
@@ -2410,6 +2538,23 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
         .placement(Placement::BottomStart)
         .min_width(220.0)
         .item(
+            MenuItem::new(crate::i18n::tr(&s.locale, "固定“插件”到侧栏", "Pin Plugins"))
+                .key("sidebar-more-pin-plugins")
+                .checked(s.pin_plugins_nav)
+                .on_select(|s: &mut State| {
+                    s.pin_plugins_nav = !s.pin_plugins_nav;
+                }),
+        )
+        .item(
+            MenuItem::new(crate::i18n::tr(&s.locale, "固定“自动化任务”到侧栏", "Pin Automations"))
+                .key("sidebar-more-pin-schedules")
+                .checked(s.pin_schedules_nav)
+                .on_select(|s: &mut State| {
+                    s.pin_schedules_nav = !s.pin_schedules_nav;
+                }),
+        )
+        .separator_keyed("sidebar-more-sep")
+        .item(
             MenuItem::new(crate::i18n::tr(&s.locale, "浏览更多插件", "Browse other plugins"))
                 .key("sidebar-more-browse")
                 .lead(icon(&icons::PLUGIN_PINWHEEL, 16.0).color(d.menu_icon))
@@ -2451,6 +2596,69 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
             crate::close_all_popovers(s);
             s.sidebar_more_menu_open = !was;
         });
+
+    let mut nav_col = col().w_full().px(2.0).gap(2.0).mb(8.0);
+    if s.pin_plugins_nav {
+        nav_col = nav_col.child(
+            row()
+                .key("nav-plugins")
+                .role("button")
+                .label(crate::i18n::tr(&s.locale, "插件", "Plugins"))
+                .focusable(true)
+                .w_full()
+                .h(34.0)
+                .px(8.0)
+                .gap(8.0)
+                .radius(12.0)
+                .center_y()
+                .fill(if s.view_plugins {
+                    d.hover
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(d.hover)
+                .child(icon(&icons::PLUGIN_PINWHEEL, 16.0).color(d.text))
+                .child(text(crate::i18n::tr(&s.locale, "插件", "Plugins")).font(type_s14(400.0)).color(d.text))
+                .on_press(|s: &mut State| {
+                    if s.view_plugins {
+                        s.view_plugins = false;
+                    } else {
+                        s.open_plugins_page();
+                    }
+                }),
+        );
+    }
+    if s.pin_schedules_nav {
+        nav_col = nav_col.child(
+            row()
+                .key("nav-schedules")
+                .role("button")
+                .label(crate::i18n::tr(&s.locale, "自动化任务", "Automations"))
+                .focusable(true)
+                .w_full()
+                .h(34.0)
+                .px(8.0)
+                .gap(8.0)
+                .radius(12.0)
+                .center_y()
+                .fill(if s.view_schedules {
+                    d.hover
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(d.hover)
+                .child(icon(&icons::CLOCK, 16.0).color(d.text))
+                .child(text(crate::i18n::tr(&s.locale, "自动化任务", "Automations")).font(type_s14(400.0)).color(d.text))
+                .on_press(|s: &mut State| {
+                    if s.view_schedules {
+                        s.view_schedules = false;
+                    } else {
+                        s.open_schedules_page();
+                    }
+                }),
+        );
+    }
+    nav_col = nav_col.child(more_menu);
 
     let mut root = col()
         .w(s.sidebar_width)
@@ -2522,70 +2730,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                     }),
             ),
         )
-        .child(
-            col()
-                .w_full()
-                .px(2.0)
-                .gap(2.0)
-                .mb(8.0)
-                .child(
-                    row()
-                        .key("nav-plugins")
-                        .role("button")
-                        .label(crate::i18n::tr(&s.locale, "插件", "Plugins"))
-                        .focusable(true)
-                        .w_full()
-                        .h(34.0)
-                        .px(8.0)
-                        .gap(8.0)
-                        .radius(12.0)
-                        .center_y()
-                        .fill(if s.view_plugins {
-                            d.hover
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .hover_fill(d.hover)
-                        .child(icon(&icons::PLUGIN_PINWHEEL, 16.0).color(d.text))
-                        .child(text(crate::i18n::tr(&s.locale, "插件", "Plugins")).font(type_s14(400.0)).color(d.text))
-                        .on_press(|s: &mut State| {
-                            if s.view_plugins {
-                                s.view_plugins = false;
-                            } else {
-                                s.open_plugins_page();
-                            }
-                        }),
-                )
-                .child(
-                    row()
-                        .key("nav-schedules")
-                        .role("button")
-                        .label(crate::i18n::tr(&s.locale, "自动化任务", "Automations"))
-                        .focusable(true)
-                        .w_full()
-                        .h(34.0)
-                        .px(8.0)
-                        .gap(8.0)
-                        .radius(12.0)
-                        .center_y()
-                        .fill(if s.view_schedules {
-                            d.hover
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .hover_fill(d.hover)
-                        .child(icon(&icons::CLOCK, 16.0).color(d.text))
-                        .child(text(crate::i18n::tr(&s.locale, "自动化任务", "Automations")).font(type_s14(400.0)).color(d.text))
-                        .on_press(|s: &mut State| {
-                            if s.view_schedules {
-                                s.view_schedules = false;
-                            } else {
-                                s.open_schedules_page();
-                            }
-                        }),
-                )
-                .child(more_menu),
-        )
+        .child(nav_col)
         .child(section_header)
         .child(
             col()

@@ -1,6 +1,7 @@
 //! Wave 6 右侧栏 GPU VT100 终端（`vt100` + `rune::grid` + `terminal_art` 矢量字符 + IME/选区/查找/滚动）。
 
 use crate::net::{Cmd, TerminalInfo, TerminalShell};
+#[cfg(test)]
 use crate::right_sidebar::text_edit_from;
 use crate::terminal_art::{UnderlineKind, draw_cell_art, draw_special_underline};
 use crate::theme::{dsw, hexrgb, mono_style, type_t11, type_xxs12};

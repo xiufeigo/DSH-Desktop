@@ -430,8 +430,16 @@ pub(crate) struct State {
     pub(crate) changes_loading: std::collections::BTreeSet<u64>,
     pub(crate) changes_diffs: std::collections::HashMap<(u64, usize), Result<net::ChangesDiff, String>>,
     pub(crate) expanded_change_cards: std::collections::BTreeSet<u64>,
+    pub(crate) hovered_change_diff: Option<(u64, usize)>,
     pub(crate) expanded_change_files: std::collections::BTreeSet<(u64, usize)>,
     pub(crate) expanded_deliverable_cards: std::collections::BTreeSet<u64>,
+    pub(crate) open_deliverable_menu: Option<String>,
+    pub(crate) header_open_app_sub_open: bool,
+    pub(crate) session_menu_open_app_sub: bool,
+    pub(crate) workspace_menu_open_app_sub: bool,
+    pub(crate) tab_more_menu_open: bool,
+    pub(crate) pin_plugins_nav: bool,
+    pub(crate) pin_schedules_nav: bool,
     pub(crate) expanded_workflow_phases: std::collections::BTreeSet<(u64, String)>,
     pub(crate) traj_mode_sequence: bool,
     pub(crate) traj_zoom: f32,
@@ -730,8 +738,16 @@ impl State {
             changes_loading: std::collections::BTreeSet::new(),
             changes_diffs: std::collections::HashMap::new(),
             expanded_change_cards: std::collections::BTreeSet::new(),
+            hovered_change_diff: None,
             expanded_change_files: std::collections::BTreeSet::new(),
             expanded_deliverable_cards: std::collections::BTreeSet::new(),
+            open_deliverable_menu: None,
+            header_open_app_sub_open: false,
+            session_menu_open_app_sub: false,
+            workspace_menu_open_app_sub: false,
+            tab_more_menu_open: false,
+            pin_plugins_nav: true,
+            pin_schedules_nav: true,
             expanded_workflow_phases: std::collections::BTreeSet::new(),
             traj_mode_sequence: false,
             traj_zoom: 1.0,
@@ -1146,8 +1162,10 @@ impl State {
         self.changes_loading.clear();
         self.changes_diffs.clear();
         self.expanded_change_cards.clear();
+        self.hovered_change_diff = None;
         self.expanded_change_files.clear();
         self.expanded_deliverable_cards.clear();
+        self.open_deliverable_menu = None;
         self.expanded_workflow_phases.clear();
         self.traj_selected = None;
         self.traj_search_edit = TextEdit::default();
@@ -1767,6 +1785,11 @@ pub(crate) fn close_all_popovers(s: &mut State) {
     s.jobs_popover_open = false;
     s.open_in_app_open = false;
     s.header_more_open = false;
+    s.header_open_app_sub_open = false;
+    s.session_menu_open_app_sub = false;
+    s.workspace_menu_open_app_sub = false;
+    s.tab_more_menu_open = false;
+    s.open_deliverable_menu = None;
     s.stats_popover = None;
     s.turn_usage_popover = None;
     s.turn_nav_open = false;
@@ -3935,7 +3958,7 @@ impl Default for AppSettings {
             group_by: WorkspaceGroupBy::Workspace,
             order_by: SessionOrderBy::Updated,
             archived_filter: ArchivedFilter::Default,
-            sidebar_width: 280.0,
+            sidebar_width: 288.0,
             right_sidebar_width: 460.0,
             right_sidebar_width_user: None,
             content_width: 748.0,
@@ -4000,7 +4023,7 @@ fn parse_app_settings_json(v: &serde_json::Value) -> AppSettings {
             .get("sidebar_width")
             .and_then(serde_json::Value::as_f64)
             .map(|x| (x as f32).clamp(264.0, 420.0))
-            .unwrap_or(280.0),
+            .unwrap_or(288.0),
         right_sidebar_width: v
             .get("right_sidebar_width")
             .and_then(serde_json::Value::as_f64)

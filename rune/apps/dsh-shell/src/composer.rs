@@ -1560,57 +1560,6 @@ fn queue_dock(s: &State) -> Option<El> {
     Some(row().w_full().center().px(16.0).pb(6.0).child(dock).into())
 }
 
-fn deliverables_strip(s: &State) -> Option<El> {
-    if s.timeline.deliverables.is_empty() {
-        return None;
-    }
-    let d = dsw(s.dark);
-    let en = crate::i18n::is_en(&s.locale);
-    let hdr_lbl = if en {
-        format!("Deliverables ({})", s.timeline.deliverables.len())
-    } else {
-        format!("交付物 ({})", s.timeline.deliverables.len())
-    };
-    let mut strip = row()
-        .w_full()
-        .max_w(s.effective_composer_width())
-        .px(4.0)
-        .gap(6.0)
-        .center_y()
-        .child(icon(&icons::DELIVER_DOC, 13.0).color(d.tertiary))
-        .child(text(hdr_lbl).font(type_xxs12(500.0)).color(d.tertiary));
-    for (i, (path, desc)) in s.timeline.deliverables.iter().take(6).enumerate() {
-        let base = path.replace('\\', "/");
-        let base = base.rsplit('/').next().unwrap_or(&base).to_string();
-        let path_c = path.clone();
-        let open_dlvr_lbl = if en {
-            format!("Open deliverable {base}")
-        } else {
-            format!("打开交付物 {base}")
-        };
-        strip = strip.child(
-            row()
-                .key(format!("dlvr-{i}"))
-                .role("button")
-                .label(open_dlvr_lbl)
-                .focusable(true)
-                .h(22.0)
-                .px(8.0)
-                .radius(6.0)
-                .center_y()
-                .fill(d.module_platform)
-                .border(0.5, d.border_l2)
-                .hover_fill(d.hover)
-                .help(if desc.is_empty() { path.clone() } else { format!("{path}\n{desc}") })
-                .child(text(base).font(type_xxs12(400.0)).color(d.text))
-                .on_press(move |s: &mut State| {
-                    s.open_file_in_right_sidebar(&path_c);
-                }),
-        );
-    }
-    Some(row().w_full().center().px(16.0).pb(6.0).child(strip).into())
-}
-
 fn attachment_rail(s: &State) -> Option<El> {
     if s.pending_images.is_empty() && s.pending_uploads.is_empty() {
         return None;
@@ -2265,6 +2214,76 @@ fn permission_chip(s: &State, layers: &mut Vec<El>) -> El {
         .into()
 }
 
+/// 按官方 formatTokensPerSecond 对齐：>= 10 取整数，< 10 保留至多一位小数。
+fn format_tps(tps: f64) -> String {
+    let clamped = tps.max(0.0);
+    if clamped >= 10.0 {
+        format!("{}", clamped.round() as u64)
+    } else {
+        let v = (clamped * 10.0).round() / 10.0;
+        if (v.fract()).abs() < 1e-6 {
+            format!("{}", v as u64)
+        } else {
+            format!("{v:.1}")
+        }
+    }
+}
+
+/// 整千分位格式化精确 token 数（如 6,412,340）。
+fn format_exact_tokens(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 对齐官方 formatCacheHitPercent：未满 100% 时不四舍五入进位成 100%。
+fn format_cache_hit_pct(cache_read: u64, prompt_tokens: u64) -> Option<String> {
+    if prompt_tokens == 0 {
+        return None;
+    }
+    let missed = prompt_tokens.saturating_sub(cache_read);
+    if missed == 0 {
+        return Some("100".to_string());
+    }
+    let pct = (cache_read as f64 / prompt_tokens as f64) * 100.0;
+    let rounded = pct.round() as u64;
+    if rounded < 100 {
+        return Some(format!("{rounded}"));
+    }
+    for decimals in 1usize..=4 {
+        let scale = 10f64.powi(decimals as i32);
+        let scaled = (pct * scale).round() / scale;
+        if scaled < 100.0 {
+            return Some(format!("{scaled:.decimals$}"));
+        }
+    }
+    Some("99.9999".to_string())
+}
+
+fn format_duration_compact(ms: u64, en: bool) -> String {
+    let s = ms as f64 / 1000.0;
+    if s < 60.0 {
+        let v = (s * 10.0).round() / 10.0;
+        let num = if (v.fract()).abs() < 1e-6 {
+            format!("{}", v as u64)
+        } else {
+            format!("{v:.1}")
+        };
+        if en { format!("{num}s") } else { format!("{num}秒") }
+    } else {
+        let whole = s.round() as u64;
+        let m = whole / 60;
+        let rem = whole % 60;
+        if en { format!("{m}m{rem}s") } else { format!("{m}分{rem}秒") }
+    }
+}
+
 fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
@@ -2275,11 +2294,7 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
     let has_tokens = billed_in > 0 || out > 0;
     let steps = s.timeline.step_count.max(s.timeline.turn_step_counts().1 as u64);
     let turns = s.timeline.turn_count.max(s.timeline.turn_step_counts().0 as u64);
-    let hit_pct = if billed_in == 0 {
-        None
-    } else {
-        Some(cr as f64 / billed_in as f64 * 100.0)
-    };
+    let hit_pct = format_cache_hit_pct(cr, billed_in);
     let tps_opt = if s.timeline.decode_ms > 0 && s.timeline.decode_tokens > 0 {
         Some(s.timeline.decode_tokens as f64 / (s.timeline.decode_ms as f64 / 1000.0))
     } else {
@@ -2296,6 +2311,7 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
 
     if s.performance_usage == "compact" {
         if let Some(tps) = tps_opt {
+            let tps_str = format_tps(tps);
             pills = pills.child(
                 row()
                     .key("stats-compact-speed")
@@ -2307,7 +2323,7 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
                     .min_w(0.0)
                     .child(icon(&icons::GAUGE, 12.0).color(d.tertiary))
                     .child(
-                        text(format!("{tps:.1} tok/s"))
+                        text(format!("{tps_str} tok/s"))
                             .font(type_xxs12(400.0))
                             .color(d.tertiary)
                             .truncate()
@@ -2315,13 +2331,13 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
                     ),
             );
         }
-        if let Some(pct) = hit_pct
+        if let Some(pct) = &hit_pct
             && has_tokens
         {
             let cache_txt = if crate::i18n::is_en(&s.locale) {
-                format!("Cache hit {pct:.0}%")
+                format!("Cache hit {pct}%")
             } else {
-                format!("缓存命中 {pct:.0}%")
+                format!("缓存命中 {pct}%")
             };
             pills = pills.child(
                 row()
@@ -2345,13 +2361,15 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
     } else {
         let en = crate::i18n::is_en(&s.locale);
         if steps > 0 {
-            let mut summary = if en {
-                format!("{turns} turns · {steps} steps")
+            let counts = if en {
+                format!("{turns} turns {steps} steps")
             } else {
-                format!("{turns} 轮 · {steps} 步")
+                format!("{turns} 轮 {steps} 步")
             };
-            if let Some(tps) = tps_opt {
-                summary.push_str(&format!(" · {tps:.1} tok/s"));
+            let mut summary = counts.clone();
+            let speed_str = tps_opt.map(|tps| format!("{} tok/s", format_tps(tps)));
+            if let Some(sp) = &speed_str {
+                summary.push_str(&format!(" · {sp}"));
             }
             let open = s.stats_popover == Some(StatsPopover::Time);
             let trigger = row()
@@ -2376,24 +2394,69 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
                 );
 
             let avg_ttft = if s.timeline.ttft_steps > 0 {
-                format!("{}ms", s.timeline.ttft_ms / s.timeline.ttft_steps)
+                let ms = s.timeline.ttft_ms / s.timeline.ttft_steps;
+                if ms >= 1000 {
+                    format_duration_compact(ms, en)
+                } else if en {
+                    format!("{ms}ms")
+                } else {
+                    format!("{ms}毫秒")
+                }
             } else {
                 "—".to_string()
             };
-            let panel = col()
-                .w(230.0)
-                .px(8.0)
+            let mut panel = col()
+                .w(244.0)
+                .px(10.0)
                 .py(8.0)
                 .gap(6.0)
-                .child(text(crate::i18n::tr(&s.locale, "耗时与速率统计", "Latency & speed stats")).font(type_xxs12(500.0)).color(d.text))
-                .child(stat_kv(crate::i18n::tr(&s.locale, "LLM 耗时", "LLM time"), &format!("{:.1}s", s.timeline.llm_ms as f64 / 1000.0), d))
-                .child(stat_kv(crate::i18n::tr(&s.locale, "工具执行", "Tool time"), &format!("{:.1}s", s.timeline.tool_ms as f64 / 1000.0), d))
-                .child(stat_kv(crate::i18n::tr(&s.locale, "平均首字延迟", "Avg TTFT"), &avg_ttft, d))
-                .child(stat_kv(crate::i18n::tr(&s.locale, "总耗时", "Total time"), &format!("{:.1}s", s.timeline.total_duration_ms as f64 / 1000.0), d));
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::GAUGE, 12.0).color(d.secondary))
+                        .child(
+                            text(crate::i18n::tr(&s.locale, "会话统计", "Session stats"))
+                                .font(type_xxs12(600.0))
+                                .color(d.text),
+                        )
+                        .child(spacer())
+                        .child(text(counts).font(type_xxs12(400.0)).color(d.tertiary)),
+                )
+                .child(el().w_full().h(0.5).fill(d.border_l1));
+            if s.timeline.llm_ms > 0 {
+                panel = panel.child(stat_kv(
+                    crate::i18n::tr(&s.locale, "模型用时", "Model time"),
+                    &format_duration_compact(s.timeline.llm_ms, en),
+                    d,
+                ));
+            }
+            if s.timeline.tool_ms > 0 {
+                panel = panel.child(stat_kv(
+                    crate::i18n::tr(&s.locale, "工具调用用时", "Tool time"),
+                    &format_duration_compact(s.timeline.tool_ms, en),
+                    d,
+                ));
+            }
+            if s.timeline.ttft_steps > 0 {
+                panel = panel.child(stat_kv(
+                    crate::i18n::tr(&s.locale, "首 token 平均（TTFT）", "Avg TTFT"),
+                    &avg_ttft,
+                    d,
+                ));
+            }
+            if let Some(sp) = &speed_str {
+                panel = panel.child(stat_kv(
+                    crate::i18n::tr(&s.locale, "输出速度（TPS）", "Output speed (TPS)"),
+                    sp,
+                    d,
+                ));
+            }
 
             pills = pills.child(
                 Popover::new("stats-time-pop")
-                    .label(crate::i18n::tr(&s.locale, "时间统计", "Time stats"))
+                    .label(crate::i18n::tr(&s.locale, "会话统计", "Session stats"))
                     .trigger(trigger)
                     .open(open)
                     .placement(Placement::TopStart)
@@ -2421,13 +2484,14 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
         }
 
         if has_tokens {
-            let total_tok = fmt_tokens(billed_in + out);
-            let pill_txt = match hit_pct {
+            let total_exact = billed_in + out;
+            let total_tok = fmt_tokens(total_exact);
+            let pill_txt = match &hit_pct {
                 Some(pct) => {
                     if en {
-                        format!("{total_tok} tok · Cache {pct:.0}%")
+                        format!("{total_tok} tok · Cache {pct}%")
                     } else {
-                        format!("{total_tok} tok · 缓存命中 {pct:.0}%")
+                        format!("{total_tok} tok · 缓存命中 {pct}%")
                     }
                 }
                 None => format!("{total_tok} tok"),
@@ -2455,17 +2519,65 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
                 );
 
             let mut panel = col()
-                .w(240.0)
-                .px(8.0)
+                .w(244.0)
+                .px(10.0)
                 .py(8.0)
                 .gap(5.0)
-                .child(text(crate::i18n::tr(&s.locale, "Token 用量详情", "Token usage details")).font(type_xxs12(500.0)).color(d.text))
-                .child(stat_kv(crate::i18n::tr(&s.locale, "未缓存输入", "Uncached input"), &fmt_tokens(ui), d))
-                .child(stat_kv(crate::i18n::tr(&s.locale, "缓存命中读取", "Cache read"), &fmt_tokens(cr), d))
-                .child(stat_kv(crate::i18n::tr(&s.locale, "缓存写入", "Cache write"), &fmt_tokens(cw), d))
-                .child(stat_kv(crate::i18n::tr(&s.locale, "输出", "Output"), &fmt_tokens(out), d));
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::DATABASE, 12.0).color(d.secondary))
+                        .child(
+                            text(crate::i18n::tr(&s.locale, "Token 用量", "Token usage"))
+                                .font(type_xxs12(600.0))
+                                .color(d.text),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(format!("{} tok", format_exact_tokens(total_exact)))
+                                .font(type_xxs12(400.0))
+                                .color(d.tertiary),
+                        ),
+                )
+                .child(el().w_full().h(0.5).fill(d.border_l1));
+            if let Some(pct) = &hit_pct {
+                panel = panel.child(stat_kv(
+                    crate::i18n::tr(&s.locale, "缓存命中", "Cache hit"),
+                    &format!("{pct}%"),
+                    d,
+                ));
+            }
+            panel = panel
+                .child(stat_kv(
+                    crate::i18n::tr(&s.locale, "输入", "Input"),
+                    &format_exact_tokens(ui),
+                    d,
+                ))
+                .child(stat_kv(
+                    crate::i18n::tr(&s.locale, "缓存读取", "Cache read"),
+                    &format_exact_tokens(cr),
+                    d,
+                ));
+            if cw > 0 {
+                panel = panel.child(stat_kv(
+                    crate::i18n::tr(&s.locale, "缓存写入", "Cache write"),
+                    &format_exact_tokens(cw),
+                    d,
+                ));
+            }
+            panel = panel.child(stat_kv(
+                crate::i18n::tr(&s.locale, "输出", "Output"),
+                &format_exact_tokens(out),
+                d,
+            ));
             if reas > 0 {
-                panel = panel.child(stat_kv(crate::i18n::tr(&s.locale, "含思考 tokens", "Reasoning tokens"), &fmt_tokens(reas), d));
+                panel = panel.child(stat_kv(
+                    crate::i18n::tr(&s.locale, "含思考 tokens", "Reasoning tokens"),
+                    &format_exact_tokens(reas),
+                    d,
+                ));
             }
 
             pills = pills.child(
@@ -3667,11 +3779,27 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
 
     let interruptible = running && subagent_mode.is_none_or(|m| m == "continuable");
     let primary_stops = interruptible && draft_empty;
+    let has_queue = !s.timeline.inbox_next_step.is_empty() || !s.timeline.inbox_next_turn.is_empty();
+    let retryable_failure = !running
+        && subagent_mode.is_none()
+        && draft_empty
+        && !has_queue
+        && !parent_offline
+        && s.timeline
+            .rows
+            .iter()
+            .rev()
+            .find(|r| r.kind == dsh_session::reduce::RowKind::Boundary)
+            .is_some_and(|r| {
+                r.boundary
+                    .as_ref()
+                    .is_some_and(|b| b.reason_kind == "error" || b.reason_kind == "max-tokens")
+            });
     let trimmed = s.input.text.trim();
     let is_slash_cmd = s.pending_images.is_empty()
         && s.pending_uploads.is_empty()
         && normalize_slash_command(trimmed).is_some();
-    let can_send = !draft_empty && !uploads_pending && !has_upload_error && !parent_offline;
+    let can_send = (!draft_empty || retryable_failure) && !uploads_pending && !has_upload_error && !parent_offline;
 
     let stop_btn = |key: &str| {
         row()
@@ -3696,7 +3824,9 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
     let action_btn = if primary_stops {
         stop_btn("send-stop-btn")
     } else {
-        let lbl = if running && !draft_empty && !is_slash_cmd {
+        let lbl = if retryable_failure {
+            if en { "Continue generating" } else { "继续生成" }
+        } else if running && !draft_empty && !is_slash_cmd {
             if s.busy_enter_mode == "steer" {
                 if en { "Steer message" } else { "插话发送" }
             } else if en {
@@ -3721,7 +3851,22 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
             .center()
             .fill(if can_send { d.blue } else { d.blue.alpha(0.35) })
             .child(icon(&icons::SEND, 14.0).color(d.inverted_fg))
-            .on_press(|s: &mut State| s.submit_prompt())
+            .on_press(move |s: &mut State| {
+                if retryable_failure && s.input.text.trim().is_empty() {
+                    if let Some(sid) = s.selected.clone() {
+                        s.send(Cmd::Prompt {
+                            session_id: sid,
+                            text: "继续".to_string(),
+                            images: Vec::new(),
+                            files: Vec::new(),
+                            file_receipts: Vec::new(),
+                            mode: "queue".to_string(),
+                        });
+                    }
+                } else {
+                    s.submit_prompt();
+                }
+            })
     };
 
     let plus_disabled = parent_offline || subagent_mode.is_some();
@@ -4019,6 +4164,50 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
     toolbar = toolbar
         .child(spacer())
         .child(model_select(s, layers));
+    let voice_plugin_on = s.plugins_ui.bundles.as_ref().is_some_and(|list| {
+        list.iter().any(|b| b.name.contains("voice-input") && b.enabled)
+    }) || s.plugins_ui.inventory.as_ref().is_some_and(|inv| {
+        inv.entries.iter().any(|p| {
+            (p.entry_id == "ui-voice-input" || p.module_name.contains("voice-input"))
+                && p.enabled
+        })
+    });
+    if voice_plugin_on {
+        let voice_locked = parent_offline || !has_session;
+        toolbar = toolbar.child(
+            row()
+                .key("composer-voice-input-btn")
+                .role("button")
+                .label(if en { "Voice input" } else { "语音输入" })
+                .focusable(!voice_locked)
+                .focus_ring_radius(14.0)
+                .w(28.0)
+                .h(28.0)
+                .radius(14.0)
+                .center()
+                .hover_fill(if voice_locked { Color::TRANSPARENT } else { d.hover })
+                .help(if en {
+                    "Voice input (configure in Plugins settings)"
+                } else {
+                    "语音输入（请在插件设置中配置）"
+                })
+                .child(icon(&icons::MIC, 16.0).color(if voice_locked { d.caption } else { d.secondary }))
+                .on_press(move |s: &mut State| {
+                    if voice_locked {
+                        return;
+                    }
+                    s.open_settings("内置插件");
+                    show_toast(
+                        s,
+                        crate::i18n::tr(
+                            &s.locale,
+                            "语音输入需要配置本地识别模型，已在插件设置中打开",
+                            "Voice input requires a configured speech model; opened Plugins settings",
+                        ),
+                    );
+                }),
+        );
+    }
     if interruptible && !primary_stops {
         toolbar = toolbar.child(stop_btn("send-stop-secondary"));
     }
@@ -4042,9 +4231,6 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
 
     let mut stack = col().w_full().min_w(0.0);
     if !hero_mode {
-        if let Some(dlv) = deliverables_strip(s) {
-            stack = stack.child(dlv);
-        }
         if let Some(gb) = goal_bar(s) {
             stack = stack.child(gb);
         }

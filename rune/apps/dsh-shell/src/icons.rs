@@ -206,6 +206,11 @@ pub static COMPASS: Icon = Icon::svg(
     r#"<svg viewBox="0 0 16 16" fill="none"><path d="M8 14C11.3137 14 14 11.3137 14 8C14 4.68629 11.3137 2 8 2C4.68629 2 2 4.68629 2 8C2 11.3137 4.68629 14 8 14Z" stroke="currentColor"/><path d="M10.6101 5.39014L8.99014 8.99014L5.39014 10.6101L7.01014 7.01014L10.6101 5.39014Z" fill="currentColor"/></svg>"#,
 );
 
+pub static MIC: Icon = Icon::svg(
+    "dsh-mic",
+    r#"<svg viewBox="0 0 16 16" fill="none"><rect x="6" y="2" width="4" height="7.2" rx="2" stroke="currentColor" stroke-width="1.2"/><path d="M3.75 7.5C3.75 9.84721 5.65279 11.75 8 11.75C10.3472 11.75 12.25 9.84721 12.25 7.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><path d="M8 11.75V14M6 14H10" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>"#,
+);
+
 pub static APPS_ADD: Icon = Icon::svg(
     "dsh-apps-add",
     r#"<svg viewBox="0 0 16 16" fill="none"><rect x="2.25" y="2.25" width="4" height="4" rx="1" stroke="currentColor" stroke-width="1"/><rect x="2.25" y="9.75" width="4" height="4" rx="1" stroke="currentColor" stroke-width="1"/><rect x="9.75" y="9.75" width="4" height="4" rx="1" stroke="currentColor" stroke-width="1"/><path d="M11.75 1.75v5M9.25 4.25h5" stroke="currentColor" stroke-width="1" stroke-linecap="round"/></svg>"#,
