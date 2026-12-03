@@ -1678,7 +1678,7 @@ pub(crate) fn document_preview_view(
         }
         DocViewerKind::Markdown if !doc.source_mode => {
             let key_seed = 0x5052_4556u64 ^ ((pane_idx as u64) << 16) ^ (tab_idx as u64);
-            let avail_w = (s.right_dock.width - 48.0).clamp(320.0, 820.0);
+            let avail_w = (s.effective_right_width() - 48.0).max(320.0);
             let mut inner = col()
                 .w_full()
                 .px(16.0)

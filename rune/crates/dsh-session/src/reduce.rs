@@ -1020,12 +1020,6 @@ impl Timeline {
         self.rows.push(Row { id, ..Row::new(kind, text) });
     }
 
-    fn log_once(&mut self, key: String, text: String) {
-        if self.seen_once.insert(key) {
-            self.push(RowKind::Log, text);
-        }
-    }
-
     fn close_step(&mut self) {
         self.open_step = None;
     }
@@ -1223,10 +1217,9 @@ impl Timeline {
                     self.apply_projection_value(k, val);
                 }
             }
-            other => self.log_once(
-                format!("frame:{other}"),
-                format!("未知帧类型 {other}: {}", compact(value, 160)),
-            ),
+            other => {
+                let _ = other;
+            }
         }
     }
 
@@ -1538,6 +1531,11 @@ impl Timeline {
     fn fold_event(&mut self, ety: &str, data: &Value, seq: u64, time: u64) {
         match ety {
             "user/message" => {
+                if let Some(op) = data.get("surfaceOp").and_then(Value::as_str)
+                    && op != "append"
+                {
+                    return;
+                }
                 self.close_step();
                 self.working = None;
                 let kind = data
@@ -2251,6 +2249,19 @@ impl Timeline {
                     });
                 }
             }
+            "llm/retry-started" => {
+                let attempt = data.get("retry").or_else(|| data.get("attempt")).and_then(Value::as_u64);
+                let turn = data.get("turn").and_then(Value::as_u64).or(self.active_turn);
+                if let Some(row) = self.rows.iter_mut().rev().find(|r| {
+                    r.kind == RowKind::Retry
+                        && (turn.is_none() || r.turn == turn)
+                        && (attempt.is_none() || r.retry.as_ref().is_some_and(|x| Some(x.attempt) == attempt))
+                }) {
+                    if let Some(info) = row.retry.as_mut() {
+                        info.state = "started".to_string();
+                    }
+                }
+            }
             "turn/start" => {
                 self.close_step();
                 let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
@@ -2447,19 +2458,9 @@ impl Timeline {
                                     }
                                 }
                             }
-                            other => {
-                                self.log_once(
-                                    format!("chunk:{other}"),
-                                    format!("assistant/attempt chunk {other}: {}", compact(&chunk, 140)),
-                                );
-                            }
+                            _ => {}
                         }
                     }
-                } else {
-                    self.log_once(
-                        "assistant/attempt".to_string(),
-                        format!("assistant/attempt（无 stream 数组）: {}", compact(data, 140)),
-                    );
                 }
             }
             "step/start" => {
@@ -2752,19 +2753,29 @@ impl Timeline {
                     self.model_effort = data.get("reasoningEffort").and_then(Value::as_str).map(str::to_string);
                 }
             }
+            "job/registered"
+            | "job/settled"
+            | "developer/message"
+            | "compaction/prune"
+            | "feedback/message-delete"
+            | "feedback/message-put"
+            | "feedback/record"
+            | "hook/invoked"
+            | "hook/result"
+            | "image/offload"
+            | "schedule/change"
+            | "subagent/model-selection-policy"
+            | "team/member"
+            | "team/message/delivered"
+            | "team/message/queued"
+            | "team/mode"
+            | "team/task"
+            | "web/deepseek-search-llm-request"
+            | "working-directory/change" => {}
             other => {
-                let streamy = other.contains("delta")
-                    || other.contains("text")
-                    || other.contains("token")
-                    || other.contains("content")
-                    || other.starts_with("assistant/");
-                if streamy {
-                    self.log_once(other.to_string(), format!("{other}(未识别流式): {}", compact(data, 140)));
-                } else if other.contains("error") || other.contains("fail") {
-                    self.push(RowKind::Error, format!("{other}: {}", compact(data, 200)));
-                } else {
-                    self.log_once(other.to_string(), format!("{other}: {}", compact(data, 140)));
-                }
+                // 对齐官方 unknownFallbackDefinition / isAppendSurfaceEvent：
+                // 仅 5 类 surface 消息事件允许回退展示；其余未识别事件一律不在对话流打印原始 JSON。
+                let _ = (other, data);
             }
         }
     }
@@ -3394,13 +3405,13 @@ mod tests {
     }
 
     #[test]
-    fn unknown_events_log_once() {
+    fn unknown_non_surface_events_stay_silent() {
         let mut tl = Timeline::default();
         for _ in 0..3 {
             tl.fold(&event("some/unknown-thing", json!({"x": 1})));
         }
         let logs: Vec<_> = tl.rows.iter().filter(|r| r.kind == RowKind::Log).collect();
-        assert_eq!(logs.len(), 1, "未知类型每种只记一行");
+        assert!(logs.is_empty(), "非 surface 未知事件不应在时间线泄露原始日志");
     }
 
     #[test]
@@ -4597,5 +4608,45 @@ mod tests {
         })));
         let cmp = tl.rows.last().unwrap().compaction.as_ref().unwrap();
         assert_eq!(cmp.shadowed_items, 5);
+    }
+
+    #[test]
+    fn wave11_non_surface_and_job_events_do_not_leak_logs() {
+        let mut tl = Timeline::default();
+        for (idx, (ty, data)) in [
+            ("job/registered", json!({ "jobId": "pwsh-1", "kind": "pwsh", "label": "py" })),
+            ("job/settled", json!({ "jobId": "pwsh-1", "kind": "pwsh" })),
+            ("developer/message", json!({ "content": [{ "type": "text", "text": "ctx" }] })),
+            ("compaction/prune", json!({ "count": 3 })),
+            ("feedback/record", json!({ "id": "f1" })),
+            ("hook/invoked", json!({ "hook": "pre-turn" })),
+            ("hook/result", json!({ "ok": true })),
+            ("image/offload", json!({ "id": "img-1" })),
+            ("schedule/change", json!({ "id": "sch-1" })),
+            ("subagent/model-selection-policy", json!({ "policy": "inherit" })),
+            ("team/member", json!({ "id": "tm-1" })),
+            ("team/task", json!({ "id": "tt-1" })),
+            ("web/deepseek-search-llm-request", json!({ "q": "foo" })),
+            ("working-directory/change", json!({ "cwd": "C:\\temp" })),
+            ("assistant/attempt", json!({ "stream": [{ "type": "text-delta", "delta": "hi" }] })),
+            ("user/message", json!({ "surfaceOp": "replace", "source": { "kind": "user" }, "content": [{ "type": "text", "text": "dup" }] })),
+            ("future/unknown-telemetry-error", json!({ "detail": "raw json" })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tl.fold(&event_at(ty, 1000 + idx as u64, data));
+        }
+        assert!(
+            tl.rows.is_empty(),
+            "non-surface events must not leak rows into timeline: {:?}",
+            tl.rows.iter().map(|r| (&r.kind, &r.text)).collect::<Vec<_>>()
+        );
+
+        tl.fold(&event_at("llm/retry", 2000, json!({ "turn": 1, "retry": 1, "delayMs": 500, "message": "rate limit" })));
+        assert_eq!(tl.rows.len(), 1);
+        tl.fold(&event_at("llm/retry-started", 2001, json!({ "turn": 1, "retry": 1 })));
+        assert_eq!(tl.rows.len(), 1);
+        assert_eq!(tl.rows[0].retry.as_ref().unwrap().state, "started");
     }
 }

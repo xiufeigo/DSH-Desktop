@@ -19,8 +19,11 @@ use rune_kit::{Placement, Popover};
 use std::collections::HashMap;
 
 pub(crate) const RIGHT_MIN_W: f32 = 300.0;
-pub(crate) const RIGHT_MAX_W: f32 = 760.0;
-pub(crate) const SPLIT_MIN_SIDEBAR_W: f32 = 520.0;
+pub(crate) const RIGHT_MAX_RATIO: f32 = 0.70;
+pub(crate) const RIGHT_DEFAULT_RATIO: f32 = 0.45;
+pub(crate) const SPLIT_MIN_SIDEBAR_W: f32 = 440.0;
+pub(crate) const SPLIT_MIN_FRAC: f32 = 0.20;
+pub(crate) const SPLIT_MAX_FRAC: f32 = 0.80;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ChangesReviewState {
@@ -447,6 +450,7 @@ impl RightDockState {
 
 pub(crate) struct RightDockManager {
     pub(crate) width: f32,
+    pub(crate) width_user: Option<f32>,
     pub(crate) drag_start_w: f32,
     pub(crate) sessions: HashMap<String, RightDockState>,
     pub(crate) files_by_session: HashMap<String, FilesTreeState>,
@@ -456,10 +460,12 @@ pub(crate) struct RightDockManager {
 }
 
 impl RightDockManager {
-    pub(crate) fn new(width: f32) -> Self {
+    pub(crate) fn new(width: f32, width_user: Option<f32>) -> Self {
+        let clamped = width.max(RIGHT_MIN_W);
         Self {
-            width: width.clamp(RIGHT_MIN_W, RIGHT_MAX_W),
-            drag_start_w: width.clamp(RIGHT_MIN_W, RIGHT_MAX_W),
+            width: clamped,
+            width_user: width_user.map(|w| w.max(RIGHT_MIN_W)),
+            drag_start_w: clamped,
             sessions: HashMap::new(),
             files_by_session: HashMap::new(),
             terminal_env_by_session: HashMap::new(),
@@ -700,6 +706,7 @@ impl State {
 
     pub(crate) fn right_sidebar_fullscreen(&self) -> bool {
         self.right_dock.is_fullscreen(self.selected.as_deref())
+            || (self.right_sidebar_expanded() && self.window_width > 1.0 && self.window_width < 768.0)
     }
 
     pub(crate) fn toggle_right_sidebar(&mut self) {
@@ -1218,7 +1225,7 @@ impl State {
 
     pub(crate) fn split_right_pane(&mut self) {
         let Some(sid) = self.selected.clone() else { return };
-        let w = self.right_dock.width;
+        let w = self.effective_right_width();
         let loc = self.locale.clone();
         let res = {
             let st = self.right_dock.get_or_insert(&sid);
@@ -3347,9 +3354,8 @@ fn pane_view(
             .radius(6.0)
             .shrink()
             .center_y()
-            .fill(if on { d.base } else { Color::TRANSPARENT })
-            .border(0.8, if on { d.border_l1 } else { Color::TRANSPARENT })
-            .hover_fill(if on { d.base } else { d.hover })
+            .fill(if on { d.markdown_tag } else { Color::TRANSPARENT })
+            .hover_fill(if on { d.markdown_tag } else { d.hover })
             .on_layout_tx(move |s: &mut State, _rect, tx: &mut Tx| {
                 if s.pending_scroll_right_tab.as_deref() == Some(wrap_key_layout.as_str()) {
                     s.pending_scroll_right_tab = None;
@@ -3383,8 +3389,9 @@ fn pane_view(
         tabs_row = tabs_row.child(tab_pill);
     }
 
-    let can_split = !is_split && (st.fullscreen || s.right_dock.width >= SPLIT_MIN_SIDEBAR_W);
+    let can_split = !is_split && (s.right_sidebar_fullscreen() || s.effective_right_width() >= SPLIT_MIN_SIDEBAR_W);
     let can_refresh = pane.current_tab().is_some_and(DockTab::can_refresh);
+    let _ = is_active_pane;
     let ctrl_btn = |key_s: String, ic: &'static rune::Icon, aria: &'static str, active_hl: bool, enabled: bool| {
         row()
             .key(key_s)
@@ -3406,8 +3413,7 @@ fn pane_view(
         .px(6.0)
         .gap(4.0)
         .center_y()
-        .fill(d.layer_1)
-        .border_sides([0.0, 0.0, 0.8, 0.0], if is_active_pane { d.border_l2 } else { d.border_l1 })
+        .fill(d.base)
         .child(tabs_row);
 
     let en = crate::i18n::is_en(&s.locale);
@@ -3557,7 +3563,7 @@ pub(crate) fn right_sidebar_view(s: &State, layers: &mut Vec<El>) -> El {
     if st.panes.len() <= 1 {
         content = content.child(pane_view(s, st, 0, true, layers));
     } else {
-        let f = st.split_fraction.clamp(0.25, 0.75);
+        let f = st.split_fraction.clamp(SPLIT_MIN_FRAC, SPLIT_MAX_FRAC);
         let left_pane = col()
             .grow(f)
             .h_full()
@@ -3565,19 +3571,30 @@ pub(crate) fn right_sidebar_view(s: &State, layers: &mut Vec<El>) -> El {
             .min_h(0.0)
             .clip_rounded(0.0)
             .child(pane_view(s, st, 0, false, layers));
-        let divider = el()
+        let divider = row()
             .key("rdock-split-resize")
-            .w(5.0)
+            .w(4.0)
             .h_full()
-            .fill(d.layer_1)
-            .border_sides([0.0, 0.8, 0.0, 0.8], d.border_l1)
+            .center()
+            .hover_group()
             .cursor(Cursor::ResizeEw)
+            .child(
+                el().w(1.0)
+                    .h_full()
+                    .fill(d.border_l4)
+                    .child(
+                        el().w(1.0)
+                            .h_full()
+                            .fill(d.caption)
+                            .group_opacity(0.0, 1.0),
+                    ),
+            )
             .on_drag(move |s: &mut State, drag: &mut Drag, _tx| {
                 let Some(sid) = s.selected.clone() else { return };
-                let dock_w = if s.right_dock.get(&sid).is_some_and(|x| x.fullscreen) {
+                let dock_w = if s.right_sidebar_fullscreen() {
                     s.window_width.max(400.0)
                 } else {
-                    s.right_dock.width.max(300.0)
+                    s.effective_right_width().max(300.0)
                 };
                 let dstate = s.right_dock.get_or_insert(&sid);
                 match drag.phase {
@@ -3586,7 +3603,8 @@ pub(crate) fn right_sidebar_view(s: &State, layers: &mut Vec<El>) -> El {
                         if drag.phase == Phase::Up && drag.cancelled() {
                             dstate.split_fraction = dstate.split_drag_start;
                         } else {
-                            dstate.split_fraction = (dstate.split_drag_start + drag.dx / dock_w).clamp(0.25, 0.75);
+                            dstate.split_fraction = (dstate.split_drag_start + drag.dx / dock_w)
+                                .clamp(SPLIT_MIN_FRAC, SPLIT_MAX_FRAC);
                         }
                     }
                 }
@@ -3606,14 +3624,13 @@ pub(crate) fn right_sidebar_view(s: &State, layers: &mut Vec<El>) -> El {
         .h_full()
         .min_h(0.0)
         .fill(d.base)
-        .border_sides([0.0, 0.0, 0.0, 0.8], d.border_l1)
         .child(content);
 
-    if st.fullscreen {
+    if s.right_sidebar_fullscreen() {
         shell = shell.grow(1.0).min_w(0.0);
     } else {
         let min_w = if st.panes.len() >= 2 { SPLIT_MIN_SIDEBAR_W } else { RIGHT_MIN_W };
-        let w = s.right_dock.width.max(min_w);
+        let w = s.effective_right_width();
         shell = shell.w(w).shrink().min_w(min_w).clip_rounded(0.0);
     }
     shell.into()
@@ -3621,13 +3638,25 @@ pub(crate) fn right_sidebar_view(s: &State, layers: &mut Vec<El>) -> El {
 
 pub(crate) fn right_resize_handle(s: &State) -> El {
     let d = dsw(s.dark);
-    el()
+    row()
         .key("right-sidebar-resize")
-        .w(5.0)
+        .w(4.0)
         .h_full()
+        .center()
+        .hover_group()
         .fill(d.base)
-        .border_sides([0.0, 0.0, 0.0, 0.8], d.border_l1)
         .cursor(Cursor::ResizeEw)
+        .child(
+            el().w(1.0)
+                .h_full()
+                .fill(d.border_l4)
+                .child(
+                    el().w(1.0)
+                        .h_full()
+                        .fill(d.caption)
+                        .group_opacity(0.0, 1.0),
+                ),
+        )
         .on_drag(|s: &mut State, drag: &mut Drag, _tx| {
             let split_active = s
                 .selected
@@ -3635,24 +3664,23 @@ pub(crate) fn right_resize_handle(s: &State) -> El {
                 .and_then(|sid| s.right_dock.get(sid))
                 .is_some_and(|st| st.panes.len() >= 2);
             let min_w = if split_active { SPLIT_MIN_SIDEBAR_W } else { RIGHT_MIN_W };
-            let left_w = if s.sidebar_collapsed { 56.0 } else { s.sidebar_width + 4.0 };
-            let max_w = if s.window_width > 0.0 {
-                (s.window_width - left_w - 400.0 - 5.0).min(RIGHT_MAX_W).max(min_w)
-            } else {
-                RIGHT_MAX_W
-            };
+            let max_w = s.max_right_sidebar_width(split_active);
             match drag.phase {
                 Phase::Down => {
-                    s.right_dock.drag_start_w = s.right_dock.width;
+                    s.right_dock.drag_start_w = s.effective_right_width();
                 }
                 Phase::Move => {
-                    s.right_dock.width = (s.right_dock.drag_start_w - drag.dx).clamp(min_w, max_w);
+                    let next = (s.right_dock.drag_start_w - drag.dx).clamp(min_w, max_w);
+                    s.right_dock.width = next;
+                    s.right_dock.width_user = Some(next);
                 }
                 Phase::Up => {
                     if drag.cancelled() {
                         s.right_dock.width = s.right_dock.drag_start_w;
                     } else {
-                        s.right_dock.width = (s.right_dock.drag_start_w - drag.dx).clamp(min_w, max_w);
+                        let next = (s.right_dock.drag_start_w - drag.dx).clamp(min_w, max_w);
+                        s.right_dock.width = next;
+                        s.right_dock.width_user = Some(next);
                         save_settings(s);
                     }
                 }
@@ -3667,7 +3695,7 @@ mod tests {
 
     #[test]
     fn right_dock_tabs_split_and_close_collapse() {
-        let mut mgr = RightDockManager::new(560.0);
+        let mut mgr = RightDockManager::new(560.0, Some(560.0));
         assert!(!mgr.is_expanded(Some("s1")));
 
         let d = mgr.get_or_insert("s1");

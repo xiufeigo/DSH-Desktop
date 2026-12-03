@@ -380,18 +380,12 @@ fn session_row(
                 .any(|it| it.status == "active" && it.session_id == info.id)
         });
 
-    let row_rest_bg = if on {
-        d.sidebar_nav_active
-    } else if menu_open {
-        d.sidebar_nav_hover
+    let row_rest_bg = if on || menu_open {
+        d.hover
     } else {
         Color::TRANSPARENT
     };
-    let row_hover_bg = if on {
-        d.sidebar_nav_active
-    } else {
-        d.sidebar_nav_hover
-    };
+    let row_hover_bg = d.sidebar_nav_hover;
 
     let mut r = row()
         .key(format!("session-{index}"))
@@ -405,7 +399,7 @@ fn session_row(
         .radius(12.0)
         .center_y()
         .fill(row_rest_bg)
-        .hover_fill(row_hover_bg)
+        .hover_fill(d.hover)
         .hover_group()
         .child(if is_archived {
             el().w(16.0).h(20.0)
@@ -869,27 +863,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
         };
         let initial = display.chars().next().unwrap_or('?').to_string();
 
-        let trigger = if collapsed {
-            if signed_in {
-                row()
-                    .key("rail-account-trigger")
-                    .w(36.0)
-                    .h(36.0)
-                    .radius(12.0)
-                    .center()
-                    .hover_fill(d.sidebar_nav_hover)
-                    .child(account_avatar(initial))
-            } else {
-                row()
-                    .key("rail-settings-trigger")
-                    .w(36.0)
-                    .h(36.0)
-                    .radius(12.0)
-                    .center()
-                    .hover_fill(d.sidebar_nav_hover)
-                    .child(icon(&icons::SETTINGS_MEDIUM, 18.0).color(d.text))
-            }
-        } else if signed_in {
+        let trigger = if signed_in {
             row()
                 .key("account-footer-trigger")
                 .w_full()
@@ -898,7 +872,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .radius(12.0)
                 .center_y()
-                .hover_fill(d.sidebar_nav_hover)
+                .hover_fill(d.hover)
                 .child(account_avatar(initial))
                 .child(
                     text(display.clone())
@@ -917,7 +891,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .radius(12.0)
                 .center_y()
-                .hover_fill(d.sidebar_nav_hover)
+                .hover_fill(d.hover)
                 .child(icon(&icons::SETTINGS_MEDIUM, 16.0).color(d.text))
                 .child(text(crate::i18n::tr(&s.locale, "设置", "Settings")).font(type_s14_row(400.0)).color(d.text))
         };
@@ -2482,8 +2456,8 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
         .w(s.sidebar_width)
         .h_full()
         .fill(d.sidebar)
-        .px(12.0)
-        .pt(0.0)
+        .px(8.0)
+        .pt(6.0)
         .pb(6.0)
         .child(
             row()
@@ -2510,7 +2484,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 ),
         )
         .child(
-            row().w_full().px(2.0).mt(6.0).mb(10.0).child(
+            row().w_full().px(4.0).mt(6.0).mb(4.0).child(
                 row()
                     .key("new-session")
                     .role("button")
@@ -2567,11 +2541,11 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .radius(12.0)
                         .center_y()
                         .fill(if s.view_plugins {
-                            d.sidebar_nav_active
+                            d.hover
                         } else {
                             Color::TRANSPARENT
                         })
-                        .hover_fill(d.sidebar_nav_hover)
+                        .hover_fill(d.hover)
                         .child(icon(&icons::PLUGIN_PINWHEEL, 16.0).color(d.text))
                         .child(text(crate::i18n::tr(&s.locale, "插件", "Plugins")).font(type_s14(400.0)).color(d.text))
                         .on_press(|s: &mut State| {
@@ -2595,11 +2569,11 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .radius(12.0)
                         .center_y()
                         .fill(if s.view_schedules {
-                            d.sidebar_nav_active
+                            d.hover
                         } else {
                             Color::TRANSPARENT
                         })
-                        .hover_fill(d.sidebar_nav_hover)
+                        .hover_fill(d.hover)
                         .child(icon(&icons::CLOCK, 16.0).color(d.text))
                         .child(text(crate::i18n::tr(&s.locale, "自动化任务", "Automations")).font(type_s14(400.0)).color(d.text))
                         .on_press(|s: &mut State| {
@@ -2622,7 +2596,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .clip_fade(0.0, 0.0, 0.0, 28.0)
+                .clip_fade(0.0, 0.0, 0.0, 24.0)
                 .child(list),
         );
 

@@ -18,7 +18,14 @@ pub struct Dsw {
     pub overlay: Color,
     pub input: Color,
     pub elevated_fill: Color,
+    pub floating_fill: Color,
     pub floating_hover: Color,
+    pub card_fill: Color,
+    pub card_fill_hover: Color,
+    pub card_tile_fill: Color,
+    pub markdown_tag: Color,
+    pub primary_bluish: Color,
+    pub tooltip_bg: Color,
     pub text: Color,
     pub secondary: Color,
     pub tertiary: Color,
@@ -92,7 +99,14 @@ pub fn dsw(dark: bool) -> Dsw {
             overlay: hexrgb(0x61666b, 1.0),
             input: hexrgb(0x2c2c2e, 1.0),
             elevated_fill: hexrgb(0x43454a, 1.0),
+            floating_fill: hexrgb(0x2c2c2e, 1.0),
             floating_hover: hexrgb(0x353638, 1.0),
+            card_fill: hexrgb(0x212123, 1.0),
+            card_fill_hover: hexrgb(0x292929, 1.0),
+            card_tile_fill: hexrgb(0x2a2a2d, 1.0),
+            markdown_tag: hexrgb(0x2c2c2e, 1.0),
+            primary_bluish: hexrgb(0xf9fafb, 1.0),
+            tooltip_bg: hexrgb(0x43454a, 1.0),
             text: hexrgb(0xf9fafb, 1.0),
             secondary: hexrgb(0xcfd3d6, 1.0),
             tertiary: hexrgb(0xadb2b8, 1.0),
@@ -150,7 +164,14 @@ pub fn dsw(dark: bool) -> Dsw {
             overlay: hexrgb(0xe9ecf2, 1.0),
             input: hexrgb(0xffffff, 1.0),
             elevated_fill: hexrgb(0xffffff, 1.0),
+            floating_fill: hexrgb(0xffffff, 1.0),
             floating_hover: hexrgb(0xf1f3f5, 1.0),
+            card_fill: hexrgb(0xfafafa, 1.0),
+            card_fill_hover: hexrgb(0xf5f5f5, 1.0),
+            card_tile_fill: hexrgb(0xffffff, 1.0),
+            markdown_tag: hexrgb(0xf1f3f5, 1.0),
+            primary_bluish: hexrgb(0x0e3074, 1.0),
+            tooltip_bg: hexrgb(0x2c2c2e, 1.0),
             text: hexrgb(0x0f1115, 1.0),
             secondary: hexrgb(0x61666b, 1.0),
             tertiary: hexrgb(0x81858c, 1.0),
@@ -173,7 +194,7 @@ pub fn dsw(dark: bool) -> Dsw {
             success: hexrgb(0x22c55e, 1.0),
             success_bg: hexrgb(0xe6faed, 1.0),
             warn: hexrgb(0xf59e0b, 1.0),
-            warn_label: hexrgb(0xb45309, 1.0),
+            warn_label: hexrgb(0xdd8629, 1.0),
             warn_bg: hexrgb(0xfef5e7, 1.0),
             error: hexrgb(0xec1313, 1.0),
             error_bg: hexrgb(0xec1313, 0.08),
@@ -303,9 +324,9 @@ pub fn dsw_kit(dark: bool) -> Kit {
         sigma: 32.0,
         fill_alpha: 1.0,
         fill: Some(if dark {
-            hexrgb(0x43454a, 0.82)
+            hexrgb(0x303136, 0.86)
         } else {
-            hexrgb(0xf8f9fa, 0.88)
+            hexrgb(0xfcfdfe, 0.90)
         }),
     });
 

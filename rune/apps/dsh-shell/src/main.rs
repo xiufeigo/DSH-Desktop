@@ -334,8 +334,9 @@ pub(crate) struct State {
     pub(crate) narrow_sidebar_expanded: bool,
     /// 排队消息超过 1 条时的折叠状态。
     pub(crate) queue_collapsed: bool,
-    /// 可拖拽主内容宽度（clamp 680..=920，默认 748，持久化）。
+    /// 可拖拽主内容宽度（None = 自适应 0.64×col 在 680..920；Some(w) = 用户拖拽值，>=640，无 920 上限）。
     pub(crate) content_width: f32,
+    pub(crate) content_width_user: Option<f32>,
     pub(crate) content_drag_start_w: f32,
     /// 手动排序顺序（持久化）。
     pub(crate) manual_session_order: Vec<String>,
@@ -669,6 +670,7 @@ impl State {
             narrow_sidebar_expanded: false,
             queue_collapsed: false,
             content_width: settings.content_width,
+            content_width_user: settings.content_width_user,
             content_drag_start_w: settings.content_width,
             manual_session_order: settings.manual_session_order.clone(),
             manual_workspace_order: settings.manual_workspace_order.clone(),
@@ -792,7 +794,7 @@ impl State {
             open_in_apps: Vec::new(),
             open_in_app_choice: settings.open_in_app_choice,
             image_cache: None,
-            right_dock: right_sidebar::RightDockManager::new(settings.right_sidebar_width),
+            right_dock: right_sidebar::RightDockManager::new(settings.right_sidebar_width, settings.right_sidebar_width_user),
             goal_editing: false,
             goal_edit: TextEdit::default(),
             goal_armed: false,
@@ -844,6 +846,71 @@ impl State {
     pub(crate) fn is_sidebar_collapsed(&self) -> bool {
         self.sidebar_collapsed
             || (self.window_width > 0.0 && self.window_width < 1024.0 && !self.narrow_sidebar_expanded)
+    }
+
+    pub(crate) fn center_column_width(&self) -> f32 {
+        if self.center_width > 1.0 {
+            return self.center_width;
+        }
+        if self.window_width > 1.0 {
+            let left = if self.is_sidebar_collapsed() { 0.0 } else { self.sidebar_width };
+            let right = if self.right_sidebar_expanded() && !self.right_sidebar_fullscreen() {
+                self.effective_right_width()
+            } else {
+                0.0
+            };
+            (self.window_width - left - right).max(320.0)
+        } else {
+            1168.0
+        }
+    }
+
+    pub(crate) fn effective_content_width(&self) -> f32 {
+        compute_effective_content_width(self.center_column_width(), self.content_width_user)
+    }
+
+    pub(crate) fn effective_composer_width(&self) -> f32 {
+        self.effective_content_width() + 32.0
+    }
+
+    pub(crate) fn max_right_sidebar_width(&self, split_active: bool) -> f32 {
+        let min_w = if split_active {
+            right_sidebar::SPLIT_MIN_SIDEBAR_W
+        } else {
+            right_sidebar::RIGHT_MIN_W
+        };
+        let left_w = if self.is_sidebar_collapsed() {
+            0.0
+        } else {
+            self.sidebar_width
+        };
+        compute_max_right_sidebar_width(self.window_width, left_w, min_w)
+    }
+
+    pub(crate) fn effective_right_width(&self) -> f32 {
+        let split_active = self
+            .selected
+            .as_deref()
+            .and_then(|sid| self.right_dock.get(sid))
+            .is_some_and(|st| st.panes.len() >= 2);
+        let min_w = if split_active {
+            right_sidebar::SPLIT_MIN_SIDEBAR_W
+        } else {
+            right_sidebar::RIGHT_MIN_W
+        };
+        let max_w = self.max_right_sidebar_width(split_active);
+        let raw = if let Some(w) = self.right_dock.width_user {
+            w
+        } else if (self.right_dock.width - 460.0).abs() > 0.5
+            && self.right_dock.width >= right_sidebar::RIGHT_MIN_W
+        {
+            self.right_dock.width
+        } else if self.window_width > 1.0 {
+            self.window_width * right_sidebar::RIGHT_DEFAULT_RATIO
+        } else {
+            460.0
+        };
+        raw.clamp(min_w, max_w)
     }
 
     pub(crate) fn is_hero_mode(&self) -> bool {
@@ -3718,7 +3785,9 @@ struct AppSettings {
     archived_filter: ArchivedFilter,
     sidebar_width: f32,
     right_sidebar_width: f32,
+    right_sidebar_width_user: Option<f32>,
     content_width: f32,
+    content_width_user: Option<f32>,
     manual_session_order: Vec<String>,
     manual_workspace_order: Vec<String>,
     open_in_app_choice: String,
@@ -3745,7 +3814,9 @@ impl Default for AppSettings {
             archived_filter: ArchivedFilter::Default,
             sidebar_width: 280.0,
             right_sidebar_width: 460.0,
+            right_sidebar_width_user: None,
             content_width: 748.0,
+            content_width_user: None,
             manual_session_order: Vec::new(),
             manual_workspace_order: Vec::new(),
             open_in_app_choice: String::new(),
@@ -3810,13 +3881,21 @@ fn parse_app_settings_json(v: &serde_json::Value) -> AppSettings {
         right_sidebar_width: v
             .get("right_sidebar_width")
             .and_then(serde_json::Value::as_f64)
-            .map(|x| (x as f32).clamp(right_sidebar::RIGHT_MIN_W, right_sidebar::RIGHT_MAX_W))
+            .map(|x| (x as f32).max(right_sidebar::RIGHT_MIN_W))
             .unwrap_or(460.0),
+        right_sidebar_width_user: v
+            .get("right_sidebar_width_user")
+            .and_then(serde_json::Value::as_f64)
+            .map(|x| (x as f32).max(right_sidebar::RIGHT_MIN_W)),
         content_width: v
             .get("content_width")
             .and_then(serde_json::Value::as_f64)
-            .map(|x| (x as f32).clamp(680.0, 920.0))
+            .map(|x| (x as f32).max(640.0))
             .unwrap_or(748.0),
+        content_width_user: v
+            .get("content_width_user")
+            .and_then(serde_json::Value::as_f64)
+            .map(|x| (x as f32).max(640.0)),
         manual_session_order: string_vec("manual_session_order"),
         manual_workspace_order: string_vec("manual_workspace_order"),
         open_in_app_choice: v.get("open_in_app_choice").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
@@ -3892,8 +3971,10 @@ pub(crate) fn save_settings(s: &State) {
         "order_by": s.order_by.as_str(),
         "archived_filter": s.archived_filter.as_str(),
         "sidebar_width": s.sidebar_width.clamp(264.0, 420.0),
-        "right_sidebar_width": s.right_dock.width.clamp(right_sidebar::RIGHT_MIN_W, right_sidebar::RIGHT_MAX_W),
-        "content_width": s.content_width.clamp(680.0, 920.0),
+        "right_sidebar_width": s.right_dock.width.max(right_sidebar::RIGHT_MIN_W),
+        "right_sidebar_width_user": s.right_dock.width_user.map(|w| w.max(right_sidebar::RIGHT_MIN_W)),
+        "content_width": s.content_width.max(640.0),
+        "content_width_user": s.content_width_user.map(|w| w.max(640.0)),
         "manual_session_order": s.manual_session_order,
         "manual_workspace_order": s.manual_workspace_order,
         "open_in_app_choice": s.open_in_app_choice,
@@ -4968,11 +5049,17 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     timeline::message_feedback_dialog(s, layers);
     image_lightbox_dialog(s, layers);
 
+    let center_min_w = if s.right_sidebar_expanded() && !s.right_sidebar_fullscreen() {
+        400.0
+    } else {
+        0.0
+    };
+
     if s.is_hero_mode() {
         return col()
             .grow(1.0)
             .h_full()
-            .min_w(400.0)
+            .min_w(center_min_w)
             .clip_rounded(0.0)
             .fill(d.base)
             .on_layout(|s: &mut State, [_, _, w, _]| {
@@ -4999,7 +5086,7 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     let mut root = col()
         .grow(1.0)
         .h_full()
-        .min_w(400.0)
+        .min_w(center_min_w)
         .clip_rounded(0.0)
         .fill(d.base)
         .on_layout(|s: &mut State, [_, _, w, _]| {
@@ -5374,17 +5461,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         right_pane = right_pane.child(right_sidebar::right_sidebar_view(s, &mut layers));
     }
-    let tl = if s.is_sidebar_collapsed() { 0.0 } else { 16.0 };
-    let mut center_shell = col()
+    let center_shell = col()
         .grow(1.0)
         .h_full()
         .min_w(0.0)
         .fill(d.base)
-        .corners([tl, 0.0, 0.0, 0.0])
-        .clip_corners([tl, 0.0, 0.0, 0.0]);
-    if s.is_sidebar_collapsed() {
-        center_shell = center_shell.border_sides([0.5, 0.0, 0.0, 0.0], d.border_l3);
-    }
+        .corners([16.0, 0.0, 0.0, 0.0])
+        .clip_corners([16.0, 0.0, 0.0, 0.0]);
     split = split.child(center_shell.child(right_pane));
     if let Some((sid, stopped, _)) = &s.archive_toast {
         let undo_id = sid.clone();
@@ -8668,6 +8751,23 @@ fn env_logger_init() {
     );
 }
 
+pub(crate) fn compute_effective_content_width(col_w: f32, user: Option<f32>) -> f32 {
+    match user {
+        Some(w) => w.clamp(640.0, (col_w - 176.0).max(640.0)),
+        None => (col_w * 0.64)
+            .clamp(680.0, 920.0)
+            .min((col_w - 64.0).max(320.0)),
+    }
+}
+
+pub(crate) fn compute_max_right_sidebar_width(window_width: f32, left_w: f32, min_w: f32) -> f32 {
+    if window_width > 1.0 {
+        ((window_width - left_w - 400.0).min(window_width * right_sidebar::RIGHT_MAX_RATIO)).max(min_w)
+    } else {
+        1200.0_f32.max(min_w)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8991,6 +9091,20 @@ mod tests {
         );
         assert_eq!(localize_net_status("en", "删除失败：busy".into()), "Delete failed: busy");
         assert_eq!(localize_net_status("en", "创建文件夹失败：perm".into()), "Failed to create folder: perm");
+    }
+
+    #[test]
+    fn width_rules_uncap_chat_and_rightbar() {
+        // Adaptive center width scales 0.64× inside [680, 920] while honoring 64px side padding.
+        assert!((compute_effective_content_width(1200.0, None) - 768.0).abs() < f32::EPSILON);
+        assert!((compute_effective_content_width(728.0, None) - 664.0).abs() < f32::EPSILON);
+        assert!((compute_effective_content_width(1800.0, None) - 920.0).abs() < f32::EPSILON);
+        // Dragged user width has no 920px cap; goes up to col_w - 176px.
+        assert!((compute_effective_content_width(1800.0, Some(1350.0)) - 1350.0).abs() < f32::EPSILON);
+        assert!((compute_effective_content_width(1400.0, Some(1500.0)) - 1224.0).abs() < f32::EPSILON);
+        // Right sidebar has no 760px cap; uses min(vw - left - 400, vw * 0.70).
+        assert!((compute_max_right_sidebar_width(1920.0, 280.0, 300.0) - 1240.0).abs() < f32::EPSILON);
+        assert!((compute_max_right_sidebar_width(1920.0, 0.0, 300.0) - 1344.0).abs() < f32::EPSILON);
     }
 }
 

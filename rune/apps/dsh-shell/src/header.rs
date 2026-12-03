@@ -4,7 +4,7 @@
 use crate::composer;
 use crate::icons;
 use crate::net::Cmd;
-use crate::theme::{dsw, dsw_kit, mono_style, type_s14, type_xs13, type_xxs12};
+use crate::theme::{dsw, dsw_kit, type_s14, type_xs13, type_xxs12};
 use crate::{Conn, State, ViewTab, close_all_popovers, conn_label};
 use rune::tok;
 use rune::{Color, El, col, el, icon, row, spacer, text};
@@ -435,7 +435,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
     let composer_in_hero = composer::composer_area(s, layers, true);
     let mut hero_row = row()
         .w_full()
-        .max_w(s.content_width)
+        .max_w(s.effective_composer_width())
         .gap(8.0)
         .center_y()
         .child(ws_chip);
@@ -475,11 +475,11 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
                         .radius(10.0)
                         .center()
                         .fill(d.blue_bg)
-                        .border(0.5, d.blue.alpha(0.35))
+                        .border(0.5, d.hover)
                         .child(
                             text(crate::i18n::tr(&s.locale, "预览版", "Preview"))
-                                .font(mono_style(11.0, 14.0))
-                                .color(d.blue),
+                                .font(crate::theme::type_xxs12(500.0))
+                                .color(d.primary_bluish),
                         ),
                 ),
         )

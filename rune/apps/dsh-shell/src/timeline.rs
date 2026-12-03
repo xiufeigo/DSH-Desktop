@@ -7,6 +7,7 @@ use crate::{State, abs_time, close_all_popovers, fmt_tokens, icons, open_in_brow
 use dsh_session::reduce::{ApprovalInfo, Row, RowKind, TurnBoundaryInfo};
 use rune::tok;
 use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, TextEdit, col, el, icon, row, spacer, text, text_input};
+use rune_kit::syntax::Syntax;
 use rune_kit::{Dialog, Markdown, MarkdownStyle, Placement, Popover, TableShrink};
 use std::rc::Rc;
 
@@ -30,14 +31,25 @@ pub(crate) fn md_style_scaled_w(dark: bool, font_size: f32, max_w: f32) -> Markd
         .link(d.blue)
         .link_underline(d.blue.alpha(0.45))
         .inline_code_bg(d.inline_code)
-        .code_block(d.code_bg, d.border_l2)
-        .code_block_radius(8.0)
-        .body_font(scaled_text(14.0, 400.0, 22.0, font_size))
+        .code_block(d.code_bg, Color::TRANSPARENT)
+        .code_block_radius(16.0)
+        .body_font(scaled_text(14.0, 400.0, 24.0, font_size))
         .heading_font(1, scaled_text(22.0, 600.0, 30.0, font_size))
         .heading_font(2, scaled_text(18.0, 600.0, 26.0, font_size))
         .heading_font(3, scaled_text(16.0, 600.0, 24.0, font_size))
         .heading_font(4, scaled_text(14.5, 600.0, 22.0, font_size))
         .code_block_font(crate::theme::mono_style((12.5 * scale * 2.0).round() / 2.0, (18.5 * scale * 2.0).round() / 2.0))
+        .syntax(Syntax::Keyword, if dark { hexrgb(0xfaa2c1, 1.0) } else { hexrgb(0xd6336c, 1.0) })
+        .syntax(Syntax::String, if dark { hexrgb(0x69db7c, 1.0) } else { hexrgb(0x2f9e44, 1.0) })
+        .syntax(Syntax::Number, if dark { hexrgb(0xffa94d, 1.0) } else { hexrgb(0xe8590c, 1.0) })
+        .syntax(Syntax::Attribute, if dark { hexrgb(0xffa94d, 1.0) } else { hexrgb(0xe8590c, 1.0) })
+        .syntax(Syntax::Comment, if dark { hexrgb(0xadb5bd, 1.0) } else { hexrgb(0x868e96, 1.0) })
+        .syntax(Syntax::Type, if dark { hexrgb(0x4dabf7, 1.0) } else { hexrgb(0x1c7ed6, 1.0) })
+        .syntax(Syntax::Property, if dark { hexrgb(0x4dabf7, 1.0) } else { hexrgb(0x1c7ed6, 1.0) })
+        .syntax(Syntax::Function, if dark { hexrgb(0xb197fc, 1.0) } else { hexrgb(0x6741d9, 1.0) })
+        .syntax(Syntax::Punctuation, if dark { hexrgb(0xced4da, 1.0) } else { hexrgb(0x495057, 1.0) })
+        .syntax(Syntax::Operator, if dark { hexrgb(0xced4da, 1.0) } else { hexrgb(0x495057, 1.0) })
+        .syntax(Syntax::Variable, if dark { hexrgb(0xf9fafb, 1.0) } else { hexrgb(0x0f1115, 1.0) })
         .text_width(max_w)
         .table_outline(None)
         .table_header_fill(Color::TRANSPARENT)
@@ -61,10 +73,11 @@ pub(crate) fn md_style(dark: bool) -> MarkdownStyle {
 }
 
 pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -> El {
+    let eff = s.effective_content_width();
     let w = if s.center_width > 0.0 {
-        (s.center_width - 96.0).clamp(320.0, s.content_width.max(724.0))
+        (s.center_width - 64.0).clamp(320.0, eff)
     } else {
-        724.0
+        eff
     };
     assistant_md_w(s, key_id, src, streaming, w)
 }
@@ -911,8 +924,10 @@ fn render_attachment_strip(
                 ),
         );
     }
+    let eff_w = s.effective_content_width();
+    let bubble_max = (eff_w * 0.702).min(s.center_column_width() * 0.82);
     if align_end {
-        Some(row().w_full().max_w((s.content_width * 0.702).min(560.0)).justify_end().child(chips).into())
+        Some(row().w_full().max_w(bubble_max).justify_end().child(chips).into())
     } else {
         Some(row().w_full().pt(4.0).child(chips).into())
     }
@@ -941,9 +956,10 @@ fn user_bubble(s: &State, r: &Row) -> El {
     };
     let ts = r.time.map(|t| format_date_time_in(t, &s.locale)).unwrap_or_default();
 
+    let bubble_max = (s.effective_content_width() * 0.702).min(s.center_column_width() * 0.82);
     let mut bubble = col()
         .key(format!("user-bubble-{}", r.id))
-        .max_w((s.content_width * 0.702).min(560.0))
+        .max_w(bubble_max)
         .radius(14.0)
         .fill(d.bubble)
         .px(16.0)
@@ -2421,7 +2437,8 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
     let t = tok::theme(s.dark);
     let open_range = s.timeline.open_rows();
 
-    let mut column = col().w_full().max_w(s.content_width).px(16.0).py(16.0).gap(14.0);
+    let eff_w = s.effective_content_width();
+    let mut column = col().w_full().max_w(eff_w).py(16.0).gap(14.0);
 
     if s.timeline.has_more {
         let label = if s.page_loading {
@@ -2865,6 +2882,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .px(32.0)
         .items_center()
         .scroll(ScrollSpec { stick_bottom: true })
         .on_at_bottom_if(move |s: &mut State, at| {
@@ -2882,50 +2900,77 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
         .child(column);
 
     let mut container = col().w_full().grow(1.0).min_h(0.0).child(scroller);
-    if s.center_width > s.content_width + 24.0 {
-        let gutter = ((s.center_width - s.content_width) * 0.5).max(0.0);
+    let eff_w = s.effective_content_width();
+    let col_w = s.center_column_width();
+    let margin_each = (col_w - eff_w) * 0.5;
+    if margin_each >= 48.0 {
+        let strip_offset = (margin_each - 29.0).max(0.0);
+        let glow = col()
+            .w(2.0)
+            .h(72.0)
+            .radius(1.0)
+            .fill(d.border_l4)
+            .group_opacity(0.0, 1.0);
         container = container
             .child(
-                el()
+                col()
                     .key("content-w-resize-left")
-                    .pin(Some(gutter), Some(0.0), None, Some(0.0))
-                    .w(6.0)
+                    .pin(Some(strip_offset), Some(0.0), None, Some(0.0))
+                    .w(10.0)
+                    .center()
+                    .hover_group()
                     .cursor(Cursor::ResizeEw)
+                    .child(glow.clone())
                     .on_drag(|s: &mut State, drag: &mut Drag, _tx| match drag.phase {
                         Phase::Down => {
-                            s.content_drag_start_w = s.content_width;
+                            s.content_drag_start_w = s.effective_content_width();
                         }
                         Phase::Move => {
-                            s.content_width = (s.content_drag_start_w - drag.dx * 2.0).clamp(680.0, 920.0);
+                            let max_w = (s.center_column_width() - 176.0).max(640.0);
+                            let next = (s.content_drag_start_w - drag.dx * 2.0).clamp(640.0, max_w);
+                            s.content_width_user = Some(next);
+                            s.content_width = next;
                         }
                         Phase::Up => {
                             if drag.cancelled() {
                                 s.content_width = s.content_drag_start_w;
                             } else {
-                                s.content_width = (s.content_drag_start_w - drag.dx * 2.0).clamp(680.0, 920.0);
+                                let max_w = (s.center_column_width() - 176.0).max(640.0);
+                                let next = (s.content_drag_start_w - drag.dx * 2.0).clamp(640.0, max_w);
+                                s.content_width_user = Some(next);
+                                s.content_width = next;
                                 crate::save_settings(s);
                             }
                         }
                     }),
             )
             .child(
-                el()
+                col()
                     .key("content-w-resize-right")
-                    .pin(None, Some(0.0), Some(gutter), Some(0.0))
-                    .w(6.0)
+                    .pin(None, Some(0.0), Some(strip_offset), Some(0.0))
+                    .w(10.0)
+                    .center()
+                    .hover_group()
                     .cursor(Cursor::ResizeEw)
+                    .child(glow)
                     .on_drag(|s: &mut State, drag: &mut Drag, _tx| match drag.phase {
                         Phase::Down => {
-                            s.content_drag_start_w = s.content_width;
+                            s.content_drag_start_w = s.effective_content_width();
                         }
                         Phase::Move => {
-                            s.content_width = (s.content_drag_start_w + drag.dx * 2.0).clamp(680.0, 920.0);
+                            let max_w = (s.center_column_width() - 176.0).max(640.0);
+                            let next = (s.content_drag_start_w + drag.dx * 2.0).clamp(640.0, max_w);
+                            s.content_width_user = Some(next);
+                            s.content_width = next;
                         }
                         Phase::Up => {
                             if drag.cancelled() {
                                 s.content_width = s.content_drag_start_w;
                             } else {
-                                s.content_width = (s.content_drag_start_w + drag.dx * 2.0).clamp(680.0, 920.0);
+                                let max_w = (s.center_column_width() - 176.0).max(640.0);
+                                let next = (s.content_drag_start_w + drag.dx * 2.0).clamp(640.0, max_w);
+                                s.content_width_user = Some(next);
+                                s.content_width = next;
                                 crate::save_settings(s);
                             }
                         }
@@ -2946,7 +2991,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 .h(34.0)
                 .radius(17.0)
                 .center()
-                .fill(d.elevated_fill)
+                .fill(d.floating_fill)
                 .hover_fill(d.floating_hover)
                 .border(0.8, d.border_l2)
                 .shadow(4.0, 14.0, hexrgb(0x000000, if s.dark { 0.35 } else { 0.14 }))
