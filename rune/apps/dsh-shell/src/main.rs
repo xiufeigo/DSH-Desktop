@@ -5912,6 +5912,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             s.shortcuts_ui.conflict_msg = None;
                             s.shortcuts_ui.confirm_reset_all = false;
                             s.shortcuts_ui.open = false;
+                        } else if s.about_dialog_open {
+                            s.about_dialog_open = false;
+                        } else if s.settings_ui.confirm_delete_model.is_some() {
+                            s.settings_ui.confirm_delete_model = None;
+                        } else if s.settings_ui.discover_picker_open {
+                            s.settings_ui.discover_picker_open = false;
+                        } else if s.settings_ui.preset_guide_dialog {
+                            s.settings_ui.preset_guide_dialog = false;
+                        } else if s.settings_ui.preset_yaml_dialog.is_some() {
+                            s.settings_ui.preset_yaml_dialog = None;
                         } else if s.settings_open {
                             s.settings_open = false;
                         }
@@ -8149,6 +8159,9 @@ fn settings_scene(s: &mut State) {
             settings_path: vec!["deepseek".into()],
             declared: true,
             error: None,
+            default_base_url: Some("https://api.deepseek.com".into()),
+            base_url_env: Vec::new(),
+            native_auth: None,
         },
         net::ConfigurableProvider {
             provider: "stepfun".into(),
@@ -8157,6 +8170,9 @@ fn settings_scene(s: &mut State) {
             settings_path: vec!["stepfun".into()],
             declared: true,
             error: None,
+            default_base_url: None,
+            base_url_env: Vec::new(),
+            native_auth: None,
         },
         net::ConfigurableProvider {
             provider: "openai".into(),
@@ -8165,6 +8181,9 @@ fn settings_scene(s: &mut State) {
             settings_path: vec!["openai".into()],
             declared: true,
             error: None,
+            default_base_url: None,
+            base_url_env: Vec::new(),
+            native_auth: None,
         },
     ];
     s.settings_ui.credentials.insert(

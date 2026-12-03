@@ -2259,6 +2259,7 @@ pub struct CredentialStatus {
 }
 
 #[allow(dead_code)]
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ConfigurableProvider {
     pub provider: String,
@@ -2267,6 +2268,9 @@ pub struct ConfigurableProvider {
     pub settings_path: Vec<String>,
     pub declared: bool,
     pub error: Option<String>,
+    pub default_base_url: Option<String>,
+    pub base_url_env: Vec<String>,
+    pub native_auth: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -2895,7 +2899,29 @@ fn list_configurable_providers(port: u16, cookie: &str) -> Result<Vec<Configurab
                         .unwrap_or_default();
                     let declared = p.get("declared").and_then(Value::as_bool).unwrap_or(false);
                     let error = p.get("error").and_then(Value::as_str).map(str::to_string);
-                    Some(ConfigurableProvider { provider, display_name, settings_ns, settings_path, declared, error })
+                    let default_base_url = p.get("defaultBaseURL").and_then(Value::as_str).map(str::to_string);
+                    let base_url_env = p
+                        .get("baseURLEnv")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    let native_auth = p.get("nativeAuth").and_then(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .or_else(|| v.get("kind").and_then(Value::as_str).map(str::to_string))
+                            .or_else(|| v.is_object().then(|| "native".to_string()))
+                    });
+                    Some(ConfigurableProvider {
+                        provider,
+                        display_name,
+                        settings_ns,
+                        settings_path,
+                        declared,
+                        error,
+                        default_base_url,
+                        base_url_env,
+                        native_auth,
+                    })
                 })
                 .collect()
         })
