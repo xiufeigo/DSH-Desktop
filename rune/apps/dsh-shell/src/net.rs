@@ -55,6 +55,8 @@ pub fn kill_shared_host(host: &SharedHost) {
 
 pub const DSH_BIN: &str =
     "C:/sensorsdata/main/program/DSH-Desktop/node_modules/@deepseek-ai/dsh/lib/bin.js";
+pub const DESKTOP_BOOT_JS: &str =
+    "C:/sensorsdata/main/program/DSH-Desktop/scripts/boot-desktop-profile.mjs";
 
 fn resolve_dsh_bin_with(
     env_override: Option<&str>,
@@ -88,6 +90,54 @@ pub(crate) fn resolve_dsh_bin() -> String {
     let env_override = std::env::var("DSH_BIN_JS").ok();
     let appdata = std::env::var("APPDATA").ok();
     resolve_dsh_bin_with(env_override.as_deref(), DSH_BIN, appdata.as_deref())
+}
+
+fn resolve_spawn_plan_with(
+    env_profile: Option<&str>,
+    desktop_pkg_exists: bool,
+    boot_js_exists: bool,
+    dsh_bin: &str,
+    desktop_boot_js: &str,
+) -> (String, String) {
+    let profile = env_profile
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if desktop_pkg_exists && boot_js_exists {
+                "desktop".to_string()
+            } else {
+                "web".to_string()
+            }
+        });
+    let script = if profile.eq_ignore_ascii_case("desktop") && boot_js_exists {
+        desktop_boot_js.to_string()
+    } else {
+        dsh_bin.to_string()
+    };
+    (script, profile)
+}
+
+pub(crate) fn resolve_spawn_plan() -> (String, String) {
+    let env_profile = std::env::var("DSH_PROFILE").ok();
+    let desktop_pkg_exists = resolve_dsh_home_dir()
+        .map(|h| h.join("profiles").join("desktop").join("package.json").is_file())
+        .unwrap_or(false);
+    let boot_js_env = std::env::var("DSH_DESKTOP_BOOT_JS").ok();
+    let boot_js = boot_js_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DESKTOP_BOOT_JS);
+    let boot_js_exists = std::path::Path::new(boot_js).is_file();
+    let dsh_bin = resolve_dsh_bin();
+    resolve_spawn_plan_with(
+        env_profile.as_deref(),
+        desktop_pkg_exists,
+        boot_js_exists,
+        &dsh_bin,
+        boot_js,
+    )
 }
 
 pub(crate) fn extract_stream_error(v: &Value, max_len: usize) -> String {
@@ -124,14 +174,13 @@ fn spawn_host() -> std::io::Result<HostProcess> {
         eprintln!("[dsh-shell] search patch overlay 写入失败（搜索将不可用）: {e}");
     }
     let overlay_str = overlay.to_string_lossy().replace('\\', "/");
-    let profile_env = std::env::var("DSH_PROFILE").ok().filter(|s| !s.trim().is_empty());
-    let bin_js = resolve_dsh_bin();
+    let (bin_js, profile_name) = resolve_spawn_plan();
     HostProcess::spawn_ext(
         &SpawnOptions {
             bin_js: &bin_js,
             node: "node",
             dsh_home: None,
-            profile: profile_env.as_deref(),
+            profile: Some(profile_name.as_str()),
             boot_timeout: Duration::from_secs(90),
         },
         &SpawnExtras {
@@ -363,7 +412,15 @@ pub enum Cmd {
     AccountCancelSignIn { attempt_id: String },
     AccountSignOut,
     FetchPluginsAll,
+    FetchPluginTabsData,
     FetchMeterQuota { provider: String, model: String },
+    MeterSaveSetup { family: String, cookie: String },
+    MeterStartLogin { family: String },
+    MeterCancelLogin { family: String },
+    MeterSyncEdge { family: String },
+    MeterGatewayAction { payload: Value },
+    RemoteSaveConfig { payload: Value },
+    RemoteRestart,
     SetBundleEnabled { name: String, enabled: bool },
     SetPluginEnabled { id: String, enabled: bool },
     InspectPluginSpec { spec: String, registry: Option<String> },
@@ -556,6 +613,25 @@ pub enum NetEvent {
         desktop_extra: Vec<DesktopProfilePluginDto>,
     },
     MeterQuota(Option<MeterQuotaDto>),
+    PluginTabsLoaded {
+        meter_providers: Option<Value>,
+        meter_balances: Vec<(String, MeterQuotaDto)>,
+        remote_config: Option<Value>,
+        remote_status: Option<Value>,
+    },
+    MeterOpResult {
+        ok: bool,
+        message: String,
+    },
+    MeterLoginPhase {
+        family: String,
+        phase: String,
+        message: String,
+    },
+    RemoteOpResult {
+        ok: bool,
+        message: String,
+    },
     PluginOpDone { message: Result<String, String> },
     PluginInspected(Result<Value, String>),
     PluginInstallFinished(Result<Value, String>),
@@ -2292,6 +2368,11 @@ pub struct MeterQuotaWindowDto {
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct MeterQuotaDto {
+    pub status: String,
+    pub setup_family: Option<String>,
+    pub login_window: Option<String>,
+    pub message: Option<String>,
+    pub fetched_at: Option<u64>,
     pub family: String,
     pub provider_label: String,
     pub provider: String,
@@ -2422,25 +2503,42 @@ fn percent_encode_component(s: &str) -> String {
 }
 
 pub(crate) fn parse_meter_quota_value(v: &Value) -> Option<MeterQuotaDto> {
-    let windows_arr = v.get("windows").and_then(Value::as_array)?;
-    let windows: Vec<MeterQuotaWindowDto> = windows_arr
-        .iter()
-        .filter_map(|w| {
-            let obj = w.as_object()?;
-            let key = obj.get("key").and_then(Value::as_str).unwrap_or("").to_string();
-            let percent = obj.get("percent").and_then(Value::as_f64);
-            let resets_at = obj.get("resetsAt").and_then(Value::as_str).map(str::to_string);
-            let text = obj.get("text").and_then(Value::as_str).map(str::to_string);
-            if percent.is_none() && text.as_deref().is_none_or(str::is_empty) {
-                return None;
-            }
-            Some(MeterQuotaWindowDto { key, percent, resets_at, text })
+    let status = v
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("ok")
+        .to_string();
+    if status == "unsupported" {
+        return None;
+    }
+    let windows: Vec<MeterQuotaWindowDto> = v
+        .get("windows")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|w| {
+                    let obj = w.as_object()?;
+                    let key = obj.get("key").and_then(Value::as_str).unwrap_or("").to_string();
+                    let percent = obj.get("percent").and_then(Value::as_f64);
+                    let resets_at = obj.get("resetsAt").and_then(Value::as_str).map(str::to_string);
+                    let text = obj.get("text").and_then(Value::as_str).map(str::to_string);
+                    if percent.is_none() && text.as_deref().is_none_or(str::is_empty) {
+                        return None;
+                    }
+                    Some(MeterQuotaWindowDto { key, percent, resets_at, text })
+                })
+                .collect()
         })
-        .collect();
-    if windows.is_empty() {
+        .unwrap_or_default();
+    if status == "ok" && windows.is_empty() && v.get("status").is_none() {
         return None;
     }
     Some(MeterQuotaDto {
+        status,
+        setup_family: v.get("setupFamily").and_then(Value::as_str).map(str::to_string),
+        login_window: v.get("loginWindow").and_then(Value::as_str).map(str::to_string),
+        message: v.get("message").and_then(Value::as_str).map(str::to_string),
+        fetched_at: v.get("fetchedAt").and_then(Value::as_u64),
         family: v.get("family").and_then(Value::as_str).unwrap_or("").to_string(),
         provider_label: v.get("providerLabel").and_then(Value::as_str).unwrap_or("").to_string(),
         provider: v.get("provider").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -2460,6 +2558,48 @@ fn fetch_meter_quota(port: u16, cookie: &str, provider: &str, model: &str) -> Op
     }
     let v: Value = serde_json::from_slice(&resp.body).ok()?;
     parse_meter_quota_value(&v)
+}
+
+fn fetch_json_http(port: u16, cookie: &str, path: &str) -> Option<Value> {
+    let resp = wire_http::get(port, path, Some(cookie)).ok()?;
+    if resp.status < 200 || resp.status >= 300 {
+        return None;
+    }
+    serde_json::from_slice(&resp.body).ok()
+}
+
+fn post_json_http(port: u16, cookie: &str, path: &str, body: &Value) -> Result<Value, String> {
+    let bytes = serde_json::to_vec(body).map_err(|e| format!("json: {e}"))?;
+    let resp = wire_http::post_json(port, path, cookie, &bytes).map_err(|e| format!("{path}: {e}"))?;
+    if resp.status < 200 || resp.status >= 300 {
+        return Err(format!("http {}: {}", resp.status, resp.text_lossy()));
+    }
+    serde_json::from_slice(&resp.body).map_err(|e| format!("{path} parse: {e}"))
+}
+
+fn fetch_plugin_tabs_snapshot(
+    port: u16,
+    cookie: &str,
+) -> (Option<Value>, Vec<(String, MeterQuotaDto)>, Option<Value>, Option<Value>) {
+    let meter_providers = fetch_json_http(port, cookie, "/plugins/dsh-meter/providers?probe=1");
+    let mut meter_balances = Vec::new();
+    if meter_providers.is_some() {
+        for fam in ["deepseek-account", "deepseek-official"] {
+            let p = format!("/plugins/dsh-meter/quota?family={}", percent_encode_component(fam));
+            if let Some(v) = fetch_json_http(port, cookie, &p)
+                && let Some(dto) = parse_meter_quota_value(&v)
+            {
+                meter_balances.push((fam.to_string(), dto));
+            }
+        }
+    }
+    let remote_config = fetch_json_http(port, cookie, "/dsh-remote/config");
+    let remote_status = if remote_config.is_some() {
+        fetch_json_http(port, cookie, "/dsh-remote/status")
+    } else {
+        None
+    };
+    (meter_providers, meter_balances, remote_config, remote_status)
 }
 
 #[allow(dead_code)]
@@ -3538,6 +3678,7 @@ pub fn run(
     let mut client_id = String::new();
     let mut rpc_loc = "zh-CN".to_string();
     let mut force_respawn = false;
+    let mut last_meter_target: Option<(String, String, Instant)> = None;
     // smoke 的 turn/end 扫描只在「我们的 prompt 已被接受」后激活——follow-mode 与
     // smoke 同时设定时，历史会话快照里的旧 turn/end 不能误判成本次结果。
     let mut smoke_scan = false;
@@ -3699,6 +3840,14 @@ pub fn run(
             && Instant::now() >= deadline
         {
             smoke_exit(&host, &mut capture, 2, "hard timeout — turn 未在时限内结束");
+        }
+
+        if let Some((ref mp, ref mm, ref mut last_at)) = last_meter_target
+            && last_at.elapsed() >= Duration::from_secs(180)
+        {
+            *last_at = Instant::now();
+            let q = fetch_meter_quota(port, &cookie, mp, mm);
+            send(&ui, &waker, NetEvent::MeterQuota(q));
         }
 
         // smoke cancel 到期：发出中断（幂等——turn 若恰好先完结，idle cancel 也无害，
@@ -4592,9 +4741,150 @@ pub fn run(
                         NetEvent::PluginsLoaded { bundles, plugins, inventory, registries, desktop_extra },
                     );
                 }
+                Cmd::FetchPluginTabsData => {
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    std::thread::spawn(move || {
+                        let (meter_providers, meter_balances, remote_config, remote_status) =
+                            fetch_plugin_tabs_snapshot(port, &cookie_bg);
+                        send(
+                            &ui_bg,
+                            &waker_bg,
+                            NetEvent::PluginTabsLoaded {
+                                meter_providers,
+                                meter_balances,
+                                remote_config,
+                                remote_status,
+                            },
+                        );
+                    });
+                }
                 Cmd::FetchMeterQuota { provider, model } => {
+                    last_meter_target = Some((provider.clone(), model.clone(), Instant::now()));
                     let quota = fetch_meter_quota(port, &cookie, &provider, &model);
                     send(&ui, &waker, NetEvent::MeterQuota(quota));
+                }
+                Cmd::MeterSaveSetup { family, cookie: raw_cookie } => {
+                    let path = format!("/plugins/dsh-meter/setup?family={}", percent_encode_component(&family));
+                    match post_json_http(port, &cookie, &path, &json!({ "cookie": raw_cookie })) {
+                        Ok(v) if v.get("status").and_then(Value::as_str) == Some("ok") => {
+                            send(&ui, &waker, NetEvent::MeterOpResult { ok: true, message: "已绑定".into() });
+                            if let Some((mp, mm, _)) = &last_meter_target {
+                                send(&ui, &waker, NetEvent::MeterQuota(fetch_meter_quota(port, &cookie, mp, mm)));
+                            }
+                        }
+                        Ok(v) => {
+                            let msg = v.get("message").and_then(Value::as_str).unwrap_or("绑定失败").to_string();
+                            send(&ui, &waker, NetEvent::MeterOpResult { ok: false, message: msg });
+                        }
+                        Err(e) => send(&ui, &waker, NetEvent::MeterOpResult { ok: false, message: e }),
+                    }
+                }
+                Cmd::MeterStartLogin { family } => {
+                    let path = format!("/plugins/dsh-meter/login/start?family={}&mode=auto", percent_encode_component(&family));
+                    match post_json_http(port, &cookie, &path, &json!({})) {
+                        Ok(v) => {
+                            let phase = v.get("phase").and_then(Value::as_str).unwrap_or("starting").to_string();
+                            let message = v.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+                            send(&ui, &waker, NetEvent::MeterLoginPhase { family: family.clone(), phase: phase.clone(), message });
+                            if matches!(phase.as_str(), "starting" | "checking" | "waiting" | "verifying") {
+                                let cookie_bg = cookie.clone();
+                                let ui_bg = ui.clone();
+                                let waker_bg = waker.clone();
+                                let fam_bg = family.clone();
+                                let target_bg = last_meter_target.as_ref().map(|(p, m, _)| (p.clone(), m.clone()));
+                                std::thread::spawn(move || {
+                                    for _ in 0..80 {
+                                        std::thread::sleep(Duration::from_millis(1500));
+                                        let sp = format!("/plugins/dsh-meter/login/status?family={}", percent_encode_component(&fam_bg));
+                                        let Some(sv) = fetch_json_http(port, &cookie_bg, &sp) else { continue };
+                                        let ph = sv.get("phase").and_then(Value::as_str).unwrap_or("idle").to_string();
+                                        let msg = sv.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+                                        send(&ui_bg, &waker_bg, NetEvent::MeterLoginPhase { family: fam_bg.clone(), phase: ph.clone(), message: msg });
+                                        if ph == "bound" {
+                                            if let Some((mp, mm)) = &target_bg {
+                                                send(&ui_bg, &waker_bg, NetEvent::MeterQuota(fetch_meter_quota(port, &cookie_bg, mp, mm)));
+                                            }
+                                            let (mp2, mb2, rc2, rs2) = fetch_plugin_tabs_snapshot(port, &cookie_bg);
+                                            send(&ui_bg, &waker_bg, NetEvent::PluginTabsLoaded { meter_providers: mp2, meter_balances: mb2, remote_config: rc2, remote_status: rs2 });
+                                            break;
+                                        }
+                                        if matches!(ph.as_str(), "timeout" | "error" | "cancelled" | "idle") {
+                                            break;
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        Err(e) => send(&ui, &waker, NetEvent::MeterLoginPhase { family, phase: "error".into(), message: e }),
+                    }
+                }
+                Cmd::MeterCancelLogin { family } => {
+                    let path = format!("/plugins/dsh-meter/login/cancel?family={}", percent_encode_component(&family));
+                    let _ = post_json_http(port, &cookie, &path, &json!({}));
+                    send(&ui, &waker, NetEvent::MeterLoginPhase { family, phase: "cancelled".into(), message: String::new() });
+                }
+                Cmd::MeterSyncEdge { family } => {
+                    let path = format!("/plugins/dsh-meter/login/sync-edge?family={}", percent_encode_component(&family));
+                    match post_json_http(port, &cookie, &path, &json!({})) {
+                        Ok(v) if v.get("status").and_then(Value::as_str) == Some("ok") => {
+                            let b = v.get("browser").and_then(Value::as_str).unwrap_or("Edge");
+                            send(&ui, &waker, NetEvent::MeterOpResult { ok: true, message: format!("已从 {b} 同步绑定") });
+                            if let Some((mp, mm, _)) = &last_meter_target {
+                                send(&ui, &waker, NetEvent::MeterQuota(fetch_meter_quota(port, &cookie, mp, mm)));
+                            }
+                        }
+                        Ok(v) => {
+                            let msg = v.get("message").and_then(Value::as_str).unwrap_or("同步失败").to_string();
+                            send(&ui, &waker, NetEvent::MeterOpResult { ok: false, message: msg });
+                        }
+                        Err(e) => send(&ui, &waker, NetEvent::MeterOpResult { ok: false, message: e }),
+                    }
+                }
+                Cmd::MeterGatewayAction { payload } => {
+                    match post_json_http(port, &cookie, "/plugins/dsh-meter/gateways", &payload) {
+                        Ok(v) if v.get("status").and_then(Value::as_str) == Some("ok") => {
+                            send(&ui, &waker, NetEvent::MeterOpResult { ok: true, message: "网关映射已更新".into() });
+                            let (meter_providers, meter_balances, remote_config, remote_status) =
+                                fetch_plugin_tabs_snapshot(port, &cookie);
+                            send(&ui, &waker, NetEvent::PluginTabsLoaded { meter_providers, meter_balances, remote_config, remote_status });
+                        }
+                        Ok(v) => {
+                            let msg = v.get("message").and_then(Value::as_str).unwrap_or("更新失败").to_string();
+                            send(&ui, &waker, NetEvent::MeterOpResult { ok: false, message: msg });
+                        }
+                        Err(e) => send(&ui, &waker, NetEvent::MeterOpResult { ok: false, message: e }),
+                    }
+                }
+                Cmd::RemoteSaveConfig { payload } => {
+                    match post_json_http(port, &cookie, "/dsh-remote/config", &payload) {
+                        Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+                            send(&ui, &waker, NetEvent::RemoteOpResult { ok: true, message: "已保存并重启网关（几秒后生效）".into() });
+                            let (meter_providers, meter_balances, remote_config, remote_status) =
+                                fetch_plugin_tabs_snapshot(port, &cookie);
+                            send(&ui, &waker, NetEvent::PluginTabsLoaded { meter_providers, meter_balances, remote_config, remote_status });
+                        }
+                        Ok(v) => {
+                            let msg = v.get("errors").and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("；"))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "保存失败".into());
+                            send(&ui, &waker, NetEvent::RemoteOpResult { ok: false, message: msg });
+                        }
+                        Err(e) => send(&ui, &waker, NetEvent::RemoteOpResult { ok: false, message: e }),
+                    }
+                }
+                Cmd::RemoteRestart => {
+                    match post_json_http(port, &cookie, "/dsh-remote/restart", &json!({})) {
+                        Ok(_) => {
+                            send(&ui, &waker, NetEvent::RemoteOpResult { ok: true, message: "重启指令已发出".into() });
+                            let (meter_providers, meter_balances, remote_config, remote_status) =
+                                fetch_plugin_tabs_snapshot(port, &cookie);
+                            send(&ui, &waker, NetEvent::PluginTabsLoaded { meter_providers, meter_balances, remote_config, remote_status });
+                        }
+                        Err(e) => send(&ui, &waker, NetEvent::RemoteOpResult { ok: false, message: e }),
+                    }
                 }
                 Cmd::SetBundleEnabled { name, enabled } => {
                     let message = rpc(
@@ -5566,5 +5856,46 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_spawn_plan_prefers_env_then_desktop_then_web() {
+        assert_eq!(
+            resolve_spawn_plan_with(None, true, true, "/dsh/bin.js", "/dsh/boot-desktop.mjs"),
+            ("/dsh/boot-desktop.mjs".into(), "desktop".into())
+        );
+        assert_eq!(
+            resolve_spawn_plan_with(Some("web"), true, true, "/dsh/bin.js", "/dsh/boot-desktop.mjs"),
+            ("/dsh/bin.js".into(), "web".into())
+        );
+        assert_eq!(
+            resolve_spawn_plan_with(None, false, true, "/dsh/bin.js", "/dsh/boot-desktop.mjs"),
+            ("/dsh/bin.js".into(), "web".into())
+        );
+        assert_eq!(
+            resolve_spawn_plan_with(None, true, false, "/dsh/bin.js", "/dsh/boot-desktop.mjs"),
+            ("/dsh/bin.js".into(), "web".into())
+        );
+    }
+
+    #[test]
+    fn parse_meter_quota_value_preserves_non_ok_states() {
+        let nc = parse_meter_quota_value(&json!({
+            "status": "no-credential",
+            "setupFamily": "stepfun",
+            "message": "No console cookie yet"
+        })).unwrap();
+        assert_eq!(nc.status, "no-credential");
+        assert_eq!(nc.setup_family.as_deref(), Some("stepfun"));
+
+        let err = parse_meter_quota_value(&json!({
+            "status": "error",
+            "provider": "minimax-cn",
+            "message": "timeout"
+        })).unwrap();
+        assert_eq!(err.status, "error");
+        assert_eq!(err.message.as_deref(), Some("timeout"));
+
+        assert!(parse_meter_quota_value(&json!({ "status": "unsupported" })).is_none());
     }
 }

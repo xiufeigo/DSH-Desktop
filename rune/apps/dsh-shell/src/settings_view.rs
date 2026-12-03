@@ -3,8 +3,8 @@
 
 use crate::net::{
     AccountStateDto, AgentPresetInfo, Cmd, ConfigurableProvider, CredentialStatus, DirPickerEntry,
-    DirPickerListing, DiscoveredModel, SettingsNamespaceView, SettingsSnapshot, derive_key_ref,
-    is_valid_credential_ref,
+    DirPickerListing, DiscoveredModel, MeterQuotaDto, SettingsNamespaceView, SettingsSnapshot,
+    derive_key_ref, is_valid_credential_ref,
 };
 use crate::right_sidebar::text_edit_from;
 use crate::theme::{
@@ -62,8 +62,31 @@ pub(crate) struct SettingsUiState {
     pub(crate) session_plugins_open: bool,
     pub(crate) global_plugins_open: bool,
     pub(crate) expanded_inventory_cards: HashSet<String>,
-    pub(crate) ext_cfg_open: bool,
-    pub(crate) ext_cfg_edits: HashMap<(String, String), TextEdit>,
+    pub(crate) plugin_sub_tab: String,
+    pub(crate) meter_providers: Option<Value>,
+    pub(crate) meter_balances: Vec<(String, MeterQuotaDto)>,
+    pub(crate) meter_op_msg: Option<(bool, String)>,
+    pub(crate) meter_cookie_edits: HashMap<String, TextEdit>,
+    pub(crate) meter_manual_open: HashSet<String>,
+    pub(crate) meter_login_phases: HashMap<String, (String, String)>,
+    pub(crate) meter_gw_sel: HashMap<String, String>,
+    pub(crate) remote_config: Option<Value>,
+    pub(crate) remote_status: Option<Value>,
+    pub(crate) remote_op_msg: Option<(bool, String)>,
+    pub(crate) remote_busy: bool,
+    pub(crate) remote_auto_start: bool,
+    pub(crate) remote_frp_enabled: bool,
+    pub(crate) remote_addr_edit: TextEdit,
+    pub(crate) remote_port_edit: TextEdit,
+    pub(crate) remote_name_edit: TextEdit,
+    pub(crate) remote_mode: String,
+    pub(crate) remote_entry_enabled: bool,
+    pub(crate) remote_entry_port_edit: TextEdit,
+    pub(crate) remote_auth_token_edit: TextEdit,
+    pub(crate) remote_visitor_key_edit: TextEdit,
+    pub(crate) remote_ca_edit: TextEdit,
+    pub(crate) remote_sni_edit: TextEdit,
+    pub(crate) remote_form_loaded: bool,
     pub(crate) perm_danger_confirm: bool,
     pub(crate) preset_expanded: Option<String>,
     pub(crate) preset_guide_open: Option<String>,
@@ -93,9 +116,35 @@ impl SettingsUiState {
             custom_api: "openai-completions".to_string(),
             session_plugins_open: true,
             global_plugins_open: false,
-            ext_cfg_open: true,
+            plugin_sub_tab: "inventory".to_string(),
+            remote_auto_start: true,
+            remote_mode: "xtcp".to_string(),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn populate_remote_from_json(&mut self, payload: &Value) {
+        if self.remote_form_loaded {
+            return;
+        }
+        let cfg = payload.get("config").unwrap_or(payload);
+        self.remote_auto_start = cfg.get("autoStart").and_then(Value::as_bool).unwrap_or(true);
+        let frp = cfg.get("frp").unwrap_or(&Value::Null);
+        self.remote_frp_enabled = frp.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+        self.remote_addr_edit = text_edit_from(frp.get("serverAddr").and_then(Value::as_str).unwrap_or(""));
+        let sp = frp.get("serverPort").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_default();
+        self.remote_port_edit = text_edit_from(&sp);
+        self.remote_name_edit = text_edit_from(frp.get("name").and_then(Value::as_str).unwrap_or("dsh-remote"));
+        self.remote_mode = frp.get("mode").and_then(Value::as_str).unwrap_or("xtcp").to_string();
+        self.remote_entry_enabled = frp.get("entryEnabled").and_then(Value::as_bool).unwrap_or(false);
+        let rp = frp.get("remotePort").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_default();
+        self.remote_entry_port_edit = text_edit_from(&rp);
+        let secrets = payload.get("secrets").unwrap_or(&Value::Null);
+        self.remote_auth_token_edit = text_edit_from(secrets.get("authToken").and_then(Value::as_str).unwrap_or(""));
+        self.remote_visitor_key_edit = text_edit_from(secrets.get("visitorKey").and_then(Value::as_str).unwrap_or(""));
+        self.remote_ca_edit = text_edit_from(frp.get("tlsTrustedCaFile").and_then(Value::as_str).unwrap_or(""));
+        self.remote_sni_edit = text_edit_from(frp.get("tlsServerName").and_then(Value::as_str).unwrap_or(""));
+        self.remote_form_loaded = true;
     }
 }
 
@@ -232,12 +281,16 @@ impl State {
         self.settings_ui.open_menu = None;
         self.settings_ui.status_notice = None;
         self.settings_ui.perm_danger_confirm = false;
+        self.settings_ui.remote_form_loaded = false;
+        self.settings_ui.meter_op_msg = None;
+        self.settings_ui.remote_op_msg = None;
         self.settings_ui.loading = self.settings_ui.snapshot.is_none();
         self.send(Cmd::FetchSettings);
         self.send(Cmd::ListConfigurableProviders);
         self.send(Cmd::FetchLlmProviders);
         self.send(Cmd::FetchAccountState);
         self.send(Cmd::FetchPluginsAll);
+        self.send(Cmd::FetchPluginTabsData);
     }
 
     pub(crate) fn open_dir_picker(&mut self, target: DirPickerTarget) {
@@ -3567,6 +3620,85 @@ fn render_plugins_settings_section(
         .color(d.tertiary),
     );
 
+    let has_meter = s.settings_ui.meter_providers.is_some()
+        || !s.settings_ui.meter_balances.is_empty()
+        || s.plugins_ui
+            .bundles
+            .as_ref()
+            .is_some_and(|bs| bs.iter().any(|b| b.installed && b.name == "dsh-meter"));
+    let has_remote = s.settings_ui.remote_config.is_some()
+        || s.settings_ui.remote_status.is_some()
+        || s.plugins_ui
+            .bundles
+            .as_ref()
+            .is_some_and(|bs| bs.iter().any(|b| b.installed && b.name.contains("dsh-remote")));
+
+    let mut sub_tab = s.settings_ui.plugin_sub_tab.as_str();
+    if (sub_tab == "meter" && !has_meter) || (sub_tab == "remote" && !has_remote) {
+        sub_tab = "inventory";
+    }
+
+    if has_meter || has_remote {
+        let mut tabs: Vec<(&str, String)> = vec![(
+            "inventory",
+            if en { "Plugin list" } else { "插件列表" }.to_string(),
+        )];
+        if has_meter {
+            tabs.push((
+                "meter",
+                if en { "Quota badge" } else { "额度徽章" }.to_string(),
+            ));
+        }
+        if has_remote {
+            tabs.push(("remote", "DSH Remote".to_string()));
+        }
+        let mut bar = row()
+            .w_full()
+            .role("tablist")
+            .gap(20.0)
+            .border_sides([0.0, 0.0, 0.5, 0.0], d.border_l2);
+        for (id, lbl) in tabs {
+            let active = sub_tab == id;
+            let id_owned = id.to_string();
+            bar = bar.child(
+                row()
+                    .key(format!("plug-tab-{id}"))
+                    .role("tab")
+                    .label(lbl.clone())
+                    .focusable(true)
+                    .pb(8.0)
+                    .center_y()
+                    .border_sides(
+                        [0.0, 0.0, if active { 2.0 } else { 0.0 }, 0.0],
+                        if active { d.text } else { Color::TRANSPARENT },
+                    )
+                    .child(
+                        text(lbl)
+                            .font(type_s14(if active { 500.0 } else { 400.0 }))
+                            .color(if active { d.text } else { d.tertiary }),
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.settings_ui.plugin_sub_tab = id_owned.clone();
+                        s.settings_ui.open_menu = None;
+                        if id_owned == "remote" {
+                            s.settings_ui.remote_form_loaded = false;
+                        }
+                        if id_owned == "meter" || id_owned == "remote" {
+                            s.send(Cmd::FetchPluginTabsData);
+                        }
+                    }),
+            );
+        }
+        c = c.child(bar);
+    }
+
+    if sub_tab == "meter" {
+        return c.child(render_meter_settings_tab(s, d, kit, popups, en)).into();
+    }
+    if sub_tab == "remote" {
+        return c.child(render_remote_settings_tab(s, d, kit, popups, en)).into();
+    }
+
     // Search input
     let q_raw = s.settings_ui.inventory_search_edit.text.trim().to_string();
     let q = q_raw.to_lowercase();
@@ -3781,14 +3913,71 @@ fn render_plugins_settings_section(
         .child(preset_switcher);
     sess_block = sess_block.child(sess_hdr).child(
         text(if en {
-            format!("Scoped per chat by Agent preset · {sess_count}")
+            "Scoped per chat by Agent preset"
         } else {
-            format!("由 Agent 预设按会话组成 · {sess_count} 个")
+            "由 Agent 预设按会话组成"
         })
         .font(type_xxs12(400.0))
         .color(d.tertiary)
         .pl(20.0),
     );
+    if !q.is_empty() {
+        let cur_sel = if !s.settings_ui.inventory_preset_id.is_empty() {
+            s.settings_ui.inventory_preset_id.clone()
+        } else {
+            inv.agent_presets
+                .iter()
+                .find(|p| p.is_default)
+                .map(|p| p.id.clone())
+                .unwrap_or_default()
+        };
+        let mut cross_hits: Vec<(String, String, usize)> = Vec::new();
+        for p in &inv.agent_presets {
+            if p.id == cur_sel {
+                continue;
+            }
+            let cnt = p
+                .rows
+                .iter()
+                .filter(|r| {
+                    let t = if !r.title.trim().is_empty() {
+                        r.title.as_str()
+                    } else {
+                        r.module_name.as_str()
+                    };
+                    t.to_lowercase().contains(&q)
+                        || r.module_name.to_lowercase().contains(&q)
+                        || r.description.to_lowercase().contains(&q)
+                })
+                .count();
+            if cnt > 0 {
+                let (pt, _) = preset_display_in(&p.id, &p.name, &s.locale);
+                cross_hits.push((p.id.clone(), pt, cnt));
+            }
+        }
+        if !cross_hits.is_empty() {
+            let mut jump_row = row().w_full().pl(20.0).gap(6.0).flex_wrap().center_y().child(
+                text(if en { "Matches in other presets:" } else { "其他预设命中：" })
+                    .font(type_xxs12(400.0))
+                    .color(d.tertiary),
+            );
+            for (pid, pt, cnt) in cross_hits {
+                let pid_o = pid.clone();
+                jump_row = jump_row.child(
+                    chip_btn(
+                        format!("inv-jump-{pid}"),
+                        format!("{pt} ({cnt})"),
+                        false,
+                        d,
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.settings_ui.inventory_preset_id = pid_o.clone();
+                    }),
+                );
+            }
+            sess_block = sess_block.child(jump_row);
+        }
+    }
     if sess_open && sess_count > 0 {
         sess_block = sess_block.child(render_inventory_grid(
             &session_cards,
@@ -3903,18 +4092,14 @@ fn render_plugins_settings_section(
         .child(
             text(if fail_count > 0 {
                 if en {
-                    format!(
-                        "Shared across system & all chats · {} · {} failed",
-                        global_cards.len(),
-                        fail_count
-                    )
+                    format!("Shared across system & all chats · {} failed", fail_count)
                 } else {
-                    format!("系统与所有会话共用 · {} 个 · {} 个失败", global_cards.len(), fail_count)
+                    format!("系统与所有会话共用 · {} 个失败", fail_count)
                 }
             } else if en {
-                format!("Shared across system & all chats · {}", global_cards.len())
+                "Shared across system & all chats".to_string()
             } else {
-                format!("系统与所有会话共用 · {} 个", global_cards.len())
+                "系统与所有会话共用".to_string()
             })
             .font(type_xxs12(400.0))
             .color(if fail_count > 0 { d.error } else { d.tertiary })
@@ -3930,386 +4115,1199 @@ fn render_plugins_settings_section(
     }
     c = c.child(global_block);
 
-    // Group 3: 扩展配置（Schemastery 动态渲染未在专用页面展示的已安装插件命名空间）
-    if let Some(ext_sec) = render_extension_namespaces_block(s, d, kit, popups, en) {
-        c = c.child(ext_sec);
-    }
-
     c.into()
 }
 
-fn schemastery_resolve<'a>(root: &'a Value, node: &'a Value) -> &'a Value {
-    if let Some(refs) = root.get("refs").and_then(Value::as_object) {
-        if let Some(id) = node.as_u64() {
-            let key = id.to_string();
-            if let Some(resolved) = refs.get(&key) {
-                return resolved;
+fn format_meter_balance_summary(dto: &MeterQuotaDto, en: bool) -> String {
+    if dto.status == "ok" {
+        let mut parts: Vec<String> = Vec::new();
+        for w in &dto.windows {
+            if let Some(pct) = w.percent {
+                let rem = (100.0 - pct).clamp(0.0, 100.0).round() as i64;
+                parts.push(format!("{} {rem}%", w.key));
+            } else if let Some(txt) = &w.text
+                && !txt.is_empty()
+            {
+                parts.push(txt.clone());
             }
-        } else if let Some(s) = node.as_str()
-            && let Some(resolved) = refs.get(s)
-        {
-            return resolved;
         }
-    }
-    node
-}
-
-fn schemastery_root_dict<'a>(schema: &'a Value) -> Option<(&'a Value, Vec<(String, &'a Value)>)> {
-    let cur = if let Some(uid) = schema.get("uid") {
-        schemastery_resolve(schema, uid)
+        if parts.is_empty() {
+            if en { "Connected".to_string() } else { "已连接".to_string() }
+        } else {
+            parts.join(" · ")
+        }
+    } else if dto.status == "no-credential" {
+        dto.message.clone().unwrap_or_else(|| {
+            if en { "Not bound".to_string() } else { "未绑定".to_string() }
+        })
     } else {
-        schema
-    };
-    let dict = cur.get("dict").and_then(Value::as_object)?;
-    let mut fields = Vec::new();
-    for (k, v) in dict {
-        fields.push((k.clone(), schemastery_resolve(schema, v)));
+        dto.message.clone().unwrap_or_else(|| {
+            if en { "Query failed".to_string() } else { "查询失败".to_string() }
+        })
     }
-    fields.sort_by(|a, b| a.0.cmp(&b.0));
-    Some((schema, fields))
 }
 
-fn ext_scalar_control(
-    s: &State,
-    ns: &str,
-    fk: &str,
-    val_str: &str,
-    is_num: bool,
-    en: bool,
-    d: Dsw,
-) -> El {
-    let fallback = text_edit_from(val_str);
-    let ekey = (ns.to_string(), fk.to_string());
-    let ed_ref = s.settings_ui.ext_cfg_edits.get(&ekey).unwrap_or(&fallback);
-    let ns_e = ns.to_string();
-    let fk_e = fk.to_string();
-    let val_seed = val_str.to_string();
-    let ns_save = ns.to_string();
-    let fk_save = fk.to_string();
-    let val_default = val_str.to_string();
-    row()
-        .gap(6.0)
-        .center_y()
-        .child(
-            row()
-                .w(180.0)
-                .h(32.0)
-                .px(10.0)
-                .radius(10.0)
-                .center_y()
-                .fill(d.layer_1)
-                .border(0.5, d.border_l4)
-                .child(
-                    text_input(ed_ref, type_xxs12(400.0))
-                        .key(format!("ext-inp-{ns}-{fk}"))
-                        .label(fk)
-                        .single_line()
-                        .color(d.text)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .on_edit(move |s: &mut State| {
-                            s.settings_ui
-                                .ext_cfg_edits
-                                .entry((ns_e.clone(), fk_e.clone()))
-                                .or_insert_with(|| text_edit_from(&val_seed))
-                        }),
-                ),
-        )
-        .child(
-            chip_btn(
-                format!("ext-save-{ns}-{fk}"),
-                if en { "Save" } else { "保存" }.into(),
-                false,
-                d,
-            )
-            .on_press(move |s: &mut State| {
-                let raw = s
-                    .settings_ui
-                    .ext_cfg_edits
-                    .get(&(ns_save.clone(), fk_save.clone()))
-                    .map(|e| e.text.trim().to_string())
-                    .unwrap_or_else(|| val_default.clone());
-                let v_json = if is_num {
-                    if let Ok(i) = raw.parse::<i64>() {
-                        json!(i)
-                    } else if let Ok(f) = raw.parse::<f64>() {
-                        json!(f)
-                    } else {
-                        return;
-                    }
-                } else {
-                    json!(raw)
-                };
-                s.mutate_host_setting(
-                    &ns_save,
-                    json!([{"op": "set", "path": [fk_save.clone()], "value": v_json}]),
-                );
-            }),
-        )
-        .into()
+fn meter_login_phase_text(phase: &str, msg: &str, en: bool) -> String {
+    match phase {
+        "starting" => if en { "Starting browser…".into() } else { "正在打开浏览器…".into() },
+        "checking" => if en { "Checking saved sign-in…".into() } else { "正在检查已保存的登录状态…".into() },
+        "waiting" => if en { "Waiting for sign-in in browser…".into() } else { "请在打开的浏览器中完成登录…".into() },
+        "verifying" => if en { "Verifying console sign-in…".into() } else { "正在验证控制台登录状态…".into() },
+        "bound" => if en { "Bound".into() } else { "绑定成功".into() },
+        "timeout" => if en { "Timed out — try again".into() } else { "登录超时，请重试".into() },
+        "error" => {
+            if msg.is_empty() {
+                if en { "Automatic binding failed".into() } else { "自动绑定失败".into() }
+            } else {
+                msg.to_string()
+            }
+        }
+        "cancelled" => if en { "Cancelled".into() } else { "已取消".into() },
+        _ => msg.to_string(),
+    }
 }
 
-fn render_extension_namespaces_block(
+fn render_meter_settings_tab(
     s: &State,
     d: Dsw,
     kit: &rune_kit::Kit,
     popups: &mut Vec<El>,
     en: bool,
-) -> Option<El> {
-    let snap = s.settings_ui.snapshot.as_ref()?;
-    const CORE_NS: &[&str] = &[
-        "ui-locale",
-        "ui-theme",
-        "ui-chat",
-        "ui-conversation",
-        "ui-settings",
-        "ui-shortcuts",
-        "llm-pi-ai",
-        "llm-deepseek",
-        "llm-deepseek-account",
-        "llm",
-        "agent-preset",
-        "permission",
-        "permission-presets",
-        "tool-bash",
-        "tool-pwsh",
-        "pwsh-sandbox",
-        "shell",
-        "agent-loop",
-        "subagent",
-        "web-search-deepseek",
-        "session-log",
-        "account",
-    ];
-    let mut extras: Vec<&SettingsNamespaceView> = snap
-        .namespaces
-        .values()
-        .filter(|n| !CORE_NS.contains(&n.ns.as_str()))
-        .filter(|n| {
-            schemastery_root_dict(&n.schema).is_some_and(|(_, f)| !f.is_empty())
-                || n.value.as_object().is_some_and(|o| {
-                    o.values()
-                        .any(|v| v.is_boolean() || v.is_string() || v.is_number())
-                })
-        })
-        .collect();
-    if extras.is_empty() {
-        return None;
-    }
-    extras.sort_by(|a, b| a.ns.cmp(&b.ns));
+) -> El {
+    let mut root = col().w_full().pt(4.0).gap(16.0);
 
-    let open = s.settings_ui.ext_cfg_open;
-    let mut block = col()
-        .w_full()
-        .pt(14.0)
-        .gap(10.0)
-        .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l2)
-        .child(
+    if let Some((ok, msg)) = &s.settings_ui.meter_op_msg {
+        root = root.child(
             row()
-                .key("inv-group-ext-cfg")
-                .role("button")
-                .label(if en { "Toggle extension settings" } else { "展开或收起扩展配置" })
-                .focusable(true)
-                .gap(8.0)
-                .center_y()
-                .hover_fill(d.hover)
-                .radius(8.0)
-                .px(4.0)
-                .py(4.0)
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(10.0)
+                .fill(if *ok { d.layer_2 } else { d.error_bg })
+                .border(0.5, if *ok { d.border_l3 } else { d.error })
                 .child(
-                    icon(
-                        if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT },
-                        12.0,
-                    )
-                    .color(d.secondary),
-                )
-                .child(
-                    text(if en { "Extension settings" } else { "扩展配置" })
-                        .font(type_s14(500.0))
-                        .color(d.text),
-                )
-                .on_press(|s: &mut State| {
-                    s.settings_ui.ext_cfg_open = !s.settings_ui.ext_cfg_open;
-                }),
-        )
-        .child(
-            text(if en {
-                format!("Installed plugin namespaces · {}", extras.len())
-            } else {
-                format!("已安装扩展插件配置 · {} 个", extras.len())
-            })
-            .font(type_xxs12(400.0))
-            .color(d.tertiary)
-            .pl(20.0),
+                    text(msg.clone())
+                        .font(type_xxs12(400.0))
+                        .color(if *ok { d.text } else { d.error })
+                        .wrap(),
+                ),
         );
-
-    if !open {
-        return Some(block.into());
     }
 
-    for nview in extras {
-        let mut card = col()
-            .key(format!("ext-ns-{}", nview.ns))
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(10.0)
-            .radius(16.0)
-            .fill(d.layer_2)
-            .border(0.5, d.border_l3)
-            .child(
-                text(nview.ns.clone())
-                    .font(type_s14(600.0))
-                    .color(d.text),
-            );
+    let providers_arr = s
+        .settings_ui
+        .meter_providers
+        .as_ref()
+        .and_then(|v| v.get("providers"))
+        .and_then(Value::as_array);
 
-        if let Some((root_schema, fields)) = schemastery_root_dict(&nview.schema) {
-            for (fk, fnode) in fields {
-                let ftype = fnode.get("type").and_then(Value::as_str).unwrap_or("");
-                let meta = fnode.get("meta");
-                let desc = meta.and_then(|m| m.get("description")).and_then(Value::as_str);
-                let val_opt = nview
-                    .value
-                    .as_object()
-                    .and_then(|o| o.get(&fk))
-                    .or_else(|| meta.and_then(|m| m.get("default")));
+    // 1. Console plans (StepFun / MiMo)
+    let all_plans = [
+        (
+            "stepfun",
+            if en { "StepFun console" } else { "阶跃星辰控制台 (StepFun)" },
+            "https://platform.stepfun.com/interface-key",
+            "session=...",
+        ),
+        (
+            "mimo",
+            if en { "Xiaomi MiMo console" } else { "小米 MiMo 控制台" },
+            "https://platform.xiaomimimo.com",
+            "serviceToken=...",
+        ),
+    ];
+    let served_plans: Vec<_> = if let Some(list) = providers_arr {
+        all_plans
+            .iter()
+            .filter(|(fam, _, _, _)| {
+                list.iter()
+                    .any(|p| p.get("family").and_then(Value::as_str) == Some(*fam))
+            })
+            .copied()
+            .collect()
+    } else {
+        all_plans.to_vec()
+    };
 
-                let union_opts: Option<Vec<(String, String)>> = if ftype == "union" {
-                    fnode.get("list").and_then(Value::as_array).map(|arr| {
-                        arr.iter()
-                            .filter_map(|item| {
-                                let rn = schemastery_resolve(root_schema, item);
-                                if rn.get("type").and_then(Value::as_str) == Some("const") {
-                                    let v_str = rn
-                                        .get("value")
-                                        .and_then(|v| {
-                                            v.as_str()
-                                                .map(str::to_string)
-                                                .or_else(|| v.as_i64().map(|n| n.to_string()))
-                                        })?;
-                                    let lbl = rn
-                                        .get("meta")
-                                        .and_then(|m| m.get("description"))
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| v_str.clone());
-                                    Some((v_str, lbl))
+    if !served_plans.is_empty() {
+        root = root.child(
+            text(if en {
+                "Console plans (one-click browser bind)"
+            } else {
+                "控制台套餐（浏览器登录自动绑定）"
+            })
+            .font(type_s14(500.0))
+            .color(d.text),
+        );
+        for (fam, title, login_url, ph) in served_plans {
+            let fam_s = fam.to_string();
+            let balance_opt = s
+                .settings_ui
+                .meter_balances
+                .iter()
+                .find(|(k, _)| k == fam)
+                .map(|(_, b)| b);
+            let prov_has_cred = providers_arr
+                .and_then(|l| {
+                    l.iter()
+                        .find(|p| p.get("family").and_then(Value::as_str) == Some(fam))
+                })
+                .and_then(|p| p.get("hasCredential").and_then(Value::as_bool));
+            let status_txt = if let Some(b) = balance_opt {
+                format_meter_balance_summary(b, en)
+            } else if prov_has_cred == Some(true) {
+                if en { "Connected".to_string() } else { "已绑定".to_string() }
+            } else {
+                if en { "Not bound".to_string() } else { "未绑定".to_string() }
+            };
+            let phase_info = s.settings_ui.meter_login_phases.get(fam);
+            let login_active = phase_info.is_some_and(|(ph_s, _)| {
+                matches!(ph_s.as_str(), "starting" | "checking" | "waiting" | "verifying")
+            });
+            let manual_open = s.settings_ui.meter_manual_open.contains(fam);
+            let cookie_fb = TextEdit::default();
+            let cookie_ed = s
+                .settings_ui
+                .meter_cookie_edits
+                .get(fam)
+                .unwrap_or(&cookie_fb);
+
+            let mut card = col()
+                .key(format!("meter-console-{fam}"))
+                .w_full()
+                .px(14.0)
+                .py(14.0)
+                .gap(10.0)
+                .radius(14.0)
+                .fill(d.layer_2)
+                .border(0.5, d.border_l3)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(text(title).font(type_s14(500.0)).color(d.text))
+                        .child(spacer())
+                        .child(
+                            text(status_txt)
+                                .font(type_xxs12(400.0))
+                                .color(if balance_opt.is_some_and(|b| b.status == "ok") || prov_has_cred == Some(true) {
+                                    d.success
                                 } else {
-                                    None
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                } else {
-                    None
-                };
+                                    d.tertiary
+                                }),
+                        ),
+                );
 
-                if ftype == "boolean" || val_opt.is_some_and(Value::is_boolean) {
-                    let cur_on = val_opt.and_then(Value::as_bool).unwrap_or(false);
-                    let ns_o = nview.ns.clone();
-                    let fk_o = fk.clone();
-                    let ctrl = toggle_switch(
-                        &format!("ext-tog-{}-{fk}", nview.ns),
-                        &fk,
-                        cur_on,
+            if let Some((ph_s, ph_msg)) = phase_info
+                && !ph_s.is_empty()
+                && ph_s != "idle"
+            {
+                let txt = meter_login_phase_text(ph_s, ph_msg, en);
+                card = card.child(
+                    text(txt)
+                        .font(type_xxs12(400.0))
+                        .color(if ph_s == "bound" {
+                            d.success
+                        } else if ph_s == "error" || ph_s == "timeout" {
+                            d.error
+                        } else {
+                            d.secondary
+                        })
+                        .wrap(),
+                );
+            }
+
+            let fam_start = fam_s.clone();
+            let fam_cancel = fam_s.clone();
+            let fam_edge = fam_s.clone();
+            let fam_man = fam_s.clone();
+            let mut btns = row().w_full().gap(8.0).flex_wrap().center_y();
+            if login_active {
+                btns = btns.child(
+                    chip_btn(
+                        format!("meter-cancel-{fam}"),
+                        if en { "Cancel login" } else { "取消绑定" }.into(),
+                        false,
                         d,
                     )
                     .on_press(move |s: &mut State| {
-                        s.mutate_host_setting(
-                            &ns_o,
-                            json!([{"op": "set", "path": [fk_o.clone()], "value": !cur_on}]),
-                        );
+                        s.send(Cmd::MeterCancelLogin {
+                            family: fam_cancel.clone(),
+                        });
+                    }),
+                );
+            } else {
+                btns = btns.child(
+                    chip_btn(
+                        format!("meter-auto-{fam}"),
+                        if en {
+                            "Open browser & bind"
+                        } else {
+                            "打开浏览器并自动绑定"
+                        }
+                        .into(),
+                        true,
+                        d,
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.send(Cmd::MeterStartLogin {
+                            family: fam_start.clone(),
+                        });
+                    }),
+                );
+            }
+            btns = btns
+                .child(
+                    chip_btn(
+                        format!("meter-edge-{fam}"),
+                        if en { "Sync from Edge" } else { "从 Edge 同步" }.into(),
+                        false,
+                        d,
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.send(Cmd::MeterSyncEdge {
+                            family: fam_edge.clone(),
+                        });
+                    }),
+                )
+                .child(
+                    chip_btn(
+                        format!("meter-man-tog-{fam}"),
+                        if manual_open {
+                            if en { "Hide manual cookie" } else { "收起手动粘贴" }
+                        } else if en {
+                            "Paste cookie manually"
+                        } else {
+                            "手动粘贴 Cookie"
+                        }
+                        .into(),
+                        false,
+                        d,
+                    )
+                    .on_press(move |s: &mut State| {
+                        if s.settings_ui.meter_manual_open.contains(&fam_man) {
+                            s.settings_ui.meter_manual_open.remove(&fam_man);
+                        } else {
+                            s.settings_ui.meter_manual_open.insert(fam_man.clone());
+                        }
+                    }),
+                );
+            card = card.child(btns);
+
+            if manual_open {
+                let fam_ed = fam_s.clone();
+                let fam_save = fam_s.clone();
+                let url_o = login_url.to_string();
+                card = card.child(
+                    col()
+                        .w_full()
+                        .pt(8.0)
+                        .gap(8.0)
+                        .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l2)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    row()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .h(34.0)
+                                        .px(10.0)
+                                        .radius(10.0)
+                                        .center_y()
+                                        .fill(d.layer_1)
+                                        .border(0.5, d.border_l4)
+                                        .child(
+                                            text_input(cookie_ed, type_xxs12(400.0))
+                                                .key(format!("meter-cookie-{fam}"))
+                                                .label(format!("{title} Cookie"))
+                                                .single_line()
+                                                .color(d.text)
+                                                .placeholder(ph, d.caption)
+                                                .grow(1.0)
+                                                .min_w(0.0)
+                                                .on_edit(move |s: &mut State| {
+                                                    s.settings_ui
+                                                        .meter_cookie_edits
+                                                        .entry(fam_ed.clone())
+                                                        .or_default()
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    chip_btn(
+                                        format!("meter-save-{fam}"),
+                                        if en { "Save" } else { "保存" }.into(),
+                                        true,
+                                        d,
+                                    )
+                                    .on_press(move |s: &mut State| {
+                                        let cookie = s
+                                            .settings_ui
+                                            .meter_cookie_edits
+                                            .get(&fam_save)
+                                            .map(|e| e.text.trim().to_string())
+                                            .unwrap_or_default();
+                                        if !cookie.is_empty() {
+                                            s.send(Cmd::MeterSaveSetup {
+                                                family: fam_save.clone(),
+                                                cookie,
+                                            });
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    chip_btn(
+                                        format!("meter-open-url-{fam}"),
+                                        if en { "Open console" } else { "打开控制台" }.into(),
+                                        false,
+                                        d,
+                                    )
+                                    .on_press(move |_: &mut State| {
+                                        open_in_browser(&url_o);
+                                    }),
+                                ),
+                        ),
+                );
+            }
+            root = root.child(card);
+        }
+    }
+
+    // 2. Self-hosted gateways (Sub2API / New API)
+    let empty_vec: Vec<Value> = Vec::new();
+    let p_slice: &[Value] = providers_arr.map(Vec::as_slice).unwrap_or(&empty_vec);
+    root = root.child(
+        row()
+            .w_full()
+            .pt(6.0)
+            .center_y()
+            .child(
+                text(if en {
+                    "Self-hosted gateways & aggregators"
+                } else {
+                    "自建网关与聚合站"
+                })
+                .font(type_s14(500.0))
+                .color(d.text),
+            )
+            .child(spacer())
+            .child(
+                chip_btn(
+                    "meter-gw-rescan".into(),
+                    if en { "Rescan" } else { "重新扫描" }.into(),
+                    false,
+                    d,
+                )
+                .on_press(|s: &mut State| {
+                    s.send(Cmd::MeterGatewayAction {
+                        payload: json!({"action": "reset-suppressed"}),
                     });
-                    card = card.child(flat_divider_row(&fk, desc, ctrl, true, d));
-                } else if let Some(opts) = union_opts.filter(|o| !o.is_empty()) {
-                    let cur_v = val_opt
-                        .and_then(|v| {
-                            v.as_str()
-                                .map(str::to_string)
-                                .or_else(|| v.as_i64().map(|n| n.to_string()))
-                        })
-                        .unwrap_or_else(|| opts[0].0.clone());
-                    let cur_lbl = opts
-                        .iter()
-                        .find(|(v, _)| v == &cur_v)
-                        .map(|(_, l)| l.clone())
-                        .unwrap_or_else(|| cur_v.clone());
-                    let menu_id = format!("ext-menu-{}-{fk}", nview.ns);
-                    let ns_o = nview.ns.clone();
-                    let fk_o = fk.clone();
-                    let ctrl = selector_pill_menu(
+                }),
+            ),
+    );
+    for (fam, title, desc) in [
+        (
+            "sub2api",
+            "Sub2API",
+            if en {
+                "Quota lookup for Sub2API gateway providers"
+            } else {
+                "支持 Sub2API 聚合网关站点配额查询"
+            },
+        ),
+        (
+            "new-api",
+            "New API",
+            if en {
+                "Quota lookup for New API / One API gateway providers"
+            } else {
+                "支持 New API / One API 聚合站配额查询"
+            },
+        ),
+    ] {
+        let matched: Vec<&Value> = p_slice
+            .iter()
+            .filter(|p| p.get("family").and_then(Value::as_str) == Some(fam))
+            .collect();
+        let candidates: Vec<(String, String)> = p_slice
+            .iter()
+            .filter(|p| {
+                p.get("family").and_then(Value::as_str) != Some(fam)
+                    && !p.get("builtin").and_then(Value::as_bool).unwrap_or(false)
+            })
+            .filter_map(|p| {
+                let id = p.get("id").and_then(Value::as_str)?;
+                let url = p.get("baseURL").and_then(Value::as_str).unwrap_or("");
+                let lbl = if url.is_empty() {
+                    id.to_string()
+                } else {
+                    format!("{id} ({url})")
+                };
+                Some((id.to_string(), lbl))
+            })
+            .collect();
+        let mut gw_card = col()
+            .key(format!("meter-gw-{fam}"))
+            .w_full()
+            .px(14.0)
+            .py(14.0)
+            .gap(8.0)
+            .radius(14.0)
+            .fill(d.layer_2)
+            .border(0.5, d.border_l3)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(text(title).font(type_s14(500.0)).color(d.text))
+                    .child(spacer())
+                    .child(
+                        text(format!("{}", matched.len()))
+                            .font(type_xxs12(400.0))
+                            .color(d.tertiary),
+                    ),
+            )
+            .child(text(desc).font(type_xxs12(400.0)).color(d.tertiary).wrap());
+
+        if matched.is_empty() {
+            gw_card = gw_card.child(
+                text(if en {
+                    "No providers bound yet"
+                } else {
+                    "尚未绑定提供商"
+                })
+                .font(type_xxs12(400.0))
+                .color(d.caption),
+            );
+        } else {
+            for item in matched {
+                let pid = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                let burl = item.get("baseURL").and_then(Value::as_str).unwrap_or("");
+                let source = item.get("source").and_then(Value::as_str).unwrap_or("").to_string();
+                let pid_rm = pid.clone();
+                gw_card = gw_card.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(if burl.is_empty() {
+                                pid.clone()
+                            } else {
+                                format!("{pid} · {burl}")
+                            })
+                            .font(type_xxs12(400.0))
+                            .color(d.text)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                        )
+                        .child(
+                            chip_btn(
+                                format!("meter-gw-rm-{fam}-{pid}"),
+                                if en { "Remove" } else { "解绑" }.into(),
+                                false,
+                                d,
+                            )
+                            .on_press(move |s: &mut State| {
+                                let fam_v = if source == "manual" {
+                                    Value::Null
+                                } else {
+                                    json!("none")
+                                };
+                                s.send(Cmd::MeterGatewayAction {
+                                    payload: json!({
+                                        "provider": pid_rm.clone(),
+                                        "family": fam_v,
+                                    }),
+                                });
+                            }),
+                        ),
+                );
+            }
+        }
+
+        if !candidates.is_empty() {
+            let sel = s
+                .settings_ui
+                .meter_gw_sel
+                .get(fam)
+                .filter(|id| candidates.iter().any(|(cid, _)| cid == *id))
+                .cloned()
+                .unwrap_or_else(|| candidates[0].0.clone());
+            let sel_lbl = candidates
+                .iter()
+                .find(|(cid, _)| cid == &sel)
+                .map(|(_, l)| l.clone())
+                .unwrap_or_else(|| sel.clone());
+            let fam_pick = fam.to_string();
+            let fam_add = fam.to_string();
+            let sel_add = sel.clone();
+            let menu_id = format!("meter-gw-sel-{fam}");
+            gw_card = gw_card.child(
+                row()
+                    .w_full()
+                    .pt(4.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(selector_pill_menu(
                         &menu_id,
-                        &fk,
-                        cur_lbl,
-                        opts,
-                        cur_v,
+                        title,
+                        sel_lbl,
+                        candidates,
+                        sel,
                         s.settings_ui.open_menu.as_deref() == Some(menu_id.as_str()),
                         move |s, picked| {
-                            s.mutate_host_setting(
-                                &ns_o,
-                                json!([{"op": "set", "path": [fk_o.clone()], "value": picked}]),
-                            );
+                            s.settings_ui.meter_gw_sel.insert(fam_pick.clone(), picked);
                         },
                         d,
                         kit,
                         popups,
-                    );
-                    card = card.child(flat_divider_row(&fk, desc, ctrl, true, d));
-                } else if matches!(ftype, "string" | "number" | "natural")
-                    || val_opt.is_some_and(|v| v.is_string() || v.is_number())
-                {
-                    let is_num = matches!(ftype, "number" | "natural")
-                        || val_opt.is_some_and(Value::is_number);
-                    let val_str = val_opt
-                        .map(|v| match v {
-                            Value::String(st) => st.clone(),
-                            Value::Number(nu) => nu.to_string(),
-                            _ => String::new(),
-                        })
-                        .unwrap_or_default();
-                    let ctrl = ext_scalar_control(s, &nview.ns, &fk, &val_str, is_num, en, d);
-                    card = card.child(flat_divider_row(&fk, desc, ctrl, true, d));
-                }
-            }
-        } else if let Some(obj) = nview.value.as_object() {
-            let mut entries: Vec<(&String, &Value)> = obj
-                .iter()
-                .filter(|(_, v)| v.is_boolean() || v.is_string() || v.is_number())
-                .collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
-            for (fk, val) in entries {
-                if let Some(cur_on) = val.as_bool() {
-                    let ns_o = nview.ns.clone();
-                    let fk_o = fk.clone();
-                    let ctrl = toggle_switch(
-                        &format!("ext-tog-{}-{fk}", nview.ns),
-                        fk,
-                        cur_on,
-                        d,
-                    )
-                    .on_press(move |s: &mut State| {
-                        s.mutate_host_setting(
-                            &ns_o,
-                            json!([{"op": "set", "path": [fk_o.clone()], "value": !cur_on}]),
-                        );
-                    });
-                    card = card.child(flat_divider_row(fk, None, ctrl, true, d));
-                } else if val.is_string() || val.is_number() {
-                    let is_num = val.is_number();
-                    let val_str = match val {
-                        Value::String(st) => st.clone(),
-                        Value::Number(nu) => nu.to_string(),
-                        _ => String::new(),
-                    };
-                    let ctrl = ext_scalar_control(s, &nview.ns, fk, &val_str, is_num, en, d);
-                    card = card.child(flat_divider_row(fk, None, ctrl, true, d));
-                }
-            }
+                    ))
+                    .child(
+                        chip_btn(
+                            format!("meter-gw-add-{fam}"),
+                            if en { "Add" } else { "添加" }.into(),
+                            false,
+                            d,
+                        )
+                        .on_press(move |s: &mut State| {
+                            s.send(Cmd::MeterGatewayAction {
+                                payload: json!({
+                                    "provider": sel_add.clone(),
+                                    "family": fam_add.clone(),
+                                }),
+                            });
+                        }),
+                    ),
+            );
         }
-        block = block.child(card);
+        root = root.child(gw_card);
     }
 
-    Some(block.into())
+    // 3. Official DeepSeek balances
+    root = root.child(
+        row()
+            .w_full()
+            .pt(6.0)
+            .center_y()
+            .child(
+                text(if en {
+                    "Official DeepSeek balances"
+                } else {
+                    "DeepSeek 官方余额"
+                })
+                .font(type_s14(500.0))
+                .color(d.text),
+            )
+            .child(spacer())
+            .child(
+                chip_btn(
+                    "meter-bal-refresh".into(),
+                    if en { "Refresh" } else { "刷新" }.into(),
+                    false,
+                    d,
+                )
+                .on_press(|s: &mut State| {
+                    s.send(Cmd::FetchPluginTabsData);
+                }),
+            ),
+    );
+    for (fam, title) in [
+        (
+            "deepseek-account",
+            if en { "DeepSeek account" } else { "DeepSeek 账号" },
+        ),
+        (
+            "deepseek-official",
+            if en { "DeepSeek official API" } else { "DeepSeek 官方" },
+        ),
+    ] {
+        let dto = s
+            .settings_ui
+            .meter_balances
+            .iter()
+            .find(|(k, _)| k == fam)
+            .map(|(_, b)| b);
+        let sum = dto
+            .map(|b| format_meter_balance_summary(b, en))
+            .unwrap_or_else(|| {
+                if en { "Loading…".to_string() } else { "加载中…".to_string() }
+            });
+        let is_ok = dto.is_some_and(|b| b.status == "ok");
+        root = root.child(
+            row()
+                .key(format!("meter-bal-{fam}"))
+                .w_full()
+                .px(12.0)
+                .py(12.0)
+                .radius(12.0)
+                .fill(d.layer_2)
+                .border(0.5, d.border_l3)
+                .center_y()
+                .child(text(title).font(type_s14(500.0)).color(d.text))
+                .child(spacer())
+                .child(
+                    text(sum)
+                        .font(type_xxs12(400.0))
+                        .color(if is_ok { d.success } else { d.tertiary }),
+                ),
+        );
+    }
+
+    root.into()
+}
+
+fn remote_text_field<F>(
+    key_id: &str,
+    label: &str,
+    ph: &str,
+    hint: Option<&str>,
+    ed: &TextEdit,
+    on_edit: F,
+    d: Dsw,
+) -> El
+where
+    F: Fn(&mut State) -> &mut TextEdit + 'static,
+{
+    let mut box_col = col()
+        .w_full()
+        .gap(6.0)
+        .child(text(label.to_string()).font(type_xxs12(500.0)).color(d.text))
+        .child(
+            row()
+                .w_full()
+                .h(36.0)
+                .px(12.0)
+                .radius(10.0)
+                .center_y()
+                .fill(d.layer_1)
+                .border(0.5, d.border_l4)
+                .child(
+                    text_input(ed, type_xs13(400.0))
+                        .key(key_id.to_string())
+                        .label(label.to_string())
+                        .single_line()
+                        .color(d.text)
+                        .placeholder(ph, d.caption)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_edit(on_edit),
+                ),
+        );
+    if let Some(h) = hint
+        && !h.is_empty()
+    {
+        box_col = box_col.child(text(h.to_string()).font(type_t11(400.0)).color(d.tertiary).wrap());
+    }
+    box_col.into()
+}
+
+fn render_remote_settings_tab(
+    s: &State,
+    d: Dsw,
+    kit: &rune_kit::Kit,
+    popups: &mut Vec<El>,
+    en: bool,
+) -> El {
+    let mut root = col().w_full().pt(4.0).gap(12.0);
+    let st = s.settings_ui.remote_status.as_ref();
+    let gw_running = st
+        .and_then(|v| v.get("gatewayRunning"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let dev_cnt = st
+        .and_then(|v| v.get("deviceCount"))
+        .and_then(Value::as_u64)
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let last_err = st
+        .and_then(|v| v.get("gatewayLastError"))
+        .and_then(Value::as_str)
+        .filter(|e| !e.is_empty());
+
+    root = root.child(
+        row()
+            .w_full()
+            .px(14.0)
+            .py(14.0)
+            .radius(14.0)
+            .fill(d.layer_2)
+            .border(0.5, d.border_l3)
+            .gap(12.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .child(text("DSH Remote").font(type_s14(600.0)).color(d.text))
+                    .child(
+                        text(if en {
+                            "Remote mobile access to local DSH over xtcp + stcp tunnel or public entry port."
+                        } else {
+                            "手机远程访问本机 DSH：支持 xtcp + stcp 访客通道，并可启用公网端口。"
+                        })
+                        .font(type_xxs12(400.0))
+                        .color(d.tertiary)
+                        .wrap(),
+                    ),
+            )
+            .child(
+                row()
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(999.0)
+                    .fill(d.module_platform)
+                    .gap(6.0)
+                    .center_y()
+                    .child(el().w(7.0).h(7.0).radius(4.0).fill(if gw_running {
+                        d.success
+                    } else {
+                        d.tertiary
+                    }))
+                    .child(
+                        text(if gw_running {
+                            if en {
+                                format!("Running · {dev_cnt} devices")
+                            } else {
+                                format!("运行中 · {dev_cnt} 台设备")
+                            }
+                        } else if en {
+                            "Stopped".to_string()
+                        } else {
+                            "网关未运行".to_string()
+                        })
+                        .font(type_xxs12(400.0))
+                        .color(d.text),
+                    ),
+            ),
+    );
+
+    if let Some(err) = last_err {
+        root = root.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(10.0)
+                .fill(d.error_bg)
+                .child(
+                    text(if en {
+                        format!("Last gateway start failed: {err}")
+                    } else {
+                        format!("上次启动网关失败：{err}")
+                    })
+                    .font(type_xxs12(400.0))
+                    .color(d.error)
+                    .wrap(),
+                ),
+        );
+    }
+
+    if let Some((ok, msg)) = &s.settings_ui.remote_op_msg {
+        root = root.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(10.0)
+                .fill(if *ok { d.layer_2 } else { d.error_bg })
+                .border(0.5, if *ok { d.border_l3 } else { d.error })
+                .child(
+                    text(msg.clone())
+                        .font(type_xxs12(400.0))
+                        .color(if *ok { d.text } else { d.error })
+                        .wrap(),
+                ),
+        );
+    }
+
+    root = root.child(flat_divider_row(
+        if en {
+            "Auto-start gateway on DSH launch"
+        } else {
+            "DSH 启动时自动拉起网关"
+        },
+        None,
+        toggle_switch(
+            "remote-auto-start",
+            if en {
+                "Auto-start gateway on DSH launch"
+            } else {
+                "DSH 启动时自动拉起网关"
+            },
+            s.settings_ui.remote_auto_start,
+            d,
+        )
+        .on_press(|s: &mut State| {
+            s.settings_ui.remote_auto_start = !s.settings_ui.remote_auto_start;
+        }),
+        true,
+        d,
+    ));
+
+    root = root.child(flat_divider_row(
+        if en { "Enable frp tunnel" } else { "启用 frp 隧道" },
+        Some(if en {
+            "Requires frps on VPS; connects with visitor key."
+        } else {
+            "需要 VPS 上已部署 frps；手机凭访客密钥连入，无需扫码"
+        }),
+        toggle_switch(
+            "remote-frp-enabled",
+            if en { "Enable frp tunnel" } else { "启用 frp 隧道" },
+            s.settings_ui.remote_frp_enabled,
+            d,
+        )
+        .on_press(|s: &mut State| {
+            s.settings_ui.remote_frp_enabled = !s.settings_ui.remote_frp_enabled;
+        }),
+        s.settings_ui.remote_frp_enabled,
+        d,
+    ));
+
+    if s.settings_ui.remote_frp_enabled {
+        let mode_opts = vec![
+            (
+                "xtcp".to_string(),
+                if en {
+                    "P2P first, relay fallback".to_string()
+                } else {
+                    "打洞优先，失败中转".to_string()
+                },
+            ),
+            (
+                "stcp".to_string(),
+                if en {
+                    "Visitor relay".to_string()
+                } else {
+                    "访客中转".to_string()
+                },
+            ),
+            (
+                "entry".to_string(),
+                if en {
+                    "Public entry only".to_string()
+                } else {
+                    "仅公网入口".to_string()
+                },
+            ),
+        ];
+        let mode_lbl = mode_opts
+            .iter()
+            .find(|(id, _)| id == &s.settings_ui.remote_mode)
+            .map(|(_, l)| l.clone())
+            .unwrap_or_else(|| s.settings_ui.remote_mode.clone());
+        let expects_entry =
+            s.settings_ui.remote_mode == "entry" || s.settings_ui.remote_entry_enabled;
+
+        let mut fields = col()
+            .w_full()
+            .px(14.0)
+            .py(14.0)
+            .gap(12.0)
+            .radius(14.0)
+            .fill(d.layer_2)
+            .border(0.5, d.border_l3)
+            .child(remote_text_field(
+                "remote-addr-inp",
+                if en { "VPS address" } else { "VPS 地址" },
+                if en { "e.g. 1.2.3.4" } else { "例如 1.2.3.4" },
+                None,
+                &s.settings_ui.remote_addr_edit,
+                |s| &mut s.settings_ui.remote_addr_edit,
+                d,
+            ))
+            .child(remote_text_field(
+                "remote-port-inp",
+                if en { "Control port" } else { "控制端口" },
+                "7000",
+                Some(if en {
+                    "Must match bindPort in frps.toml."
+                } else {
+                    "必须与 VPS frps.toml 的 bindPort 一致"
+                }),
+                &s.settings_ui.remote_port_edit,
+                |s| &mut s.settings_ui.remote_port_edit,
+                d,
+            ))
+            .child(remote_text_field(
+                "remote-name-inp",
+                if en { "Tunnel name" } else { "隧道名" },
+                "dsh-remote",
+                None,
+                &s.settings_ui.remote_name_edit,
+                |s| &mut s.settings_ui.remote_name_edit,
+                d,
+            ))
+            .child(flat_divider_row(
+                if en { "Tunnel mode" } else { "隧道模式" },
+                None,
+                selector_pill_menu(
+                    "remote-mode-menu",
+                    if en { "Tunnel mode" } else { "隧道模式" },
+                    mode_lbl,
+                    mode_opts,
+                    s.settings_ui.remote_mode.clone(),
+                    s.settings_ui.open_menu.as_deref() == Some("remote-mode-menu"),
+                    |s, picked| s.settings_ui.remote_mode = picked,
+                    d,
+                    kit,
+                    popups,
+                ),
+                s.settings_ui.remote_mode != "entry",
+                d,
+            ));
+
+        if s.settings_ui.remote_mode != "entry" {
+            fields = fields.child(flat_divider_row(
+                if en {
+                    "Also enable public port mapping"
+                } else {
+                    "同时启用公网端口映射"
+                },
+                None,
+                toggle_switch(
+                    "remote-entry-tog",
+                    if en {
+                        "Also enable public port mapping"
+                    } else {
+                        "同时启用公网端口映射"
+                    },
+                    s.settings_ui.remote_entry_enabled,
+                    d,
+                )
+                .on_press(|s: &mut State| {
+                    s.settings_ui.remote_entry_enabled = !s.settings_ui.remote_entry_enabled;
+                }),
+                false,
+                d,
+            ));
+        }
+        if expects_entry {
+            fields = fields.child(remote_text_field(
+                "remote-entry-port-inp",
+                if en { "Public entry port" } else { "公网入口端口" },
+                "8443",
+                None,
+                &s.settings_ui.remote_entry_port_edit,
+                |s| &mut s.settings_ui.remote_entry_port_edit,
+                d,
+            ));
+        }
+        fields = fields
+            .child(remote_text_field(
+                "remote-auth-inp",
+                if en { "Auth token" } else { "登录密钥" },
+                "auth.token",
+                None,
+                &s.settings_ui.remote_auth_token_edit,
+                |s| &mut s.settings_ui.remote_auth_token_edit,
+                d,
+            ))
+            .child(remote_text_field(
+                "remote-visitor-inp",
+                if en { "Visitor key" } else { "访客密钥" },
+                if en {
+                    "At least 8 visible ASCII chars"
+                } else {
+                    "至少 8 位可见 ASCII"
+                },
+                None,
+                &s.settings_ui.remote_visitor_key_edit,
+                |s| &mut s.settings_ui.remote_visitor_key_edit,
+                d,
+            ))
+            .child(remote_text_field(
+                "remote-ca-inp",
+                if en { "frps CA file (optional)" } else { "frps CA 文件（可选）" },
+                "",
+                None,
+                &s.settings_ui.remote_ca_edit,
+                |s| &mut s.settings_ui.remote_ca_edit,
+                d,
+            ))
+            .child(remote_text_field(
+                "remote-sni-inp",
+                if en {
+                    "frps certificate name (optional)"
+                } else {
+                    "frps 证书名称（可选）"
+                },
+                "",
+                None,
+                &s.settings_ui.remote_sni_edit,
+                |s| &mut s.settings_ui.remote_sni_edit,
+                d,
+            ));
+
+        if let Some(tunnel) = st.and_then(|v| v.get("tunnel")).filter(|v| !v.is_null()) {
+            let s_addr = tunnel.get("serverAddr").and_then(Value::as_str).unwrap_or("");
+            let s_port = tunnel.get("serverPort").and_then(Value::as_u64).unwrap_or(0);
+            let mut summary = format!("{s_addr}:{s_port}");
+            if let Some(proxies) = tunnel.get("proxies").and_then(Value::as_array) {
+                for p in proxies {
+                    let pn = p.get("name").and_then(Value::as_str).unwrap_or("");
+                    let pt = p.get("type").and_then(Value::as_str).unwrap_or("");
+                    if let Some(rp) = p.get("remotePort").and_then(Value::as_u64) {
+                        summary.push_str(&format!("\n{pn} · {pt} · 公网端口 {rp}"));
+                    } else {
+                        summary.push_str(&format!("\n{pn} · {pt}"));
+                    }
+                }
+            }
+            fields = fields.child(
+                col()
+                    .w_full()
+                    .px(10.0)
+                    .py(10.0)
+                    .radius(10.0)
+                    .fill(d.layer_1)
+                    .gap(4.0)
+                    .child(
+                        text(if en {
+                            "Generated tunnel config"
+                        } else {
+                            "网关生成的隧道配置"
+                        })
+                        .font(type_xxs12(500.0))
+                        .color(d.text),
+                    )
+                    .child(
+                        text(summary)
+                            .font(mono_style(11.5, 16.0))
+                            .color(d.secondary)
+                            .wrap()
+                            .selectable(true),
+                    ),
+            );
+        }
+        root = root.child(fields);
+    }
+
+    let listen_host = s
+        .settings_ui
+        .remote_config
+        .as_ref()
+        .and_then(|v| v.get("config"))
+        .and_then(|c| c.get("listenHost"))
+        .and_then(Value::as_str)
+        .unwrap_or("127.0.0.1")
+        .to_string();
+    let listen_port = s
+        .settings_ui
+        .remote_config
+        .as_ref()
+        .and_then(|v| v.get("config"))
+        .and_then(|c| c.get("listenPort"))
+        .and_then(Value::as_u64)
+        .unwrap_or(18443);
+
+    root = root.child(
+        row()
+            .w_full()
+            .pt(4.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                chip_btn(
+                    "remote-save-btn".into(),
+                    if s.settings_ui.remote_busy {
+                        if en { "Saving…".into() } else { "保存中…".into() }
+                    } else if en {
+                        "Save & restart gateway".into()
+                    } else {
+                        "保存并重启网关".into()
+                    },
+                    true,
+                    d,
+                )
+                .on_press(move |s: &mut State| {
+                    if s.settings_ui.remote_busy {
+                        return;
+                    }
+                    let frp_on = s.settings_ui.remote_frp_enabled;
+                    let addr = s.settings_ui.remote_addr_edit.text.trim().to_string();
+                    let token = s.settings_ui.remote_auth_token_edit.text.trim().to_string();
+                    let visitor = s.settings_ui.remote_visitor_key_edit.text.trim().to_string();
+                    if frp_on && (addr.is_empty() || token.is_empty() || visitor.is_empty()) {
+                        s.settings_ui.remote_op_msg = Some((
+                            false,
+                            if en {
+                                "Please enter VPS address, auth token, and visitor key.".into()
+                            } else {
+                                "请填写 VPS 地址、登录密钥和访客密钥".into()
+                            },
+                        ));
+                        return;
+                    }
+                    if frp_on && (visitor.len() < 8 || !visitor.bytes().all(|b| (0x21..=0x7E).contains(&b))) {
+                        s.settings_ui.remote_op_msg = Some((
+                            false,
+                            if en {
+                                "Visitor key must be 8+ visible ASCII chars.".into()
+                            } else {
+                                "访客密钥至少 8 位，且只能使用可见 ASCII 字符".into()
+                            },
+                        ));
+                        return;
+                    }
+                    let sp: u64 = s.settings_ui.remote_port_edit.text.trim().parse().unwrap_or(7000);
+                    let rp: u64 = s.settings_ui.remote_entry_port_edit.text.trim().parse().unwrap_or(8443);
+                    let name = {
+                        let t = s.settings_ui.remote_name_edit.text.trim();
+                        if t.is_empty() { "dsh-remote".to_string() } else { t.to_string() }
+                    };
+                    let mut payload = json!({
+                        "autoStart": s.settings_ui.remote_auto_start,
+                        "autoFixUpstreamPort": true,
+                        "listenHost": listen_host,
+                        "listenPort": listen_port,
+                        "frp": {
+                            "enabled": frp_on,
+                            "serverAddr": addr,
+                            "serverPort": sp,
+                            "mode": s.settings_ui.remote_mode,
+                            "entryEnabled": s.settings_ui.remote_entry_enabled,
+                            "remotePort": rp,
+                            "name": name,
+                            "tlsTrustedCaFile": s.settings_ui.remote_ca_edit.text.trim(),
+                            "tlsServerName": s.settings_ui.remote_sni_edit.text.trim(),
+                        }
+                    });
+                    if frp_on
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert("authToken".to_string(), json!(token));
+                        obj.insert("visitorKey".to_string(), json!(visitor));
+                    }
+                    s.settings_ui.remote_busy = true;
+                    s.settings_ui.remote_op_msg = None;
+                    s.send(Cmd::RemoteSaveConfig { payload });
+                }),
+            )
+            .child(
+                chip_btn(
+                    "remote-restart-btn".into(),
+                    if en { "Restart gateway" } else { "重启网关" }.into(),
+                    false,
+                    d,
+                )
+                .on_press(|s: &mut State| {
+                    if !s.settings_ui.remote_busy {
+                        s.settings_ui.remote_busy = true;
+                        s.settings_ui.remote_op_msg = None;
+                        s.send(Cmd::RemoteRestart);
+                    }
+                }),
+            ),
+    );
+
+    root.into()
 }
 
 // ── 5. Agent 预设 (dsh-client-ui-agent-preset) ──
@@ -4774,6 +5772,10 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
                     s.settings_nav = key_owned.clone();
                     s.settings_ui.status_notice = None;
                     s.settings_ui.open_menu = None;
+                    if key_owned == "内置插件" {
+                        s.settings_ui.remote_form_loaded = false;
+                        s.send(Cmd::FetchPluginTabsData);
+                    }
                 }),
         );
     }

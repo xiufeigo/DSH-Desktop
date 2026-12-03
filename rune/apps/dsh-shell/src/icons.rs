@@ -212,14 +212,25 @@ pub static APPS_ADD: Icon = Icon::svg(
 
 /// 动态渲染 ContextMeter 14×14 环形进度 SVG 并按 (percent, dark) 缓存 Pixels。
 pub fn context_ring(percent: u8, dark: bool) -> rune::Pixels {
-    static CACHE: OnceLock<Mutex<HashMap<(u8, bool), rune::Pixels>>> = OnceLock::new();
+    quota_ring(percent, dark, 0)
+}
+
+/// 动态渲染 14×14 环形进度 SVG（tone: 0=常规, 1=警戒琥珀 <=30%, 2=危急红 <=10%/错误）。
+pub fn quota_ring(percent: u8, dark: bool, tone: u8) -> rune::Pixels {
+    static CACHE: OnceLock<Mutex<HashMap<(u8, bool, u8), rune::Pixels>>> = OnceLock::new();
     let pct = percent.min(100);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(p) = cache.lock().unwrap().get(&(pct, dark)) {
+    if let Some(p) = cache.lock().unwrap().get(&(pct, dark, tone)) {
         return p.clone();
     }
     let track = if dark { "#353638" } else { "#d9dde5" };
-    let fill = if dark { "#adb2b8" } else { "#61666b" };
+    let fill = match (tone, dark) {
+        (1, _) => "#dd8629",
+        (2, true) => "#f25a5a",
+        (2, false) => "#ec1313",
+        (0, true) => "#adb2b8",
+        _ => "#61666b",
+    };
     let circ = std::f32::consts::TAU * 5.5;
     let dash = circ * (pct as f32) / 100.0;
     let svg = format!(
@@ -229,6 +240,6 @@ pub fn context_ring(percent: u8, dark: bool) -> rune::Pixels {
     if let Ok((w, h, rgba)) = rune::image::svg_rgba(svg.as_bytes(), 28) {
         p.set(w, h, rgba);
     }
-    cache.lock().unwrap().insert((pct, dark), p.clone());
+    cache.lock().unwrap().insert((pct, dark, tone), p.clone());
     p
 }

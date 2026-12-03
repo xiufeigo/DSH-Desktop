@@ -3311,6 +3311,37 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             NetEvent::MeterQuota(q) => {
                 s.meter_quota = q;
             }
+            NetEvent::PluginTabsLoaded {
+                meter_providers,
+                meter_balances,
+                remote_config,
+                remote_status,
+            } => {
+                s.settings_ui.meter_providers = meter_providers;
+                s.settings_ui.meter_balances = meter_balances;
+                if let Some(rc) = &remote_config {
+                    s.settings_ui.populate_remote_from_json(rc);
+                }
+                s.settings_ui.remote_config = remote_config;
+                s.settings_ui.remote_status = remote_status;
+            }
+            NetEvent::MeterOpResult { ok, message } => {
+                s.settings_ui.meter_op_msg = Some((ok, message));
+                if ok {
+                    s.send(Cmd::FetchPluginTabsData);
+                }
+            }
+            NetEvent::MeterLoginPhase { family, phase, message } => {
+                if phase == "bound" {
+                    s.settings_ui.meter_op_msg = Some((true, if i18n::is_en(&s.locale) { "Bound".into() } else { "已绑定".into() }));
+                    s.send(Cmd::FetchPluginTabsData);
+                }
+                s.settings_ui.meter_login_phases.insert(family, (phase, message));
+            }
+            NetEvent::RemoteOpResult { ok, message } => {
+                s.settings_ui.remote_op_msg = Some((ok, message));
+                s.settings_ui.remote_busy = false;
+            }
             NetEvent::PluginOpDone { message } => {
                 let localized = message
                     .map(|m| localize_net_status(&s.locale, m))

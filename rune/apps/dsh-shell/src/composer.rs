@@ -2601,61 +2601,203 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
             q.provider.clone()
         };
         let open = s.stats_popover == Some(StatsPopover::MeterQuota);
+        let pct_wins: Vec<&net::MeterQuotaWindowDto> =
+            q.windows.iter().filter(|w| w.percent.is_some()).collect();
+        let txt_wins: Vec<&net::MeterQuotaWindowDto> =
+            q.windows.iter().filter(|w| w.percent.is_none() && w.text.as_deref().is_some_and(|t| !t.is_empty())).collect();
+        let primary = meter_primary_remaining(q);
+        let primary_rem = primary.as_ref().map(|(r, _)| *r);
+
         let mut panel = col()
-            .w(248.0)
-            .px(10.0)
-            .py(8.0)
-            .gap(6.0)
+            .w(268.0)
+            .px(12.0)
+            .py(10.0)
+            .gap(8.0)
             .child(
                 row()
                     .w_full()
+                    .gap(6.0)
                     .center_y()
                     .child(
                         text(if title_str.is_empty() {
                             if en { "Quota".into() } else { "额度限制".into() }
                         } else {
-                            title_str
+                            title_str.clone()
                         })
                         .font(type_xxs12(600.0))
                         .color(d.text),
                     )
+                    .child(text(if en { "Usage limits" } else { "额度限制" }).font(type_t11(400.0)).color(d.tertiary))
                     .child(spacer())
-                    .child(text(if en { "Remaining" } else { "剩余" }).font(type_t11(400.0)).color(d.tertiary)),
+                    .child(if let Some(rem) = primary_rem {
+                        text(if en { format!("{rem}% left") } else { format!("剩余 {rem}%") })
+                            .font(type_t11(500.0))
+                            .color(if rem <= 10 { d.error } else if rem <= 30 { d.warn_label } else { d.secondary })
+                            .into()
+                    } else {
+                        el().into()
+                    }),
             );
-        for w in &q.windows {
-            let w_lbl = meter_window_label(&w.key, en);
-            let w_val = if let Some(p) = w.percent {
-                let rem = (100.0 - p).clamp(0.0, 100.0).round() as u8;
-                if let Some(ra) = &w.resets_at {
-                    let short_ra = ra.split('T').next().unwrap_or(ra);
-                    format!("{rem}% · {short_ra}")
-                } else {
-                    format!("{rem}%")
+
+        if q.status == "no-credential" {
+            let note = q.message.clone().unwrap_or_else(|| {
+                if en { "No console cookie yet".into() } else { "尚未绑定控制台凭据".into() }
+            });
+            panel = panel.child(text(note).font(type_xxs12(400.0)).color(d.secondary).wrap());
+            if q.setup_family.is_some() {
+                panel = panel.child(
+                    row()
+                        .key("meter-open-bind-settings")
+                        .role("button")
+                        .label(if en { "Bind" } else { "去绑定" })
+                        .focusable(true)
+                        .h(26.0)
+                        .px(10.0)
+                        .radius(6.0)
+                        .center()
+                        .fill(d.brand_primary)
+                        .hover_fill(d.brand_primary_hover)
+                        .child(text(if en { "Open quota settings" } else { "打开额度徽章设置" }).font(type_t11(500.0)).color(d.inverted_fg))
+                        .on_press(|s: &mut State| {
+                            close_all_popovers(s);
+                            s.settings_ui.plugin_sub_tab = "quota-meter".into();
+                            s.open_settings("内置插件");
+                        }),
+                );
+            }
+        } else if q.status == "error" {
+            let msg = q.message.clone().unwrap_or_else(|| {
+                if en { "Quota query failed".into() } else { "额度查询失败".into() }
+            });
+            panel = panel.child(text(msg).font(type_xxs12(400.0)).color(d.error).wrap());
+        } else if q.status == "loading" {
+            panel = panel.child(text(if en { "Loading…" } else { "正在加载…" }).font(type_xxs12(400.0)).color(d.tertiary));
+        } else if pct_wins.is_empty() && txt_wins.is_empty() {
+            panel = panel.child(text(if en { "This plan reports no usage windows." } else { "该套餐未上报用量窗口。" }).font(type_xxs12(400.0)).color(d.tertiary).wrap());
+        } else {
+            if pct_wins.len() == 1 {
+                let win = pct_wins[0];
+                let rem = (100.0 - win.percent.unwrap_or(0.0)).clamp(0.0, 100.0) as f32;
+                let fill_col = if rem <= 10.0 { d.error } else if rem <= 30.0 { d.warn_label } else { d.blue };
+                panel = panel.child(
+                    el().w_full()
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(d.border_l2)
+                        .child(el().w(244.0 * (rem / 100.0)).h(4.0).radius(2.0).fill(fill_col)),
+                );
+                if let Some(ra) = &win.resets_at {
+                    let rl = format_meter_reset(ra, en);
+                    if !rl.is_empty() {
+                        panel = panel.child(text(rl).font(type_t11(400.0)).color(d.tertiary));
+                    }
                 }
             } else {
-                w.text.clone().unwrap_or_default()
-            };
-            panel = panel.child(stat_kv(&w_lbl, &w_val, d));
+                for w in &pct_wins {
+                    let w_lbl = meter_window_label(&w.key, en);
+                    let rem = (100.0 - w.percent.unwrap_or(0.0)).clamp(0.0, 100.0);
+                    let rem_u = rem.round() as u8;
+                    let fill_col = if rem_u <= 10 { d.error } else if rem_u <= 30 { d.warn_label } else { d.blue };
+                    let rl = w.resets_at.as_deref().map(|r| format_meter_reset(r, en)).unwrap_or_default();
+                    panel = panel.child(
+                        col()
+                            .w_full()
+                            .gap(3.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap(4.0)
+                                    .center_y()
+                                    .child(text(w_lbl).font(type_t11(500.0)).color(d.secondary))
+                                    .child(text(&w.key).font(type_t11(400.0)).color(d.caption))
+                                    .child(spacer())
+                                    .child(if rl.is_empty() { el() } else { text(rl).font(type_t11(400.0)).color(d.caption).into() })
+                                    .child(text(format!("{rem_u}%")).font(type_t11(500.0)).color(if rem_u <= 10 { d.error } else if rem_u <= 30 { d.warn_label } else { d.text })),
+                            )
+                            .child(
+                                el().w_full()
+                                    .h(3.0)
+                                    .radius(1.5)
+                                    .fill(d.border_l2)
+                                    .child(el().w(244.0 * (rem as f32 / 100.0)).h(3.0).radius(1.5).fill(fill_col)),
+                            ),
+                    );
+                }
+            }
+            for w in &txt_wins {
+                let w_lbl = meter_window_label(&w.key, en);
+                panel = panel.child(stat_kv(&w_lbl, w.text.as_deref().unwrap_or(""), d));
+            }
         }
 
-        let primary = meter_primary_remaining(q);
-        let (lbl_txt, ring_pct, val_color) = if let Some((rem, _)) = primary {
-            let col = if rem <= 10 {
-                d.error
-            } else if rem <= 30 {
-                d.warn_label
+        let updated_str = q
+            .fetched_at
+            .map(|ms| format_meter_fetched_time(ms, en))
+            .unwrap_or_else(|| if en { "Live".into() } else { "实时".into() });
+        panel = panel.child(
+            row()
+                .w_full()
+                .pt(4.0)
+                .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l1)
+                .center_y()
+                .child(text(updated_str).font(type_t11(400.0)).color(d.caption))
+                .child(spacer())
+                .child(
+                    row()
+                        .key("stats-meter-refresh")
+                        .role("button")
+                        .label(if en { "Refresh" } else { "刷新" })
+                        .focusable(true)
+                        .px(6.0)
+                        .h(20.0)
+                        .radius(4.0)
+                        .center()
+                        .hover_fill(d.hover)
+                        .child(text(if en { "Refresh" } else { "刷新" }).font(type_t11(500.0)).color(d.blue))
+                        .on_press(|s: &mut State| {
+                            s.refresh_meter_quota(true);
+                        }),
+                ),
+        );
+
+        let bal_text = txt_wins
+            .iter()
+            .find(|w| w.key == "balance")
+            .or_else(|| txt_wins.first())
+            .and_then(|w| w.text.as_deref())
+            .unwrap_or("")
+            .to_string();
+
+        let (lbl_txt, ring_pct, ring_tone, val_color) = if q.status == "no-credential" {
+            let label = if q.setup_family.is_some() {
+                if q.login_window.as_deref() == Some("opened") {
+                    if en { "Waiting…".into() } else { "登录中…".into() }
+                } else if en {
+                    "Bind".into()
+                } else {
+                    "绑定".into()
+                }
+            } else if en {
+                "Disconnected".into()
             } else {
-                d.tertiary
+                "未连接".into()
             };
-            (format!("{rem}%"), Some(rem), col)
+            (label, Some(0), 0u8, d.tertiary)
+        } else if q.status == "error" {
+            ("!".to_string(), Some(0), 2u8, d.error)
+        } else if q.status == "loading" {
+            ("…".to_string(), Some(0), 0u8, d.tertiary)
+        } else if let Some((rem, _)) = primary {
+            let (tone, col) = if rem <= 10 {
+                (2u8, d.error)
+            } else if rem <= 30 {
+                (1u8, d.warn_label)
+            } else {
+                (0u8, d.tertiary)
+            };
+            (format!("{rem}%"), Some(rem), tone, col)
         } else {
-            let txt = q
-                .windows
-                .iter()
-                .find_map(|w| w.text.as_deref())
-                .unwrap_or("")
-                .to_string();
-            (txt, None, d.tertiary)
+            (bal_text, None, 0u8, d.tertiary)
         };
 
         if !lbl_txt.is_empty() {
@@ -2670,7 +2812,7 @@ fn stats_footer(s: &State, layers: &mut Vec<El>) -> El {
                 .hover_fill(d.hover)
                 .fill(if open { d.hover } else { Color::TRANSPARENT });
             if let Some(rem) = ring_pct {
-                let ring = icons::context_ring(rem, s.dark);
+                let ring = icons::quota_ring(rem, s.dark, ring_tone);
                 trig = trig.child(el().w(14.0).h(14.0).pixels(&ring));
             }
             trig = trig.child(text(lbl_txt.clone()).font(type_xxs12(400.0)).color(val_color));
@@ -2771,6 +2913,80 @@ pub(crate) fn meter_primary_remaining(q: &net::MeterQuotaDto) -> Option<(u8, Str
         return Some((rem, win.key.clone()));
     }
     None
+}
+
+fn format_meter_fetched_time(ms: u64, en: bool) -> String {
+    let secs = (ms / 1000) as i64;
+    if let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(secs) {
+        let local = time::UtcOffset::current_local_offset()
+            .map(|o| dt.to_offset(o))
+            .unwrap_or(dt);
+        if en {
+            format!("updated {:02}:{:02}", local.hour(), local.minute())
+        } else {
+            format!("更新于 {:02}:{:02}", local.hour(), local.minute())
+        }
+    } else if en {
+        "updated".into()
+    } else {
+        "已更新".into()
+    }
+}
+
+fn parse_iso8601_utc(iso: &str) -> Option<time::OffsetDateTime> {
+    let s = iso.trim();
+    let (date_s, rest) = s.split_once('T')?;
+    let mut dp = date_s.split('-');
+    let year: i32 = dp.next()?.parse().ok()?;
+    let month_num: u8 = dp.next()?.parse().ok()?;
+    let day: u8 = dp.next()?.parse().ok()?;
+    let month = time::Month::try_from(month_num).ok()?;
+    let date = time::Date::from_calendar_date(year, month, day).ok()?;
+
+    let (time_part, off) = if let Some(t) = rest.strip_suffix('Z') {
+        (t, time::UtcOffset::UTC)
+    } else if let Some((t, o)) = rest.rsplit_once('+') {
+        let mut op = o.split(':');
+        let oh: i8 = op.next()?.parse().ok()?;
+        let om: i8 = op.next().unwrap_or("0").parse().ok()?;
+        (t, time::UtcOffset::from_hms(oh, om, 0).ok()?)
+    } else if let Some((t, o)) = rest.rsplit_once('-') {
+        let mut op = o.split(':');
+        let oh: i8 = op.next()?.parse().ok()?;
+        let om: i8 = op.next().unwrap_or("0").parse().ok()?;
+        (t, time::UtcOffset::from_hms(-oh, -om, 0).ok()?)
+    } else {
+        (rest, time::UtcOffset::UTC)
+    };
+    let time_hms = time_part.split('.').next().unwrap_or(time_part);
+    let mut tp = time_hms.split(':');
+    let hour: u8 = tp.next()?.parse().ok()?;
+    let min: u8 = tp.next()?.parse().ok()?;
+    let sec: u8 = tp.next().unwrap_or("0").parse().ok()?;
+    let tm = time::Time::from_hms(hour, min, sec).ok()?;
+    Some(time::PrimitiveDateTime::new(date, tm).assume_offset(off))
+}
+
+fn format_meter_reset(iso: &str, en: bool) -> String {
+    if let Some(dt) = parse_iso8601_utc(iso) {
+        let now = time::OffsetDateTime::now_utc();
+        let diff_secs = (dt - now).whole_seconds();
+        if diff_secs <= 0 {
+            return if en { "resets soon".into() } else { "即将重置".into() };
+        }
+        if diff_secs < 86_400 {
+            let h = diff_secs / 3600;
+            let m = (diff_secs % 3600) / 60;
+            let dur = if h > 0 { format!("{h}h{m:02}m") } else { format!("{m}m") };
+            return if en { format!("resets in {dur}") } else { format!("{dur}后重置") };
+        }
+        let local = time::UtcOffset::current_local_offset()
+            .map(|o| dt.to_offset(o))
+            .unwrap_or(dt);
+        let stamp = format!("{:02}-{:02} {:02}:{:02}", local.month() as u8, local.day(), local.hour(), local.minute());
+        return if en { format!("resets {stamp}") } else { format!("重置 {stamp}") };
+    }
+    iso.split('T').next().unwrap_or(iso).to_string()
 }
 
 fn stat_kv(label: &str, value: &str, d: crate::theme::Dsw) -> El {
@@ -4395,6 +4611,7 @@ mod tests {
                     text: None,
                 },
             ],
+            ..Default::default()
         };
         let (rem, k) = meter_primary_remaining(&dto).unwrap();
         assert_eq!(k, "5h");
