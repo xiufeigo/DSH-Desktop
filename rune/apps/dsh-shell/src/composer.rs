@@ -3659,7 +3659,7 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
     };
 
     let cands_for_keys = trigger_cands.clone();
-    let field = text_input(&s.input, crate::theme::scaled_text(14.0, 400.0, 22.0, s.font_size))
+    let field = text_input(&s.input, crate::theme::scaled_text(14.0, 400.0, 24.0, s.font_size))
         .key("composer")
         .label(if en { "Type a message" } else { "输入消息" })
         .read_only(parent_offline)
@@ -3876,8 +3876,18 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
         .h(28.0)
         .radius(14.0)
         .center()
-        .hover_fill(if plus_disabled { Color::TRANSPARENT } else { d.hover })
-        .fill(if s.plus_menu_open && !plus_disabled { d.hover } else { Color::TRANSPARENT })
+        .fill(if plus_disabled {
+            d.module_platform.alpha(0.55)
+        } else if s.plus_menu_open {
+            d.hover
+        } else {
+            d.module_platform
+        })
+        .hover_fill(if plus_disabled {
+            d.module_platform.alpha(0.55)
+        } else {
+            d.hover
+        })
         .child(icon(&icons::PLUS, 14.0).color(if plus_disabled { d.caption } else { d.text }));
 
     let plus_item = |key: &str, ic: &'static rune::Icon, label: &str, tint: Color| {
@@ -4109,8 +4119,10 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
     let mut toolbar = row()
         .w_full()
         .min_w(0.0)
-        .pt(4.0)
-        .pb(4.0)
+        .pl(12.0)
+        .pr(10.0)
+        .pt(2.0)
+        .pb(0.0)
         .gap(6.0)
         .center_y()
         .flex_wrap()
@@ -4221,13 +4233,15 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
         .fill(d.input)
         .border(0.5, d.border_l2)
         .shadow(10.0, 28.0, hexrgb(0x000000, if s.dark { 0.28 } else { 0.08 }))
-        .px(14.0)
-        .pt(10.0)
-        .pb(6.0);
+        .pt(8.0)
+        .pb(8.0)
+        .gap(10.0);
     if let Some(rail) = attachment_rail(s) {
-        card = card.child(rail);
+        card = card.child(col().w_full().px(12.0).child(rail));
     }
-    card = card.child(field).child(toolbar);
+    card = card
+        .child(col().w_full().pl(16.0).pr(14.0).pt(6.0).child(field))
+        .child(toolbar);
 
     let mut stack = col().w_full().min_w(0.0);
     if !hero_mode {

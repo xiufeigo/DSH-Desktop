@@ -89,7 +89,42 @@ fn resolve_dsh_bin_with(
 pub(crate) fn resolve_dsh_bin() -> String {
     let env_override = std::env::var("DSH_BIN_JS").ok();
     let appdata = std::env::var("APPDATA").ok();
-    resolve_dsh_bin_with(env_override.as_deref(), DSH_BIN, appdata.as_deref())
+    let resolved = resolve_dsh_bin_with(env_override.as_deref(), DSH_BIN, appdata.as_deref());
+    if std::path::Path::new(&resolved).is_file() {
+        return resolved;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let bundled = dir
+            .join("app")
+            .join("node_modules")
+            .join("@deepseek-ai")
+            .join("dsh")
+            .join("lib")
+            .join("bin.js");
+        if bundled.is_file() {
+            return bundled.to_string_lossy().replace('\\', "/");
+        }
+    }
+    resolved
+}
+
+fn resolve_node_exe() -> String {
+    if let Ok(p) = std::env::var("DSH_NODE_EXE")
+        && std::path::Path::new(&p).is_file()
+    {
+        return p;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let bundled = dir.join("node").join(if cfg!(windows) { "node.exe" } else { "bin/node" });
+        if bundled.is_file() {
+            return bundled.to_string_lossy().into_owned();
+        }
+    }
+    "node".to_string()
 }
 
 fn resolve_spawn_plan_with(
@@ -175,10 +210,11 @@ fn spawn_host() -> std::io::Result<HostProcess> {
     }
     let overlay_str = overlay.to_string_lossy().replace('\\', "/");
     let (bin_js, profile_name) = resolve_spawn_plan();
+    let node_exe = resolve_node_exe();
     HostProcess::spawn_ext(
         &SpawnOptions {
             bin_js: &bin_js,
-            node: "node",
+            node: &node_exe,
             dsh_home: None,
             profile: Some(profile_name.as_str()),
             boot_timeout: Duration::from_secs(90),
@@ -1616,6 +1652,50 @@ fn run_goal_action(port: u16, cookie: &str, session_id: &str, kind: &GoalActionK
             Ok(None)
         }
     }
+}
+
+fn dispatch_bg(job: impl FnOnce() + Send + 'static) {
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+    type Task = Box<dyn FnOnce() + Send>;
+    static POOL_TX: OnceLock<mpsc::Sender<Task>> = OnceLock::new();
+    let tx = POOL_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Task>();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..6 {
+            let rx = Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("dsh-rpc-{i}"))
+                .spawn(move || {
+                    loop {
+                        let next = {
+                            let Ok(guard) = rx.lock() else { break };
+                            guard.recv()
+                        };
+                        let Ok(task) = next else { break };
+                        task();
+                    }
+                });
+        }
+        tx
+    });
+    let _ = tx.send(Box::new(job));
+}
+
+fn classify_goal_error(session_id: &str, is_passive_get: bool, err: String) -> Option<NetEvent> {
+    if is_passive_get {
+        if err.contains("writer-held") || err.contains("not-found") {
+            return Some(NetEvent::GoalActivation {
+                session_id: session_id.to_string(),
+                active: false,
+            });
+        }
+        eprintln!("[dsh-shell] goals/get skipped (non-fatal): {err}");
+        return None;
+    }
+    Some(NetEvent::GoalActionResult {
+        session_id: session_id.to_string(),
+        result: Err(err),
+    })
 }
 
 fn record_session_feedback(port: u16, cookie: &str, session_id: &str, category: Option<&str>, text: Option<&str>) -> Result<(), String> {
@@ -3907,27 +3987,43 @@ pub fn run(
         None
     };
 
-    eprintln!("[dsh-shell] net: spawning host (real home)…");
+    let t_boot = Instant::now();
     let host: SharedHost = Arc::new(Mutex::new(None));
-    let booted = match spawn_host() {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("[dsh-shell] net: host boot FAILED: {e}");
-            send(&ui, &waker, NetEvent::BootFailed(format!("{e}")));
-            if smoke {
-                smoke_exit(&host, &mut capture, 3, "host boot failed");
-            }
-            return;
-        }
+    let attached_url = if !smoke {
+        std::env::var("DSH_HOST_URL").ok().filter(|s| !s.trim().is_empty())
+    } else {
+        None
     };
-    let mut port = booted.port;
-    let token = booted.token.clone();
-    let pid = booted.pid();
-    if let Ok(mut g) = host.lock() {
-        *g = Some(booted);
-    }
-    eprintln!("[dsh-shell] lifecycle: host-ready port={port} pid={pid}");
+    let (mut port, token, host_attached) = if let Some((ap, at)) = attached_url.as_deref().and_then(dsh_host::parse_banner) {
+        eprintln!("[dsh-shell] lifecycle: host-attached port={ap} host_boot_ms=0");
+        (ap, at, true)
+    } else {
+        eprintln!("[dsh-shell] net: spawning host (real home)…");
+        let booted = match spawn_host() {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("[dsh-shell] net: host boot FAILED: {e}");
+                send(&ui, &waker, NetEvent::BootFailed(format!("{e}")));
+                if smoke {
+                    smoke_exit(&host, &mut capture, 3, "host boot failed");
+                }
+                return;
+            }
+        };
+        let port = booted.port;
+        let token = booted.token.clone();
+        let pid = booted.pid();
+        if let Ok(mut g) = host.lock() {
+            *g = Some(booted);
+        }
+        eprintln!(
+            "[dsh-shell] lifecycle: host-ready port={port} pid={pid} host_boot_ms={}",
+            t_boot.elapsed().as_millis()
+        );
+        (port, token, false)
+    };
 
+    let t_auth = Instant::now();
     let mut cookie = match authenticate(port, &token) {
         Ok(c) => c,
         Err(e) => {
@@ -3939,13 +4035,77 @@ pub fn run(
             return;
         }
     };
-    eprintln!("[dsh-shell] lifecycle: auth-ok");
+    eprintln!(
+        "[dsh-shell] lifecycle: auth-ok auth_ms={} total_ms={}",
+        t_auth.elapsed().as_millis(),
+        t_boot.elapsed().as_millis()
+    );
 
     // web GUI 表面 URL（browser-auth token 实证：无 token 一律 401，见 dsh-gui startup.rs）——
     // React 兼容层按需打开的唯一入口；host 重生后 port/token 双变，必须随事件更新。
     let web_url = format!("http://127.0.0.1:{port}/?token={token}");
     send(&ui, &waker, NetEvent::Booted { port, host: Arc::clone(&host), web_url });
 
+    // 启动元数据 6 路并发拉取：与 Mux::connect 重叠执行，消除串行 RPC 瀑布延迟。
+    {
+        let cookie_bg = cookie.clone();
+        let ui_bg = ui.clone();
+        let waker_bg = waker.clone();
+        std::thread::spawn(move || {
+            let t_meta = Instant::now();
+            std::thread::scope(|sc| {
+                sc.spawn(|| match list_sessions(port, &cookie_bg) {
+                    Ok(list) => {
+                        eprintln!(
+                            "[dsh-shell] lifecycle: sessions-listed count={} ms={}",
+                            list.len(),
+                            t_meta.elapsed().as_millis()
+                        );
+                        send(&ui_bg, &waker_bg, NetEvent::Sessions(list));
+                    }
+                    Err(e) => {
+                        eprintln!("[dsh-shell] net: initial session/list FAILED: {e}");
+                        send(&ui_bg, &waker_bg, NetEvent::Error(e));
+                    }
+                });
+                sc.spawn(|| match query_catalog(port, &cookie_bg) {
+                    Ok(c) => {
+                        eprintln!("[dsh-shell] catalog: {} groups, default {:?}", c.groups.len(), c.default_spec);
+                        send(&ui_bg, &waker_bg, NetEvent::ModelCatalog(c));
+                    }
+                    Err(e) => {
+                        eprintln!("[dsh-shell] catalog: query FAILED: {e}");
+                        send(&ui_bg, &waker_bg, NetEvent::ModelCatalogError(e));
+                    }
+                });
+                sc.spawn(|| match query_account(port, &cookie_bg, "zh-CN") {
+                    Ok((name, contact, balance, avatar_url)) => {
+                        eprintln!("[dsh-shell] account: {name} balance ¥{balance}");
+                        send(&ui_bg, &waker_bg, NetEvent::AccountProfile { name, contact, balance, avatar_url });
+                    }
+                    Err(e) => eprintln!("[dsh-shell] account: query FAILED: {e}"),
+                });
+                sc.spawn(|| {
+                    if let Ok(st) = fetch_account_state(port, &cookie_bg, "zh-CN") {
+                        send(&ui_bg, &waker_bg, NetEvent::AccountStateUpdated(Ok(st)));
+                    }
+                });
+                sc.spawn(|| match fetch_permission_catalog(port, &cookie_bg) {
+                    Ok(cat) => send(&ui_bg, &waker_bg, NetEvent::PermissionCatalog(cat)),
+                    Err(e) => eprintln!("[dsh-shell] permissionPresets/catalog FAILED: {e}"),
+                });
+                sc.spawn(|| {
+                    let apps = fetch_open_in_apps(port, &cookie_bg);
+                    if !apps.is_empty() {
+                        send(&ui_bg, &waker_bg, NetEvent::OpenInApps(apps));
+                    }
+                });
+            });
+            eprintln!("[dsh-shell] lifecycle: startup-metadata-done ms={}", t_meta.elapsed().as_millis());
+        });
+    }
+
+    let t_mux = Instant::now();
     let mux = match Mux::connect(port, &cookie) {
         Ok(m) => m,
         Err(e) => {
@@ -3959,53 +4119,13 @@ pub fn run(
     };
     let events_sid = mux.open_stream("$events", dsh_wire::mux::events_payload());
     let workspace_sid = mux.open_stream("workspace/follow", json!({"args":{}}));
-    eprintln!("[dsh-shell] lifecycle: mux-ready $events={events_sid} workspace={workspace_sid}");
+    eprintln!(
+        "[dsh-shell] lifecycle: mux-ready $events={events_sid} workspace={workspace_sid} mux_ms={} total_ms={}",
+        t_mux.elapsed().as_millis(),
+        t_boot.elapsed().as_millis()
+    );
+    let _ = host_attached;
     send(&ui, &waker, NetEvent::MuxReady);
-    match list_sessions(port, &cookie) {
-        Ok(list) => {
-            eprintln!("[dsh-shell] lifecycle: sessions-listed count={}", list.len());
-            send(&ui, &waker, NetEvent::Sessions(list));
-        }
-        Err(e) => {
-            eprintln!("[dsh-shell] net: initial session/list FAILED: {e}");
-            send(&ui, &waker, NetEvent::Error(e));
-        }
-    }
-    {
-        let cookie_bg = cookie.clone();
-        let ui_bg = ui.clone();
-        let waker_bg = waker.clone();
-        std::thread::spawn(move || {
-            match query_catalog(port, &cookie_bg) {
-                Ok(c) => {
-                    eprintln!("[dsh-shell] catalog: {} groups, default {:?}", c.groups.len(), c.default_spec);
-                    send(&ui_bg, &waker_bg, NetEvent::ModelCatalog(c));
-                }
-                Err(e) => {
-                    eprintln!("[dsh-shell] catalog: query FAILED: {e}");
-                    send(&ui_bg, &waker_bg, NetEvent::ModelCatalogError(e));
-                }
-            }
-            match query_account(port, &cookie_bg, "zh-CN") {
-                Ok((name, contact, balance, avatar_url)) => {
-                    eprintln!("[dsh-shell] account: {name} balance ¥{balance}");
-                    send(&ui_bg, &waker_bg, NetEvent::AccountProfile { name, contact, balance, avatar_url });
-                }
-                Err(e) => eprintln!("[dsh-shell] account: query FAILED: {e}"),
-            }
-            if let Ok(st) = fetch_account_state(port, &cookie_bg, "zh-CN") {
-                send(&ui_bg, &waker_bg, NetEvent::AccountStateUpdated(Ok(st)));
-            }
-            match fetch_permission_catalog(port, &cookie_bg) {
-                Ok(cat) => send(&ui_bg, &waker_bg, NetEvent::PermissionCatalog(cat)),
-                Err(e) => eprintln!("[dsh-shell] permissionPresets/catalog FAILED: {e}"),
-            }
-            let apps = fetch_open_in_apps(port, &cookie_bg);
-            if !apps.is_empty() {
-                send(&ui_bg, &waker_bg, NetEvent::OpenInApps(apps));
-            }
-        });
-    }
     let mut mux_conn = MuxConn::Live(Live {
         mux,
         events_sid,
@@ -4404,29 +4524,33 @@ pub fn run(
                     continue;
                 }
                 Cmd::FileRefs { session_id, query } => {
-                    eprintln!("[dsh-shell] fileReferences/list query={query:?}");
-                    let result = list_file_references(port, &cookie, &session_id, &query);
-                    let results = match &result {
-                        Ok(v) => v
-                            .as_array()
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|c| {
-                                        Some((
-                                            c.get("path").and_then(Value::as_str)?.to_string(),
-                                            c.get("kind").and_then(Value::as_str) == Some("directory"),
-                                        ))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                        Err(e) => {
-                            eprintln!("[dsh-shell] fileReferences/list FAILED: {e}");
-                            Vec::new()
-                        }
-                    };
-                    eprintln!("[dsh-shell] fileReferences/list results={} err={}", results.len(), result.is_err());
-                    send(&ui, &waker, NetEvent::FileRefs { query, results });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = list_file_references(port, &cookie_bg, &session_id, &query);
+                        let results = match &result {
+                            Ok(v) => v
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|c| {
+                                            Some((
+                                                c.get("path").and_then(Value::as_str)?.to_string(),
+                                                c.get("kind").and_then(Value::as_str) == Some("directory"),
+                                            ))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            Err(e) => {
+                                eprintln!("[dsh-shell] fileReferences/list FAILED: {e}");
+                                Vec::new()
+                            }
+                        };
+                        eprintln!("[dsh-shell] fileReferences/list results={} err={}", results.len(), result.is_err());
+                        send(&ui_bg, &waker_bg, NetEvent::FileRefs { query, results });
+                    });
                     continue;
                 }
                 Cmd::KillJob { session_id, job_id } => {
@@ -4450,8 +4574,13 @@ pub fn run(
                     }
                 }
                 Cmd::FetchOpenInApps => {
-                    let apps = fetch_open_in_apps(port, &cookie);
-                    send(&ui, &waker, NetEvent::OpenInApps(apps));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let apps = fetch_open_in_apps(port, &cookie_bg);
+                        send(&ui_bg, &waker_bg, NetEvent::OpenInApps(apps));
+                    });
                 }
                 Cmd::OpenInApp { app_id, path } => {
                     let result = open_in_app(port, &cookie, &app_id, &path);
@@ -4481,18 +4610,44 @@ pub fn run(
                     send(&ui, &waker, NetEvent::FileUploadDone { session_id, local_id, result });
                 }
                 Cmd::SessionRefCandidates { session_id, query } => {
-                    let candidates = list_session_refs(port, &cookie, &session_id, &query);
-                    send(&ui, &waker, NetEvent::SessionRefCandidates { query, candidates });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let candidates = list_session_refs(port, &cookie_bg, &session_id, &query);
+                        send(&ui_bg, &waker_bg, NetEvent::SessionRefCandidates { query, candidates });
+                    });
                 }
                 Cmd::SteerQueued { session_id, item_id } => {
                     let result = steer_queued(port, &cookie, &session_id, &item_id);
                     send(&ui, &waker, NetEvent::QueueUpdated { session_id, result });
                 }
                 Cmd::GoalAction { session_id, kind } => {
-                    match run_goal_action(port, &cookie, &session_id, &kind) {
-                        Ok(Some(active)) => send(&ui, &waker, NetEvent::GoalActivation { session_id, active }),
-                        Ok(None) => send(&ui, &waker, NetEvent::GoalActionResult { session_id, result: Ok(()) }),
-                        Err(e) => send(&ui, &waker, NetEvent::GoalActionResult { session_id, result: Err(e) }),
+                    if matches!(kind, GoalActionKind::Get) {
+                        let cookie_bg = cookie.clone();
+                        let ui_bg = ui.clone();
+                        let waker_bg = waker.clone();
+                        dispatch_bg(move || {
+                            match run_goal_action(port, &cookie_bg, &session_id, &kind) {
+                                Ok(Some(active)) => send(&ui_bg, &waker_bg, NetEvent::GoalActivation { session_id, active }),
+                                Ok(None) => send(&ui_bg, &waker_bg, NetEvent::GoalActionResult { session_id, result: Ok(()) }),
+                                Err(e) => {
+                                    if let Some(ev) = classify_goal_error(&session_id, true, e) {
+                                        send(&ui_bg, &waker_bg, ev);
+                                    }
+                                }
+                            }
+                        });
+                    } else {
+                        match run_goal_action(port, &cookie, &session_id, &kind) {
+                            Ok(Some(active)) => send(&ui, &waker, NetEvent::GoalActivation { session_id, active }),
+                            Ok(None) => send(&ui, &waker, NetEvent::GoalActionResult { session_id, result: Ok(()) }),
+                            Err(e) => {
+                                if let Some(ev) = classify_goal_error(&session_id, false, e) {
+                                    send(&ui, &waker, ev);
+                                }
+                            }
+                        }
                     }
                 }
                 Cmd::SessionFeedback { session_id, category, text } => {
@@ -4504,12 +4659,22 @@ pub fn run(
                     send(&ui, &waker, NetEvent::SessionExportResult { result });
                 }
                 Cmd::FetchChangesSummary { session_id, seq } => {
-                    let result = fetch_changes_summary(port, &cookie, &session_id, seq);
-                    send(&ui, &waker, NetEvent::ChangesSummaryLoaded { session_id, seq, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = fetch_changes_summary(port, &cookie_bg, &session_id, seq);
+                        send(&ui_bg, &waker_bg, NetEvent::ChangesSummaryLoaded { session_id, seq, result });
+                    });
                 }
                 Cmd::FetchChangesDiff { session_id, seq, index } => {
-                    let result = fetch_changes_diff(port, &cookie, &session_id, seq, index);
-                    send(&ui, &waker, NetEvent::ChangesDiffLoaded { session_id, seq, index, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = fetch_changes_diff(port, &cookie_bg, &session_id, seq, index);
+                        send(&ui_bg, &waker_bg, NetEvent::ChangesDiffLoaded { session_id, seq, index, result });
+                    });
                 }
                 Cmd::OpenChangedFile { session_id, seq, index } => {
                     if let Err(e) = open_changed_file(port, &cookie, &session_id, seq, index) {
@@ -4517,16 +4682,31 @@ pub fn run(
                     }
                 }
                 Cmd::WorkspaceFilesList { session_id, path } => {
-                    let result = workspace_files_list(port, &cookie, &session_id, &path);
-                    send(&ui, &waker, NetEvent::WorkspaceFilesListed { session_id, path, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = workspace_files_list(port, &cookie_bg, &session_id, &path);
+                        send(&ui_bg, &waker_bg, NetEvent::WorkspaceFilesListed { session_id, path, result });
+                    });
                 }
                 Cmd::WorkspaceFilesRead { session_id, path, offset, limit, append } => {
-                    let result = workspace_files_read(port, &cookie, &session_id, &path, offset, limit);
-                    send(&ui, &waker, NetEvent::WorkspaceFilesRead { session_id, path, append, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = workspace_files_read(port, &cookie_bg, &session_id, &path, offset, limit);
+                        send(&ui_bg, &waker_bg, NetEvent::WorkspaceFilesRead { session_id, path, append, result });
+                    });
                 }
                 Cmd::WorkspaceFilesReadBytes { session_id, path } => {
-                    let result = workspace_files_read_bytes(port, &cookie, &session_id, &path);
-                    send(&ui, &waker, NetEvent::WorkspaceFilesBytesRead { session_id, path, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = workspace_files_read_bytes(port, &cookie_bg, &session_id, &path);
+                        send(&ui_bg, &waker_bg, NetEvent::WorkspaceFilesBytesRead { session_id, path, result });
+                    });
                 }
                 Cmd::OfficeRender { session_id, path } => {
                     let ui_bg = ui.clone();
@@ -4546,8 +4726,13 @@ pub fn run(
                     });
                 }
                 Cmd::WorkspaceFilesStat { session_id, path } => {
-                    let result = workspace_files_stat(port, &cookie, &session_id, &path);
-                    send(&ui, &waker, NetEvent::WorkspaceFilesStated { session_id, path, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = workspace_files_stat(port, &cookie_bg, &session_id, &path);
+                        send(&ui_bg, &waker_bg, NetEvent::WorkspaceFilesStated { session_id, path, result });
+                    });
                 }
                 Cmd::WorkspaceFilesWatch { session_id, path } => {
                     if let MuxConn::Live(live) = &mut mux_conn {
@@ -4579,8 +4764,13 @@ pub fn run(
                     }
                 }
                 Cmd::TerminalLoadEnv { session_id } => {
-                    let (env, shells, terminals) = terminal_load_env(port, &cookie, &session_id);
-                    send(&ui, &waker, NetEvent::TerminalEnvLoaded { session_id, env, shells, terminals });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let (env, shells, terminals) = terminal_load_env(port, &cookie_bg, &session_id);
+                        send(&ui_bg, &waker_bg, NetEvent::TerminalEnvLoaded { session_id, env, shells, terminals });
+                    });
                 }
                 Cmd::TerminalCreate { session_id, id, cols, rows, shell_path } => {
                     let result = terminal_create(port, &cookie, &session_id, &id, cols, rows, shell_path.as_deref());
@@ -4750,16 +4940,31 @@ pub fn run(
                     send(&ui, &waker, NetEvent::QueueUpdated { session_id, result });
                 }
                 Cmd::FetchCommands { session_id } => {
-                    let result = list_commands(port, &cookie, &session_id);
-                    send(&ui, &waker, NetEvent::CommandCatalog { session_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = list_commands(port, &cookie_bg, &session_id);
+                        send(&ui_bg, &waker_bg, NetEvent::CommandCatalog { session_id, result });
+                    });
                 }
                 Cmd::FetchSkills { session_id } => {
-                    let result = list_skills(port, &cookie, &session_id);
-                    send(&ui, &waker, NetEvent::SkillCatalog { session_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = list_skills(port, &cookie_bg, &session_id);
+                        send(&ui_bg, &waker_bg, NetEvent::SkillCatalog { session_id, result });
+                    });
                 }
                 Cmd::FetchAgentPresets => {
-                    let result = list_agent_presets(port, &cookie);
-                    send(&ui, &waker, NetEvent::AgentPresetRoster { result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = list_agent_presets(port, &cookie_bg);
+                        send(&ui_bg, &waker_bg, NetEvent::AgentPresetRoster { result });
+                    });
                 }
                 Cmd::SelectAgentPreset { session_id, preset } => {
                     let r = rpc(port, &cookie, "agentPresets/select", json!({"args": {"agentId": session_id, "agentPreset": preset}}));
@@ -4789,35 +4994,36 @@ pub fn run(
                     }
                     send(&ui, &waker, NetEvent::CommandResult { session_id, line, result });
                 }
-                            Cmd::FeedbackList { session_id } => {
-                let r = rpc(port, &cookie, "messageFeedback/list", json!({"args": {"request": {"sessionId": session_id}}}));
-                match r {
-                    Ok(v) => {
-                        // domain union 实证（typert schema）：rpc() 解传输层后，业务层
-                        // 仍裹一层 {ok:true,value:{items:[…]}}——数组在 value.items。
-                        // 容错遍历两层容器 × 若干键名。
-                        let mut ratings = Vec::new();
-                        let inner = v.get("value").filter(|x| x.is_object());
-                        for container in [inner, Some(&v)].into_iter().flatten() {
-                            for key in ["items", "entries", "feedbacks"] {
-                                if let Some(arr) = container.get(key).and_then(Value::as_array) {
-                                    scan_feedback_entries(arr, &mut ratings);
-                                    break;
+            Cmd::FeedbackList { session_id } => {
+                let cookie_bg = cookie.clone();
+                let ui_bg = ui.clone();
+                let waker_bg = waker.clone();
+                dispatch_bg(move || {
+                    let r = rpc(port, &cookie_bg, "messageFeedback/list", json!({"args": {"request": {"sessionId": session_id}}}));
+                    match r {
+                        Ok(v) => {
+                            let mut ratings = Vec::new();
+                            let inner = v.get("value").filter(|x| x.is_object());
+                            for container in [inner, Some(&v)].into_iter().flatten() {
+                                for key in ["items", "entries", "feedbacks"] {
+                                    if let Some(arr) = container.get(key).and_then(Value::as_array) {
+                                        scan_feedback_entries(arr, &mut ratings);
+                                        break;
+                                    }
                                 }
+                                if !ratings.is_empty() { break; }
                             }
-                            if !ratings.is_empty() { break; }
+                            if ratings.is_empty() {
+                                if let Some(arr) = v.as_array() { scan_feedback_entries(arr, &mut ratings); }
+                            }
+                            eprintln!("[dsh-shell] feedback list {}: {} entries", &session_id[..session_id.len().min(12)], ratings.len());
+                            send(&ui_bg, &waker_bg, NetEvent::FeedbackRatings { session_id, ratings });
                         }
-                        if ratings.is_empty() {
-                            if let Some(arr) = v.as_array() { scan_feedback_entries(arr, &mut ratings); }
+                        Err(e) => {
+                            eprintln!("[dsh-shell] feedback list failed (non-fatal): {e}");
                         }
-                        eprintln!("[dsh-shell] feedback list {}: {} entries", &session_id[..session_id.len().min(12)], ratings.len());
-                        send(&ui, &waker, NetEvent::FeedbackRatings { session_id, ratings });
                     }
-                    Err(e) => {
-                        // list 失败静默——评价是增强而非必需（端点缺失的老 host 不应炸日志）。
-                        eprintln!("[dsh-shell] feedback list failed (non-fatal): {e}");
-                    }
-                }
+                });
             }
             Cmd::FeedbackPut { session_id, message_id, rating, version, category, note } => {
                 let ver = version.map(Value::from).unwrap_or(Value::Null);
@@ -4911,11 +5117,16 @@ pub fn run(
                     }
                 }
                 Cmd::SearchSessions { query } => {
-                    let result = search_sessions(port, &cookie, &query);
-                    if let Err(e) = &result {
-                        eprintln!("[dsh-shell] search: FAILED: {e}");
-                    }
-                    send(&ui, &waker, NetEvent::SearchResults { query, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = search_sessions(port, &cookie_bg, &query);
+                        if let Err(e) = &result {
+                            eprintln!("[dsh-shell] search: FAILED: {e}");
+                        }
+                        send(&ui_bg, &waker_bg, NetEvent::SearchResults { query, result });
+                    });
                 }
                 Cmd::RenameSession { session_id, title } => {
                     eprintln!("[dsh-shell] rename: {session_id} → {title:?}");
@@ -4964,22 +5175,32 @@ pub fn run(
                     send(&ui, &waker, NetEvent::ModelSelected { session_id, result });
                 }
                 Cmd::LoadOlder { session_id, through_seq, before_seq } => {
-                    eprintln!("[dsh-shell] page: loading older cut={through_seq} before={before_seq} for {session_id}");
-                    match load_page(port, &cookie, &session_id, through_seq, before_seq) {
-                        Ok((records, has_more)) => {
-                            eprintln!("[dsh-shell] page: {} records, hasMore={has_more}", records.len());
-                            send(&ui, &waker, NetEvent::PageLoaded { session_id, records, has_more, through_seq });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        eprintln!("[dsh-shell] page: loading older cut={through_seq} before={before_seq} for {session_id}");
+                        match load_page(port, &cookie_bg, &session_id, through_seq, before_seq) {
+                            Ok((records, has_more)) => {
+                                eprintln!("[dsh-shell] page: {} records, hasMore={has_more}", records.len());
+                                send(&ui_bg, &waker_bg, NetEvent::PageLoaded { session_id, records, has_more, through_seq });
+                            }
+                            Err(e) => send(&ui_bg, &waker_bg, NetEvent::PageError { session_id, error: e }),
                         }
-                        Err(e) => send(&ui, &waker, NetEvent::PageError { session_id, error: e }),
-                    }
+                    });
                 }
                 Cmd::Shutdown => {
                     eprintln!("[dsh-shell] net: shutdown");
                     return;
                 }
                 Cmd::FetchSettings => {
-                    let res = fetch_settings_snapshot(port, &cookie);
-                    send(&ui, &waker, NetEvent::SettingsLoaded(res));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let res = fetch_settings_snapshot(port, &cookie_bg);
+                        send(&ui_bg, &waker_bg, NetEvent::SettingsLoaded(res));
+                    });
                 }
                 Cmd::MutateSettings { ns, ops, expected_revision } => {
                     let result = mutate_settings(port, &cookie, &ns, &ops, expected_revision);
@@ -4996,8 +5217,13 @@ pub fn run(
                     send(&ui, &waker, NetEvent::SettingsDocOpened(result));
                 }
                 Cmd::DescribeCredentials { refs } => {
-                    let result = describe_credentials(port, &cookie, &refs);
-                    send(&ui, &waker, NetEvent::CredentialsLoaded(result));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = describe_credentials(port, &cookie_bg, &refs);
+                        send(&ui_bg, &waker_bg, NetEvent::CredentialsLoaded(result));
+                    });
                 }
                 Cmd::SetCredential { cred_ref, value } => {
                     let result = if !is_valid_credential_ref(&cred_ref) {
@@ -5022,39 +5248,65 @@ pub fn run(
                     send(&ui, &waker, NetEvent::CredentialUpdated { cred_ref, result });
                 }
                 Cmd::ListConfigurableProviders => {
-                    let result = list_configurable_providers(port, &cookie);
-                    send(&ui, &waker, NetEvent::ConfigurableProviders(result));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = list_configurable_providers(port, &cookie_bg);
+                        send(&ui_bg, &waker_bg, NetEvent::ConfigurableProviders(result));
+                    });
                 }
                 Cmd::DiscoverModels { settings_ns, provider, base_url, api, api_key } => {
-                    let result = discover_models(
-                        port,
-                        &cookie,
-                        &settings_ns,
-                        provider.as_deref(),
-                        base_url.as_deref(),
-                        api.as_deref(),
-                        api_key.as_deref(),
-                    );
-                    send(&ui, &waker, NetEvent::ModelsDiscovered { settings_ns, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = discover_models(
+                            port,
+                            &cookie_bg,
+                            &settings_ns,
+                            provider.as_deref(),
+                            base_url.as_deref(),
+                            api.as_deref(),
+                            api_key.as_deref(),
+                        );
+                        send(&ui_bg, &waker_bg, NetEvent::ModelsDiscovered { settings_ns, result });
+                    });
                 }
                 Cmd::FetchAccountState => {
-                    let result = fetch_account_state(port, &cookie, &rpc_loc);
-                    send(&ui, &waker, NetEvent::AccountStateUpdated(result));
-                    if let Ok((name, contact, balance, avatar_url)) = query_account(port, &cookie, &rpc_loc) {
-                        send(&ui, &waker, NetEvent::AccountProfile { name, contact, balance, avatar_url });
-                    }
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let loc_bg = rpc_loc.clone();
+                    dispatch_bg(move || {
+                        let result = fetch_account_state(port, &cookie_bg, &loc_bg);
+                        send(&ui_bg, &waker_bg, NetEvent::AccountStateUpdated(result));
+                        if let Ok((name, contact, balance, avatar_url)) = query_account(port, &cookie_bg, &loc_bg) {
+                            send(&ui_bg, &waker_bg, NetEvent::AccountProfile { name, contact, balance, avatar_url });
+                        }
+                    });
                 }
                 Cmd::CheckRunningAccountTasks => {
-                    let has = rpc(port, &cookie, "account/hasRunningAccountTasks", json!({"args":{}}))
-                        .ok()
-                        .and_then(|v| v.as_bool());
-                    send(&ui, &waker, NetEvent::RunningAccountTasks(has));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let has = rpc(port, &cookie_bg, "account/hasRunningAccountTasks", json!({"args":{}}))
+                            .ok()
+                            .and_then(|v| v.as_bool());
+                        send(&ui_bg, &waker_bg, NetEvent::RunningAccountTasks(has));
+                    });
                 }
                 Cmd::RefreshCatalog => {
-                    match query_catalog(port, &cookie) {
-                        Ok(c) => send(&ui, &waker, NetEvent::ModelCatalog(c)),
-                        Err(e) => send(&ui, &waker, NetEvent::ModelCatalogError(e)),
-                    }
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        match query_catalog(port, &cookie_bg) {
+                            Ok(c) => send(&ui_bg, &waker_bg, NetEvent::ModelCatalog(c)),
+                            Err(e) => send(&ui_bg, &waker_bg, NetEvent::ModelCatalogError(e)),
+                        }
+                    });
                 }
                 Cmd::AccountStartSignIn { callback_origin } => {
                     let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": &rpc_loc, "timezoneOffsetSeconds": 28800});
@@ -5087,16 +5339,31 @@ pub fn run(
                     send(&ui, &waker, NetEvent::AccountStateUpdated(result));
                 }
                 Cmd::FetchPluginsAll => {
-                    let bundles = fetch_plugin_bundles(port, &cookie, &rpc_loc);
-                    let plugins = fetch_plugin_list(port, &cookie, &rpc_loc);
-                    let inventory = fetch_plugin_inventory(port, &cookie, &rpc_loc);
-                    let registries = fetch_plugin_registries(port, &cookie);
-                    let desktop_extra = scan_desktop_profile_extra_bundles();
-                    send(
-                        &ui,
-                        &waker,
-                        NetEvent::PluginsLoaded { bundles, plugins, inventory, registries, desktop_extra },
-                    );
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let loc_bg = rpc_loc.clone();
+                    dispatch_bg(move || {
+                        let (bundles, plugins, inventory, registries, desktop_extra) = std::thread::scope(|sc| {
+                            let h1 = sc.spawn(|| fetch_plugin_bundles(port, &cookie_bg, &loc_bg));
+                            let h2 = sc.spawn(|| fetch_plugin_list(port, &cookie_bg, &loc_bg));
+                            let h3 = sc.spawn(|| fetch_plugin_inventory(port, &cookie_bg, &loc_bg));
+                            let h4 = sc.spawn(|| fetch_plugin_registries(port, &cookie_bg));
+                            let h5 = sc.spawn(scan_desktop_profile_extra_bundles);
+                            (
+                                h1.join().unwrap_or_else(|_| Err("plugin bundles panicked".into())),
+                                h2.join().unwrap_or_else(|_| Err("plugin list panicked".into())),
+                                h3.join().unwrap_or_else(|_| Err("plugin inventory panicked".into())),
+                                h4.join().unwrap_or_else(|_| Err("plugin registries panicked".into())),
+                                h5.join().unwrap_or_default(),
+                            )
+                        });
+                        send(
+                            &ui_bg,
+                            &waker_bg,
+                            NetEvent::PluginsLoaded { bundles, plugins, inventory, registries, desktop_extra },
+                        );
+                    });
                 }
                 Cmd::FetchPluginTabsData => {
                     let cookie_bg = cookie.clone();
@@ -5119,8 +5386,13 @@ pub fn run(
                 }
                 Cmd::FetchMeterQuota { provider, model } => {
                     last_meter_target = Some((provider.clone(), model.clone(), Instant::now()));
-                    let quota = fetch_meter_quota(port, &cookie, &provider, &model);
-                    send(&ui, &waker, NetEvent::MeterQuota(quota));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let quota = fetch_meter_quota(port, &cookie_bg, &provider, &model);
+                        send(&ui_bg, &waker_bg, NetEvent::MeterQuota(quota));
+                    });
                 }
                 Cmd::MeterSaveSetup { family, cookie: raw_cookie } => {
                     let path = format!("/plugins/dsh-meter/setup?family={}", percent_encode_component(&family));
@@ -5323,8 +5595,13 @@ pub fn run(
                     send(&ui, &waker, NetEvent::PluginOpDone { message });
                 }
                 Cmd::FetchBundleDetail { name, language } => {
-                    let result = fetch_bundle_detail(port, &cookie, &name, &language);
-                    send(&ui, &waker, NetEvent::BundleDetailLoaded { name, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = fetch_bundle_detail(port, &cookie_bg, &name, &language);
+                        send(&ui_bg, &waker_bg, NetEvent::BundleDetailLoaded { name, result });
+                    });
                 }
                 Cmd::CheckBundleVersions { name } => {
                     let cookie_bg = cookie.clone();
@@ -5367,8 +5644,14 @@ pub fn run(
                     });
                 }
                 Cmd::FetchPluginMarketIndexes => {
-                    let res = fetch_market_indexes(port, &cookie, &rpc_loc);
-                    send(&ui, &waker, NetEvent::PluginMarketIndexesLoaded(res));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let loc_bg = rpc_loc.clone();
+                    dispatch_bg(move || {
+                        let res = fetch_market_indexes(port, &cookie_bg, &loc_bg);
+                        send(&ui_bg, &waker_bg, NetEvent::PluginMarketIndexesLoaded(res));
+                    });
                 }
                 Cmd::SearchPluginMarket { url, text, category } => {
                     let cookie_bg = cookie.clone();
@@ -5400,12 +5683,22 @@ pub fn run(
                     send(&ui, &waker, NetEvent::PluginMarketIndexesSaved(res));
                 }
                 Cmd::FetchSchedules => {
-                    let res = fetch_schedule_catalog(port, &cookie);
-                    send(&ui, &waker, NetEvent::SchedulesLoaded(res));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let res = fetch_schedule_catalog(port, &cookie_bg);
+                        send(&ui_bg, &waker_bg, NetEvent::SchedulesLoaded(res));
+                    });
                 }
                 Cmd::FetchScheduleHistory { session_id, id, limit, before, append } => {
-                    let result = fetch_schedule_history(port, &cookie, &session_id, &id, limit, before.as_deref());
-                    send(&ui, &waker, NetEvent::ScheduleHistoryLoaded { id, append, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = fetch_schedule_history(port, &cookie_bg, &session_id, &id, limit, before.as_deref());
+                        send(&ui_bg, &waker_bg, NetEvent::ScheduleHistoryLoaded { id, append, result });
+                    });
                 }
                 Cmd::UpdateSchedule { session_id, id, expected, title, prompt, change } => {
                     let clean_expected = strip_schedule_expected_fields(&expected);
@@ -5463,8 +5756,13 @@ pub fn run(
                     send(&ui, &waker, NetEvent::SchedulesCleared(result));
                 }
                 Cmd::DirPickerList { path } => {
-                    let res = dir_picker_list_rpc_or_local(port, &cookie, path.as_deref());
-                    send(&ui, &waker, NetEvent::DirPickerListed(res));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let res = dir_picker_list_rpc_or_local(port, &cookie_bg, path.as_deref());
+                        send(&ui_bg, &waker_bg, NetEvent::DirPickerListed(res));
+                    });
                 }
                 Cmd::DirPickerPreview { path } => {
                     let cookie_bg = cookie.clone();
@@ -5486,16 +5784,31 @@ pub fn run(
                     mux_conn = MuxConn::Dead { attempt: 0, next_attempt: Instant::now() };
                 }
                 Cmd::ReadAgentPreset { preset_id } => {
-                    let result = read_agent_preset(port, &cookie, &preset_id);
-                    send(&ui, &waker, NetEvent::AgentPresetDetail { preset_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = read_agent_preset(port, &cookie_bg, &preset_id);
+                        send(&ui_bg, &waker_bg, NetEvent::AgentPresetDetail { preset_id, result });
+                    });
                 }
                 Cmd::FetchLlmProviders => {
-                    let result = list_llm_providers(port, &cookie);
-                    send(&ui, &waker, NetEvent::LlmProvidersLoaded(result));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = list_llm_providers(port, &cookie_bg);
+                        send(&ui_bg, &waker_bg, NetEvent::LlmProvidersLoaded(result));
+                    });
                 }
                 Cmd::ReadSessionAttachment { session_id, attachment_id } => {
-                    let result = read_session_attachment(port, &cookie, &session_id, &attachment_id);
-                    send(&ui, &waker, NetEvent::SessionAttachmentLoaded { session_id, attachment_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = read_session_attachment(port, &cookie_bg, &session_id, &attachment_id);
+                        send(&ui_bg, &waker_bg, NetEvent::SessionAttachmentLoaded { session_id, attachment_id, result });
+                    });
                 }
                 Cmd::SetLocale(loc) => {
                     rpc_loc = crate::i18n::rpc_locale(&loc).to_string();
@@ -6337,5 +6650,31 @@ mod tests {
         assert_eq!(err.message.as_deref(), Some("timeout"));
 
         assert!(parse_meter_quota_value(&json!({ "status": "unsupported" })).is_none());
+    }
+
+    #[test]
+    fn passive_goal_get_writer_held_never_emits_error_toast() {
+        let ev = classify_goal_error(
+            "session-044991c1",
+            true,
+            "goals/get: rpc session/writer-held: session is already owned by an active write handle".into(),
+        );
+        assert!(matches!(
+            ev,
+            Some(NetEvent::GoalActivation { session_id, active: false }) if session_id == "session-044991c1"
+        ));
+
+        let other = classify_goal_error("session-1", true, "goals/get: rpc internal".into());
+        assert!(other.is_none());
+
+        let write_err = classify_goal_error(
+            "session-044991c1",
+            false,
+            "goals/edit: rpc session/writer-held".into(),
+        );
+        assert!(matches!(
+            write_err,
+            Some(NetEvent::GoalActionResult { session_id, result: Err(_) }) if session_id == "session-044991c1"
+        ));
     }
 }

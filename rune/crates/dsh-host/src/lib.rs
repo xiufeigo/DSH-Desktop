@@ -104,6 +104,16 @@ impl HostProcess {
         if let Some(home) = opts.dsh_home {
             cmd.env("DSH_HOME", home);
         }
+        let has_compile_cache_override = extras.env.iter().any(|(k, _)| *k == "NODE_COMPILE_CACHE")
+            || std::env::var_os("NODE_COMPILE_CACHE").is_some()
+            || std::env::var("DSH_NO_COMPILE_CACHE").as_deref() == Ok("1");
+        if !has_compile_cache_override {
+            if let Some(cache_dir) = resolve_node_compile_cache_dir() {
+                if std::fs::create_dir_all(&cache_dir).is_ok() {
+                    cmd.env("NODE_COMPILE_CACHE", cache_dir);
+                }
+            }
+        }
         for (k, v) in &extras.env {
             cmd.env(k, v);
         }
@@ -201,8 +211,22 @@ impl HostProcess {
     }
 }
 
+/// 默认 Node.js 24 V8 编译缓存目录：开启后二次冷启动可复用字节码显著加速。
+fn resolve_node_compile_cache_dir() -> Option<std::path::PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("AppData").join("Local").into_os_string()))
+            .map(|p| std::path::PathBuf::from(p).join("dsh-shell").join("node-compile-cache"))
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+            .map(|p| p.join("dsh-shell").join("node-compile-cache"))
+    }
+}
+
 /// 解析 `dsh web: http://127.0.0.1:<port>/?token=<token>` 行。
-fn parse_banner(line: &str) -> Option<(u16, String)> {
+pub fn parse_banner(line: &str) -> Option<(u16, String)> {
     let idx = line.find("http://127.0.0.1:")?;
     let rest = &line[idx + "http://127.0.0.1:".len()..];
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();

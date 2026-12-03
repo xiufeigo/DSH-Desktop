@@ -434,6 +434,7 @@ impl TerminalTabState {
         if joined.is_empty() { None } else { Some(joined) }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn all_text(&self) -> String {
         let Ok(mut guard) = self.vt.lock() else {
             return String::new();

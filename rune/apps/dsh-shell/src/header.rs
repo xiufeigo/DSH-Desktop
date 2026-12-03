@@ -456,7 +456,7 @@ pub(crate) fn hero_view(s: &State, layers: &mut Vec<El>) -> El {
                 .center()
                 .gap(10.0)
                 .center_y()
-                .child(el().w(34.0).h(25.0).pixels(&icons::deepseek_logo(s.dark)))
+                .child(el().w(34.0).h(25.0).pixels_fit(&icons::deepseek_logo(s.dark), rune::SurfaceFit::Fit))
                 .child(
                     text(crate::i18n::tr(&s.locale, "探索未至之境", "Into the Unknown"))
                         .font(tok::TextStyle {

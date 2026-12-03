@@ -4,8 +4,14 @@
 #![allow(dead_code)]
 
 use rune::tok::type_;
-use rune::{Color, TextStyle};
+use rune::{Color, Curve, Easing, Spring, TextStyle};
 use rune_kit::{DialogMetrics, Kit, MenuMetrics, PopupBackdrop, PopupRowMetrics, Radius};
+
+/// 官方 DSH 动效曲线：`--ds-ease-in-out: cubic-bezier(0.4, 0, 0.2, 1)`，按物理时间驱动以自适应 30–360Hz 显示器。
+pub const DS_EASE: Easing = Easing::cubic(0.4, 0.0, 0.2, 1.0);
+pub const DS_FAST: f32 = 0.10;
+pub const DS_BASE: f32 = 0.20;
+pub const DS_SLOW: f32 = 0.30;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Dsw {
@@ -329,6 +335,20 @@ pub fn dsw_kit(dark: bool) -> Kit {
             hexrgb(0xfcfdfe, 0.90)
         }),
     });
+
+    k.motion = k
+        .motion
+        .hover_motion(
+            Curve::tween(DS_FAST, DS_EASE),
+            Curve::tween(0.12, DS_EASE),
+        )
+        .press_motion(
+            Curve::tween(0.08, DS_EASE),
+            Curve::tween(0.14, DS_EASE),
+        );
+    k.motion.control = Spring::new(0.16, 0.0);
+    k.motion.overlay = Spring::new(0.18, 0.0);
+    k.motion.disclosure = Spring::new(0.24, 0.0);
 
     k
 }

@@ -116,27 +116,162 @@ if (existsSync(prebuildsDir)) {
 rmSync(join(nodePtyCopies[0].packageDir, 'build', 'Debug'), { recursive: true, force: true })
 
 // 4. Prune files that cannot participate in JavaScript runtime resolution.
-// LICENSE/NOTICE, Markdown, source files, runtime config and package manifests stay.
+// LICENSE/NOTICE, runtime config and package manifests stay.
 let prunedFiles = 0
 let prunedDirs = 0
+const NON_RUNTIME_DIRS = new Set([
+  'test',
+  'tests',
+  '__tests__',
+  '__mocks__',
+  'example',
+  'examples',
+  'benchmark',
+  'benchmarks',
+  'coverage',
+  '.github',
+  '.vscode',
+  '.idea',
+  'man',
+])
+const hasJsFiles = (dir) => {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      if (hasJsFiles(full)) return true
+    } else if (/\.(?:js|mjs|cjs|json|node)$/i.test(entry.name)) {
+      return true
+    }
+  }
+  return false
+}
 const prune = (dir) => {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name)
     if (entry.isDirectory()) {
-      if (entry.name === 'test' || entry.name === 'tests' || entry.name === '__tests__') {
+      if (
+        NON_RUNTIME_DIRS.has(entry.name) ||
+        ((entry.name === 'docs' || entry.name === 'doc') && !hasJsFiles(full))
+      ) {
         rmSync(full, { recursive: true, force: true })
         prunedDirs += 1
       } else {
         prune(full)
       }
-    } else if (/\.(?:map|pdb|d\.ts|d\.mts|d\.cts)$/i.test(entry.name)) {
+    } else if (
+      /\.(?:map|pdb|d\.ts|d\.mts|d\.cts|ts|tsx|mts|cts|tsbuildinfo)$/i.test(entry.name) ||
+      /^(?:CHANGELOG|HISTORY|CONTRIBUTING|SECURITY|AUTHORS)(?:\.[^.]+)?\.md$/i.test(entry.name) ||
+      /^(?:tsconfig(?:\.[^.]+)?\.json|\.(?:eslintrc|prettierrc|editorconfig|npmignore|gitattributes|babelrc).*|(?:vitest|jest|eslint)\.config\..*)$/i.test(entry.name) ||
+      (/\.md$/i.test(entry.name) &&
+        !full.includes(`${sep}@deepseek-ai${sep}`) &&
+        !/^(?:LICENSE|LICENCE|NOTICE|COPYING)/i.test(entry.name))
+    ) {
       rmSync(full, { force: true })
       prunedFiles += 1
     }
   }
 }
 prune(destRoot)
-console.log(`prepare-payload: pruned ${prunedFiles} non-runtime files + ${prunedDirs} test dir(s)`)
+if (plat === 'win') {
+  // Windows x64 runtime uses libreoffice-kit-win32-x64; cross-platform wasm/non-win32 native prebuilds are redundant.
+  const redundantPaths = [
+    join(destRoot, '@deepseek-ai', 'libreoffice-kit-wasm'),
+    join(destRoot, '@deepseek-ai', 'libreoffice-kit', 'frame-forwarding', 'prebuilds', 'darwin-arm64'),
+    join(destRoot, '@deepseek-ai', 'libreoffice-kit', 'frame-forwarding', 'prebuilds', 'darwin-x64'),
+    join(destRoot, '@deepseek-ai', 'libreoffice-kit', 'frame-forwarding', 'prebuilds', 'win32-arm64'),
+    join(destRoot, '@deepseek-ai', 'libreoffice-kit', 'frame-forwarding', 'src'),
+  ]
+  for (const p of redundantPaths) {
+    if (existsSync(p)) {
+      rmSync(p, { recursive: true, force: true })
+      prunedDirs += 1
+    }
+  }
+  const koffiBuild = join(destRoot, 'koffi', 'build', 'koffi')
+  if (existsSync(koffiBuild)) {
+    for (const entry of readdirSync(koffiBuild, { withFileTypes: true })) {
+      if (entry.isDirectory() && entry.name !== 'win32_x64') {
+        rmSync(join(koffiBuild, entry.name), { recursive: true, force: true })
+        prunedDirs += 1
+      }
+    }
+  }
+}
+
+// 4b. Hoist identical nested `zod` copies inside `@deepseek-ai/*/node_modules/zod` into a single
+//     shared `@deepseek-ai/node_modules/zod` so Node module resolution preserves exact versions
+//     without duplicating ~235 MiB / 25k files 67 times.
+const scopeDir = join(destRoot, '@deepseek-ai')
+const sharedZodDir = join(scopeDir, 'node_modules', 'zod')
+if (existsSync(scopeDir)) {
+  const nestedByVer = new Map()
+  for (const pkg of readdirSync(scopeDir, { withFileTypes: true })) {
+    if (!pkg.isDirectory() || pkg.name === 'node_modules') continue
+    const nestedZod = join(scopeDir, pkg.name, 'node_modules', 'zod')
+    const nestedPkg = join(nestedZod, 'package.json')
+    if (!existsSync(nestedPkg)) continue
+    const ver = JSON.parse(readFileSync(nestedPkg, 'utf8')).version
+    const list = nestedByVer.get(ver) ?? []
+    list.push({ pkgDir: join(scopeDir, pkg.name), nestedZod })
+    nestedByVer.set(ver, list)
+  }
+  let topVer = null
+  if (nestedByVer.size > 0) {
+    // Pick the dominant version to place once at @deepseek-ai/node_modules/zod.
+    let bestVer = null
+    let bestList = []
+    for (const [ver, list] of nestedByVer.entries()) {
+      if (list.length > bestList.length) {
+        bestVer = ver
+        bestList = list
+      }
+    }
+    if (bestList.length > 1) {
+      mkdirSync(dirname(sharedZodDir), { recursive: true })
+      cpSync(bestList[0].nestedZod, sharedZodDir, { recursive: true, force: true })
+      for (const item of bestList) {
+        rmSync(item.nestedZod, { recursive: true, force: true })
+        prunedDirs += 1
+        const nm = join(item.pkgDir, 'node_modules')
+        if (existsSync(nm) && readdirSync(nm).length === 0) {
+          rmSync(nm, { recursive: true, force: true })
+        }
+      }
+      topVer = bestVer
+      console.log(`prepare-payload: hoisted ${bestList.length}x zod@${topVer} -> @deepseek-ai/node_modules/zod`)
+    }
+  }
+}
+
+// 4c. Prune unexecuted TypeScript `src/` directories when compiled outputs (`lib/`, `dist/`, `v4/`)
+//     exist and package.json does not point to `./src/` / `src/`.
+const pruneSrcDirs = (dir) => {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const full = join(dir, entry.name)
+    if (entry.name.startsWith('@') || entry.name === 'node_modules') {
+      pruneSrcDirs(full)
+      continue
+    }
+    const pkgJson = join(full, 'package.json')
+    const srcDir = join(full, 'src')
+    if (existsSync(pkgJson) && existsSync(srcDir)) {
+      const raw = readFileSync(pkgJson, 'utf8')
+      const hasCompiled =
+        existsSync(join(full, 'lib')) ||
+        existsSync(join(full, 'dist')) ||
+        existsSync(join(full, 'v4'))
+      if (hasCompiled && !raw.includes('./src/') && !raw.includes('"src/')) {
+        rmSync(srcDir, { recursive: true, force: true })
+        prunedDirs += 1
+      }
+    }
+    const nestedNm = join(full, 'node_modules')
+    if (existsSync(nestedNm)) pruneSrcDirs(nestedNm)
+  }
+}
+pruneSrcDirs(destRoot)
+console.log(`prepare-payload: pruned ${prunedFiles} non-runtime files + ${prunedDirs} non-runtime dir(s)`)
 
 // 5. windowsHide 覆盖断言（不再修改上游源码）。
 //    GUI 进程自身没有控制台，dsh 通过 dsh-subprocess-local 拉起 pwsh / bash /

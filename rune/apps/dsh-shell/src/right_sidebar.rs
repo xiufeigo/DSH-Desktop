@@ -485,6 +485,7 @@ pub(crate) struct RightDockManager {
     pub(crate) width: f32,
     pub(crate) width_user: Option<f32>,
     pub(crate) drag_start_w: f32,
+    pub(crate) dragging: bool,
     pub(crate) sessions: HashMap<String, RightDockState>,
     pub(crate) files_by_session: HashMap<String, FilesTreeState>,
     pub(crate) terminal_env_by_session:
@@ -500,6 +501,7 @@ impl RightDockManager {
             width: clamped,
             width_user: width_user.map(|w| w.max(RIGHT_MIN_W)),
             drag_start_w: clamped,
+            dragging: false,
             sessions: HashMap::new(),
             files_by_session: HashMap::new(),
             terminal_env_by_session: HashMap::new(),
@@ -4063,6 +4065,7 @@ pub(crate) fn right_resize_handle(s: &State) -> El {
             let max_w = s.max_right_sidebar_width(split_active);
             match drag.phase {
                 Phase::Down => {
+                    s.right_dock.dragging = true;
                     s.right_dock.drag_start_w = s.effective_right_width();
                 }
                 Phase::Move => {
@@ -4071,6 +4074,7 @@ pub(crate) fn right_resize_handle(s: &State) -> El {
                     s.right_dock.width_user = Some(next);
                 }
                 Phase::Up => {
+                    s.right_dock.dragging = false;
                     if drag.cancelled() {
                         s.right_dock.width = s.right_dock.drag_start_w;
                     } else {

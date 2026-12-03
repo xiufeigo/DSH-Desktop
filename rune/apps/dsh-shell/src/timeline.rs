@@ -3151,7 +3151,18 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 .py(6.0)
                 .gap(8.0)
                 .center_y()
-                .child(el().size(15.0, 15.0).pixels(&icons::deepseek_logo(s.dark)))
+                .child({
+                    const WHALE_SWIM: &[rune::Beat] = &[
+                        rune::Beat::new(0.0).rotate(-0.08).translate(0.0, 0.4),
+                        rune::Beat::new(0.8).rotate(0.09).translate(0.0, -0.6).easing(rune::Easing::EASE_IN_OUT),
+                        rune::Beat::new(1.6).rotate(-0.08).translate(0.0, 0.4).easing(rune::Easing::EASE_IN_OUT),
+                    ];
+                    el().key("running-whale")
+                        .size(15.0, 15.0)
+                        .center()
+                        .child(icon(&icons::WHALE_TAIL, 15.0).color(d.secondary))
+                        .sequence(rune::Sequence::new(WHALE_SWIM).repeating())
+                })
                 .child(text(label).font(type_xxs12(500.0)).color(d.secondary)),
         );
     } else if s.timeline.compaction_active.is_some() {

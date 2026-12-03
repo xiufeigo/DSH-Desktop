@@ -30,9 +30,15 @@ parley_engine = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9
 naga = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
 
+[profile.dev]
+opt-level = 1
+
 [profile.dev.package."*"]
 opt-level = 1
 
 [profile.release]
-lto = "thin"
-codegen-units = 4
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

@@ -2681,10 +2681,10 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                         .label("DeepSeek Harness")
                         .focusable(true)
                         .h(24.0)
-                        .gap(8.0)
+                        .gap(5.0)
                         .center_y()
-                        .child(el().w(24.0).h(17.7).pixels(&icons::deepseek_logo(s.dark)))
-                        .child(el().w(130.0).h(20.0).pixels(&icons::deepseek_wordmark(s.dark)))
+                        .child(el().w(23.16).h(17.04).pixels_fit(&icons::deepseek_logo(s.dark), rune::SurfaceFit::Fit))
+                        .child(el().w(130.0).h(20.0).pixels_fit(&icons::deepseek_wordmark(s.dark), rune::SurfaceFit::Fit))
                         .on_press(|s: &mut State| {
                             let cwd = s.new_session_cwd.text.trim().to_string();
                             s.create_or_reuse_blank_session(cwd);

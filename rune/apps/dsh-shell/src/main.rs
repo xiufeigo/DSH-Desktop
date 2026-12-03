@@ -294,6 +294,7 @@ pub(crate) struct State {
     /// 宽侧栏宽度（官方 264..=420px 可拖拽，默认 280px，持久化）。
     pub(crate) sidebar_width: f32,
     sidebar_drag_start_w: f32,
+    sidebar_dragging: bool,
     pub(crate) last_clock: f64,
     pub(crate) search_debounce_due: Option<f64>,
     pub(crate) account_menu_open: bool,
@@ -609,7 +610,7 @@ impl State {
         let settings = load_settings();
         let (ui_tx, ui_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        State {
+        let mut st = State {
             input: TextEdit::new(""),
             conn: Conn::Booting,
             sessions: Vec::new(),
@@ -653,6 +654,7 @@ impl State {
             sidebar_collapsed: false,
             sidebar_width: settings.sidebar_width,
             sidebar_drag_start_w: settings.sidebar_width,
+            sidebar_dragging: false,
             last_clock: 0.0,
             search_debounce_due: None,
             account_menu_open: false,
@@ -858,7 +860,11 @@ impl State {
             traj_timeline_w: 0.0,
             meter_quota: None,
             meter_quota_last_key: String::new(),
+        };
+        if startup_cache_allowed() {
+            load_startup_cache(&mut st);
         }
+        st
     }
 
     pub(crate) fn is_sidebar_collapsed(&self) -> bool {
@@ -2081,7 +2087,6 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.web_url = Some(web_url);
                 s.right_dock.host_origin = Some(format!("http://127.0.0.1:{port}"));
                 s.send(Cmd::SetLocale(s.locale.clone()));
-                s.send(Cmd::FetchAccountState);
                 s.send(Cmd::FetchPluginsAll);
             }
             NetEvent::JobOutput { append, lossy } => {
@@ -2156,6 +2161,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
             NetEvent::Sessions(list) => {
                 s.sessions = list;
+                save_startup_cache_async(s);
                 // 还没选中任何会话时自动选第一个，让首屏有内容。
                 // smoke/follow 模式下不自动选：脚本化选择有自己的 follow 流，
                 // 自动选会触发 Follow 命令把它 cancel 掉（实证竞态 ×2）。
@@ -2404,7 +2410,17 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 if s.selected.as_deref() == Some(session_id.as_str())
                     && let Err(e) = result
                 {
-                    s.toast_msg = Some((format!("目标操作失败: {e}"), clock + 4.0));
+                    let msg = if e.contains("writer-held") {
+                        i18n::tr(
+                            &s.locale,
+                            "该会话正被其他窗口占用，暂时无法修改目标",
+                            "Session is held by another window; cannot modify goal",
+                        )
+                        .to_string()
+                    } else {
+                        format!("{}: {e}", i18n::tr(&s.locale, "目标操作失败", "Goal action failed"))
+                    };
+                    s.toast_msg = Some((msg, clock + 4.0));
                 }
             }
             NetEvent::SessionFeedbackResult { result } => {
@@ -2898,6 +2914,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.catalog_error = None;
                 s.catalog = Some(c);
                 s.refresh_meter_quota(false);
+                save_startup_cache_async(s);
             }
             NetEvent::ModelCatalogError(e) => {
                 s.catalog_error = Some(e);
@@ -2959,6 +2976,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.workspaces = ws;
                 s.workspaces_ready = true;
                 expand_current_group_once(s);
+                save_startup_cache_async(s);
             }
             NetEvent::WorkspaceDeleteResult { workspace_id, result } => {
                 if s.delete_workspace.as_ref().is_some_and(|(id, _)| id == &workspace_id) {
@@ -2986,9 +3004,11 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 } else if is_http && s.account_avatar_img.is_none() {
                     s.send(Cmd::FetchRemoteImage { url: avatar_url });
                 }
+                save_startup_cache_async(s);
             }
             NetEvent::PinnedSessions(ids) => {
                 s.pinned = ids;
+                save_startup_cache_async(s);
             }
             NetEvent::ForkResult { result } => {
                 match result {
@@ -4218,6 +4238,241 @@ pub(crate) fn save_settings(s: &State) {
     }
 }
 
+fn startup_cache_path() -> Option<std::path::PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("APPDATA").map(std::path::PathBuf::from))
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+    }?;
+    Some(base.join("dsh-shell").join("startup-cache.json"))
+}
+
+fn startup_cache_allowed() -> bool {
+    !rune::is_headless()
+        && !smoke_enabled()
+        && std::env::var_os("DSH_SHELL_FOLLOW").is_none()
+        && std::env::var_os("DSH_HOME").is_none()
+        && std::env::var("DSH_NO_CACHE").as_deref() != Ok("1")
+        && !std::env::args().any(|a| a == "--snap" || a == "--smoke")
+}
+
+fn serialize_startup_cache_json(s: &State) -> serde_json::Value {
+    let sessions: Vec<serde_json::Value> = s
+        .sessions
+        .iter()
+        .take(80)
+        .map(|si| {
+            json!({
+                "id": si.id,
+                "title": si.title,
+                "blank": si.blank,
+                "cwd": si.cwd,
+                "updated_at": si.updated_at,
+                "parent_id": si.parent_id,
+                "origin": si.origin,
+            })
+        })
+        .collect();
+    let workspaces: Vec<serde_json::Value> = s
+        .workspaces
+        .iter()
+        .map(|w| {
+            json!({
+                "id": w.id,
+                "path": w.path,
+                "title": w.title,
+                "session_ids": w.session_ids,
+            })
+        })
+        .collect();
+    let catalog = s.catalog.as_ref().map(|c| {
+        let groups: Vec<serde_json::Value> = c
+            .groups
+            .iter()
+            .map(|g| {
+                let models: Vec<serde_json::Value> = g
+                    .models
+                    .iter()
+                    .map(|m| {
+                        let efforts: Vec<serde_json::Value> =
+                            m.efforts.iter().map(|(id, name)| json!([id, name])).collect();
+                        json!({
+                            "id": m.id,
+                            "name": m.name,
+                            "efforts": efforts,
+                            "default_effort": m.default_effort,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "id": g.id,
+                    "name": g.name,
+                    "models": models,
+                })
+            })
+            .collect();
+        json!({
+            "default_spec": c.default_spec,
+            "groups": groups,
+        })
+    });
+    json!({
+        "v": 1,
+        "sessions": sessions,
+        "workspaces": workspaces,
+        "pinned": s.pinned,
+        "account_name": s.account_name,
+        "account_contact": s.account_contact,
+        "account_balance": s.account_balance,
+        "account_avatar_url": s.account_avatar_url,
+        "catalog": catalog,
+    })
+}
+
+fn apply_startup_cache_json(s: &mut State, v: &serde_json::Value) {
+    if v.get("v").and_then(|x| x.as_u64()) != Some(1) {
+        return;
+    }
+    if let Some(arr) = v.get("sessions").and_then(|x| x.as_array()) {
+        s.sessions = arr
+            .iter()
+            .filter_map(|item| {
+                Some(SessionInfo {
+                    id: item.get("id")?.as_str()?.to_string(),
+                    title: item.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    running: false,
+                    blank: item.get("blank").and_then(|x| x.as_bool()).unwrap_or(false),
+                    cwd: item.get("cwd").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    updated_at: item.get("updated_at").and_then(|x| x.as_u64()).unwrap_or(0),
+                    parent_id: item.get("parent_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    origin: item.get("origin").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                })
+            })
+            .collect();
+    }
+    if let Some(arr) = v.get("workspaces").and_then(|x| x.as_array()) {
+        s.workspaces = arr
+            .iter()
+            .filter_map(|item| {
+                Some(net::WorkspaceInfo {
+                    id: item.get("id")?.as_str()?.to_string(),
+                    path: item.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    title: item.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    session_ids: item
+                        .get("session_ids")
+                        .and_then(|x| x.as_array())
+                        .map(|ids| ids.iter().filter_map(|i| i.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default(),
+                })
+            })
+            .collect();
+        if !s.workspaces.is_empty() {
+            s.workspaces_ready = true;
+        }
+    }
+    if let Some(arr) = v.get("pinned").and_then(|x| x.as_array()) {
+        s.pinned = arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+    }
+    if let Some(name) = v.get("account_name").and_then(|x| x.as_str()) {
+        s.account_name = name.to_string();
+    }
+    if let Some(contact) = v.get("account_contact").and_then(|x| x.as_str()) {
+        s.account_contact = contact.to_string();
+    }
+    if let Some(balance) = v.get("account_balance").and_then(|x| x.as_str()) {
+        s.account_balance = balance.to_string();
+    }
+    if let Some(url) = v.get("account_avatar_url").and_then(|x| x.as_str()) {
+        s.account_avatar_url = url.to_string();
+    }
+    if let Some(cat) = v.get("catalog").filter(|x| x.is_object()) {
+        let default_spec = cat.get("default_spec").and_then(|x| x.as_str()).map(str::to_string);
+        let groups = cat
+            .get("groups")
+            .and_then(|x| x.as_array())
+            .map(|gs| {
+                gs.iter()
+                    .filter_map(|g| {
+                        let id = g.get("id")?.as_str()?.to_string();
+                        let name = g.get("name").and_then(|x| x.as_str()).unwrap_or(&id).to_string();
+                        let models = g
+                            .get("models")
+                            .and_then(|x| x.as_array())
+                            .map(|ms| {
+                                ms.iter()
+                                    .filter_map(|m| {
+                                        let mid = m.get("id")?.as_str()?.to_string();
+                                        let mname = m.get("name").and_then(|x| x.as_str()).unwrap_or(&mid).to_string();
+                                        let efforts = m
+                                            .get("efforts")
+                                            .and_then(|x| x.as_array())
+                                            .map(|es| {
+                                                es.iter()
+                                                    .filter_map(|pair| {
+                                                        let a = pair.as_array()?;
+                                                        Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string()))
+                                                    })
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        let default_effort = m.get("default_effort").and_then(|x| x.as_str()).map(str::to_string);
+                                        Some(net::CatalogModel { id: mid, name: mname, efforts, default_effort })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Some(net::CatalogGroup { id, name, models })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        s.catalog = Some(net::CatalogInfo { default_spec, groups });
+    }
+}
+
+fn load_startup_cache(s: &mut State) {
+    let Some(path) = startup_cache_path() else { return };
+    let Ok(txt) = std::fs::read_to_string(&path) else { return };
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+        apply_startup_cache_json(s, &v);
+    }
+}
+
+fn save_startup_cache_async(s: &State) {
+    if !startup_cache_allowed() {
+        return;
+    }
+    let Some(path) = startup_cache_path() else { return };
+    static LAST_WRITE: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let gate = LAST_WRITE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = gate.lock() {
+        let now = std::time::Instant::now();
+        if let Some(prev) = *g
+            && now.duration_since(prev) < std::time::Duration::from_millis(800)
+        {
+            return;
+        }
+        *g = Some(now);
+    }
+    let payload = serialize_startup_cache_json(s).to_string();
+    let _ = std::thread::Builder::new()
+        .name("dsh-cache-save".into())
+        .spawn(move || {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, payload).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        });
+}
+
 pub(crate) fn normalize_slash_command(raw: &str) -> Option<(String, String)> {
     let trimmed = raw.trim();
     let body = trimmed.strip_prefix('/')?;
@@ -5308,6 +5563,8 @@ fn main_area(s: &State, layers: &mut Vec<El>) -> El {
     };
 
     let mut root = col()
+        .key("main-area-shell")
+        .hold_landing_width()
         .grow(1.0)
         .h_full()
         .min_w(center_min_w)
@@ -5372,8 +5629,8 @@ fn about_dialog(s: &State, layers: &mut Vec<El>) {
             row()
                 .gap(10.0)
                 .center_y()
-                .child(el().w(28.0).h(20.6).pixels(&icons::deepseek_logo(s.dark)))
-                .child(el().w(140.0).h(21.5).pixels(&icons::deepseek_wordmark(s.dark))),
+                .child(el().w(28.0).h(20.6).pixels_fit(&icons::deepseek_logo(s.dark), rune::SurfaceFit::Fit))
+                .child(el().w(143.0).h(22.0).pixels_fit(&icons::deepseek_wordmark(s.dark), rune::SurfaceFit::Fit)),
         )
         .child(
             text(format!("DSH Desktop · Shell v{shell_ver} · Host v{host_ver}"))
@@ -5648,44 +5905,102 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let insets = cx.chrome_insets();
     let mut layers = Vec::new();
     let mut split = row().w_full().grow(1.0).min_h(0.0);
-    if !s.is_sidebar_collapsed() {
-        split = split.child(sidebar::sidebar(s, &mut layers));
-        split = split.child(
-            el()
-                .key("sidebar-resize")
-                .w(4.0)
-                .h_full()
-                .fill(d.sidebar)
-                .cursor(Cursor::ResizeEw)
-                .on_drag(|s: &mut State, drag: &mut Drag, _tx| match drag.phase {
-                    Phase::Down => {
-                        s.sidebar_drag_start_w = s.sidebar_width;
-                    }
-                    Phase::Move => {
+    let left_collapsed = s.is_sidebar_collapsed();
+    let left_shell_w = if left_collapsed { 0.0 } else { s.sidebar_width + 4.0 };
+    let mut left_shell = col()
+        .key("sidebar-shell")
+        .h_full()
+        .min_h(0.0)
+        .w(left_shell_w)
+        .fill(d.sidebar)
+        .clip_rounded(0.0)
+        .frame_motion(if s.sidebar_dragging {
+            rune::Anim::INSTANT
+        } else {
+            rune::Curve::tween(crate::theme::DS_SLOW, crate::theme::DS_EASE).into()
+        });
+    if !left_collapsed {
+        let resize_handle = el()
+            .key("sidebar-resize")
+            .w(4.0)
+            .h_full()
+            .fill(d.sidebar)
+            .cursor(Cursor::ResizeEw)
+            .on_drag(|s: &mut State, drag: &mut Drag, _tx| match drag.phase {
+                Phase::Down => {
+                    s.sidebar_dragging = true;
+                    s.sidebar_drag_start_w = s.sidebar_width;
+                }
+                Phase::Move => {
+                    s.sidebar_width = (s.sidebar_drag_start_w + drag.dx).clamp(264.0, 420.0);
+                }
+                Phase::Up => {
+                    s.sidebar_dragging = false;
+                    if drag.cancelled() {
+                        s.sidebar_width = s.sidebar_drag_start_w;
+                    } else {
                         s.sidebar_width = (s.sidebar_drag_start_w + drag.dx).clamp(264.0, 420.0);
+                        save_settings(s);
                     }
-                    Phase::Up => {
-                        if drag.cancelled() {
-                            s.sidebar_width = s.sidebar_drag_start_w;
-                        } else {
-                            s.sidebar_width = (s.sidebar_drag_start_w + drag.dx).clamp(264.0, 420.0);
-                            save_settings(s);
-                        }
-                    }
-                }),
+                }
+            });
+        left_shell = left_shell.child(
+            row()
+                .w(s.sidebar_width + 4.0)
+                .h_full()
+                .min_h(0.0)
+                .child(sidebar::sidebar(s, &mut layers))
+                .child(resize_handle),
         );
     }
+    split = split.child(left_shell);
+
     let mut right_pane = row().grow(1.0).h_full().min_w(0.0);
-    if !s.right_sidebar_fullscreen() {
+    let right_open = s.right_sidebar_expanded();
+    let right_fs = s.right_sidebar_fullscreen();
+    if !right_fs {
         right_pane = right_pane.child(main_area(s, &mut layers));
-    }
-    if s.right_sidebar_expanded() {
-        if !s.right_sidebar_fullscreen() {
-            right_pane = right_pane.child(right_sidebar::right_resize_handle(s));
+        let right_shell_w = if right_open { 4.0 + s.effective_right_width() } else { 0.0 };
+        let mut right_shell = col()
+            .key("right-sidebar-shell")
+            .h_full()
+            .min_h(0.0)
+            .w(right_shell_w)
+            .fill(d.base)
+            .clip_rounded(0.0)
+            .frame_motion(if s.right_dock.dragging {
+                rune::Anim::INSTANT
+            } else {
+                rune::Curve::tween(crate::theme::DS_SLOW, crate::theme::DS_EASE).into()
+            });
+        if right_open {
+            right_shell = right_shell.child(
+                row()
+                    .w(4.0 + s.effective_right_width())
+                    .h_full()
+                    .min_h(0.0)
+                    .child(right_sidebar::right_resize_handle(s))
+                    .child(right_sidebar::right_sidebar_view(s, &mut layers)),
+            );
         }
-        right_pane = right_pane.child(right_sidebar::right_sidebar_view(s, &mut layers));
+        right_pane = right_pane.child(right_shell);
+    } else if right_open {
+        right_pane = right_pane.child(
+            col()
+                .key("right-sidebar-shell")
+                .grow(1.0)
+                .h_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .fill(d.base)
+                .clip_rounded(0.0)
+                .frame_motion(rune::Curve::tween(crate::theme::DS_BASE, crate::theme::DS_EASE))
+                .child(right_sidebar::right_sidebar_view(s, &mut layers)),
+        );
     }
     let center_shell = col()
+        .key("center-shell")
+        .hold_landing_width()
         .grow(1.0)
         .h_full()
         .min_w(0.0)
@@ -5710,6 +6025,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .fill(d.toast_bg)
             .border(0.5, d.border_l2)
             .shadow(8.0, 20.0, hexrgb(0x000000, if s.dark { 0.35 } else { 0.14 }))
+            .transition(rune::Transition::offset(0.0, 10.0).combined(rune::Transition::opacity()))
+            .transition_motion(
+                rune::Curve::tween(crate::theme::DS_BASE, crate::theme::DS_EASE),
+                rune::Curve::tween(0.14, rune::Easing::EXIT),
+            )
             .child(text(archived_msg).font(type_xs13(400.0)).color(d.toast_label))
             .child(
                 row()
@@ -5784,6 +6104,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .fill(d.toast_bg)
             .border(0.5, d.border_l2)
             .shadow(8.0, 20.0, hexrgb(0x000000, if s.dark { 0.35 } else { 0.14 }))
+            .transition(rune::Transition::offset(0.0, 10.0).combined(rune::Transition::opacity()))
+            .transition_motion(
+                rune::Curve::tween(crate::theme::DS_BASE, crate::theme::DS_EASE),
+                rune::Curve::tween(0.14, rune::Easing::EXIT),
+            )
             .child(text(msg.clone()).font(type_xs13(400.0)).color(d.toast_label));
         layers.push(
             row()
@@ -6447,7 +6772,11 @@ pub(crate) fn push_headless_modal<F>(
             .clip_rounded(radius)
             .fill(d.layer_2)
             .border(0.5, d.border_l4)
-            .token_motion(kit.motion.overlay),
+            .transition(rune::Transition::scale(0.96).combined(rune::Transition::opacity()))
+            .transition_motion(
+                rune::Curve::tween(0.18, crate::theme::DS_EASE),
+                rune::Curve::tween(0.12, rune::Easing::EXIT),
+            ),
         &kit.elevation.overlay,
     );
     let panel = panel.modal(true, on_close).modal_click_outside(click_outside);
@@ -6457,7 +6786,11 @@ pub(crate) fn push_headless_modal<F>(
             .w_full()
             .h_full()
             .fill(kit.c.scrim)
-            .token_motion(kit.motion.overlay)
+            .transition(rune::Transition::opacity())
+            .transition_motion(
+                rune::Curve::tween(0.18, crate::theme::DS_EASE),
+                rune::Curve::tween(0.12, rune::Easing::EXIT),
+            )
             .a11y_hidden(),
     );
     layers.push(
@@ -9377,6 +9710,69 @@ mod tests {
         // Right sidebar has no 760px cap; uses min(vw - left - 400, vw * 0.70).
         assert!((compute_max_right_sidebar_width(1920.0, 280.0, 300.0) - 1240.0).abs() < f32::EPSILON);
         assert!((compute_max_right_sidebar_width(1920.0, 0.0, 300.0) - 1344.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn startup_cache_roundtrip_preserves_display_metadata() {
+        let mut s = State::new();
+        s.sessions.clear();
+        s.workspaces.clear();
+        s.pinned.clear();
+        s.archived.clear();
+        s.account_name.clear();
+        s.catalog = None;
+        s.sessions.push(SessionInfo {
+            id: "sess-1".into(),
+            title: "缓存测试".into(),
+            running: true,
+            blank: false,
+            cwd: "C:/proj".into(),
+            updated_at: 123456,
+            parent_id: String::new(),
+            origin: String::new(),
+        });
+        s.workspaces.push(net::WorkspaceInfo {
+            id: "ws-1".into(),
+            path: "C:/proj".into(),
+            title: "proj".into(),
+            session_ids: vec!["sess-1".into()],
+        });
+        s.pinned = vec!["sess-1".into()];
+        s.account_name = "Alice".into();
+        s.catalog = Some(net::CatalogInfo {
+            default_spec: Some("deepseek/deepseek-chat".into()),
+            groups: vec![net::CatalogGroup {
+                id: "deepseek".into(),
+                name: "DeepSeek".into(),
+                models: vec![net::CatalogModel {
+                    id: "deepseek-chat".into(),
+                    name: "DeepSeek Chat".into(),
+                    efforts: vec![("high".into(), "High".into())],
+                    default_effort: Some("high".into()),
+                }],
+            }],
+        });
+
+        let v = serialize_startup_cache_json(&s);
+        let mut s2 = State::new();
+        s2.sessions.clear();
+        s2.workspaces.clear();
+        s2.pinned.clear();
+        s2.account_name.clear();
+        s2.catalog = None;
+        apply_startup_cache_json(&mut s2, &v);
+
+        assert_eq!(s2.sessions.len(), 1);
+        assert_eq!(s2.sessions[0].title, "缓存测试");
+        assert!(!s2.sessions[0].running);
+        assert_eq!(s2.workspaces.len(), 1);
+        assert!(s2.workspaces_ready);
+        assert_eq!(s2.pinned, vec!["sess-1"]);
+        assert_eq!(s2.account_name, "Alice");
+        assert_eq!(
+            s2.catalog.as_ref().and_then(|c| c.default_spec.as_deref()),
+            Some("deepseek/deepseek-chat")
+        );
     }
 }
 

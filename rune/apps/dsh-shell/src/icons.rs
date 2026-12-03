@@ -5,41 +5,58 @@
 
 use rune::Icon;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-/// 静态 SVG 资源光栅化缓存（用于非正方品牌标识：鲸鱼 logo / BrandWordmark）。
-pub fn asset_pixels(bytes: &'static [u8]) -> rune::Pixels {
-    static CACHE: OnceLock<Mutex<HashMap<usize, rune::Pixels>>> = OnceLock::new();
-    let key = bytes.as_ptr() as usize;
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(p) = cache.lock().unwrap().get(&key) {
-        return p.clone();
-    }
-    let p = rune::Pixels::new();
-    if let Ok((w, h, rgba)) = rune::image::svg_rgba(bytes, 144) {
-        p.set(w, h, rgba);
-    }
-    cache.lock().unwrap().insert(key, p.clone());
-    p
+fn brand_image_cache() -> &'static rune::ImageCache {
+    static CACHE: OnceLock<rune::ImageCache> = OnceLock::new();
+    CACHE.get_or_init(|| rune::ImageCache::new(Arc::new(|| {})))
+}
+
+fn cached_svg_mips(bytes: &'static [u8], size_pt: f32, scale: f32) -> rune::Pixels {
+    let img = brand_image_cache().svg(bytes, size_pt, scale);
+    let _ = img.wait();
+    img.pixels().clone()
 }
 
 pub fn deepseek_logo(dark: bool) -> rune::Pixels {
-    let bytes: &'static [u8] = if dark {
-        include_bytes!("../../../../assets/deepseek-fish-dark.svg")
+    static LIGHT: OnceLock<rune::Pixels> = OnceLock::new();
+    static DARK: OnceLock<rune::Pixels> = OnceLock::new();
+    if dark {
+        DARK.get_or_init(|| {
+            cached_svg_mips(include_bytes!("../../../../assets/deepseek-fish-dark.svg"), 128.0, 2.0)
+        })
+        .clone()
     } else {
-        include_bytes!("../../../../assets/deepseek-fish-light.svg")
-    };
-    asset_pixels(bytes)
+        LIGHT
+            .get_or_init(|| {
+                cached_svg_mips(include_bytes!("../../../../assets/deepseek-fish-light.svg"), 128.0, 2.0)
+            })
+            .clone()
+    }
 }
 
 pub fn deepseek_wordmark(dark: bool) -> rune::Pixels {
-    let bytes: &'static [u8] = if dark {
-        include_bytes!("../../../../assets/deepseek-wordmark-dark.svg")
+    static LIGHT: OnceLock<rune::Pixels> = OnceLock::new();
+    static DARK: OnceLock<rune::Pixels> = OnceLock::new();
+    if dark {
+        DARK.get_or_init(|| {
+            cached_svg_mips(include_bytes!("../../../../assets/deepseek-wordmark-dark.svg"), 512.0, 2.0)
+        })
+        .clone()
     } else {
-        include_bytes!("../../../../assets/deepseek-wordmark-light.svg")
-    };
-    asset_pixels(bytes)
+        LIGHT
+            .get_or_init(|| {
+                cached_svg_mips(include_bytes!("../../../../assets/deepseek-wordmark-light.svg"), 512.0, 2.0)
+            })
+            .clone()
+    }
 }
+
+/// 官方运行态鲸尾矢量图标（dsh-client-ui-chat/RunningWhaleTail.tsx，viewBox 0 0 16 16）。
+pub static WHALE_TAIL: Icon = Icon::svg(
+    "dsh-whale-tail",
+    r#"<svg viewBox="0 0 16 16" fill="none"><path d="M8.844 13.742C8.967 12.328 8.45 10.4 8.45 9.65C8.45 8.94 8.88 8.43 9.6 8.43C11.285 8.43 12.106 8.281 12.685 8.104C13.71 7.791 14.585 6.768 15.055 5.945C15.137 5.803 14.99 5.641 14.829 5.671C13.829 5.86 12.828 5.376 11.827 4.978C10.659 4.514 9.491 4.707 8.935 4.876C8.805 4.915 8.658 4.819 8.636 4.686C8.468 3.643 7.405 2.615 5.498 2.238C4.54 2.048 3.748 1.574 3.347 1.202C3.252 1.113 3.088 1.125 3.03 1.242C2.628 2.059 2.168 3.82 5.248 6.115C5.82 6.494 6.31 6.785 6.574 7.637C6.72 8.104 6.157 9.168 6.061 9.368C5.157 11.27 5.089 12.19 4.926 13.742" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+);
 
 pub static PANEL_LEFT: Icon = Icon::svg("dsh-panel-left", r#"<svg viewBox="0 0 16 16"><path d="M13.5 1.5H2.5C1.94772 1.5 1.5 1.94772 1.5 2.5V13.5C1.5 14.0523 1.94772 14.5 2.5 14.5H13.5C14.0523 14.5 14.5 14.0523 14.5 13.5V2.5C14.5 1.94772 14.0523 1.5 13.5 1.5Z" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.5 1.5V14.5" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
 pub static NEW_CHAT_REGULAR: Icon = Icon::svg("dsh-new-chat-regular", r#"<svg viewBox="0 0 16 16"><path d="M2.37091 11.2501C1.58745 9.89288 1.32067 8.29835 1.61969 6.76006C1.91872 5.22177 2.76342 3.8433 3.99826 2.87846C5.2331 1.91362 6.77494 1.42737 8.33988 1.50925C9.90482 1.59113 11.3875 2.23562 12.5149 3.32406C13.6425 4.41269 14.3387 5.87206 14.4754 7.4334C14.612 8.99474 14.18 10.5529 13.2587 11.8209C12.3375 13.0888 10.9891 13.9813 9.46194 14.3337C8.18691 14.628 6.85895 14.5294 5.64989 14.0605C5.1712 13.8748 4.76962 13.4932 4.26534 13.3967C3.67413 13.2835 2.95257 13.5598 2.03794 14.3337" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 5V11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 8H11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
@@ -242,10 +259,9 @@ pub fn quota_ring(percent: u8, dark: bool, tone: u8) -> rune::Pixels {
     let svg = format!(
         r#"<svg viewBox="0 0 14 14" width="14" height="14" xmlns="http://www.w3.org/2000/svg"><circle cx="7" cy="7" r="5.5" fill="none" stroke="{track}" stroke-width="1.8"/><circle cx="7" cy="7" r="5.5" fill="none" stroke="{fill}" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="{dash:.2} {circ:.2}" transform="rotate(-90 7 7)"/></svg>"#
     );
-    let p = rune::Pixels::new();
-    if let Ok((w, h, rgba)) = rune::image::svg_rgba(svg.as_bytes(), 28) {
-        p.set(w, h, rgba);
-    }
+    let img = brand_image_cache().svg(svg.into_bytes(), 14.0, 4.0);
+    let _ = img.wait();
+    let p = img.pixels().clone();
     cache.lock().unwrap().insert((pct, dark, tone), p.clone());
     p
 }

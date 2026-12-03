@@ -6648,33 +6648,44 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
     for (id, nav_key, disp_lbl, ic) in nav_items {
         let on = s.settings_nav == nav_key;
         let key_owned = nav_key.to_string();
-        nav_list = nav_list.child(
-            row()
-                .key(format!("snav-{id}"))
-                .role("button")
-                .label(disp_lbl)
-                .focusable(true)
-                .w_full()
-                .h(40.0)
-                .pl(12.0)
-                .pr(16.0)
-                .gap(8.0)
-                .radius(12.0)
-                .center_y()
-                .fill(if on { d.sidebar_nav_active } else { Color::TRANSPARENT })
-                .hover_fill(if on { d.sidebar_nav_active } else { d.sidebar_nav_hover })
-                .child(icon(ic, 16.0).color(d.text))
-                .child(text(disp_lbl).font(type_s14(400.0)).color(d.text).truncate())
-                .on_press(move |s: &mut State| {
-                    s.settings_nav = key_owned.clone();
-                    s.settings_ui.status_notice = None;
-                    s.settings_ui.open_menu = None;
-                    if key_owned == "内置插件" {
-                        s.settings_ui.remote_form_loaded = false;
-                        s.send(Cmd::FetchPluginTabsData);
-                    }
-                }),
-        );
+        let mut item = row()
+            .key(format!("snav-{id}"))
+            .role("button")
+            .label(disp_lbl)
+            .focusable(true)
+            .w_full()
+            .h(40.0)
+            .pl(12.0)
+            .pr(16.0)
+            .gap(8.0)
+            .radius(12.0)
+            .center_y()
+            .hover_fill(if on { Color::TRANSPARENT } else { d.sidebar_nav_hover });
+        if on {
+            item = item.child(
+                el().key("snav-active-pill")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .paint_order(-1)
+                    .radius(12.0)
+                    .fill(d.sidebar_nav_active)
+                    .matched("snav-active-pill")
+                    .matched_in_place()
+                    .matched_motion(rune::Curve::tween(0.18, crate::theme::DS_EASE))
+                    .a11y_hidden(),
+            );
+        }
+        item = item
+            .child(icon(ic, 16.0).color(d.text))
+            .child(text(disp_lbl).font(type_s14(400.0)).color(d.text).truncate())
+            .on_press(move |s: &mut State| {
+                s.settings_nav = key_owned.clone();
+                s.settings_ui.status_notice = None;
+                s.settings_ui.open_menu = None;
+                if key_owned == "内置插件" && !s.settings_ui.remote_form_loaded {
+                    s.send(Cmd::FetchPluginTabsData);
+                }
+            });
+        nav_list = nav_list.child(item);
     }
 
     let left_nav = col()
@@ -6778,7 +6789,18 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
         "Agent 预设" => render_agent_presets_section(s, d),
         _ => render_general_section(s, d, &kit, &mut modal_popups),
     };
-    options_inner = options_inner.child(section_el);
+    options_inner = options_inner.child(
+        col()
+            .key(format!("settings-sec-{}", s.settings_nav))
+            .w_full()
+            .instant_changes()
+            .transition(rune::Transition::opacity())
+            .transition_motion(
+                rune::Curve::tween(0.14, crate::theme::DS_EASE),
+                rune::Anim::INSTANT,
+            )
+            .child(section_el),
+    );
 
     let right_col = col()
         .grow(1.0)
