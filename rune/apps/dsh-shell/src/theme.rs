@@ -338,17 +338,11 @@ pub fn dsw_kit(dark: bool) -> Kit {
 
     k.motion = k
         .motion
-        .hover_motion(
-            Curve::tween(DS_FAST, DS_EASE),
-            Curve::tween(0.12, DS_EASE),
-        )
-        .press_motion(
-            Curve::tween(0.08, DS_EASE),
-            Curve::tween(0.14, DS_EASE),
-        );
-    k.motion.control = Spring::new(0.16, 0.0);
-    k.motion.overlay = Spring::new(0.18, 0.0);
-    k.motion.disclosure = Spring::new(0.24, 0.0);
+        .hover_motion(rune::Anim::INSTANT, Curve::tween(0.08, DS_EASE))
+        .press_motion(rune::Anim::INSTANT, Curve::tween(0.08, DS_EASE));
+    k.motion.control = Spring::new(0.10, 0.0);
+    k.motion.overlay = Spring::NONE;
+    k.motion.disclosure = Spring::new(0.14, 0.0);
 
     k
 }

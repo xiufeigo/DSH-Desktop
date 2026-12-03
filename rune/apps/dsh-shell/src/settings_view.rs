@@ -14,23 +14,59 @@ use crate::{
     State, detect_system_dark, icons, open_in_browser, push_headless_modal, save_settings,
 };
 use rune::{
-    Color, El, ScrollSpec, TextEdit, col, el, icon, row, spacer, text, text_input,
+    Color, Cursor, Drag, El, Key, KeyEvent, Phase, ScrollSpec, TextEdit, Tx, col, el, icon, row,
+    spacer, text, text_input,
 };
-use rune_kit::{Checkbox, Menu, MenuItem, Placement, Popover};
+use rune_kit::{Checkbox, Menu, MenuItem, Placement, Popover, Switch};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Default)]
+pub(crate) const RETRYABLE_CODE_OPTIONS: &[(&str, &str, &str)] = &[
+    ("EMPTY_RESPONSE", "空响应", "Empty response"),
+    ("RATE_LIMIT", "请求限流", "Rate limited"),
+    ("SERVER", "服务器错误", "Server error"),
+    ("TIMEOUT", "超时", "Timeout"),
+    ("TRANSPORT", "网络错误", "Network error"),
+    ("STREAM_CLOSED", "流提前结束", "Stream closed early"),
+    ("MALFORMED_RESPONSE", "响应格式错误", "Malformed response"),
+    ("QUOTA", "配额已用尽", "Quota exceeded"),
+];
+
+pub(crate) const REASONING_LEVEL_OPTIONS: &[&str] = &[
+    "off", "minimal", "low", "medium", "high", "xhigh",
+];
+
+#[derive(Clone)]
 pub(crate) struct CustomModelDraft {
     pub(crate) id: TextEdit,
     pub(crate) name: TextEdit,
     pub(crate) context_window: TextEdit,
     pub(crate) max_tokens: TextEdit,
-    pub(crate) reasoning_efforts: TextEdit,
+    pub(crate) reasoning_enabled: bool,
+    pub(crate) reasoning_entries: Vec<(String, TextEdit)>,
+    pub(crate) supports_text: bool,
     pub(crate) supports_image: bool,
     pub(crate) extra: serde_json::Map<String, Value>,
     pub(crate) input_key: String,
     pub(crate) expanded: bool,
+}
+
+impl Default for CustomModelDraft {
+    fn default() -> Self {
+        Self {
+            id: TextEdit::default(),
+            name: TextEdit::default(),
+            context_window: TextEdit::default(),
+            max_tokens: TextEdit::default(),
+            reasoning_enabled: false,
+            reasoning_entries: Vec::new(),
+            supports_text: true,
+            supports_image: false,
+            extra: serde_json::Map::new(),
+            input_key: "input".to_string(),
+            expanded: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -103,7 +139,6 @@ pub(crate) struct SettingsUiState {
     pub(crate) edit_api_orig: String,
     pub(crate) edit_cred_env_orig: Option<String>,
     pub(crate) delete_provider_confirm: Option<(String, String)>,
-    pub(crate) confirm_delete_model: Option<(bool, usize)>,
     pub(crate) api_key_revealed: bool,
     pub(crate) api_key_clear_pending: bool,
     pub(crate) api_key_help_open: bool,
@@ -112,7 +147,16 @@ pub(crate) struct SettingsUiState {
     pub(crate) edit_retry_max_retries: TextEdit,
     pub(crate) edit_retry_initial_ms: TextEdit,
     pub(crate) edit_retry_max_ms: TextEdit,
+    pub(crate) edit_retry_jitter: TextEdit,
+    pub(crate) edit_retry_codes: Option<Vec<String>>,
+    pub(crate) edit_retry_code_input: TextEdit,
+    pub(crate) retry_backoff_open: bool,
     pub(crate) edit_retry_dirty: bool,
+    pub(crate) edit_models_overridden: bool,
+    pub(crate) model_drag_from: Option<(bool, usize)>,
+    pub(crate) model_drag_hover: Option<(bool, usize)>,
+    pub(crate) discover_is_custom_new: bool,
+    pub(crate) discover_keep_one_err: bool,
     pub(crate) discover_picker_open: bool,
     pub(crate) discover_picker_search: TextEdit,
     pub(crate) discover_picker_selected: HashSet<String>,
@@ -488,7 +532,7 @@ impl State {
             .unwrap_or_else(|| "deepseek".to_string());
         self.settings_ui.selected_provider = sel.clone();
 
-        let (base_url, disp_name, api_proto, cred_env_orig, seed_models, retry_mode, retry_max, retry_init, retry_cap) = self
+        let (base_url, disp_name, api_proto, cred_env_orig, seed_models, models_overridden, retry_mode, retry_max, retry_init, retry_cap, retry_jitter, retry_codes) = self
             .settings_ui
             .configurable_providers
             .iter()
@@ -522,6 +566,17 @@ impl State {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                let overridden = ns
+                    .user
+                    .as_ref()
+                    .and_then(|u| {
+                        let mut c = u;
+                        for seg in &p.settings_path {
+                            c = c.get(seg)?;
+                        }
+                        c.get("models")
+                    })
+                    .is_some();
                 let models = drafts_from_provider_value(cur);
                 let rp = cur.get("retryPolicy").and_then(Value::as_object);
                 let r_mode = rp
@@ -534,6 +589,14 @@ impl State {
                     .and_then(Value::as_u64)
                     .map(|n| n.to_string())
                     .unwrap_or_default();
+                let r_codes = rp.and_then(|o| o.get("retryableCodes")).and_then(|v| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                });
                 let bo = rp.and_then(|o| o.get("backoff")).and_then(Value::as_object);
                 let r_init = bo
                     .and_then(|o| o.get("initialDelayMs"))
@@ -545,7 +608,11 @@ impl State {
                     .and_then(Value::as_u64)
                     .map(|n| n.to_string())
                     .unwrap_or_default();
-                Some((url, dname, api_p, cred_env, models, r_mode, r_max, r_init, r_cap))
+                let r_jitter = bo
+                    .and_then(|o| o.get("jitterRatio"))
+                    .and_then(|v| v.as_f64().map(|f| f.to_string()))
+                    .unwrap_or_default();
+                Some((url, dname, api_p, cred_env, models, overridden, r_mode, r_max, r_init, r_cap, r_jitter, r_codes))
             })
             .unwrap_or_else(|| {
                 (
@@ -554,10 +621,13 @@ impl State {
                     "openai-completions".to_string(),
                     None,
                     Vec::new(),
+                    false,
                     String::new(),
                     String::new(),
                     String::new(),
                     String::new(),
+                    String::new(),
+                    None,
                 )
             });
         self.settings_ui.edit_base_url_orig = base_url.clone();
@@ -576,12 +646,20 @@ impl State {
         self.settings_ui.edit_retry_max_retries = text_edit_from(&retry_max);
         self.settings_ui.edit_retry_initial_ms = text_edit_from(&retry_init);
         self.settings_ui.edit_retry_max_ms = text_edit_from(&retry_cap);
+        self.settings_ui.edit_retry_jitter = text_edit_from(&retry_jitter);
+        self.settings_ui.retry_backoff_open =
+            !retry_init.is_empty() || !retry_cap.is_empty() || !retry_jitter.is_empty();
+        self.settings_ui.edit_retry_codes = retry_codes;
+        self.settings_ui.edit_retry_code_input = TextEdit::default();
         self.settings_ui.edit_retry_dirty = false;
         self.settings_ui.edit_models = seed_models;
+        self.settings_ui.edit_models_overridden = models_overridden;
         self.settings_ui.edit_models_provider = Some(sel);
         self.settings_ui.edit_models_dirty = false;
-        self.settings_ui.confirm_delete_model = None;
+        self.settings_ui.model_drag_from = None;
+        self.settings_ui.model_drag_hover = None;
         self.settings_ui.discover_picker_open = false;
+        self.settings_ui.discover_keep_one_err = false;
         self.settings_ui.discovered_models.clear();
         self.settings_ui.discover_err = None;
     }
@@ -625,20 +703,40 @@ pub(crate) fn drafts_from_provider_value(cur: &Value) -> Vec<CustomModelDraft> {
                     } else {
                         "input".to_string()
                     };
-                    let img = obj
-                        .get(&input_key)
-                        .and_then(Value::as_array)
+                    let input_arr = obj.get(&input_key).and_then(Value::as_array);
+                    let supports_text = input_arr
+                        .map(|a| a.iter().any(|x| x.as_str() == Some("text")))
+                        .unwrap_or(true);
+                    let img = input_arr
                         .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("image")));
-                    let reff = obj
-                        .get("reasoningEfforts")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
+                    let (reasoning_enabled, reasoning_entries) = match obj.get("reasoningEfforts") {
+                        Some(Value::Object(map)) => {
+                            let entries = map
+                                .iter()
+                                .map(|(k, v)| {
+                                    let val_s = match v {
+                                        Value::String(s) => s.as_str(),
+                                        _ => "",
+                                    };
+                                    (k.clone(), text_edit_from(val_s))
+                                })
+                                .collect();
+                            (true, entries)
+                        }
+                        Some(Value::Null) => (true, Vec::new()),
+                        Some(Value::Array(arr)) => {
+                            let entries: Vec<(String, TextEdit)> = arr
+                                .iter()
                                 .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        })
-                        .unwrap_or_default();
+                                .map(|s| {
+                                    let val_s = if s == "off" { "" } else { s };
+                                    (s.to_string(), text_edit_from(val_s))
+                                })
+                                .collect();
+                            (!entries.is_empty(), entries)
+                        }
+                        _ => (false, Vec::new()),
+                    };
                     let mut extra = serde_json::Map::new();
                     for (k, v) in obj {
                         if !matches!(
@@ -656,7 +754,9 @@ pub(crate) fn drafts_from_provider_value(cur: &Value) -> Vec<CustomModelDraft> {
                             name: text_edit_from(name),
                             context_window: text_edit_from(&cw),
                             max_tokens: text_edit_from(&mt),
-                            reasoning_efforts: text_edit_from(&reff),
+                            reasoning_enabled,
+                            reasoning_entries,
+                            supports_text,
                             supports_image: img,
                             extra,
                             input_key,
@@ -724,24 +824,35 @@ pub(crate) fn serialize_custom_models(rows: &[CustomModelDraft]) -> Vec<Value> {
             obj.remove("maxTokens");
         }
         let input_key = if m.input_key.is_empty() { "input" } else { m.input_key.as_str() };
-        obj.insert(
-            input_key.to_string(),
-            if m.supports_image {
-                json!(["text", "image"])
-            } else {
-                json!(["text"])
-            },
-        );
-        let reff: Vec<Value> = m
-            .reasoning_efforts
-            .text
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| Value::String(s.to_string()))
-            .collect();
-        if !reff.is_empty() {
-            obj.insert("reasoningEfforts".into(), Value::Array(reff));
+        let mut inputs = Vec::new();
+        if m.supports_text {
+            inputs.push(json!("text"));
+        }
+        if m.supports_image {
+            inputs.push(json!("image"));
+        }
+        obj.insert(input_key.to_string(), Value::Array(inputs));
+        if !m.supports_image {
+            obj.remove("imagePixelBudget");
+            obj.remove("imageMaxBytes");
+        }
+        if m.reasoning_enabled {
+            let mut reff_map = serde_json::Map::new();
+            for (lvl, val_ed) in &m.reasoning_entries {
+                let raw = val_ed.text.trim();
+                let v = if lvl == "off" {
+                    if raw.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::String(raw.to_string())
+                    }
+                } else {
+                    let s = if raw.is_empty() { lvl.as_str() } else { raw };
+                    Value::String(s.to_string())
+                };
+                reff_map.insert(lvl.clone(), v);
+            }
+            obj.insert("reasoningEfforts".into(), Value::Object(reff_map));
         } else {
             obj.remove("reasoningEfforts");
         }
@@ -750,208 +861,505 @@ pub(crate) fn serialize_custom_models(rows: &[CustomModelDraft]) -> Vec<Value> {
     out
 }
 
-fn models_editor_block(
-    prefix: &str,
-    models: &[CustomModelDraft],
+pub(crate) fn validate_model_rows(
+    rows: &[CustomModelDraft],
+    is_gemini: bool,
     locale: &str,
+) -> Option<String> {
+    let en = crate::i18n::is_en(locale);
+    let mut seen_ids = HashSet::new();
+    for m in rows {
+        let id = m.id.text.trim();
+        if id.is_empty() {
+            return Some(
+                if en {
+                    "Model ID is required."
+                } else {
+                    "模型 ID 不能为空。"
+                }
+                .to_string(),
+            );
+        }
+        if !seen_ids.insert(id.to_string()) {
+            return Some(
+                if en {
+                    "Model ID must be unique."
+                } else {
+                    "模型 ID 不能重复。"
+                }
+                .to_string(),
+            );
+        }
+        let cw_s = m.context_window.text.trim();
+        if !cw_s.is_empty() && parse_capacity_tokens(cw_s).is_none() {
+            return Some(
+                if en {
+                    "Context window must be a positive count, like 131072, 256K, or 1M."
+                } else {
+                    "上下文窗口必须是正数，例如 131072、256K 或 1M。"
+                }
+                .to_string(),
+            );
+        }
+        let mt_s = m.max_tokens.text.trim();
+        if !mt_s.is_empty() && parse_capacity_tokens(mt_s).is_none() {
+            return Some(
+                if en {
+                    "Max output tokens must be a positive count, like 8192, 64K, or 1M."
+                } else {
+                    "最大输出 token 数必须是正数，例如 8192、64K 或 1M。"
+                }
+                .to_string(),
+            );
+        }
+        if m.reasoning_enabled {
+            if is_gemini
+                && m.reasoning_entries.iter().any(|(lvl, val)| {
+                    let t = val.text.trim();
+                    !matches!(lvl.as_str(), "minimal" | "low" | "medium" | "high")
+                        || (!t.is_empty() && t != lvl.as_str())
+                })
+            {
+                return Some(
+                    if en {
+                        "This API protocol accepts only the minimal, low, medium, and high levels, each with its level name as the API value. Change or remove the other levels."
+                    } else {
+                        "此 API 协议仅接受 minimal、low、medium 和 high 档位，且每个档位的 API 参数值须与档位名称相同。请修改或删除其他档位。"
+                    }
+                    .to_string(),
+                );
+            }
+            if !m.reasoning_entries.iter().any(|(lvl, _)| lvl != "off") {
+                return Some(
+                    if en {
+                        "Add at least one level besides Off, or turn reasoning levels off."
+                    } else {
+                        "至少添加一个 Off 以外的档位；不需要思考请关闭推理等级。"
+                    }
+                    .to_string(),
+                );
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn validate_retry_policy(su: &SettingsUiState, locale: &str) -> Option<String> {
+    let en = crate::i18n::is_en(locale);
+    let mode = su.edit_retry_mode.trim();
+    if mode.is_empty() {
+        return None;
+    }
+    let mr = su.edit_retry_max_retries.text.trim();
+    if !mr.is_empty() {
+        let Ok(v) = mr.parse::<u64>() else {
+            return Some(if en { "Max retries must be a positive integer." } else { "最大重试次数必须为正整数。" }.into());
+        };
+        if v == 0 {
+            return Some(if en { "Max retries must be greater than 0." } else { "最大重试次数必须大于 0。" }.into());
+        }
+    }
+    let init_s = su.edit_retry_initial_ms.text.trim();
+    let init_v = if init_s.is_empty() {
+        None
+    } else {
+        match init_s.parse::<u64>() {
+            Ok(v) if v > 0 => Some(v),
+            _ => return Some(if en { "Initial delay (ms) must be greater than 0." } else { "初始延迟 (ms) 必须大于 0。" }.into()),
+        }
+    };
+    let max_s = su.edit_retry_max_ms.text.trim();
+    let max_v = if max_s.is_empty() {
+        None
+    } else {
+        match max_s.parse::<u64>() {
+            Ok(v) if v > 0 => Some(v),
+            _ => return Some(if en { "Max delay (ms) must be greater than 0." } else { "最大延迟 (ms) 必须大于 0。" }.into()),
+        }
+    };
+    if let (Some(i), Some(m)) = (init_v, max_v)
+        && i > m
+    {
+        return Some(if en { "Initial delay cannot exceed max delay." } else { "初始延迟不能大于最大延迟。" }.into());
+    }
+    let jit_s = su.edit_retry_jitter.text.trim();
+    if !jit_s.is_empty() {
+        match jit_s.parse::<f64>() {
+            Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => {}
+            _ => return Some(if en { "Jitter ratio must be between 0 and 1." } else { "抖动比例必须在 0 到 1 之间。" }.into()),
+        }
+    }
+    None
+}
+
+struct ModelsEditorCtx<'a> {
+    prefix: &'a str,
+    models: &'a [CustomModelDraft],
+    locale: &'a str,
+    is_edit: bool,
+    is_custom: bool,
+    is_gemini: bool,
+    overridden: bool,
+    has_default_url: bool,
+    discovering: bool,
+    discover_err: Option<&'a str>,
+    provider_ns: &'a str,
+    provider_id: &'a str,
+    api_protocol: &'a str,
+    drag_from: Option<(bool, usize)>,
+    drag_hover: Option<(bool, usize)>,
+    open_menu: Option<&'a str>,
+    validation_err: Option<&'a str>,
+}
+
+fn reorder_model_row(s: &mut State, is_edit: bool, from: usize, to: usize) {
+    let vec = if is_edit {
+        s.settings_ui.edit_models_dirty = true;
+        s.settings_ui.edit_models_overridden = true;
+        &mut s.settings_ui.edit_models
+    } else {
+        &mut s.settings_ui.custom_models
+    };
+    if from < vec.len() && to < vec.len() && from != to {
+        let item = vec.remove(from);
+        vec.insert(to, item);
+    }
+}
+
+fn models_editor_block(
+    ctx: ModelsEditorCtx<'_>,
     d: Dsw,
     kit: &rune_kit::Kit,
-    is_edit: bool,
+    popups: &mut Vec<El>,
 ) -> El {
-    let en = crate::i18n::is_en(locale);
-    let mut box_col = col().w_full().gap(6.0);
+    let prefix = ctx.prefix;
+    let models = ctx.models;
+    let is_edit = ctx.is_edit;
+    let is_custom = ctx.is_custom;
+    let is_gemini = ctx.is_gemini;
+    let en = crate::i18n::is_en(ctx.locale);
+    let mut box_col = col().w_full().gap(8.0);
+
+    // .modelListHead: left title + override status, right Restore defaults & Fetch available models
+    let mut head_left = col()
+        .gap(2.0)
+        .child(
+            text(if en { "Models" } else { "模型目录" })
+                .font(type_xxs12(500.0))
+                .color(d.secondary),
+        );
+    if is_edit && !is_custom {
+        let is_over = ctx.overridden || !models.is_empty();
+        head_left = head_left.child(
+            text(if is_over {
+                if en { "Customized model catalog" } else { "已自定义模型目录" }
+            } else if en {
+                "Using the adapter defaults"
+            } else {
+                "正在使用适配器默认模型"
+            })
+            .font(type_t11(400.0))
+            .color(if is_over { d.blue } else { d.tertiary }),
+        );
+    }
+    let mut head_right = row().gap(6.0).center_y();
+    if is_edit && !is_custom && (ctx.overridden || !models.is_empty()) {
+        head_right = head_right.child(
+            chip_btn(
+                format!("{prefix}-restore"),
+                if en { "Restore defaults" } else { "恢复默认模型" }.into(),
+                false,
+                d,
+            )
+            .on_press(|s: &mut State| {
+                s.settings_ui.edit_models.clear();
+                s.settings_ui.edit_models_overridden = false;
+                s.settings_ui.edit_models_dirty = true;
+                s.settings_ui.discovered_models.clear();
+                s.settings_ui.discover_err = None;
+                s.settings_ui.discover_picker_open = false;
+            }),
+        );
+    }
+    {
+        let pns_disc = ctx.provider_ns.to_string();
+        let pid_disc = ctx.provider_id.to_string();
+        let api_disc = ctx.api_protocol.to_string();
+        let has_def = ctx.has_default_url;
+        head_right = head_right.child(
+            chip_btn(
+                format!("{prefix}-discover"),
+                if ctx.discovering {
+                    if en { "Asking the provider…" } else { "正在询问提供商…" }
+                } else if en {
+                    "Fetch available models"
+                } else {
+                    "获取可用模型"
+                }
+                .into(),
+                false,
+                d,
+            )
+            .on_press(move |s: &mut State| {
+                if s.settings_ui.discovering {
+                    return;
+                }
+                let en = crate::i18n::is_en(&s.locale);
+                let (url, key, pid_opt, api_opt) = if is_edit {
+                    let u = s.settings_ui.base_url_edit.text.trim().to_string();
+                    if u.is_empty() && !has_def {
+                        s.settings_ui.discover_err = Some(
+                            if en {
+                                "Enter the base URL first, then fetch."
+                            } else {
+                                "请先填写 API 地址，再获取。"
+                            }
+                            .to_string(),
+                        );
+                        return;
+                    }
+                    let k = s.settings_ui.api_key_edit.text.trim().to_string();
+                    (
+                        (!u.is_empty()).then_some(u),
+                        (!k.is_empty()).then_some(k),
+                        Some(pid_disc.clone()),
+                        is_custom.then(|| api_disc.clone()),
+                    )
+                } else {
+                    let u = s.settings_ui.custom_url_edit.text.trim().to_string();
+                    if u.is_empty() {
+                        s.settings_ui.discover_err = Some(
+                            if en {
+                                "Enter the base URL first, then fetch."
+                            } else {
+                                "请先填写 API 地址，再获取。"
+                            }
+                            .to_string(),
+                        );
+                        return;
+                    }
+                    let k = s.settings_ui.custom_key_edit.text.trim().to_string();
+                    (
+                        Some(u),
+                        (!k.is_empty()).then_some(k),
+                        None,
+                        Some(s.settings_ui.custom_api.clone()),
+                    )
+                };
+                s.settings_ui.discovering = true;
+                s.settings_ui.discover_err = None;
+                s.settings_ui.discover_is_custom_new = !is_edit;
+                s.send(Cmd::DiscoverModels {
+                    settings_ns: pns_disc.clone(),
+                    provider: pid_opt,
+                    base_url: url,
+                    api: api_opt,
+                    api_key: key,
+                });
+            }),
+        );
+    }
     box_col = box_col.child(
         row()
             .w_full()
             .center_y()
-            .child(
-                text(if en { "Custom models" } else { "自定义模型列表" })
-                    .font(type_xxs12(500.0))
-                    .color(d.secondary),
-            ),
+            .gap(8.0)
+            .child(head_left)
+            .child(spacer())
+            .child(head_right),
     );
-    if models.is_empty() {
+    if let Some(err) = ctx.discover_err {
         box_col = box_col.child(
-            text(if en {
-                "No custom models configured yet. Click \"+ Add model\" or use model discovery."
-            } else {
-                "暂未配置自定义模型，可点击「+ 添加模型」新增或使用远端发现。"
-            })
-            .font(type_t11(400.0))
-            .color(d.caption),
+            text(err.to_string())
+                .font(type_t11(400.0))
+                .color(d.error)
+                .wrap(),
         );
     }
+
+    if models.is_empty() {
+        let empty_msg = if !is_custom && is_edit && !ctx.overridden {
+            if en {
+                "Using the adapter defaults. Click \"+ Add model\" or \"Fetch available models\" to customize."
+            } else {
+                "正在使用适配器默认模型，可点击「+ 添加模型」或「获取可用模型」来自定义。"
+            }
+        } else if en {
+            "No models will be shown in the selector. Unlisted IDs can still be sent directly."
+        } else {
+            "模型选择器中将不显示任何模型；目录外 ID 仍可直接发送。"
+        };
+        box_col = box_col.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(12.0)
+                .radius(12.0)
+                .fill(d.layer_1.alpha(0.35))
+                .border(0.5, d.border_l3)
+                .child(
+                    text(empty_msg)
+                        .font(type_t11(400.0))
+                        .color(d.caption)
+                        .wrap(),
+                ),
+        );
+    }
+
     let total_rows = models.len();
     for (idx, mdl) in models.iter().enumerate() {
-        let cell = |key_s: String, ed: &TextEdit, ph: &'static str, w_grow: f32, fixed_w: Option<f32>, field: u8| {
-            let mut wrap = row()
-                .h(30.0)
-                .px(8.0)
-                .radius(10.0)
-                .clip_rounded(10.0)
+        let cell = |key_s: String, ed: &TextEdit, ph: String, w_grow: f32, field: u8| {
+            row()
+                .h(32.0)
+                .px(10.0)
+                .radius(12.0)
+                .clip_rounded(12.0)
                 .center_y()
                 .fill(d.layer_1)
-                .border(0.5, d.border_l4);
-            wrap = if let Some(fw) = fixed_w { wrap.w(fw) } else { wrap.grow(w_grow).min_w(0.0) };
-            wrap.child(
-                text_input(ed, type_xxs12(400.0))
-                    .key(key_s)
-                    .label(ph)
-                    .single_line()
-                    .color(d.text)
-                    .placeholder(ph, d.caption)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .on_edit(move |s: &mut State| {
-                        let vec = if is_edit {
-                            s.settings_ui.edit_models_dirty = true;
-                            &mut s.settings_ui.edit_models
-                        } else {
-                            &mut s.settings_ui.custom_models
-                        };
-                        while vec.len() <= idx {
-                            vec.push(CustomModelDraft::default());
-                        }
-                        match field {
-                            0 => &mut vec[idx].id,
-                            1 => &mut vec[idx].name,
-                            2 => &mut vec[idx].context_window,
-                            3 => &mut vec[idx].max_tokens,
-                            _ => &mut vec[idx].reasoning_efforts,
-                        }
-                    }),
-            )
-        };
-        let img_on = mdl.supports_image;
-        let exp_on = mdl.expanded;
-        let is_blank_row = mdl.id.text.trim().is_empty() && mdl.name.text.trim().is_empty();
-        let mut spec_parts = Vec::new();
-        let cw_s = mdl.context_window.text.trim();
-        if !cw_s.is_empty() {
-            spec_parts.push(cw_s.to_string());
-        }
-        let mt_s = mdl.max_tokens.text.trim();
-        if !mt_s.is_empty() {
-            spec_parts.push(mt_s.to_string());
-        }
-        if img_on {
-            spec_parts.push(if en { "Img" } else { "图像" }.to_string());
-        }
-        let spec_summary = if spec_parts.is_empty() {
-            if en { "Specs" } else { "规格" }.to_string()
-        } else {
-            spec_parts.join("·")
-        };
-
-        let reorder_col = col()
-            .w(18.0)
-            .gap(1.0)
-            .center()
-            .child(
-                row()
-                    .key(format!("{prefix}-up-{idx}"))
-                    .role("button")
-                    .label(if en { "Move up" } else { "上移" })
-                    .focusable(idx > 0)
-                    .w(18.0)
-                    .h(13.0)
-                    .radius(3.0)
-                    .center()
-                    .hover_fill(if idx > 0 { d.hover } else { Color::TRANSPARENT })
-                    .child(icon(&icons::CHEVRON_UP, 9.0).color(if idx > 0 { d.tertiary } else { d.dimmed }))
-                    .on_press(move |s: &mut State| {
-                        if idx > 0 {
+                .border(0.5, d.border_l4)
+                .grow(w_grow)
+                .min_w(0.0)
+                .child(
+                    text_input(ed, type_s14(400.0))
+                        .key(key_s)
+                        .label(ph.clone())
+                        .single_line()
+                        .color(d.text)
+                        .placeholder(ph, d.caption)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_edit(move |s: &mut State| {
                             let vec = if is_edit {
                                 s.settings_ui.edit_models_dirty = true;
+                                s.settings_ui.edit_models_overridden = true;
                                 &mut s.settings_ui.edit_models
                             } else {
                                 &mut s.settings_ui.custom_models
                             };
-                            if idx < vec.len() {
-                                vec.swap(idx, idx - 1);
+                            while vec.len() <= idx {
+                                vec.push(CustomModelDraft::default());
                             }
-                        }
-                    }),
-            )
+                            match field {
+                                0 => &mut vec[idx].id,
+                                1 => &mut vec[idx].name,
+                                2 => &mut vec[idx].context_window,
+                                _ => &mut vec[idx].max_tokens,
+                            }
+                        }),
+                )
+        };
+        let exp_on = mdl.expanded;
+        let is_drag_src = ctx.drag_from == Some((is_edit, idx));
+        let is_drag_tgt = ctx.drag_hover == Some((is_edit, idx)) && ctx.drag_from != Some((is_edit, idx));
+
+        let drag_grip = row()
+            .key(format!("{prefix}-drag-{idx}"))
+            .role("button")
+            .label(if en {
+                "Reorder model. Drag to reorder, or use the up and down arrow keys."
+            } else {
+                "调整模型顺序。拖动排序，或使用上下方向键调整顺序。"
+            })
+            .focusable(total_rows > 1)
+            .w(24.0)
+            .h(32.0)
+            .radius(6.0)
+            .center()
+            .cursor(if is_drag_src { Cursor::Grabbing } else { Cursor::Grab })
+            .hover_fill(if total_rows > 1 { d.hover } else { Color::TRANSPARENT })
             .child(
-                row()
-                    .key(format!("{prefix}-dn-{idx}"))
-                    .role("button")
-                    .label(if en { "Move down" } else { "下移" })
-                    .focusable(idx + 1 < total_rows)
-                    .w(18.0)
-                    .h(13.0)
-                    .radius(3.0)
-                    .center()
-                    .hover_fill(if idx + 1 < total_rows { d.hover } else { Color::TRANSPARENT })
-                    .child(icon(&icons::CHEVRON_DOWN, 9.0).color(if idx + 1 < total_rows { d.tertiary } else { d.dimmed }))
-                    .on_press(move |s: &mut State| {
-                        let vec = if is_edit {
-                            s.settings_ui.edit_models_dirty = true;
-                            &mut s.settings_ui.edit_models
-                        } else {
-                            &mut s.settings_ui.custom_models
-                        };
-                        if idx + 1 < vec.len() {
-                            vec.swap(idx, idx + 1);
+                icon(&icons::DRAG_HANDLE, 13.0).color(if total_rows > 1 { d.tertiary } else { d.dimmed }),
+            )
+            .on_drag(move |s: &mut State, dr: &mut Drag, _tx: &mut Tx| {
+                if total_rows <= 1 {
+                    return;
+                }
+                match dr.phase {
+                    Phase::Down => {
+                        s.settings_ui.model_drag_from = Some((is_edit, idx));
+                        s.settings_ui.model_drag_hover = Some((is_edit, idx));
+                    }
+                    Phase::Move => {
+                        let step = (dr.dy / 44.0).round() as isize;
+                        let target = (idx as isize + step).clamp(0, (total_rows - 1) as isize) as usize;
+                        s.settings_ui.model_drag_hover = Some((is_edit, target));
+                    }
+                    Phase::Up => {
+                        let from = s.settings_ui.model_drag_from;
+                        let hover = s.settings_ui.model_drag_hover;
+                        s.settings_ui.model_drag_from = None;
+                        s.settings_ui.model_drag_hover = None;
+                        if !dr.cancelled()
+                            && let (Some((fe, fi)), Some((he, hi))) = (from, hover)
+                            && fe == is_edit
+                            && he == is_edit
+                            && fi != hi
+                        {
+                            reorder_model_row(s, is_edit, fi, hi);
                         }
-                    }),
-            );
+                    }
+                }
+            })
+            .on_key(move |s: &mut State, ev: &KeyEvent, _tx: &mut Tx| match ev.key {
+                Key::Up if idx > 0 => {
+                    reorder_model_row(s, is_edit, idx, idx - 1);
+                    true
+                }
+                Key::Down if idx + 1 < total_rows => {
+                    reorder_model_row(s, is_edit, idx, idx + 1);
+                    true
+                }
+                _ => false,
+            });
 
         let mut card_row = col()
             .w_full()
-            .gap(6.0)
-            .px(8.0)
-            .py(6.0)
-            .radius(10.0)
-            .fill(d.layer_1.alpha(0.45))
-            .border(0.5, d.border_l3)
+            .gap(8.0)
+            .px(10.0)
+            .py(8.0)
+            .radius(12.0)
+            .fill(if is_drag_src { d.layer_1 } else { d.layer_1.alpha(0.45) })
+            .border(
+                if is_drag_tgt { 1.5 } else { 0.5 },
+                if is_drag_tgt { d.blue } else { d.border_l3 },
+            )
             .child(
                 row()
                     .w_full()
                     .gap(6.0)
                     .center_y()
-                    .child(reorder_col)
+                    .child(drag_grip)
                     .child(cell(
                         format!("{prefix}-id-{idx}"),
                         &mdl.id,
-                        if en { "Model ID" } else { "模型 ID" },
-                        1.1,
-                        None,
+                        if en { "Model ID" } else { "模型 ID" }.into(),
+                        1.15,
                         0,
                     ))
                     .child(cell(
                         format!("{prefix}-name-{idx}"),
                         &mdl.name,
-                        if en { "Display name (opt)" } else { "显示名（可选）" },
+                        if en { "Uses the model ID when empty" } else { "留空时使用模型 ID" }.into(),
                         1.0,
-                        None,
                         1,
                     ))
                     .child(
                         row()
                             .key(format!("{prefix}-exp-{idx}"))
                             .role("button")
-                            .label(if en { "Toggle model specs" } else { "展开或收起模型规格" })
+                            .label(if en { "Model options" } else { "模型选项" })
                             .focusable(true)
-                            .h(26.0)
-                            .px(7.0)
-                            .gap(4.0)
+                            .w(28.0)
+                            .h(28.0)
                             .radius(8.0)
-                            .center_y()
-                            .fill(if exp_on { d.blue_bg } else { d.layer_1 })
-                            .border(0.5, if exp_on { d.blue } else { d.border_l3 })
-                            .child(
-                                text(spec_summary)
-                                    .font(type_t11(500.0))
-                                    .color(if exp_on { d.blue } else { d.secondary }),
-                            )
+                            .center()
+                            .hover_fill(d.hover)
                             .child(
                                 icon(
                                     if exp_on { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT },
-                                    10.0,
+                                    12.0,
                                 )
-                                .color(if exp_on { d.blue } else { d.tertiary }),
+                                .color(d.tertiary),
                             )
                             .on_press(move |s: &mut State| {
                                 let vec = if is_edit {
@@ -968,42 +1376,52 @@ fn models_editor_block(
                         row()
                             .key(format!("{prefix}-del-{idx}"))
                             .role("button")
-                            .label(if en { "Remove model" } else { "删除模型" })
+                            .label(if en { "Delete model" } else { "删除模型" })
                             .focusable(true)
-                            .w(26.0)
-                            .h(26.0)
+                            .w(28.0)
+                            .h(28.0)
                             .radius(8.0)
                             .center()
                             .hover_fill(d.hover_danger)
-                            .child(icon(&icons::TRASH, 12.0).color(d.error))
+                            .child(icon(&icons::TRASH, 13.0).color(d.tertiary))
                             .on_press(move |s: &mut State| {
-                                if is_blank_row {
-                                    let vec = if is_edit {
-                                        s.settings_ui.edit_models_dirty = true;
-                                        &mut s.settings_ui.edit_models
-                                    } else {
-                                        &mut s.settings_ui.custom_models
-                                    };
-                                    if idx < vec.len() {
-                                        vec.remove(idx);
-                                    }
+                                let vec = if is_edit {
+                                    s.settings_ui.edit_models_dirty = true;
+                                    s.settings_ui.edit_models_overridden = true;
+                                    &mut s.settings_ui.edit_models
                                 } else {
-                                    s.settings_ui.confirm_delete_model = Some((is_edit, idx));
+                                    &mut s.settings_ui.custom_models
+                                };
+                                if idx < vec.len() {
+                                    vec.remove(idx);
                                 }
                             }),
                     ),
             );
+
         if exp_on {
-            let txt_cb = Checkbox::new(true)
+            let txt_cb = Checkbox::new(mdl.supports_text)
                 .label(if en { "Text" } else { "文本" })
-                .disabled(true)
+                .on_toggle(move |s: &mut State| {
+                    let vec = if is_edit {
+                        s.settings_ui.edit_models_dirty = true;
+                        s.settings_ui.edit_models_overridden = true;
+                        &mut s.settings_ui.edit_models
+                    } else {
+                        &mut s.settings_ui.custom_models
+                    };
+                    if let Some(m) = vec.get_mut(idx) {
+                        m.supports_text = !m.supports_text;
+                    }
+                })
                 .build(kit)
                 .key(format!("{prefix}-txt-{idx}"));
-            let img_cb = Checkbox::new(img_on)
+            let img_cb = Checkbox::new(mdl.supports_image)
                 .label(if en { "Image" } else { "图片" })
                 .on_toggle(move |s: &mut State| {
                     let vec = if is_edit {
                         s.settings_ui.edit_models_dirty = true;
+                        s.settings_ui.edit_models_overridden = true;
                         &mut s.settings_ui.edit_models
                     } else {
                         &mut s.settings_ui.custom_models
@@ -1014,63 +1432,319 @@ fn models_editor_block(
                 })
                 .build(kit)
                 .key(format!("{prefix}-img-{idx}"));
-            let mut row2 = col()
+
+            let allowed_levels: Vec<&'static str> = if is_gemini {
+                vec!["minimal", "low", "medium", "high"]
+            } else {
+                REASONING_LEVEL_OPTIONS.to_vec()
+            };
+            let used_levels: Vec<String> = mdl
+                .reasoning_entries
+                .iter()
+                .map(|(l, _)| l.clone())
+                .collect();
+
+            let mut reasoning_box = col()
                 .w_full()
                 .gap(6.0)
-                .pt(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(if en { "Reasoning levels" } else { "推理等级" })
+                                .font(type_t11(400.0))
+                                .color(d.tertiary),
+                        )
+                        .child(spacer())
+                        .child(
+                            Switch::new(mdl.reasoning_enabled)
+                                .web()
+                                .label(if en { "Reasoning levels" } else { "推理等级" })
+                                .hide_label()
+                                .on_toggle(move |s: &mut State| {
+                                    let vec = if is_edit {
+                                        s.settings_ui.edit_models_dirty = true;
+                                        s.settings_ui.edit_models_overridden = true;
+                                        &mut s.settings_ui.edit_models
+                                    } else {
+                                        &mut s.settings_ui.custom_models
+                                    };
+                                    if let Some(m) = vec.get_mut(idx) {
+                                        m.reasoning_enabled = !m.reasoning_enabled;
+                                        if m.reasoning_enabled && m.reasoning_entries.is_empty() {
+                                            let init: &[&str] = if is_gemini {
+                                                &["low", "medium", "high"]
+                                            } else {
+                                                &["off", "low", "medium", "high"]
+                                            };
+                                            m.reasoning_entries = init
+                                                .iter()
+                                                .map(|&l| {
+                                                    let v = if l == "off" { "" } else { l };
+                                                    (l.to_string(), text_edit_from(v))
+                                                })
+                                                .collect();
+                                        }
+                                    }
+                                })
+                                .build(kit)
+                                .key(format!("{prefix}-rsn-sw-{idx}")),
+                        ),
+                );
+
+            if mdl.reasoning_enabled {
+                reasoning_box = reasoning_box.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .w(136.0)
+                                .child(
+                                    text(if en { "Level" } else { "档位" })
+                                        .font(type_t11(400.0))
+                                        .color(d.caption),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .child(
+                                    text(if en { "API value" } else { "API 参数值" })
+                                        .font(type_t11(400.0))
+                                        .color(d.caption),
+                                ),
+                        )
+                        .child(row().w(28.0)),
+                );
+                for (r_idx, (lvl, val_ed)) in mdl.reasoning_entries.iter().enumerate() {
+                    let menu_id = format!("{prefix}-rsn-lvl-{idx}-{r_idx}");
+                    let mut opts: Vec<(String, String)> = Vec::new();
+                    if !allowed_levels.contains(&lvl.as_str()) {
+                        opts.push((lvl.clone(), lvl.clone()));
+                    }
+                    for &cand in &allowed_levels {
+                        if cand == lvl.as_str() || !used_levels.iter().any(|u| u == cand) {
+                            opts.push((cand.to_string(), cand.to_string()));
+                        }
+                    }
+                    let lvl_pick = compact_select_menu(
+                        &menu_id,
+                        if en { "Level" } else { "档位" },
+                        lvl.clone(),
+                        opts,
+                        lvl.clone(),
+                        ctx.open_menu == Some(menu_id.as_str()),
+                        move |s, next_lvl| {
+                            let vec = if is_edit {
+                                s.settings_ui.edit_models_dirty = true;
+                                s.settings_ui.edit_models_overridden = true;
+                                &mut s.settings_ui.edit_models
+                            } else {
+                                &mut s.settings_ui.custom_models
+                            };
+                            if let Some(m) = vec.get_mut(idx)
+                                && let Some((cur_lvl, cur_ed)) = m.reasoning_entries.get_mut(r_idx)
+                            {
+                                let prev = cur_lvl.clone();
+                                let cur_t = cur_ed.text.trim().to_string();
+                                *cur_lvl = next_lvl.clone();
+                                if next_lvl == "off" {
+                                    *cur_ed = TextEdit::default();
+                                } else if is_gemini || cur_t.is_empty() || cur_t == prev || prev == "off" {
+                                    *cur_ed = text_edit_from(&next_lvl);
+                                }
+                            }
+                        },
+                        d,
+                        kit,
+                        popups,
+                    );
+                    let ph = if lvl == "off" {
+                        if en { "Turns reasoning off" } else { "关闭思考" }.to_string()
+                    } else {
+                        lvl.clone()
+                    };
+                    let val_input = row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(32.0)
+                        .px(10.0)
+                        .radius(12.0)
+                        .clip_rounded(12.0)
+                        .center_y()
+                        .fill(d.layer_1)
+                        .border(0.5, d.border_l4)
+                        .child(
+                            text_input(val_ed, type_xxs12(400.0))
+                                .key(format!("{prefix}-rsn-val-{idx}-{r_idx}"))
+                                .label(if en { "API value" } else { "API 参数值" })
+                                .single_line()
+                                .color(d.text)
+                                .placeholder(ph, d.caption)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .on_edit(move |s: &mut State| {
+                                    let vec = if is_edit {
+                                        s.settings_ui.edit_models_dirty = true;
+                                        s.settings_ui.edit_models_overridden = true;
+                                        &mut s.settings_ui.edit_models
+                                    } else {
+                                        &mut s.settings_ui.custom_models
+                                    };
+                                    while vec.len() <= idx {
+                                        vec.push(CustomModelDraft::default());
+                                    }
+                                    while vec[idx].reasoning_entries.len() <= r_idx {
+                                        vec[idx]
+                                            .reasoning_entries
+                                            .push(("low".into(), TextEdit::default()));
+                                    }
+                                    &mut vec[idx].reasoning_entries[r_idx].1
+                                }),
+                        );
+                    let rm_btn = row()
+                        .key(format!("{prefix}-rsn-del-{idx}-{r_idx}"))
+                        .role("button")
+                        .label(if en { "Delete level" } else { "删除档位" })
+                        .focusable(true)
+                        .w(28.0)
+                        .h(28.0)
+                        .radius(8.0)
+                        .center()
+                        .hover_fill(d.hover_danger)
+                        .child(icon(&icons::TRASH, 12.0).color(d.tertiary))
+                        .on_press(move |s: &mut State| {
+                            let vec = if is_edit {
+                                s.settings_ui.edit_models_dirty = true;
+                                s.settings_ui.edit_models_overridden = true;
+                                &mut s.settings_ui.edit_models
+                            } else {
+                                &mut s.settings_ui.custom_models
+                            };
+                            if let Some(m) = vec.get_mut(idx)
+                                && r_idx < m.reasoning_entries.len()
+                            {
+                                m.reasoning_entries.remove(r_idx);
+                            }
+                        });
+                    reasoning_box = reasoning_box.child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(row().w(136.0).child(lvl_pick))
+                            .child(val_input)
+                            .child(rm_btn),
+                    );
+                }
+
+                let next_unused = allowed_levels
+                    .iter()
+                    .copied()
+                    .find(|cand| !used_levels.iter().any(|u| u == cand));
+                if let Some(cand) = next_unused {
+                    let cand_s = cand.to_string();
+                    reasoning_box = reasoning_box.child(
+                        row().w_full().child(
+                            chip_btn(
+                                format!("{prefix}-rsn-add-{idx}"),
+                                if en { "+ Add level" } else { "+ 添加档位" }.into(),
+                                false,
+                                d,
+                            )
+                            .on_press(move |s: &mut State| {
+                                let vec = if is_edit {
+                                    s.settings_ui.edit_models_dirty = true;
+                                    s.settings_ui.edit_models_overridden = true;
+                                    &mut s.settings_ui.edit_models
+                                } else {
+                                    &mut s.settings_ui.custom_models
+                                };
+                                if let Some(m) = vec.get_mut(idx)
+                                    && !m.reasoning_entries.iter().any(|(l, _)| l == &cand_s)
+                                {
+                                    let v = if cand_s == "off" { "" } else { cand_s.as_str() };
+                                    m.reasoning_entries
+                                        .push((cand_s.clone(), text_edit_from(v)));
+                                }
+                            }),
+                        ),
+                    );
+                }
+            }
+
+            let mut row2 = col()
+                .w_full()
+                .gap(10.0)
+                .pt(8.0)
+                .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l2)
                 .child(
                     row()
                         .w_full()
                         .gap(8.0)
-                        .center_y()
                         .child(
                             col()
-                                .gap(3.0)
-                                .child(text(if en { "Context window" } else { "上下文窗口" }).font(type_t11(400.0)).color(d.tertiary))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(4.0)
+                                .child(
+                                    text(if en { "Context window" } else { "上下文窗口" })
+                                        .font(type_t11(400.0))
+                                        .color(d.tertiary),
+                                )
                                 .child(cell(
                                     format!("{prefix}-cw-{idx}"),
                                     &mdl.context_window,
-                                    if en { "e.g. 256K" } else { "如 256K" },
-                                    0.0,
-                                    Some(110.0),
+                                    if en {
+                                        "Uses the provider default"
+                                    } else {
+                                        "使用提供商默认值"
+                                    }
+                                    .into(),
+                                    1.0,
                                     2,
                                 )),
                         )
                         .child(
                             col()
-                                .gap(3.0)
-                                .child(text(if en { "Max output tokens" } else { "最大输出 token 数" }).font(type_t11(400.0)).color(d.tertiary))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(4.0)
+                                .child(
+                                    text(if en { "Max output tokens" } else { "最大输出 token 数" })
+                                        .font(type_t11(400.0))
+                                        .color(d.tertiary),
+                                )
                                 .child(cell(
                                     format!("{prefix}-mt-{idx}"),
                                     &mdl.max_tokens,
-                                    if en { "e.g. 8K" } else { "如 8K" },
-                                    0.0,
-                                    Some(110.0),
+                                    if en {
+                                        "Uses the provider default"
+                                    } else {
+                                        "使用提供商默认值"
+                                    }
+                                    .into(),
+                                    1.0,
                                     3,
                                 )),
-                        )
-                        .child(
-                            col()
-                                .gap(4.0)
-                                .child(text(if en { "Input types" } else { "输入类型" }).font(type_t11(400.0)).color(d.tertiary))
-                                .child(row().h(30.0).gap(10.0).center_y().child(txt_cb).child(img_cb)),
-                        )
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(3.0)
-                                .child(text(if en { "Reasoning levels" } else { "推理等级" }).font(type_t11(400.0)).color(d.tertiary))
-                                .child(cell(
-                                    format!("{prefix}-reff-{idx}"),
-                                    &mdl.reasoning_efforts,
-                                    if en { "e.g. low, medium, high" } else { "如 low, medium, high" },
-                                    1.0,
-                                    None,
-                                    4,
-                                )),
                         ),
-                );
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(4.0)
+                        .child(
+                            text(if en { "Input types" } else { "输入类型" })
+                                .font(type_t11(400.0))
+                                .color(d.tertiary),
+                        )
+                        .child(row().gap(14.0).center_y().child(txt_cb).child(img_cb)),
+                )
+                .child(reasoning_box);
+
             if !mdl.extra.is_empty() {
                 row2 = row2.child(
                     text(if en {
@@ -1086,6 +1760,7 @@ fn models_editor_block(
         }
         box_col = box_col.child(card_row);
     }
+
     box_col = box_col.child(
         row().w_full().pt(2.0).child(
             chip_btn(
@@ -1095,10 +1770,10 @@ fn models_editor_block(
                 d,
             )
             .on_press(move |s: &mut State| {
-                let mut blank = CustomModelDraft::default();
-                blank.expanded = true;
+                let blank = CustomModelDraft::default();
                 if is_edit {
                     s.settings_ui.edit_models.push(blank);
+                    s.settings_ui.edit_models_overridden = true;
                     s.settings_ui.edit_models_dirty = true;
                 } else {
                     s.settings_ui.custom_models.push(blank);
@@ -1106,6 +1781,14 @@ fn models_editor_block(
             }),
         ),
     );
+    if let Some(err) = ctx.validation_err {
+        box_col = box_col.child(
+            text(err.to_string())
+                .font(type_t11(400.0))
+                .color(d.error)
+                .wrap(),
+        );
+    }
     box_col.into()
 }
 
@@ -1216,6 +1899,89 @@ pub(crate) fn flat_divider_row(title: &str, desc: Option<&str>, control: El, has
     .into()
 }
 
+fn select_pill_menu_sized<F>(
+    menu_id: &str,
+    label: &str,
+    current_label: String,
+    options: Vec<(String, String)>,
+    current_val: String,
+    is_open: bool,
+    on_pick: F,
+    height: f32,
+    radius: f32,
+    min_width: f32,
+    font: rune::TextStyle,
+    full_width: bool,
+    d: Dsw,
+    kit: &rune_kit::Kit,
+    popups: &mut Vec<El>,
+) -> El
+where
+    F: Fn(&mut State, String) + Clone + 'static,
+{
+    let id_toggle = menu_id.to_string();
+    let id_close = menu_id.to_string();
+    let lbl_el = {
+        let t = text(current_label).font(font).color(d.text).truncate();
+        if full_width { t.grow(1.0).min_w(0.0) } else { t }
+    };
+    let mut trigger = row()
+        .key(format!("{menu_id}-vis"))
+        .h(height)
+        .px(12.0)
+        .gap(8.0)
+        .radius(radius)
+        .center_y()
+        .fill(d.module_platform)
+        .hover_fill(d.hover)
+        .child(lbl_el)
+        .child(icon(&icons::CHEVRON_DOWN, 11.0).color(d.tertiary));
+    if full_width {
+        trigger = trigger.w_full();
+    }
+
+    let mut menu = Menu::new(menu_id.to_string())
+        .label(label.to_string())
+        .trigger(trigger)
+        .open(is_open)
+        .placement(Placement::BottomEnd)
+        .min_width(min_width);
+    for (val, opt_label) in options {
+        let pick_fn = on_pick.clone();
+        let v_c = val.clone();
+        let on = val == current_val;
+        menu = menu.item(
+            MenuItem::new(opt_label)
+                .key(format!("{menu_id}-opt-{val}"))
+                .checked(on)
+                .on_select(move |s: &mut State| {
+                    s.settings_ui.open_menu = None;
+                    pick_fn(s, v_c.clone());
+                }),
+        );
+    }
+    let built = menu
+        .on_close(move |s: &mut State| {
+            if s.settings_ui.open_menu.as_deref() == Some(id_close.as_str()) {
+                s.settings_ui.open_menu = None;
+            }
+        })
+        .build(kit, popups)
+        .role("button")
+        .label(label.to_string())
+        .focusable(true)
+        .focus_ring_radius(radius)
+        .on_press(move |s: &mut State| {
+            let next = s.settings_ui.open_menu.as_deref() != Some(id_toggle.as_str());
+            s.settings_ui.open_menu = next.then(|| id_toggle.clone());
+        });
+    if full_width {
+        built.w_full().into()
+    } else {
+        built.into()
+    }
+}
+
 fn selector_pill_menu<F>(
     menu_id: &str,
     label: &str,
@@ -1231,55 +1997,57 @@ fn selector_pill_menu<F>(
 where
     F: Fn(&mut State, String) + Clone + 'static,
 {
-    let id_toggle = menu_id.to_string();
-    let id_close = menu_id.to_string();
-    let trigger = row()
-        .key(format!("{menu_id}-vis"))
-        .h(36.0)
-        .px(14.0)
-        .gap(12.0)
-        .radius(12.0)
-        .center_y()
-        .fill(d.module_platform)
-        .hover_fill(d.hover)
-        .child(text(current_label).font(type_s14(400.0)).color(d.text))
-        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(d.tertiary));
+    select_pill_menu_sized(
+        menu_id,
+        label,
+        current_label,
+        options,
+        current_val,
+        is_open,
+        on_pick,
+        36.0,
+        12.0,
+        168.0,
+        type_s14(400.0),
+        false,
+        d,
+        kit,
+        popups,
+    )
+}
 
-    let mut menu = Menu::new(menu_id.to_string())
-        .label(label.to_string())
-        .trigger(trigger)
-        .open(is_open)
-        .placement(Placement::BottomEnd)
-        .min_width(168.0);
-    for (val, opt_label) in options {
-        let pick_fn = on_pick.clone();
-        let v_c = val.clone();
-        let on = val == current_val;
-        menu = menu.item(
-            MenuItem::new(opt_label)
-                .key(format!("{menu_id}-opt-{val}"))
-                .checked(on)
-                .on_select(move |s: &mut State| {
-                    s.settings_ui.open_menu = None;
-                    pick_fn(s, v_c.clone());
-                }),
-        );
-    }
-    menu.on_close(move |s: &mut State| {
-        if s.settings_ui.open_menu.as_deref() == Some(id_close.as_str()) {
-            s.settings_ui.open_menu = None;
-        }
-    })
-    .build(kit, popups)
-    .role("button")
-    .label(label.to_string())
-    .focusable(true)
-    .focus_ring_radius(12.0)
-    .on_press(move |s: &mut State| {
-        let next = s.settings_ui.open_menu.as_deref() != Some(id_toggle.as_str());
-        s.settings_ui.open_menu = next.then(|| id_toggle.clone());
-    })
-    .into()
+fn compact_select_menu<F>(
+    menu_id: &str,
+    label: &str,
+    current_label: String,
+    options: Vec<(String, String)>,
+    current_val: String,
+    is_open: bool,
+    on_pick: F,
+    d: Dsw,
+    kit: &rune_kit::Kit,
+    popups: &mut Vec<El>,
+) -> El
+where
+    F: Fn(&mut State, String) + Clone + 'static,
+{
+    select_pill_menu_sized(
+        menu_id,
+        label,
+        current_label,
+        options,
+        current_val,
+        is_open,
+        on_pick,
+        32.0,
+        10.0,
+        120.0,
+        type_xxs12(400.0),
+        true,
+        d,
+        kit,
+        popups,
+    )
 }
 
 fn preset_display_in(id: &str, name: &str, locale: &str) -> (String, String) {
@@ -3260,6 +4028,7 @@ fn render_models_section(
                             .child(
                                 row()
                                     .grow(1.0)
+                                    .min_w(0.0)
                                     .h(34.0)
                                     .px(10.0)
                                     .radius(12.0)
@@ -3289,267 +4058,38 @@ fn render_models_section(
                 ed = ed.child(
                     col()
                         .w_full()
-                        .gap(8.0)
+                        .gap(6.0)
                         .child(text(api_url_lbl).font(type_xxs12(500.0)).color(d.secondary))
                         .child(
                             row()
                                 .w_full()
-                                .gap(8.0)
+                                .h(34.0)
+                                .px(10.0)
+                                .radius(12.0)
+                                .clip_rounded(12.0)
                                 .center_y()
+                                .fill(d.layer_1)
+                                .border(0.5, d.border_l4)
                                 .child(
-                                    row()
+                                    text_input(&s.settings_ui.base_url_edit, type_xs13(400.0))
+                                        .key("mdl-baseurl-input")
+                                        .label(api_url_lbl)
+                                        .single_line()
+                                        .color(d.text)
+                                        .placeholder(url_ph, d.caption)
                                         .grow(1.0)
-                                        .h(34.0)
-                                        .px(10.0)
-                                        .radius(12.0)
-                                        .clip_rounded(12.0)
-                                        .center_y()
-                                        .fill(d.layer_1)
-                                        .border(0.5, d.border_l4)
-                                        .child(
-                                            text_input(&s.settings_ui.base_url_edit, type_xs13(400.0))
-                                                .key("mdl-baseurl-input")
-                                                .label(api_url_lbl)
-                                                .single_line()
-                                                .color(d.text)
-                                                .placeholder(url_ph, d.caption)
-                                                .grow(1.0)
-                                                .min_w(0.0)
-                                                .on_edit(|s: &mut State| &mut s.settings_ui.base_url_edit),
-                                        ),
-                                )
-                                .child(
-                                    chip_btn(
-                                        "mdl-discover-btn".into(),
-                                        if s.settings_ui.discovering {
-                                            if en { "Fetching…" } else { "获取中…" }
-                                        } else if en {
-                                            "Fetch models"
-                                        } else {
-                                            "获取可用模型"
-                                        }
-                                        .into(),
-                                        false,
-                                        d,
-                                    )
-                                    .on_press(move |s: &mut State| {
-                                        s.settings_ui.discovering = true;
-                                        s.settings_ui.discover_err = None;
-                                        let url = s.settings_ui.base_url_edit.text.trim().to_string();
-                                        let key = s.settings_ui.api_key_edit.text.trim().to_string();
-                                        s.send(Cmd::DiscoverModels {
-                                            settings_ns: pns_disc.clone(),
-                                            provider: Some(pid_disc.clone()),
-                                            base_url: if url.is_empty() { None } else { Some(url) },
-                                            api: is_custom.then(|| s.settings_ui.edit_api.clone()),
-                                            api_key: if key.is_empty() { None } else { Some(key) },
-                                        });
-                                    }),
+                                        .min_w(0.0)
+                                        .on_edit(|s: &mut State| &mut s.settings_ui.base_url_edit),
                                 ),
                         ),
                 );
-                if let Some(err) = &s.settings_ui.discover_err {
-                    ed = ed.child(text(err.clone()).font(type_t11(400.0)).color(d.error).wrap());
-                }
-                if !s.settings_ui.discovered_models.is_empty() {
-                    let mut disc_box = col().w_full().gap(4.0);
-                    disc_box = disc_box.child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .gap(8.0)
-                            .child(
-                                text(if en {
-                                    format!("{} models discovered:", s.settings_ui.discovered_models.len())
-                                } else {
-                                    format!("远端发现 {} 个模型：", s.settings_ui.discovered_models.len())
-                                })
-                                .font(type_t11(500.0))
-                                .color(d.blue),
-                            )
-                            .child(spacer())
-                            .child(
-                                chip_btn(
-                                    "mdl-open-picker".into(),
-                                    if en { "Select models…" } else { "选择模型…" }.into(),
-                                    false,
-                                    d,
-                                )
-                                .on_press(|s: &mut State| {
-                                    s.settings_ui.discover_picker_search = TextEdit::default();
-                                    s.settings_ui.discover_picker_selected = s
-                                        .settings_ui
-                                        .edit_models
-                                        .iter()
-                                        .map(|m| m.id.text.trim().to_string())
-                                        .filter(|id| !id.is_empty())
-                                        .collect();
-                                    s.settings_ui.discover_picker_open = true;
-                                }),
-                            )
-                            .child(
-                                chip_btn(
-                                    "mdl-import-all-discovered".into(),
-                                    if en { "Import all" } else { "全部导入" }.into(),
-                                    false,
-                                    d,
-                                )
-                                .on_press(|s: &mut State| {
-                                    let en = crate::i18n::is_en(&s.locale);
-                                    let mut added = 0usize;
-                                    let existing: HashSet<String> = s
-                                        .settings_ui
-                                        .edit_models
-                                        .iter()
-                                        .map(|m| m.id.text.trim().to_string())
-                                        .collect();
-                                    let mut seen = existing;
-                                    for dm in s.settings_ui.discovered_models.clone() {
-                                        if !dm.id.is_empty() && seen.insert(dm.id.clone()) {
-                                            let name = dm.name.unwrap_or_else(|| dm.id.clone());
-                                            let cw = dm.context_window.map(format_capacity_tokens).unwrap_or_default();
-                                            let mt = dm.max_tokens.map(format_capacity_tokens).unwrap_or_default();
-                                            let img = dm.input_modalities.iter().any(|x| x == "image");
-                                            s.settings_ui.edit_models.push(CustomModelDraft {
-                                                id: text_edit_from(&dm.id),
-                                                name: text_edit_from(&name),
-                                                context_window: text_edit_from(&cw),
-                                                max_tokens: text_edit_from(&mt),
-                                                supports_image: img,
-                                                ..Default::default()
-                                            });
-                                            s.settings_ui.edit_models_dirty = true;
-                                            added += 1;
-                                        }
-                                    }
-                                    s.settings_ui.status_notice = Some(if added > 0 {
-                                        if en {
-                                            format!("Imported {added} discovered models; click Save to apply")
-                                        } else {
-                                            format!("已导入 {added} 个发现模型，点击“保存”生效")
-                                        }
-                                    } else {
-                                        crate::i18n::tr(
-                                            &s.locale,
-                                            "所有发现模型已在列表中",
-                                            "All discovered models are already in the list",
-                                        )
-                                        .to_string()
-                                    });
-                                }),
-                            ),
-                    );
-                    for (d_idx, dm) in s.settings_ui.discovered_models.iter().enumerate() {
-                        let mut specs = Vec::new();
-                        if let Some(cw) = dm.context_window {
-                            specs.push(format_capacity_tokens(cw));
-                        }
-                        if !dm.input_modalities.is_empty() {
-                            specs.push(dm.input_modalities.join("+"));
-                        }
-                        let dm_id = dm.id.clone();
-                        let dm_name = dm.name.clone().unwrap_or_else(|| dm.id.clone());
-                        let dm_cw = dm.context_window.map(format_capacity_tokens).unwrap_or_default();
-                        let dm_mt = dm.max_tokens.map(format_capacity_tokens).unwrap_or_default();
-                        let dm_img = dm.input_modalities.iter().any(|x| x == "image");
-                        let already = s
-                            .settings_ui
-                            .edit_models
-                            .iter()
-                            .any(|m| m.id.text.trim() == dm_id);
-                        disc_box = disc_box.child(
-                            row()
-                                .w_full()
-                                .px(10.0)
-                                .py(6.0)
-                                .gap(8.0)
-                                .radius(10.0)
-                                .center_y()
-                                .fill(d.layer_1)
-                                .child(
-                                    text(dm_name.clone())
-                                        .font(type_xxs12(500.0))
-                                        .color(d.text),
-                                )
-                                .child(
-                                    text(dm_id.clone())
-                                        .font(type_t11(400.0))
-                                        .color(d.tertiary)
-                                        .truncate()
-                                        .grow(1.0)
-                                        .min_w(0.0),
-                                )
-                                .child(text(specs.join(" · ")).font(type_t11(400.0)).color(d.secondary))
-                                .child(
-                                    chip_btn(
-                                        format!("mdl-import-disc-{d_idx}"),
-                                        if already {
-                                            if en { "Added" } else { "已添加" }
-                                        } else if en {
-                                            "+ Import"
-                                        } else {
-                                            "+ 导入"
-                                        }
-                                        .into(),
-                                        false,
-                                        d,
-                                    )
-                                    .focusable(!already)
-                                    .on_press(move |s: &mut State| {
-                                        if !s.settings_ui.edit_models.iter().any(|m| m.id.text.trim() == dm_id) {
-                                            s.settings_ui.edit_models.push(CustomModelDraft {
-                                                id: text_edit_from(&dm_id),
-                                                name: text_edit_from(&dm_name),
-                                                context_window: text_edit_from(&dm_cw),
-                                                max_tokens: text_edit_from(&dm_mt),
-                                                supports_image: dm_img,
-                                                ..Default::default()
-                                            });
-                                            s.settings_ui.edit_models_dirty = true;
-                                        }
-                                    }),
-                                ),
-                        );
-                    }
-                    ed = ed.child(disc_box);
-                }
 
-                // 模型目录状态栏（已自定义模型目录 + 恢复默认模型）
-                if !is_custom && !s.settings_ui.edit_models.is_empty() {
-                    ed = ed.child(
-                        row()
-                            .w_full()
-                            .px(10.0)
-                            .py(6.0)
-                            .gap(8.0)
-                            .radius(10.0)
-                            .center_y()
-                            .fill(d.blue_bg)
-                            .child(text(if en { "Custom model catalog" } else { "已自定义模型目录" }).font(type_t11(500.0)).color(d.blue))
-                            .child(spacer())
-                            .child(
-                                chip_btn(
-                                    "mdl-restore-default-catalog".into(),
-                                    if en { "Restore defaults" } else { "恢复默认模型" }.into(),
-                                    false,
-                                    d,
-                                )
-                                .on_press(|s: &mut State| {
-                                    s.settings_ui.edit_models.clear();
-                                    s.settings_ui.edit_models_dirty = true;
-                                }),
-                            ),
-                    );
-                }
-                ed = ed.child(models_editor_block("mdl-edit-m", &s.settings_ui.edit_models, &s.locale, d, kit, true));
-
-                // 重试策略（retryPolicy 可折叠配置）
+                // 重试策略（retryPolicy：紧跟在 API 地址下方，含 8 个错误码复选框 + 可折叠退避 + 抖动比例）
                 let retry_lbl = crate::i18n::tr(&s.locale, "重试策略", "Retry policy");
                 let mut retry_sec = col()
                     .w_full()
                     .pt(6.0)
                     .gap(8.0)
-                    .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l2)
                     .child(
                         row()
                             .key("mdl-retry-toggle")
@@ -3575,13 +4115,13 @@ fn render_models_section(
                     );
                 if s.settings_ui.retry_open {
                     let r_mode_disp = match s.settings_ui.edit_retry_mode.as_str() {
-                        "normal" => if en { "Transient errors (normal)" } else { "常规临时错误" },
-                        "always" => if en { "All errors (always)" } else { "所有错误" },
+                        "normal" => if en { "Transient errors" } else { "常规临时错误" },
+                        "always" => if en { "All errors" } else { "所有错误" },
                         _ => if en { "Default" } else { "默认" },
                     };
                     let r_mode_ctrl = selector_pill_menu(
                         "mdl-retry-mode-menu",
-                        if en { "Retry mode" } else { "重试模式" },
+                        if en { "Retry policy" } else { "重试策略" },
                         r_mode_disp.to_string(),
                         vec![
                             ("".into(), if en { "Default" } else { "默认" }.into()),
@@ -3598,16 +4138,211 @@ fn render_models_section(
                         kit,
                         popups,
                     );
-                    retry_sec = retry_sec
-                        .child(
-                            row()
-                                .w_full()
-                                .center_y()
-                                .child(text(if en { "Mode" } else { "重试模式" }).font(type_t11(400.0)).color(d.secondary))
-                                .child(spacer())
-                                .child(r_mode_ctrl),
-                        )
-                        .child(
+                    retry_sec = retry_sec.child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .child(text(if en { "Mode" } else { "重试模式" }).font(type_t11(400.0)).color(d.secondary))
+                            .child(spacer())
+                            .child(r_mode_ctrl),
+                    );
+                    if s.settings_ui.edit_retry_mode == "always" {
+                        retry_sec = retry_sec.child(
+                            text(if en {
+                                "Failed requests retry until they succeed or the turn is stopped."
+                            } else {
+                                "失败的请求会持续重试，直到成功或当前轮次被停止。"
+                            })
+                            .font(type_t11(400.0))
+                            .color(d.tertiary)
+                            .wrap(),
+                        );
+                    }
+                    retry_sec = retry_sec.child(
+                        col()
+                            .w_full()
+                            .gap(4.0)
+                            .child(text(if en { "Max retries" } else { "最大重试次数" }).font(type_t11(400.0)).color(d.tertiary))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .h(32.0)
+                                    .px(10.0)
+                                    .radius(12.0)
+                                    .clip_rounded(12.0)
+                                    .center_y()
+                                    .fill(d.layer_1)
+                                    .border(0.5, d.border_l4)
+                                    .child(
+                                        text_input(&s.settings_ui.edit_retry_max_retries, type_xxs12(400.0))
+                                            .key("mdl-retry-max")
+                                            .label(if en { "Max retries" } else { "最大重试次数" })
+                                            .single_line()
+                                            .color(d.text)
+                                            .placeholder("5", d.caption)
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .on_edit(|s: &mut State| {
+                                                s.settings_ui.edit_retry_dirty = true;
+                                                &mut s.settings_ui.edit_retry_max_retries
+                                            }),
+                                    ),
+                            ),
+                    );
+
+                    // 错误码 (8-checkbox grid + custom codes)
+                    let active_codes = s.settings_ui.edit_retry_codes.as_ref();
+                    let mut codes_grid = col().w_full().gap(6.0).child(
+                        text(if en { "Error codes" } else { "错误码" })
+                            .font(type_t11(400.0))
+                            .color(d.tertiary),
+                    );
+                    for pair in RETRYABLE_CODE_OPTIONS.chunks(2) {
+                        let mut grid_row = row().w_full().gap(10.0).center_y();
+                        for &(code_id, zh_lbl, en_lbl) in pair {
+                            let is_checked = active_codes
+                                .map(|list| list.iter().any(|c| c == code_id))
+                                .unwrap_or(false);
+                            let code_owned = code_id.to_string();
+                            let cb = Checkbox::new(is_checked)
+                                .label(if en { en_lbl } else { zh_lbl })
+                                .on_toggle(move |s: &mut State| {
+                                    s.settings_ui.edit_retry_dirty = true;
+                                    let list = s.settings_ui.edit_retry_codes.get_or_insert_with(Vec::new);
+                                    if let Some(pos) = list.iter().position(|c| c == &code_owned) {
+                                        list.remove(pos);
+                                    } else {
+                                        list.push(code_owned.clone());
+                                    }
+                                })
+                                .build(kit)
+                                .key(format!("mdl-retry-code-{code_id}"));
+                            grid_row = grid_row.child(row().grow(1.0).min_w(0.0).child(cb));
+                        }
+                        if pair.len() == 1 {
+                            grid_row = grid_row.child(row().grow(1.0));
+                        }
+                        codes_grid = codes_grid.child(grid_row);
+                    }
+                    // Extra / custom codes beyond the 8 standard options
+                    let custom_codes: Vec<String> = active_codes
+                        .map(|list| {
+                            list.iter()
+                                .filter(|c| !RETRYABLE_CODE_OPTIONS.iter().any(|(k, _, _)| k == &c.as_str()))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !custom_codes.is_empty() {
+                        let mut chips_row = row().w_full().gap(6.0).wrap();
+                        for cc in custom_codes {
+                            let cc_rm = cc.clone();
+                            chips_row = chips_row.child(
+                                row()
+                                    .key(format!("mdl-retry-cc-{cc}"))
+                                    .role("button")
+                                    .label(cc.clone())
+                                    .focusable(true)
+                                    .h(24.0)
+                                    .px(8.0)
+                                    .gap(4.0)
+                                    .radius(8.0)
+                                    .center_y()
+                                    .fill(d.layer_1)
+                                    .border(0.5, d.border_l3)
+                                    .hover_fill(d.hover)
+                                    .child(text(cc).font(type_t11(400.0)).color(d.text))
+                                    .child(icon(&icons::CLOSE, 9.0).color(d.tertiary))
+                                    .on_press(move |s: &mut State| {
+                                        s.settings_ui.edit_retry_dirty = true;
+                                        if let Some(list) = s.settings_ui.edit_retry_codes.as_mut() {
+                                            list.retain(|x| x != &cc_rm);
+                                        }
+                                    }),
+                            );
+                        }
+                        codes_grid = codes_grid.child(chips_row);
+                    }
+                    codes_grid = codes_grid.child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                row()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .h(30.0)
+                                    .px(10.0)
+                                    .radius(10.0)
+                                    .clip_rounded(10.0)
+                                    .center_y()
+                                    .fill(d.layer_1)
+                                    .border(0.5, d.border_l4)
+                                    .child(
+                                        text_input(&s.settings_ui.edit_retry_code_input, type_xxs12(400.0))
+                                            .key("mdl-retry-code-custom-in")
+                                            .label(if en { "Custom error code" } else { "自定义错误码" })
+                                            .single_line()
+                                            .color(d.text)
+                                            .placeholder(if en { "Custom error code" } else { "自定义错误码" }, d.caption)
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .on_edit(|s: &mut State| &mut s.settings_ui.edit_retry_code_input),
+                                    ),
+                            )
+                            .child(
+                                chip_btn(
+                                    "mdl-retry-code-add".into(),
+                                    if en { "Add" } else { "添加" }.into(),
+                                    false,
+                                    d,
+                                )
+                                .on_press(|s: &mut State| {
+                                    let code = s.settings_ui.edit_retry_code_input.text.trim().to_string();
+                                    if code.is_empty() {
+                                        return;
+                                    }
+                                    s.settings_ui.edit_retry_dirty = true;
+                                    let list = s.settings_ui.edit_retry_codes.get_or_insert_with(Vec::new);
+                                    if !list.iter().any(|c| c == &code) {
+                                        list.push(code);
+                                    }
+                                    s.settings_ui.edit_retry_code_input = TextEdit::default();
+                                }),
+                            ),
+                    );
+                    retry_sec = retry_sec.child(codes_grid);
+
+                    // 可折叠退避设置 (initialDelayMs, maxDelayMs, jitterRatio)
+                    let backoff_lbl = if en { "Backoff" } else { "退避" };
+                    let mut backoff_col = col().w_full().gap(6.0).child(
+                        row()
+                            .key("mdl-retry-backoff-toggle")
+                            .role("button")
+                            .label(backoff_lbl)
+                            .focusable(true)
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                icon(
+                                    if s.settings_ui.retry_backoff_open {
+                                        &icons::CHEVRON_DOWN
+                                    } else {
+                                        &icons::CHEVRON_RIGHT
+                                    },
+                                    10.0,
+                                )
+                                .color(d.tertiary),
+                            )
+                            .child(text(backoff_lbl).font(type_t11(500.0)).color(d.secondary))
+                            .on_press(|s: &mut State| {
+                                s.settings_ui.retry_backoff_open = !s.settings_ui.retry_backoff_open;
+                            }),
+                    );
+                    if s.settings_ui.retry_backoff_open {
+                        backoff_col = backoff_col.child(
                             row()
                                 .w_full()
                                 .gap(8.0)
@@ -3615,39 +4350,9 @@ fn render_models_section(
                                 .child(
                                     col()
                                         .grow(1.0)
+                                        .min_w(0.0)
                                         .gap(3.0)
-                                        .child(text(if en { "Max retries" } else { "最大重试次数" }).font(type_t11(400.0)).color(d.tertiary))
-                                        .child(
-                                            row()
-                                                .w_full()
-                                                .h(30.0)
-                                                .px(8.0)
-                                                .radius(10.0)
-                                                .clip_rounded(10.0)
-                                                .center_y()
-                                                .fill(d.layer_1)
-                                                .border(0.5, d.border_l4)
-                                                .child(
-                                                    text_input(&s.settings_ui.edit_retry_max_retries, type_xxs12(400.0))
-                                                        .key("mdl-retry-max")
-                                                        .label(if en { "Max retries" } else { "最大重试次数" })
-                                                        .single_line()
-                                                        .color(d.text)
-                                                        .placeholder("e.g. 5", d.caption)
-                                                        .grow(1.0)
-                                                        .min_w(0.0)
-                                                        .on_edit(|s: &mut State| {
-                                                            s.settings_ui.edit_retry_dirty = true;
-                                                            &mut s.settings_ui.edit_retry_max_retries
-                                                        }),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    col()
-                                        .grow(1.0)
-                                        .gap(3.0)
-                                        .child(text(if en { "Initial delay (ms)" } else { "初始退避 (ms)" }).font(type_t11(400.0)).color(d.tertiary))
+                                        .child(text(if en { "Initial delay (ms)" } else { "初始延迟 (ms)" }).font(type_t11(400.0)).color(d.tertiary))
                                         .child(
                                             row()
                                                 .w_full()
@@ -3661,10 +4366,10 @@ fn render_models_section(
                                                 .child(
                                                     text_input(&s.settings_ui.edit_retry_initial_ms, type_xxs12(400.0))
                                                         .key("mdl-retry-init")
-                                                        .label(if en { "Initial delay" } else { "初始退避" })
+                                                        .label(if en { "Initial delay (ms)" } else { "初始延迟 (ms)" })
                                                         .single_line()
                                                         .color(d.text)
-                                                        .placeholder("e.g. 1000", d.caption)
+                                                        .placeholder("1000", d.caption)
                                                         .grow(1.0)
                                                         .min_w(0.0)
                                                         .on_edit(|s: &mut State| {
@@ -3677,8 +4382,9 @@ fn render_models_section(
                                 .child(
                                     col()
                                         .grow(1.0)
+                                        .min_w(0.0)
                                         .gap(3.0)
-                                        .child(text(if en { "Max delay (ms)" } else { "最大退避 (ms)" }).font(type_t11(400.0)).color(d.tertiary))
+                                        .child(text(if en { "Max delay (ms)" } else { "最大延迟 (ms)" }).font(type_t11(400.0)).color(d.tertiary))
                                         .child(
                                             row()
                                                 .w_full()
@@ -3692,10 +4398,10 @@ fn render_models_section(
                                                 .child(
                                                     text_input(&s.settings_ui.edit_retry_max_ms, type_xxs12(400.0))
                                                         .key("mdl-retry-cap")
-                                                        .label(if en { "Max delay" } else { "最大退避" })
+                                                        .label(if en { "Max delay (ms)" } else { "最大延迟 (ms)" })
                                                         .single_line()
                                                         .color(d.text)
-                                                        .placeholder("e.g. 30000", d.caption)
+                                                        .placeholder("30000", d.caption)
                                                         .grow(1.0)
                                                         .min_w(0.0)
                                                         .on_edit(|s: &mut State| {
@@ -3704,14 +4410,95 @@ fn render_models_section(
                                                         }),
                                                 ),
                                         ),
+                                )
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(3.0)
+                                        .child(text(if en { "Jitter ratio" } else { "抖动比例" }).font(type_t11(400.0)).color(d.tertiary))
+                                        .child(
+                                            row()
+                                                .w_full()
+                                                .h(30.0)
+                                                .px(8.0)
+                                                .radius(10.0)
+                                                .clip_rounded(10.0)
+                                                .center_y()
+                                                .fill(d.layer_1)
+                                                .border(0.5, d.border_l4)
+                                                .child(
+                                                    text_input(&s.settings_ui.edit_retry_jitter, type_xxs12(400.0))
+                                                        .key("mdl-retry-jitter")
+                                                        .label(if en { "Jitter ratio" } else { "抖动比例" })
+                                                        .single_line()
+                                                        .color(d.text)
+                                                        .placeholder("0.2", d.caption)
+                                                        .grow(1.0)
+                                                        .min_w(0.0)
+                                                        .on_edit(|s: &mut State| {
+                                                            s.settings_ui.edit_retry_dirty = true;
+                                                            &mut s.settings_ui.edit_retry_jitter
+                                                        }),
+                                                ),
+                                        ),
                                 ),
                         );
+                    }
+                    retry_sec = retry_sec.child(backoff_col);
+                    if let Some(r_err) = validate_retry_policy(&s.settings_ui, &s.locale) {
+                        retry_sec = retry_sec.child(
+                            text(r_err).font(type_t11(400.0)).color(d.error).wrap(),
+                        );
+                    }
                 }
                 ed = ed.child(retry_sec);
+
+                // 0.5px divider above 模型目录
+                let is_gemini = (is_custom && s.settings_ui.edit_api == "google-generative-ai")
+                    || pid == "google"
+                    || pid.starts_with("google-")
+                    || pid == "gemini";
+                let has_default_url = default_base_url.as_deref().is_some_and(|u| !u.is_empty());
+                let models_val_err = validate_model_rows(&s.settings_ui.edit_models, is_gemini, &s.locale);
+                ed = ed.child(
+                    col()
+                        .w_full()
+                        .pt(8.0)
+                        .border_sides([0.5, 0.0, 0.0, 0.0], d.border_l2)
+                        .child(models_editor_block(
+                            ModelsEditorCtx {
+                                prefix: "mdl-edit-m",
+                                models: &s.settings_ui.edit_models,
+                                locale: &s.locale,
+                                is_edit: true,
+                                is_custom,
+                                is_gemini,
+                                overridden: s.settings_ui.edit_models_overridden,
+                                has_default_url,
+                                discovering: s.settings_ui.discovering,
+                                discover_err: s.settings_ui.discover_err.as_deref(),
+                                provider_ns: &pns_disc,
+                                provider_id: &pid_disc,
+                                api_protocol: &s.settings_ui.edit_api,
+                                drag_from: s.settings_ui.model_drag_from,
+                                drag_hover: s.settings_ui.model_drag_hover,
+                                open_menu: s.settings_ui.open_menu.as_deref(),
+                                validation_err: models_val_err.as_deref(),
+                            },
+                            d,
+                            kit,
+                            popups,
+                        )),
+                );
             }
 
             let pid_save = pid.clone();
             let cred_unset_save = cred_key.clone();
+            let is_gemini_save = (is_custom && s.settings_ui.edit_api == "google-generative-ai")
+                || pid == "google"
+                || pid.starts_with("google-")
+                || pid == "gemini";
             ed = ed.child(
                 row()
                     .w_full()
@@ -3728,6 +4515,14 @@ fn render_models_section(
                     .child(
                         btn_md("mdl-edit-save".into(), if en { "Save" } else { "保存" }, true, d).on_press(
                             move |s: &mut State| {
+                                if let Some(err) = validate_retry_policy(&s.settings_ui, &s.locale) {
+                                    s.settings_ui.status_notice = Some(err);
+                                    return;
+                                }
+                                if let Some(err) = validate_model_rows(&s.settings_ui.edit_models, is_gemini_save, &s.locale) {
+                                    s.settings_ui.status_notice = Some(err);
+                                    return;
+                                }
                                 let k = s.settings_ui.api_key_edit.text.trim().to_string();
                                 let wrote_key = !k.is_empty();
                                 if wrote_key {
@@ -3783,7 +4578,7 @@ fn render_models_section(
                                     if s.settings_ui.edit_models_dirty {
                                         let mut m_path = ppath_save.clone();
                                         m_path.push("models".to_string());
-                                        if s.settings_ui.edit_models.is_empty() {
+                                        if !s.settings_ui.edit_models_overridden && s.settings_ui.edit_models.is_empty() {
                                             ops.push(json!({"op": "unset", "path": m_path}));
                                         } else {
                                             ops.push(json!({
@@ -3806,12 +4601,26 @@ fn render_models_section(
                                             if let Ok(mr) = s.settings_ui.edit_retry_max_retries.text.trim().parse::<u64>() {
                                                 rp_obj.insert("maxRetries".into(), json!(mr));
                                             }
+                                            if let Some(codes) = &s.settings_ui.edit_retry_codes {
+                                                let arr: Vec<Value> = codes
+                                                    .iter()
+                                                    .map(|c| c.trim())
+                                                    .filter(|c| !c.is_empty())
+                                                    .map(|c| Value::String(c.to_string()))
+                                                    .collect();
+                                                rp_obj.insert("retryableCodes".into(), Value::Array(arr));
+                                            }
                                             let mut bo = serde_json::Map::new();
                                             if let Ok(iv) = s.settings_ui.edit_retry_initial_ms.text.trim().parse::<u64>() {
                                                 bo.insert("initialDelayMs".into(), json!(iv));
                                             }
                                             if let Ok(mv) = s.settings_ui.edit_retry_max_ms.text.trim().parse::<u64>() {
                                                 bo.insert("maxDelayMs".into(), json!(mv));
+                                            }
+                                            if let Ok(jv) = s.settings_ui.edit_retry_jitter.text.trim().parse::<f64>()
+                                                && jv.is_finite()
+                                            {
+                                                bo.insert("jitterRatio".into(), json!(jv));
                                             }
                                             if !bo.is_empty() {
                                                 rp_obj.insert("backoff".into(), Value::Object(bo));
@@ -4178,14 +4987,42 @@ fn render_models_section(
                                 ),
                         ),
                 )
-                .child(models_editor_block(
-                    "mdl-custom-m",
-                    &s.settings_ui.custom_models,
-                    &s.locale,
-                    d,
-                    kit,
-                    false,
-                ))
+                .child({
+                    let custom_is_gemini = s.settings_ui.custom_api == "google-generative-ai";
+                    let custom_val_err = validate_model_rows(
+                        &s.settings_ui.custom_models,
+                        custom_is_gemini,
+                        &s.locale,
+                    );
+                    models_editor_block(
+                        ModelsEditorCtx {
+                            prefix: "mdl-custom-m",
+                            models: &s.settings_ui.custom_models,
+                            locale: &s.locale,
+                            is_edit: false,
+                            is_custom: true,
+                            is_gemini: custom_is_gemini,
+                            overridden: true,
+                            has_default_url: false,
+                            discovering: s.settings_ui.discovering,
+                            discover_err: if s.settings_ui.discover_is_custom_new {
+                                s.settings_ui.discover_err.as_deref()
+                            } else {
+                                None
+                            },
+                            provider_ns: "llm-pi-ai",
+                            provider_id: "",
+                            api_protocol: &s.settings_ui.custom_api,
+                            drag_from: s.settings_ui.model_drag_from,
+                            drag_hover: s.settings_ui.model_drag_hover,
+                            open_menu: s.settings_ui.open_menu.as_deref(),
+                            validation_err: custom_val_err.as_deref(),
+                        },
+                        d,
+                        kit,
+                        popups,
+                    )
+                })
                 .child(
                     row()
                         .w_full()
@@ -4265,6 +5102,14 @@ fn render_models_section(
                                     );
                                     return;
                                 }
+                                if let Some(err) = validate_model_rows(
+                                    &s.settings_ui.custom_models,
+                                    s.settings_ui.custom_api == "google-generative-ai",
+                                    &s.locale,
+                                ) {
+                                    s.settings_ui.status_notice = Some(err);
+                                    return;
+                                }
                                 let models = serialize_custom_models(&s.settings_ui.custom_models);
                                 if models.is_empty() {
                                     s.settings_ui.status_notice = Some(
@@ -4283,28 +5128,28 @@ fn render_models_section(
                                     s.settings_ui.custom_name_edit.text.trim().to_string()
                                 };
                                 let api = s.settings_ui.custom_api.clone();
-                                let env_ref = derive_key_ref(&pid);
-                                s.mutate_host_setting(
-                                    "llm-pi-ai",
-                                    json!([{
-                                        "op": "set",
-                                        "path": ["providers", pid.clone()],
-                                        "value": {
-                                            "displayName": disp,
-                                            "baseURL": url,
-                                            "api": api,
-                                            "apiKeyEnv": env_ref,
-                                            "models": models
-                                        }
-                                    }]),
-                                );
                                 let key = s.settings_ui.custom_key_edit.text.trim().to_string();
+                                let mut prov_obj = serde_json::Map::new();
+                                prov_obj.insert("displayName".into(), Value::String(disp));
+                                prov_obj.insert("baseURL".into(), Value::String(url));
+                                prov_obj.insert("api".into(), Value::String(api));
+                                prov_obj.insert("models".into(), Value::Array(models));
                                 if !key.is_empty() {
+                                    let env_ref = derive_key_ref(&pid);
+                                    prov_obj.insert("apiKeyEnv".into(), Value::String(env_ref.clone()));
                                     s.send(Cmd::SetCredential {
                                         cred_ref: env_ref,
                                         value: key,
                                     });
                                 }
+                                s.mutate_host_setting(
+                                    "llm-pi-ai",
+                                    json!([{
+                                        "op": "set",
+                                        "path": ["providers", pid.clone()],
+                                        "value": Value::Object(prov_obj)
+                                    }]),
+                                );
                                 s.settings_ui.custom_models.clear();
                                 s.settings_ui.custom_provider_open = false;
                                 s.settings_ui.editing_provider = Some(pid.clone());
@@ -6648,7 +7493,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
     for (id, nav_key, disp_lbl, ic) in nav_items {
         let on = s.settings_nav == nav_key;
         let key_owned = nav_key.to_string();
-        let mut item = row()
+        let item = row()
             .key(format!("snav-{id}"))
             .role("button")
             .label(disp_lbl)
@@ -6660,21 +7505,8 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
             .gap(8.0)
             .radius(12.0)
             .center_y()
-            .hover_fill(if on { Color::TRANSPARENT } else { d.sidebar_nav_hover });
-        if on {
-            item = item.child(
-                el().key("snav-active-pill")
-                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .paint_order(-1)
-                    .radius(12.0)
-                    .fill(d.sidebar_nav_active)
-                    .matched("snav-active-pill")
-                    .matched_in_place()
-                    .matched_motion(rune::Curve::tween(0.18, crate::theme::DS_EASE))
-                    .a11y_hidden(),
-            );
-        }
-        item = item
+            .fill(if on { d.sidebar_nav_active } else { Color::TRANSPARENT })
+            .hover_fill(if on { d.sidebar_nav_active } else { d.sidebar_nav_hover })
             .child(icon(ic, 16.0).color(d.text))
             .child(text(disp_lbl).font(type_s14(400.0)).color(d.text).truncate())
             .on_press(move |s: &mut State| {
@@ -6793,12 +7625,6 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
         col()
             .key(format!("settings-sec-{}", s.settings_nav))
             .w_full()
-            .instant_changes()
-            .transition(rune::Transition::opacity())
-            .transition_motion(
-                rune::Curve::tween(0.14, crate::theme::DS_EASE),
-                rune::Anim::INSTANT,
-            )
             .child(section_el),
     );
 
@@ -6827,7 +7653,6 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
         640.0
     };
     let top_sub_open = s.settings_ui.discover_picker_open
-        || s.settings_ui.confirm_delete_model.is_some()
         || s.settings_ui.preset_guide_dialog
         || s.settings_ui.preset_yaml_dialog.is_some();
     let shell = row().w_full().h(modal_h).min_h(0.0).child(left_nav).child(right_col);
@@ -6847,88 +7672,12 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
     );
     layers.extend(modal_popups);
 
-    if let Some((del_is_edit, del_idx)) = s.settings_ui.confirm_delete_model {
-        let m_name = {
-            let list = if del_is_edit {
-                &s.settings_ui.edit_models
-            } else {
-                &s.settings_ui.custom_models
-            };
-            list.get(del_idx)
-                .map(|m| {
-                    let n = m.name.text.trim();
-                    let i = m.id.text.trim();
-                    if !n.is_empty() { n.to_string() } else { i.to_string() }
-                })
-                .unwrap_or_default()
-        };
-        let body = col()
-            .w_full()
-            .px(20.0)
-            .py(18.0)
-            .gap(14.0)
-            .child(text(if en { "Delete model" } else { "删除模型" }).font(type_s16(600.0)).color(d.text))
-            .child(
-                text(if en {
-                    format!("Remove model \"{m_name}\" from this provider list?")
-                } else {
-                    format!("确认从当前列表移除模型“{m_name}”？")
-                })
-                .font(type_xs13(400.0))
-                .color(d.secondary)
-                .wrap(),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .child(spacer())
-                    .child(
-                        btn_md("mdl-del-cancel".into(), if en { "Cancel" } else { "取消" }, false, d)
-                            .on_press(|s: &mut State| s.settings_ui.confirm_delete_model = None),
-                    )
-                    .child(
-                        row()
-                            .key("mdl-del-confirm".to_string())
-                            .role("button")
-                            .label(if en { "Delete" } else { "确认删除" })
-                            .focusable(true)
-                            .h(32.0)
-                            .px(14.0)
-                            .radius(10.0)
-                            .center()
-                            .fill(d.error)
-                            .child(text(if en { "Delete" } else { "确认删除" }).font(type_xs13(500.0)).color(Color::WHITE))
-                            .on_press(move |s: &mut State| {
-                                s.settings_ui.confirm_delete_model = None;
-                                let vec = if del_is_edit {
-                                    s.settings_ui.edit_models_dirty = true;
-                                    &mut s.settings_ui.edit_models
-                                } else {
-                                    &mut s.settings_ui.custom_models
-                                };
-                                if del_idx < vec.len() {
-                                    vec.remove(del_idx);
-                                }
-                            }),
-                    ),
-            );
-        push_headless_modal(
-            "confirm-delete-model",
-            if en { "Confirm delete model" } else { "确认删除模型" },
-            420.0,
-            20.0,
-            true,
-            body.into(),
-            |s: &mut State| s.settings_ui.confirm_delete_model = None,
-            s.dark,
-            layers,
-        );
-    }
-
     if s.settings_ui.discover_picker_open {
         let q = s.settings_ui.discover_picker_search.text.trim().to_lowercase();
+        let all_count = s.settings_ui.discovered_models.len();
+        let all_selected = all_count > 0 && s.settings_ui.discover_picker_selected.len() >= all_count;
         let mut picker_list = col().w_full().gap(4.0);
+        let mut match_count = 0usize;
         for dm in &s.settings_ui.discovered_models {
             let dm_id = dm.id.clone();
             let dm_name = dm.name.clone().unwrap_or_else(|| dm.id.clone());
@@ -6938,6 +7687,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
             {
                 continue;
             }
+            match_count += 1;
             let checked = s.settings_ui.discover_picker_selected.contains(&dm_id);
             let dm_id_t = dm_id.clone();
             let mut specs = Vec::new();
@@ -6960,6 +7710,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
                         Checkbox::new(checked)
                             .label(dm_name.clone())
                             .on_toggle(move |s: &mut State| {
+                                s.settings_ui.discover_keep_one_err = false;
                                 if !s.settings_ui.discover_picker_selected.remove(&dm_id_t) {
                                     s.settings_ui.discover_picker_selected.insert(dm_id_t.clone());
                                 }
@@ -6971,9 +7722,18 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
                     .child(text(specs.join(" · ")).font(type_t11(400.0)).color(d.caption)),
             );
         }
-        let body = col()
+        if match_count == 0 {
+            picker_list = picker_list.child(
+                text(if en { "No matching models." } else { "没有匹配的模型。" })
+                    .font(type_xxs12(400.0))
+                    .color(d.caption)
+                    .px(10.0)
+                    .py(12.0),
+            );
+        }
+        let mut body = col()
             .w_full()
-            .h(460.0)
+            .h(480.0)
             .min_h(0.0)
             .px(20.0)
             .py(18.0)
@@ -6982,23 +7742,56 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
                 row()
                     .w_full()
                     .center_y()
-                    .child(text(if en { "Select models" } else { "选择模型" }).font(type_s16(600.0)).color(d.text))
-                    .child(spacer())
+                    .gap(8.0)
                     .child(
-                        chip_btn("disc-pick-all".into(), if en { "Select all" } else { "全选" }.into(), false, d)
-                            .on_press(|s: &mut State| {
-                                let all: HashSet<String> = s
-                                    .settings_ui
-                                    .discovered_models
-                                    .iter()
-                                    .map(|m| m.id.clone())
-                                    .collect();
-                                if s.settings_ui.discover_picker_selected.len() == all.len() {
-                                    s.settings_ui.discover_picker_selected.clear();
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(if en { "Choose models" } else { "选择模型" })
+                                    .font(type_s16(600.0))
+                                    .color(d.text),
+                            )
+                            .child(
+                                text(if en {
+                                    "These are the models this provider has available. Checked models make up the list."
                                 } else {
-                                    s.settings_ui.discover_picker_selected = all;
-                                }
-                            }),
+                                    "以下是模型提供商的可用模型，勾选的模型即为模型列表。"
+                                })
+                                .font(type_t11(400.0))
+                                .color(d.secondary)
+                                .wrap(),
+                            ),
+                    )
+                    .child(
+                        chip_btn(
+                            "disc-pick-all".into(),
+                            if all_selected {
+                                if en { "Deselect all" } else { "取消全选" }
+                            } else if en {
+                                "Select all"
+                            } else {
+                                "全选"
+                            }
+                            .into(),
+                            false,
+                            d,
+                        )
+                        .on_press(|s: &mut State| {
+                            s.settings_ui.discover_keep_one_err = false;
+                            let all: HashSet<String> = s
+                                .settings_ui
+                                .discovered_models
+                                .iter()
+                                .map(|m| m.id.clone())
+                                .collect();
+                            if s.settings_ui.discover_picker_selected.len() >= all.len() {
+                                s.settings_ui.discover_picker_selected.clear();
+                            } else {
+                                s.settings_ui.discover_picker_selected = all;
+                            }
+                        }),
                     ),
             )
             .child(
@@ -7019,7 +7812,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
                             .label(if en { "Search models" } else { "搜索模型" })
                             .single_line()
                             .color(d.text)
-                            .placeholder(if en { "Filter by ID or name…" } else { "按模型 ID 或名称搜索…" }, d.caption)
+                            .placeholder(if en { "Search models" } else { "搜索模型" }, d.caption)
                             .grow(1.0)
                             .min_w(0.0)
                             .on_edit(|s: &mut State| &mut s.settings_ui.discover_picker_search),
@@ -7032,55 +7825,102 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
                     .min_h(0.0)
                     .scroll(ScrollSpec { stick_bottom: false })
                     .child(picker_list),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .child(spacer())
-                    .child(
-                        btn_md("disc-pick-cancel".into(), if en { "Cancel" } else { "取消" }, false, d)
-                            .on_press(|s: &mut State| s.settings_ui.discover_picker_open = false),
-                    )
-                    .child(
-                        btn_md("disc-pick-import".into(), if en { "Add selected" } else { "导入所选模型" }, true, d)
-                            .on_press(|s: &mut State| {
-                                let picked = s.settings_ui.discover_picker_selected.clone();
-                                let mut seen: HashSet<String> = s
-                                    .settings_ui
-                                    .edit_models
-                                    .iter()
-                                    .map(|m| m.id.text.trim().to_string())
-                                    .collect();
-                                for dm in s.settings_ui.discovered_models.clone() {
-                                    if picked.contains(&dm.id) && seen.insert(dm.id.clone()) {
-                                        let name = dm.name.unwrap_or_else(|| dm.id.clone());
-                                        let cw = dm.context_window.map(format_capacity_tokens).unwrap_or_default();
-                                        let mt = dm.max_tokens.map(format_capacity_tokens).unwrap_or_default();
-                                        let img = dm.input_modalities.iter().any(|x| x == "image");
-                                        s.settings_ui.edit_models.push(CustomModelDraft {
-                                            id: text_edit_from(&dm.id),
-                                            name: text_edit_from(&name),
-                                            context_window: text_edit_from(&cw),
-                                            max_tokens: text_edit_from(&mt),
-                                            supports_image: img,
-                                            ..Default::default()
-                                        });
-                                        s.settings_ui.edit_models_dirty = true;
-                                    }
-                                }
-                                s.settings_ui.discover_picker_open = false;
-                            }),
-                    ),
             );
+        if s.settings_ui.discover_keep_one_err {
+            body = body.child(
+                text(if en {
+                    "Keep at least one model checked."
+                } else {
+                    "请至少保留一个勾选的模型。"
+                })
+                .font(type_t11(400.0))
+                .color(d.error),
+            );
+        }
+        body = body.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(spacer())
+                .child(
+                    btn_md("disc-pick-cancel".into(), if en { "Cancel" } else { "取消" }, false, d)
+                        .on_press(|s: &mut State| {
+                            s.settings_ui.discover_keep_one_err = false;
+                            s.settings_ui.discover_picker_open = false;
+                        }),
+                )
+                .child(
+                    btn_md(
+                        "disc-pick-import".into(),
+                        if en { "Update list" } else { "更新列表" },
+                        true,
+                        d,
+                    )
+                    .on_press(|s: &mut State| {
+                        let picked = s.settings_ui.discover_picker_selected.clone();
+                        let is_custom_new = s.settings_ui.discover_is_custom_new;
+                        let target_non_empty = if is_custom_new {
+                            !s.settings_ui.custom_models.is_empty()
+                        } else {
+                            !s.settings_ui.edit_models.is_empty()
+                        };
+                        if picked.is_empty() && (is_custom_new || target_non_empty) {
+                            s.settings_ui.discover_keep_one_err = true;
+                            return;
+                        }
+                        s.settings_ui.discover_keep_one_err = false;
+                        let discovered_ids: HashSet<String> = s
+                            .settings_ui
+                            .discovered_models
+                            .iter()
+                            .map(|dm| dm.id.clone())
+                            .collect();
+                        let target = if is_custom_new {
+                            &mut s.settings_ui.custom_models
+                        } else {
+                            s.settings_ui.edit_models_overridden = true;
+                            s.settings_ui.edit_models_dirty = true;
+                            &mut s.settings_ui.edit_models
+                        };
+                        target.retain(|m| {
+                            let id = m.id.text.trim();
+                            !discovered_ids.contains(id) || picked.contains(id)
+                        });
+                        let mut seen: HashSet<String> =
+                            target.iter().map(|m| m.id.text.trim().to_string()).collect();
+                        for dm in &s.settings_ui.discovered_models {
+                            if picked.contains(&dm.id) && seen.insert(dm.id.clone()) {
+                                let name = dm.name.clone().unwrap_or_else(|| dm.id.clone());
+                                let cw = dm.context_window.map(format_capacity_tokens).unwrap_or_default();
+                                let mt = dm.max_tokens.map(format_capacity_tokens).unwrap_or_default();
+                                let img = dm.input_modalities.iter().any(|x| x == "image");
+                                target.push(CustomModelDraft {
+                                    id: text_edit_from(&dm.id),
+                                    name: text_edit_from(&name),
+                                    context_window: text_edit_from(&cw),
+                                    max_tokens: text_edit_from(&mt),
+                                    supports_text: true,
+                                    supports_image: img,
+                                    expanded: false,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        s.settings_ui.discover_picker_open = false;
+                    }),
+                ),
+        );
         push_headless_modal(
             "discover-models-picker",
-            if en { "Select models" } else { "选择模型" },
+            if en { "Choose models" } else { "选择模型" },
             560.0,
             20.0,
             true,
             body.into(),
-            |s: &mut State| s.settings_ui.discover_picker_open = false,
+            |s: &mut State| {
+                s.settings_ui.discover_keep_one_err = false;
+                s.settings_ui.discover_picker_open = false;
+            },
             s.dark,
             layers,
         );
@@ -8340,15 +9180,95 @@ mod tests {
         let drafts = drafts_from_provider_value(&provider);
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].input_key, "inputModalities");
+        assert!(drafts[0].supports_text);
         assert!(drafts[0].supports_image);
+        assert!(drafts[0].reasoning_enabled);
 
         let serialized = serialize_custom_models(&drafts);
         assert_eq!(serialized.len(), 1);
         assert_eq!(serialized[0]["id"], "k3.1-pro");
         assert_eq!(serialized[0]["compat"], json!({"supportsDeveloperRole": false}));
-        assert_eq!(serialized[0]["reasoningEfforts"], json!(["low", "high"]));
+        assert_eq!(
+            serialized[0]["reasoningEfforts"],
+            json!({"low": "low", "high": "high"})
+        );
         assert_eq!(serialized[0]["cost"], json!({"input": 1.2, "output": 4.8}));
         assert_eq!(serialized[0]["inputModalities"], json!(["text", "image"]));
         assert!(serialized[0].get("input").is_none());
+    }
+
+    #[test]
+    fn reasoning_efforts_object_round_trip_and_image_stripping() {
+        let provider = json!({
+            "models": [{
+                "id": "deepseek-reasoner",
+                "input": ["text", "image"],
+                "imagePixelBudget": 1048576,
+                "imageMaxBytes": 4194304,
+                "reasoningEfforts": {
+                    "off": null,
+                    "low": "minimal_effort",
+                    "high": "high"
+                }
+            }]
+        });
+        let mut drafts = drafts_from_provider_value(&provider);
+        assert_eq!(drafts.len(), 1);
+        assert!(drafts[0].reasoning_enabled);
+        assert_eq!(drafts[0].reasoning_entries.len(), 3);
+
+        // Unchecking image strips DeepSeek image budget keys and removes "image" modality.
+        drafts[0].supports_image = false;
+        let out = serialize_custom_models(&drafts);
+        assert_eq!(out[0]["input"], json!(["text"]));
+        assert!(out[0].get("imagePixelBudget").is_none());
+        assert!(out[0].get("imageMaxBytes").is_none());
+        assert_eq!(
+            out[0]["reasoningEfforts"],
+            json!({"off": null, "low": "minimal_effort", "high": "high"})
+        );
+
+        // Turning reasoning off removes reasoningEfforts.
+        drafts[0].reasoning_enabled = false;
+        let out2 = serialize_custom_models(&drafts);
+        assert!(out2[0].get("reasoningEfforts").is_none());
+    }
+
+    #[test]
+    fn model_and_retry_validation_enforces_constraints() {
+        let m_ok = CustomModelDraft {
+            id: text_edit_from("m1"),
+            reasoning_enabled: true,
+            reasoning_entries: vec![("off".into(), TextEdit::default()), ("low".into(), text_edit_from("low"))],
+            ..Default::default()
+        };
+        assert!(validate_model_rows(std::slice::from_ref(&m_ok), false, "zh").is_none());
+        // Gemini rejects "off" and custom wire values.
+        assert!(validate_model_rows(std::slice::from_ref(&m_ok), true, "zh").is_some());
+
+        // Reasoning enabled with only "off" is rejected.
+        let m_only_off = CustomModelDraft {
+            id: text_edit_from("m2"),
+            reasoning_enabled: true,
+            reasoning_entries: vec![("off".into(), TextEdit::default())],
+            ..Default::default()
+        };
+        assert!(validate_model_rows(&[m_only_off], false, "zh").is_some());
+
+        // Duplicate model ID is rejected.
+        assert!(validate_model_rows(&[m_ok.clone(), m_ok], false, "zh").is_some());
+
+        let mut su = SettingsUiState::new();
+        su.edit_retry_mode = "normal".into();
+        su.edit_retry_initial_ms = text_edit_from("5000");
+        su.edit_retry_max_ms = text_edit_from("1000");
+        assert!(validate_retry_policy(&su, "zh").is_some());
+
+        su.edit_retry_max_ms = text_edit_from("10000");
+        su.edit_retry_jitter = text_edit_from("1.5");
+        assert!(validate_retry_policy(&su, "zh").is_some());
+
+        su.edit_retry_jitter = text_edit_from("0.2");
+        assert!(validate_retry_policy(&su, "zh").is_none());
     }
 }

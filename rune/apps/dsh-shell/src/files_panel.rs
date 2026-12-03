@@ -680,6 +680,7 @@ pub(crate) struct DocPreviewState {
     pub(crate) version: String,
     pub(crate) total_bytes: Option<u64>,
     pub(crate) image: Option<Image>,
+    pub(crate) image_landed: bool,
     pub(crate) image_bytes: Option<Vec<u8>>,
     pub(crate) disk_changed: bool,
     pub(crate) disk_absent: bool,
@@ -973,6 +974,7 @@ impl DocPreviewState {
             version: String::new(),
             total_bytes: None,
             image: None,
+            image_landed: false,
             image_bytes: None,
             disk_changed: false,
             disk_absent: false,
@@ -1013,7 +1015,15 @@ impl DocPreviewState {
         }
     }
 
-    pub(crate) fn sync_state(&mut self, dark: bool, developer_tools: bool, engine: &BrowserEngine) {
+    pub(crate) fn sync_state(&mut self, dark: bool, developer_tools: bool, engine: &BrowserEngine) -> bool {
+        let mut changed = false;
+        if let Some(img) = &self.image
+            && !self.image_landed
+            && (img.is_ready() || img.error().is_some())
+        {
+            self.image_landed = true;
+            changed = true;
+        }
         let lang = ext_lang(&self.path);
         let desired_key = (self.path.clone(), self.text_content.len(), dark);
         if self.hl_cache_key != desired_key {
@@ -1026,10 +1036,12 @@ impl DocPreviewState {
             if self.find_open {
                 self.recompute_find();
             }
+            changed = true;
         }
         if self.find_open && self.find_last_query != self.find_edit.text {
             self.find_last_query = self.find_edit.text.clone();
             self.recompute_find();
+            changed = true;
         }
         let desired_browser = if self.source_mode || rune::is_headless() {
             None
@@ -1045,11 +1057,11 @@ impl DocPreviewState {
                         .then_some(self.absolute_path.as_str())
                 });
             path_for_pdf.map(|p| {
-                let norm = p.replace('\\', "/");
-                let url = if norm.starts_with('/') {
-                    format!("file://{norm}")
+                let encoded = encode_file_url_path(&p.replace('\\', "/"));
+                let url = if encoded.starts_with('/') {
+                    format!("file://{encoded}")
                 } else {
-                    format!("file:///{norm}")
+                    format!("file:///{encoded}")
                 };
                 (fnv1a_bytes(url.as_bytes()), BrowserCmd::Navigate(url))
             })
@@ -1063,6 +1075,8 @@ impl DocPreviewState {
                 self.html_tab_id = tid;
                 self.html_surface = engine.start_tab(tid, true, Some(cmd));
                 self.html_content_hash = h;
+                self.html_viewport_px = (0, 0);
+                changed = true;
             } else if self.html_content_hash != h {
                 self.html_content_hash = h;
                 engine.send(self.html_tab_id, cmd);
@@ -1071,9 +1085,26 @@ impl DocPreviewState {
             engine.close_tab(self.html_tab_id);
             self.html_tab_id = 0;
             self.html_surface = None;
+            self.html_viewport_px = (0, 0);
             self.html_content_hash = 0;
+            changed = true;
+        }
+        changed
+    }
+}
+
+fn encode_file_url_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        match b {
+            b'%' => out.push_str("%25"),
+            b'#' => out.push_str("%23"),
+            b'?' => out.push_str("%3F"),
+            b' ' => out.push_str("%20"),
+            _ => out.push(b as char),
         }
     }
+    out
 }
 
 pub(crate) fn highlight_single_line(lang: &str, line: &str, dark: bool) -> Vec<Span> {
@@ -2014,8 +2045,10 @@ pub(crate) fn document_preview_view(
                             && ((dp.img_viewport[0] - w).abs() > 1.0 || (dp.img_viewport[1] - h).abs() > 1.0)
                         {
                             dp.img_viewport = [w, h];
+                            tx.instant();
+                        } else {
+                            tx.live_only();
                         }
-                        tx.live_only();
                     })
                     .child(img_canvas)
                     .child(zoom_controls)
@@ -2478,7 +2511,6 @@ fn browser_surface_preview_el(
         .no_focus_ring()
         .native_surface(surface, SurfaceFit::Fill)
         .surface_anchor(Align::Start, Align::Start)
-        .surface_unscaled(true)
         .on_layout_tx(move |s: &mut State, [_, _, w, h], tx: &mut Tx| {
             let dpr = tx.scale().max(1.0);
             let pw = (w * dpr).round().max(120.0) as u32;
@@ -2629,5 +2661,13 @@ mod tests {
         let mut names = vec!["file10.rs", "file2.rs", "file1.rs", "file02.rs", "README.md"];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(names, vec!["file1.rs", "file2.rs", "file02.rs", "file10.rs", "README.md"]);
+    }
+
+    #[test]
+    fn encode_file_url_path_escapes_reserved_chars() {
+        assert_eq!(
+            encode_file_url_path("C:/docs/50% #1?test.pdf"),
+            "C:/docs/50%25%20%231%3Ftest.pdf"
+        );
     }
 }

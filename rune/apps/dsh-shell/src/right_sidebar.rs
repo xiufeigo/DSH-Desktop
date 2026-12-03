@@ -356,6 +356,14 @@ impl RightDockState {
 
     pub(crate) fn close_tab(&mut self, pane_idx: usize, tab_idx: usize) -> Option<DockPanelKind> {
         self.tab_menu = None;
+        if self.panes.len() == 1
+            && self
+                .panes
+                .first()
+                .is_some_and(|p| p.tabs.len() == 1 && matches!(p.tabs[0].panel, DockPanelKind::Guide))
+        {
+            return None;
+        }
         let pane = self.panes.get_mut(pane_idx)?;
         if tab_idx >= pane.tabs.len() {
             return None;
@@ -366,8 +374,6 @@ impl RightDockState {
                 self.panes.remove(pane_idx);
                 self.active_pane = self.active_pane.min(self.panes.len() - 1);
             } else {
-                self.expanded = false;
-                self.fullscreen = false;
                 let id = self.alloc_id();
                 self.panes[0].tabs.push(DockTab { id, panel: DockPanelKind::Guide });
                 self.panes[0].active_tab = 0;
@@ -492,6 +498,7 @@ pub(crate) struct RightDockManager {
         HashMap<String, (Result<TerminalEnv, String>, Vec<TerminalShell>, Vec<TerminalInfo>)>,
     pub(crate) host_origin: Option<String>,
     pub(crate) guide_shell_menu_open: bool,
+    pub(crate) guide_more_menu_open: bool,
 }
 
 impl RightDockManager {
@@ -507,6 +514,7 @@ impl RightDockManager {
             terminal_env_by_session: HashMap::new(),
             host_origin: None,
             guide_shell_menu_open: false,
+            guide_more_menu_open: false,
         }
     }
 
@@ -581,6 +589,7 @@ impl RightDockManager {
 
     pub(crate) fn close_all_menus(&mut self) {
         self.guide_shell_menu_open = false;
+        self.guide_more_menu_open = false;
         for st in self.sessions.values_mut() {
             st.tab_menu = None;
             for pane in &mut st.panes {
@@ -1135,13 +1144,12 @@ impl State {
         };
         self.load_terminal_env_if_needed(&sid);
         let term_id = uuid::Uuid::new_v4().to_string();
-        let att_id = uuid::Uuid::new_v4().to_string();
         let chosen_shell = shell_path.as_ref().and_then(|sp| {
             self.right_dock
                 .terminal_env(&sid)
                 .and_then(|(_, shs, _)| shs.iter().find(|sh| sh.path == *sp).cloned())
         });
-        let tab = TerminalTabState::new(term_id.clone(), att_id, chosen_shell);
+        let tab = TerminalTabState::new(term_id.clone(), chosen_shell);
         let (pi, ti) = {
             let st = self.right_dock.get_or_insert(&sid);
             st.expanded = true;
@@ -1190,8 +1198,7 @@ impl State {
             self.reattach_terminal(pi, ti);
             return;
         }
-        let att_id = uuid::Uuid::new_v4().to_string();
-        let mut tab = TerminalTabState::new(info.id.clone(), att_id.clone(), Some(info.shell.clone()));
+        let mut tab = TerminalTabState::new(info.id.clone(), Some(info.shell.clone()));
         tab.apply_info(&info);
         let (pi, ti) = {
             let st = self.right_dock.get_or_insert(&sid);
@@ -1201,20 +1208,19 @@ impl State {
         self.auto_collapse_sidebar_if_narrow();
         self.mark_scroll_right_tab(&sid, pi, ti);
         let tid = info.id.clone();
-        self.send(Cmd::TerminalAttach { session_id: sid, id: tid, attachment_id: att_id });
+        self.send(Cmd::TerminalAttach { session_id: sid, id: tid });
     }
 
     pub(crate) fn reattach_terminal(&mut self, pane_idx: usize, tab_idx: usize) {
         let Some(sid) = self.selected.clone() else { return };
         let Some(term) = self.right_dock.terminal_mut(&sid, pane_idx, tab_idx) else { return };
-        let new_att = uuid::Uuid::new_v4().to_string();
-        term.attachment_id = new_att.clone();
         term.error = None;
         if term.state == "disconnected" {
             term.state = "running".to_string();
         }
+        term.set_writable(true);
         let tid = term.id.clone();
-        self.send(Cmd::TerminalAttach { session_id: sid, id: tid, attachment_id: new_att });
+        self.send(Cmd::TerminalAttach { session_id: sid, id: tid });
     }
 
     pub(crate) fn open_browser_tab(&mut self, initial_url: Option<String>) {
@@ -1382,9 +1388,10 @@ impl State {
                         && term.id == id
                     {
                         match &frame {
-                            TerminalFrameKind::Snapshot { sequence, screen, info } => {
+                            TerminalFrameKind::Snapshot { sequence, screen, info, writable } => {
                                 term.last_sequence = *sequence;
                                 term.apply_info(info);
+                                term.set_writable(*writable);
                                 if !screen.is_empty() {
                                     term.set_screen(screen);
                                 }
@@ -1402,9 +1409,24 @@ impl State {
                                 }
                                 term.append_output(data);
                             }
-                            TerminalFrameKind::State { info } => {
+                            TerminalFrameKind::State { info, writable } => {
                                 term.apply_info(info);
+                                term.set_writable(*writable);
                                 sync_targets.push((sid.clone(), pi, ti));
+                            }
+                            TerminalFrameKind::Ack { refusal, .. } => {
+                                if let Some(reason) = refusal.as_deref() {
+                                    match reason {
+                                        "read-only" => term.set_writable(false),
+                                        "not-running" => {
+                                            term.set_writable(false);
+                                            if term.state == "running" {
+                                                term.state = "exited".to_string();
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
                             TerminalFrameKind::Closed(err) => {
                                 if term.state == "running" || term.state == "creating" {
@@ -1425,17 +1447,39 @@ impl State {
     }
 }
 
+fn format_plain_shortcut(raw: &str) -> String {
+    raw.split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|part| match part {
+            "Mod" => "Ctrl",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
 fn guide_panel_view(s: &State, layers: &mut Vec<El>) -> El {
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
-    let hero_ink = hexrgb(if s.dark { 0x404040 } else { 0xe5e7eb }, 1.0);
+    // 官方 design-platform.css --dsw-specific-guide-hero: 严格无蓝调纯灰（浅 #E5E5E5 / 深 #3C3C3D）
+    let hero_ink = hexrgb(if s.dark { 0x3C3C3D } else { 0xE5E5E5 }, 1.0);
 
-    let capsule = |key_id: &'static str,
-                   ic: &'static rune::Icon,
-                   title: &'static str,
-                   desc: &'static str,
-                   shortcut: String| {
-        row()
+    let capsule_with = |key_id: &'static str,
+                        art: El,
+                        title: &'static str,
+                        desc: Option<&'static str>,
+                        shortcut: Option<String>| {
+        let mut text_col = col().grow(1.0).min_w(0.0).gap(3.0).child(
+            text(title)
+                .font(type_s14(400.0))
+                .color(d.text)
+                .truncate(),
+        );
+        if let Some(d_txt) = desc {
+            text_col = text_col.child(text(d_txt).font(type_t11(400.0)).color(d.tertiary).truncate());
+        }
+        let mut card = row()
             .key(key_id)
             .role("button")
             .label(title)
@@ -1451,25 +1495,12 @@ fn guide_panel_view(s: &State, layers: &mut Vec<El>) -> El {
             .fill(d.layer_1)
             .border(0.5, d.border_l3)
             .hover_fill(d.hover)
-            .child(row().w(26.0).h(26.0).center().child(icon(ic, 24.0).color(d.secondary)))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(text(title).font(type_s14(400.0)).color(d.text).truncate())
-                    .child(text(desc).font(type_t11(400.0)).color(d.tertiary).truncate()),
-            )
-            .child(
-                row()
-                    .h(20.0)
-                    .px(6.0)
-                    .radius(4.0)
-                    .center()
-                    .fill(d.base)
-                    .border(0.5, d.border_l1)
-                    .child(text(shortcut).font(mono_style(10.5, 14.0)).color(d.tertiary)),
-            )
+            .child(row().w(26.0).h(26.0).center().child(art))
+            .child(text_col);
+        if let Some(sc_txt) = shortcut {
+            card = card.child(text(sc_txt).font(type_xxs12(400.0)).color(d.tertiary));
+        }
+        card
     };
 
     let en = crate::i18n::is_en(&s.locale);
@@ -1478,8 +1509,8 @@ fn guide_panel_view(s: &State, layers: &mut Vec<El>) -> El {
             Some(v) if v.eq_ignore_ascii_case("NONE") || v.trim().is_empty() => {
                 if en { "Unbound".to_string() } else { "未绑定".to_string() }
             }
-            Some(v) => v.to_string(),
-            None => def.to_string(),
+            Some(v) => format_plain_shortcut(v),
+            None => format_plain_shortcut(def),
         }
     };
 
@@ -1591,12 +1622,12 @@ fn guide_panel_view(s: &State, layers: &mut Vec<El>) -> El {
         .label(if en { "Select shell" } else { "选择 Shell" })
         .trigger(
             row()
-                .w(22.0)
-                .h(22.0)
-                .radius(5.0)
+                .w(20.0)
+                .h(20.0)
+                .radius(4.0)
                 .center()
                 .hover_fill(d.hover)
-                .child(icon(&icons::CHEVRON_DOWN, 12.0).color(d.tertiary)),
+                .child(icon(&icons::CHEVRON_DOWN, 14.0).color(d.tertiary)),
         )
         .open(s.right_dock.guide_shell_menu_open)
         .placement(Placement::BottomEnd)
@@ -1609,6 +1640,7 @@ fn guide_panel_view(s: &State, layers: &mut Vec<El>) -> El {
         .label(if en { "Choose terminal shell" } else { "选择终端 Shell" })
         .focusable(true)
         .on_press(|s: &mut State| {
+            s.right_dock.guide_more_menu_open = false;
             if let Some(sid) = s.selected.clone() {
                 s.send(Cmd::TerminalLoadEnv { session_id: sid });
             }
@@ -1629,50 +1661,150 @@ fn guide_panel_view(s: &State, layers: &mut Vec<El>) -> El {
         .hover_fill(d.hover)
         .child(
             row()
-                .key("guide-open-terminal")
-                .role("button")
-                .label(if en { "New terminal" } else { "新建终端" })
-                .focusable(true)
+                .w(26.0)
+                .h(26.0)
+                .center()
+                .child(icon(&icons::GUIDE_TERMINAL, 26.0).color(hexrgb(0x679EFE, 1.0)))
+                .on_press(|s: &mut State| s.open_new_terminal_tab_ex(None, true)),
+        )
+        .child(
+            col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(14.0)
-                .center_y()
-                .child(row().w(26.0).h(26.0).center().child(icon(&icons::TERMINAL, 24.0).color(d.secondary)))
+                .gap(3.0)
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(3.0)
+                    row()
+                        .gap(4.0)
+                        .center_y()
                         .child(
-                            text(if en { "New terminal" } else { "新建终端" })
-                                .font(type_s14(400.0))
-                                .color(d.text)
-                                .truncate(),
+                            row()
+                                .key("guide-open-terminal")
+                                .role("button")
+                                .label(if en { "New terminal" } else { "新建终端" })
+                                .focusable(true)
+                                .center_y()
+                                .child(
+                                    text(if en { "New terminal" } else { "新建终端" })
+                                        .font(type_s14(400.0))
+                                        .color(d.text)
+                                        .truncate(),
+                                )
+                                .on_press(|s: &mut State| s.open_new_terminal_tab_ex(None, true)),
                         )
+                        .child(shell_picker),
+                )
+                .child(
+                    row()
+                        .role("button")
+                        .label(if en { "New terminal" } else { "新建终端" })
+                        .center_y()
                         .child(
                             text(if en {
-                                "Run commands in session workspace"
+                                "Run commands in this session's workspace"
                             } else {
                                 "在会话工作区运行命令"
                             })
                             .font(type_t11(400.0))
                             .color(d.tertiary)
                             .truncate(),
-                        ),
-                )
-                .on_press(|s: &mut State| s.open_new_terminal_tab_ex(None, true)),
+                        )
+                        .on_press(|s: &mut State| s.open_new_terminal_tab_ex(None, true)),
+                ),
         )
-        .child(shell_picker)
+        .child(text(guide_key("new_terminal", "Ctrl + `")).font(type_xxs12(400.0)).color(d.tertiary));
+
+    let more_menu_col = col()
+        .w(368.0)
+        .max_w(380.0)
+        .py(4.0)
+        .gap(2.0)
         .child(
             row()
-                .h(20.0)
-                .px(6.0)
-                .radius(4.0)
-                .center()
-                .fill(d.base)
-                .border(0.5, d.border_l1)
-                .child(text(guide_key("new_terminal", "Ctrl+`")).font(mono_style(10.5, 14.0)).color(d.tertiary)),
+                .key("guide-more-plugins")
+                .role("menuitem")
+                .label(if en { "Browse other plugins" } else { "浏览更多插件" })
+                .focusable(true)
+                .w_full()
+                .h(34.0)
+                .px(12.0)
+                .gap(10.0)
+                .center_y()
+                .radius(8.0)
+                .hover_fill(d.hover)
+                .child(icon(&icons::PLUGIN_PINWHEEL, 16.0).color(d.secondary))
+                .child(
+                    text(if en { "Browse other plugins" } else { "浏览更多插件" })
+                        .font(type_xxs12(400.0))
+                        .color(d.text),
+                )
+                .on_press(|s: &mut State| {
+                    s.right_dock.guide_more_menu_open = false;
+                    s.open_plugins_page();
+                }),
+        )
+        .child(
+            row()
+                .key("guide-more-create-plugin")
+                .role("menuitem")
+                .label(if en { "Create your plugin" } else { "创建你的插件" })
+                .focusable(true)
+                .w_full()
+                .h(34.0)
+                .px(12.0)
+                .gap(10.0)
+                .center_y()
+                .radius(8.0)
+                .hover_fill(d.hover)
+                .child(icon(&icons::PLUS, 16.0).color(d.secondary))
+                .child(
+                    text(if en { "Create your plugin" } else { "创建你的插件" })
+                        .font(type_xxs12(400.0))
+                        .color(d.text),
+                )
+                .on_press(|s: &mut State| {
+                    s.right_dock.guide_more_menu_open = false;
+                    s.view_plugins = false;
+                    s.view_schedules = false;
+                    let prompt = crate::i18n::tr(
+                        &s.locale,
+                        "创建一个带右侧栏入口的 DSH 插件。",
+                        "Create a DSH plugin with a right sidebar entry.",
+                    )
+                    .to_string();
+                    s.pending_launch_prompt = Some((prompt, Vec::new(), Vec::new(), "queue".to_string()));
+                    let cwd = s
+                        .selected
+                        .as_deref()
+                        .and_then(|sid| s.sessions.iter().find(|x| x.id == sid))
+                        .map(|x| x.cwd.clone())
+                        .unwrap_or_else(|| s.new_session_cwd.text.trim().to_string());
+                    s.send(Cmd::CreateSession { cwd });
+                }),
         );
+
+    let more_trigger = capsule_with(
+        "guide-open-more",
+        icon(&icons::GUIDE_MORE, 22.0).color(hexrgb(0xA6B2C7, 1.0)).into(),
+        if en { "More tools" } else { "更多工具" },
+        None,
+        None,
+    );
+    let more_card = Popover::new("guide-more-menu")
+        .label(if en { "More tools" } else { "更多工具" })
+        .trigger(more_trigger)
+        .open(s.right_dock.guide_more_menu_open)
+        .placement(Placement::BottomEnd)
+        .gutter(6.0)
+        .padding(4.0)
+        .child(more_menu_col)
+        .on_close(|s: &mut State| s.right_dock.guide_more_menu_open = false)
+        .build(&kit, layers)
+        .w_full()
+        .max_w(380.0)
+        .on_press(|s: &mut State| {
+            s.right_dock.guide_shell_menu_open = false;
+            s.right_dock.guide_more_menu_open = !s.right_dock.guide_more_menu_open;
+        });
 
     let page = col()
         .w_full()
@@ -1683,39 +1815,36 @@ fn guide_panel_view(s: &State, layers: &mut Vec<El>) -> El {
         .gap(14.0)
         .child(row().mb(16.0).center().child(icon(&icons::COMPASS, 56.0).color(hero_ink)))
         .child(
-            capsule(
+            capsule_with(
                 "guide-open-files",
-                &icons::FOLDER_OPEN,
+                el().w(26.0)
+                    .h(26.0)
+                    .pixels_fit(&icons::guide_files_artwork(), SurfaceFit::Fit)
+                    .into(),
                 if en { "Workspace files" } else { "工作区文件" },
-                if en { "Browse files in session workspace" } else { "浏览会话工作区的文件" },
-                guide_key("open_workspace_files", "Ctrl+P"),
+                Some(if en {
+                    "Browse files in this session's workspace"
+                } else {
+                    "浏览会话工作区的文件"
+                }),
+                Some(guide_key("open_workspace_files", "Ctrl + P")),
             )
             .on_press(|s: &mut State| s.open_files_tab_ex(true)),
         )
         .child(term_card)
         .child(
-            col()
-                .w_full()
-                .max_w(380.0)
-                .pt(6.0)
-                .gap(8.0)
-                .child(
-                    text(if en { "More tools" } else { "更多工具" })
-                        .font(type_t11(500.0))
-                        .color(d.tertiary)
-                        .px(4.0),
-                )
-                .child(
-                    capsule(
-                        "guide-open-browser",
-                        &icons::GLOBE,
-                        if en { "Browser" } else { "浏览器" },
-                        if en { "Browse web pages" } else { "浏览网页" },
-                        guide_key("new_browser", "Ctrl+T"),
-                    )
-                    .on_press(|s: &mut State| s.open_browser_tab_ex(None, true)),
-                ),
-        );
+            capsule_with(
+                "guide-open-browser",
+                icon(&icons::GUIDE_BROWSER, 26.0)
+                    .color(hexrgb(0x539CFA, 1.0))
+                    .into(),
+                if en { "Browser" } else { "浏览器" },
+                Some(if en { "Browse web pages" } else { "浏览网页" }),
+                Some(guide_key("new_browser", "Ctrl + T")),
+            )
+            .on_press(|s: &mut State| s.open_browser_tab_ex(None, true)),
+        )
+        .child(more_card);
 
     page.child(el().h(28.0)).into()
 }
@@ -3217,7 +3346,6 @@ fn browser_panel_view(s: &State, pane_idx: usize, tab_idx: usize, b: &BrowserTab
             .pointer_buttons([PointerButton::Middle])
             .native_surface(surface, SurfaceFit::Fill)
             .surface_anchor(Align::Start, Align::Start)
-            .surface_unscaled(true)
             .on_layout_tx(move |s: &mut State, [_, _, w, h], tx: &mut Tx| {
                 let dpr = tx.scale().max(1.0);
                 let pw = (w * dpr).round().max(120.0) as u32;
@@ -3467,15 +3595,15 @@ fn pane_view(
     let active_tab_idx = pane.active_tab.min(pane.tabs.len().saturating_sub(1));
     let is_active_pane = st.active_pane == pane_idx;
     let is_split = st.panes.len() > 1;
-    let max_tab_w = if is_split { 128.0 } else { 176.0 };
-    let min_tab_w = if is_split { 54.0 } else { 68.0 };
+    let max_tab_w = if is_split { 128.0 } else { 170.0 };
+    let min_tab_w = if is_split { 54.0 } else { 80.0 };
 
     let mut tabs_row = row()
         .key(format!("rdock-tabs-{pane_idx}"))
         .shrink()
         .min_w(0.0)
-        .h(34.0)
-        .gap(3.0)
+        .h(28.0)
+        .gap(4.0)
         .center_y()
         .clip_rounded(0.0)
         .scroll_x();
@@ -3486,7 +3614,9 @@ fn pane_view(
         let tab_id = tab.id;
         let wrap_key = format!("rdock-tab-wrap-{tab_id}");
         let wrap_key_layout = wrap_key.clone();
-        let show_close = !(!is_split && pane.tabs.len() == 1 && matches!(tab.panel, DockPanelKind::Guide));
+        let is_guide = matches!(tab.panel, DockPanelKind::Guide);
+        let quiet = !is_split && pane.tabs.len() == 1 && is_guide;
+        let show_close = !quiet;
 
         let (term_renaming, term_edit_opt, is_agent_term, is_sandbox_term) = match &tab.panel {
             DockPanelKind::Terminal(t) => (
@@ -3543,19 +3673,27 @@ fn pane_view(
                 )
                 .into()
         } else {
+            let icon_size = if is_guide { 16.0 } else { 13.0 };
+            let icon_col = if quiet || !on {
+                d.tertiary
+            } else if is_guide {
+                d.tertiary
+            } else {
+                d.blue
+            };
             let mut tab_face = row()
                 .key(format!("rdock-tab-{tab_id}"))
                 .grow(1.0)
                 .min_w(0.0)
-                .h(26.0)
-                .pl(8.0)
-                .pr(if show_close { 2.0 } else { 8.0 })
-                .gap(5.0)
+                .h(28.0)
+                .pl(if quiet { 4.0 } else { 10.0 })
+                .pr(if show_close { 2.0 } else { 10.0 })
+                .gap(6.0)
                 .center_y()
-                .child(icon(tab.icon(), 12.0).color(if on { d.blue } else { d.tertiary }))
+                .child(icon(tab.icon(), icon_size).color(icon_col))
                 .child(
                     text(title.clone())
-                        .font(type_t11(if on { 600.0 } else { 400.0 }))
+                        .font(type_xs13(if quiet { 400.0 } else if on { 500.0 } else { 400.0 }))
                         .color(if on { d.text } else { d.secondary })
                         .grow(1.0)
                         .shrink()
@@ -3744,16 +3882,22 @@ fn pane_view(
 
         let mut tab_pill = row()
             .key(wrap_key)
-            .min_w(min_tab_w)
+            .min_w(if quiet { 0.0 } else { min_tab_w })
             .max_w(max_tab_w)
-            .h(26.0)
+            .h(28.0)
             .pr(if show_close { 4.0 } else { 0.0 })
             .gap(2.0)
-            .radius(6.0)
+            .radius(8.0)
             .shrink()
             .center_y()
-            .fill(if on { d.markdown_tag } else { Color::TRANSPARENT })
-            .hover_fill(if on { d.markdown_tag } else { d.hover })
+            .fill(if quiet || !on { Color::TRANSPARENT } else { d.markdown_tag })
+            .hover_fill(if quiet {
+                Color::TRANSPARENT
+            } else if on {
+                d.markdown_tag
+            } else {
+                d.hover
+            })
             .pointer_buttons([PointerButton::Middle])
             .on_drag(move |s: &mut State, dr: &mut Drag, tx: &mut Tx| {
                 if show_close && dr.phase == Phase::Down && tx.button() == PointerButton::Middle {
@@ -3798,7 +3942,8 @@ fn pane_view(
     }
 
     let can_split_width = !is_split && (s.right_sidebar_fullscreen() || s.effective_right_width() >= SPLIT_MIN_SIDEBAR_W);
-    let can_split = can_split_width && pane.tabs.len() >= 2;
+    let can_split = can_split_width && !pane.tabs.is_empty();
+    let has_guide = pane.tabs.iter().any(|t| matches!(t.panel, DockPanelKind::Guide));
     let _ = is_active_pane;
     let ctrl_btn = |key_s: String, ic: &'static rune::Icon, aria: &'static str, active_hl: bool, enabled: bool| {
         row()
@@ -3806,24 +3951,27 @@ fn pane_view(
             .role("button")
             .label(aria)
             .focusable(enabled)
-            .w(24.0)
-            .h(24.0)
-            .radius(5.0)
+            .w(28.0)
+            .h(28.0)
+            .radius(8.0)
             .center()
             .fill(if active_hl { d.hover } else { Color::TRANSPARENT })
             .hover_fill(if enabled { d.hover } else { Color::TRANSPARENT })
-            .child(icon(ic, 12.5).color(if !enabled { d.caption } else if active_hl { d.text } else { d.secondary }))
+            .child(icon(ic, 15.0).color(if !enabled { d.caption } else if active_hl { d.text } else { d.secondary }))
     };
 
     let mut strip = row()
         .w_full()
-        .h(34.0)
-        .px(6.0)
-        .gap(4.0)
+        .h(38.0)
+        .pl(10.0)
+        .pr(6.0)
+        .pt(10.0)
+        .gap(8.0)
         .center_y()
         .fill(d.base)
-        .child(tabs_row)
-        .child(
+        .child(tabs_row);
+    if !has_guide {
+        strip = strip.child(
             ctrl_btn(
                 format!("rdock-add-{pane_idx}"),
                 &icons::PLUS,
@@ -3841,17 +3989,12 @@ fn pane_view(
                     s.mark_scroll_right_tab(&sid, pi, ti);
                 }
             }),
-        )
-        .child(spacer());
+        );
+    }
+    strip = strip.child(spacer());
 
     if !is_split {
-        let split_tip = if pane.tabs.len() < 2 {
-            if en {
-                "Need at least 2 tabs to split"
-            } else {
-                "只有 1 个标签页时无法分屏"
-            }
-        } else if !can_split_width {
+        let split_tip = if !can_split_width {
             if en {
                 "Panel too narrow; widen sidebar to split"
             } else {
@@ -4100,6 +4243,11 @@ mod tests {
 
         let d = mgr.get_or_insert("s1");
         d.expanded = true;
+        // 唯一 Guide 开始页不可被 close_tab 关闭
+        assert!(d.close_tab(0, 0).is_none());
+        assert_eq!(d.panes[0].tabs.len(), 1);
+        assert!(matches!(d.panes[0].tabs[0].panel, DockPanelKind::Guide));
+
         d.push_or_focus_tab(DockPanelKind::Files);
         let (_, ti) = d.push_or_focus_tab(DockPanelKind::Files);
         assert_eq!(d.panes[0].tabs.len(), 2); // Guide + deduplicated Files
@@ -4118,6 +4266,20 @@ mod tests {
         d.close_tab(1, 0);
         assert_eq!(d.panes.len(), 1);
         assert!(!mgr.is_expanded(Some("s2")));
+
+        // 仅剩非 Guide 标签页时，关闭最后标签页不收起右侧栏，而是切回「开始」页
+        let d = mgr.get_or_insert("s1");
+        d.push_or_focus_tab(DockPanelKind::Files);
+        assert_eq!(d.panes[0].tabs.len(), 2);
+        let removed_guide = d.close_tab(0, 0);
+        assert!(matches!(removed_guide, Some(DockPanelKind::Guide)));
+        assert_eq!(d.panes[0].tabs.len(), 1);
+        assert!(matches!(d.panes[0].tabs[0].panel, DockPanelKind::Files));
+        let removed_files = d.close_tab(0, 0);
+        assert!(matches!(removed_files, Some(DockPanelKind::Files)));
+        assert!(d.expanded);
+        assert_eq!(d.panes[0].tabs.len(), 1);
+        assert!(matches!(d.panes[0].tabs[0].panel, DockPanelKind::Guide));
     }
 
     #[test]
@@ -4171,7 +4333,7 @@ mod tests {
 
         let term_empty = DockTab {
             id: 4,
-            panel: DockPanelKind::Terminal(TerminalTabState::new("t1".into(), "a1".into(), None)),
+            panel: DockPanelKind::Terminal(TerminalTabState::new("t1".into(), None)),
         };
         assert_eq!(term_empty.title_for("zh"), "终端");
         assert_eq!(term_empty.title_for("en"), "Terminal");
@@ -4180,7 +4342,6 @@ mod tests {
             id: 5,
             panel: DockPanelKind::Terminal(TerminalTabState::new(
                 "t2".into(),
-                "a2".into(),
                 Some(TerminalShell { path: "pwsh.exe".into(), args: vec![], name: "PowerShell 7".into() }),
             )),
         };

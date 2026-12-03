@@ -226,6 +226,12 @@ impl Mux {
         stream_id
     }
 
+    /// 在双向 mux 流上发送一条上行 `item` 帧（如 `terminal/attach` 的 `write`/`resize`）。
+    pub fn send_item(&self, stream_id: &str, value: Value) {
+        let frame = serde_json::json!({"type":"item","streamId":stream_id,"value":value}).to_string();
+        let _ = self.tx.send(frame);
+    }
+
     pub fn end_stream(&self, stream_id: &str) {
         let _ = self.tx.send(serde_json::json!({"type":"end","streamId":stream_id}).to_string());
     }
@@ -398,6 +404,39 @@ mod tests {
             "eof",
             "server must observe client socket EOF within 3s of consumer drop"
         );
+        let _ = server.join();
+    }
+
+    #[test]
+    fn send_item_writes_uplink_frame_over_websocket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx_frames, rx_frames) = mpsc::channel::<Value>();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            for _ in 0..2 {
+                if let Ok(Message::Text(txt)) = ws.read()
+                    && let Ok(v) = serde_json::from_str::<Value>(&txt)
+                {
+                    let _ = tx_frames.send(v);
+                }
+            }
+        });
+        let mux = Mux::connect(port, "test-cookie").unwrap();
+        let sid = mux.open_stream("terminal/attach", serde_json::json!({"args":{"agentId":"s1","id":"t1"}}));
+        mux.send_item(&sid, serde_json::json!({"type":"write","sequence":1,"data":"ls\n","typed":true}));
+        let f1 = rx_frames.recv_timeout(Duration::from_secs(2)).expect("open frame");
+        let f2 = rx_frames.recv_timeout(Duration::from_secs(2)).expect("item frame");
+        assert_eq!(f1["type"], "open");
+        assert_eq!(f1["endpoint"], "terminal/attach");
+        assert_eq!(f2["type"], "item");
+        assert_eq!(f2["streamId"], sid);
+        assert_eq!(f2["value"]["type"], "write");
+        assert_eq!(f2["value"]["sequence"], 1);
+        assert_eq!(f2["value"]["data"], "ls\n");
+        assert_eq!(f2["value"]["typed"], true);
+        drop(mux);
         let _ = server.join();
     }
 }

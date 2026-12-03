@@ -262,6 +262,7 @@ fn ensure_chromium(inner: &Arc<Mutex<EngineInner>>) -> Result<(u16, String), Str
     let mut cmd = Command::new(&bin);
     cmd.args([
         "--headless=new",
+        "--window-size=1280,900",
         "--remote-debugging-port=0",
         "--disable-gpu-compositing",
         "--disable-extensions",
@@ -459,15 +460,28 @@ fn run_tab_worker(
     let mut frame_seq: u64 = 1;
     let mut hist_reqs: HashMap<u64, PendingHistAction> = HashMap::new();
     let mut nav_reqs: HashMap<u64, String> = HashMap::new();
+    let mut window_id: Option<u64> = None;
 
     send_cdp(&mut ws, "Page.enable", json!({}));
     send_cdp(&mut ws, "Network.enable", json!({}));
     send_cdp(&mut ws, "Runtime.enable", json!({}));
     send_cdp(&mut ws, "Target.setDiscoverTargets", json!({"discover": true}));
+    let mut win_req_id: Option<u64> = Some(send_cdp(
+        &mut ws,
+        "Browser.getWindowForTarget",
+        json!({"targetId": target_id}),
+    ));
     send_cdp(
         &mut ws,
         "Emulation.setDeviceMetricsOverride",
-        json!({"width": cur_w, "height": cur_h, "deviceScaleFactor": cur_dpr, "mobile": false}),
+        json!({
+            "width": cur_w,
+            "height": cur_h,
+            "screenWidth": cur_w,
+            "screenHeight": cur_h,
+            "deviceScaleFactor": cur_dpr,
+            "mobile": false
+        }),
     );
     send_cdp(
         &mut ws,
@@ -523,12 +537,24 @@ fn run_tab_worker(
                         cur_w = nw;
                         cur_h = nh;
                         cur_dpr = dpr.clamp(1.0, 3.0);
+                        if let Some(wid) = window_id {
+                            send_cdp(
+                                &mut ws,
+                                "Browser.setWindowBounds",
+                                json!({
+                                    "windowId": wid,
+                                    "bounds": {"width": cur_w, "height": cur_h, "windowState": "normal"}
+                                }),
+                            );
+                        }
                         send_cdp(
                             &mut ws,
                             "Emulation.setDeviceMetricsOverride",
                             json!({
                                 "width": cur_w,
                                 "height": cur_h,
+                                "screenWidth": cur_w,
+                                "screenHeight": cur_h,
                                 "deviceScaleFactor": cur_dpr,
                                 "mobile": false
                             }),
@@ -644,6 +670,25 @@ fn run_tab_worker(
                         continue;
                     };
                     if let Some(rid) = v.get("id").and_then(Value::as_u64) {
+                        if win_req_id == Some(rid) {
+                            win_req_id = None;
+                            if let Some(wid) = v
+                                .get("result")
+                                .and_then(|r| r.get("windowId"))
+                                .and_then(Value::as_u64)
+                            {
+                                window_id = Some(wid);
+                                send_cdp(
+                                    &mut ws,
+                                    "Browser.setWindowBounds",
+                                    json!({
+                                        "windowId": wid,
+                                        "bounds": {"width": cur_w, "height": cur_h, "windowState": "normal"}
+                                    }),
+                                );
+                            }
+                            continue;
+                        }
                         if let Some(_nav_url) = nav_reqs.remove(&rid) {
                             if let Some(err_txt) = v
                                 .get("result")

@@ -404,9 +404,11 @@ pub enum Cmd {
     WorkspaceFilesUnwatch { session_id: String, path: String },
     TerminalLoadEnv { session_id: String },
     TerminalCreate { session_id: String, id: String, cols: u16, rows: u16, shell_path: Option<String> },
-    TerminalAttach { session_id: String, id: String, attachment_id: String },
-    TerminalWrite { session_id: String, id: String, attachment_id: String, data: String },
-    TerminalResize { session_id: String, id: String, attachment_id: String, cols: u16, rows: u16 },
+    TerminalAttach { session_id: String, id: String },
+    #[allow(dead_code)]
+    TerminalDetach { id: String },
+    TerminalWrite { session_id: String, id: String, data: String },
+    TerminalResize { #[allow(dead_code)] session_id: String, id: String, cols: u16, rows: u16 },
     TerminalRename { session_id: String, id: String, title: String },
     TerminalClose { session_id: String, id: String },
     FetchSubagentSnapshot { session_id: String, parent_id: String },
@@ -726,8 +728,12 @@ struct Live {
     job_follow_sid: Option<String>,
     /// workspaceFiles/changes 监听流（stream_id -> (session_id, path)）。
     file_watch_sids: std::collections::HashMap<String, (String, String)>,
-    /// terminal/follow 流（stream_id -> terminal_id）。
-    terminal_follow_sids: std::collections::HashMap<String, String>,
+    /// terminal/attach 双向流（stream_id -> terminal_id）。
+    terminal_attach_streams: std::collections::HashMap<String, String>,
+    /// 每终端上行序列号（从 1 严格递增，见 dsh-api-terminal-controller 协议）。
+    terminal_attach_seq: std::collections::HashMap<String, u64>,
+    /// terminal/environment 返回的每帧最大输入字节数（按会话缓存）。
+    terminal_max_input_bytes: std::collections::HashMap<String, usize>,
     /// terminal/retain 保活流（terminal_id -> stream_id）。
     terminal_retain_sids: std::collections::HashMap<String, String>,
     /// 右侧栏 subagent 预览 session/follow 流（stream_id -> child_id）。
@@ -753,9 +759,10 @@ fn open_follow(live: &mut Live, session_id: &str, parent_id: Option<&str>) {
     for (sid, _) in live.file_watch_sids.drain() {
         live.mux.cancel_stream(&sid);
     }
-    for (sid, _) in live.terminal_follow_sids.drain() {
+    for (sid, _) in live.terminal_attach_streams.drain() {
         live.mux.cancel_stream(&sid);
     }
+    live.terminal_attach_seq.clear();
     for (sid, _) in live.subagent_follow_sids.drain() {
         live.mux.cancel_stream(&sid);
     }
@@ -1896,6 +1903,7 @@ pub struct TerminalShell {
 pub struct TerminalEnv {
     pub cwd: String,
     pub max_input_bytes: usize,
+    pub max_buffered_bytes: usize,
     pub max_cols: u16,
     pub max_rows: u16,
     pub scrollback: usize,
@@ -1913,9 +1921,9 @@ pub struct TerminalInfo {
     pub state: String,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
-    pub controller_id: Option<String>,
     pub origin: Option<String>,
-    pub sandboxed: bool,
+    pub control: Option<String>,
+    pub sandbox_mode: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1925,6 +1933,7 @@ pub enum TerminalFrameKind {
         sequence: u64,
         screen: String,
         info: TerminalInfo,
+        writable: bool,
     },
     Output {
         #[allow(dead_code)]
@@ -1933,6 +1942,12 @@ pub enum TerminalFrameKind {
     },
     State {
         info: TerminalInfo,
+        writable: bool,
+    },
+    Ack {
+        #[allow(dead_code)]
+        sequence: u64,
+        refusal: Option<String>,
     },
     Closed(Option<String>),
 }
@@ -2024,16 +2039,18 @@ fn extract_boundary(content_type: &str) -> Option<String> {
 
 fn extract_part_name(headers: &str) -> Option<String> {
     for line in headers.lines() {
-        let low = line.to_ascii_lowercase();
-        if let Some(pos) = low.find("name=") {
-            let rest = &line[pos + 5..];
-            if let Some(stripped) = rest.strip_prefix('"') {
-                if let Some(end) = stripped.find('"') {
-                    return Some(stripped[..end].to_string());
+        for seg in line.split(';') {
+            let trimmed = seg.trim();
+            let low = trimmed.to_ascii_lowercase();
+            if let Some(rest_len) = low.strip_prefix("name=").map(|s| s.len()) {
+                let val = &trimmed[trimmed.len() - rest_len..];
+                if let Some(stripped) = val.strip_prefix('"') {
+                    if let Some(end) = stripped.find('"') {
+                        return Some(stripped[..end].to_string());
+                    }
+                } else {
+                    return Some(val.trim().to_string());
                 }
-            } else {
-                let end = rest.find(';').unwrap_or(rest.len());
-                return Some(rest[..end].trim().to_string());
             }
         }
     }
@@ -2255,11 +2272,50 @@ fn parse_terminal_info(v: &Value) -> Option<TerminalInfo> {
         state: v.get("state").and_then(Value::as_str).unwrap_or("running").to_string(),
         exit_code: v.get("exitCode").and_then(Value::as_i64).map(|x| x as i32),
         error: v.get("error").and_then(Value::as_str).map(str::to_string),
-        controller_id: v.get("controllerId").and_then(Value::as_str).map(str::to_string),
         origin: v.get("origin").and_then(Value::as_str).map(str::to_string),
-        sandboxed: v.get("sandboxed").and_then(Value::as_bool).unwrap_or(false)
-            || v.get("sandbox").and_then(Value::as_bool).unwrap_or(false),
+        control: v.get("control").and_then(Value::as_str).map(str::to_string),
+        sandbox_mode: v.get("sandboxMode").and_then(Value::as_str).map(str::to_string),
     })
+}
+
+pub(crate) fn terminal_attach_payload(session_id: &str, id: &str) -> Value {
+    json!({"args": {"agentId": session_id, "id": id}})
+}
+
+pub(crate) fn terminal_write_item(sequence: u64, data: &str) -> Value {
+    json!({"type": "write", "sequence": sequence, "data": data, "typed": true})
+}
+
+pub(crate) fn terminal_resize_item(sequence: u64, cols: u16, rows: u16) -> Value {
+    json!({"type": "resize", "sequence": sequence, "cols": cols, "rows": rows})
+}
+
+pub(crate) fn terminal_write_chunks(data: &str, max_bytes: usize) -> Vec<&str> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_bytes.max(64);
+    if data.len() <= limit {
+        return vec![data];
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < data.len() {
+        let mut end = (start + limit).min(data.len());
+        while end > start && !data.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = data[start..]
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| start + i)
+                .unwrap_or(data.len());
+        }
+        out.push(&data[start..end]);
+        start = end;
+    }
+    out
 }
 
 fn terminal_load_env(
@@ -2272,6 +2328,7 @@ fn terminal_load_env(
         .map(|v| TerminalEnv {
             cwd: v.get("cwd").and_then(Value::as_str).unwrap_or("").to_string(),
             max_input_bytes: v.get("maxInputBytes").and_then(Value::as_u64).unwrap_or(4096) as usize,
+            max_buffered_bytes: v.get("maxBufferedBytes").and_then(Value::as_u64).unwrap_or(65536) as usize,
             max_cols: v.get("maxCols").and_then(Value::as_u64).unwrap_or(240) as u16,
             max_rows: v.get("maxRows").and_then(Value::as_u64).unwrap_or(120) as u16,
             scrollback: v.get("scrollback").and_then(Value::as_u64).unwrap_or(2000) as usize,
@@ -2303,6 +2360,41 @@ fn terminal_create(
     let v = rpc(port, cookie, "terminal/create", json!({"args": {"agentId": session_id, "request": req}}))
         .map_err(|e| format!("terminal/create: {e}"))?;
     parse_terminal_info(&v).ok_or_else(|| "terminal/create: invalid WebTerminalInfo".to_string())
+}
+
+pub(crate) fn parse_terminal_frame_item(inner: &Value) -> Option<TerminalFrameKind> {
+    match inner.get("type").and_then(Value::as_str) {
+        Some("snapshot") => {
+            let info = inner.get("info").and_then(parse_terminal_info)?;
+            let writable = inner
+                .get("writable")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| info.control.as_deref() != Some("agent"));
+            Some(TerminalFrameKind::Snapshot {
+                sequence: inner.get("sequence").and_then(Value::as_u64).unwrap_or(0),
+                screen: inner.get("screen").and_then(Value::as_str).unwrap_or("").to_string(),
+                info,
+                writable,
+            })
+        }
+        Some("output") => Some(TerminalFrameKind::Output {
+            sequence: inner.get("sequence").and_then(Value::as_u64).unwrap_or(0),
+            data: inner.get("data").and_then(Value::as_str).unwrap_or("").to_string(),
+        }),
+        Some("state") => {
+            let info = inner.get("info").and_then(parse_terminal_info)?;
+            let writable = inner
+                .get("writable")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| info.control.as_deref() != Some("agent"));
+            Some(TerminalFrameKind::State { info, writable })
+        }
+        Some("ack") => Some(TerminalFrameKind::Ack {
+            sequence: inner.get("sequence").and_then(Value::as_u64).unwrap_or(0),
+            refusal: inner.get("refusal").and_then(Value::as_str).map(str::to_string),
+        }),
+        _ => None,
+    }
 }
 
 fn export_session_zip(port: u16, cookie: &str, session_id: &str, dest_path: &str) -> Result<String, String> {
@@ -4134,7 +4226,9 @@ pub fn run(
         jobs_sid: None,
         job_follow_sid: None,
         file_watch_sids: std::collections::HashMap::new(),
-        terminal_follow_sids: std::collections::HashMap::new(),
+        terminal_attach_streams: std::collections::HashMap::new(),
+        terminal_attach_seq: std::collections::HashMap::new(),
+        terminal_max_input_bytes: std::collections::HashMap::new(),
         terminal_retain_sids: std::collections::HashMap::new(),
         subagent_follow_sids: std::collections::HashMap::new(),
     });
@@ -4433,7 +4527,9 @@ pub fn run(
                         jobs_sid: None,
                         job_follow_sid: None,
                         file_watch_sids: std::collections::HashMap::new(),
-                        terminal_follow_sids: std::collections::HashMap::new(),
+                        terminal_attach_streams: std::collections::HashMap::new(),
+                        terminal_attach_seq: std::collections::HashMap::new(),
+                        terminal_max_input_bytes: std::collections::HashMap::new(),
                         terminal_retain_sids: std::collections::HashMap::new(),
                         subagent_follow_sids: std::collections::HashMap::new(),
                     };
@@ -4776,9 +4872,9 @@ pub fn run(
                     let result = terminal_create(port, &cookie, &session_id, &id, cols, rows, shell_path.as_deref());
                     send(&ui, &waker, NetEvent::TerminalCreated { session_id, id, result });
                 }
-                Cmd::TerminalAttach { session_id, id, attachment_id } => {
+                Cmd::TerminalAttach { session_id, id } => {
                     if let MuxConn::Live(live) = &mut mux_conn {
-                        live.terminal_follow_sids.retain(|sid, tid| {
+                        live.terminal_attach_streams.retain(|sid, tid| {
                             if tid == &id {
                                 live.mux.cancel_stream(sid);
                                 false
@@ -4786,11 +4882,13 @@ pub fn run(
                                 true
                             }
                         });
-                        let follow_sid = live.mux.open_stream(
-                            "terminal/follow",
-                            json!({"args": {"agentId": session_id, "id": id, "attachmentId": attachment_id}}),
+                        live.terminal_attach_seq.remove(&id);
+                        let attach_sid = live.mux.open_stream(
+                            "terminal/attach",
+                            terminal_attach_payload(&session_id, &id),
                         );
-                        live.terminal_follow_sids.insert(follow_sid, id.clone());
+                        live.terminal_attach_streams.insert(attach_sid, id.clone());
+                        live.terminal_attach_seq.insert(id.clone(), 1);
                         if !live.terminal_retain_sids.contains_key(&id) {
                             let retain_sid = live.mux.open_stream(
                                 "terminal/retain",
@@ -4800,24 +4898,61 @@ pub fn run(
                         }
                     }
                 }
-                Cmd::TerminalWrite { session_id, id, attachment_id, data } => {
-                    if let Err(e) = rpc(
-                        port,
-                        &cookie,
-                        "terminal/write",
-                        json!({"args": {"agentId": session_id, "id": id, "attachmentId": attachment_id, "data": data}}),
-                    ) {
-                        send(&ui, &waker, NetEvent::TerminalWriteError { id, error: format!("{e}") });
+                Cmd::TerminalDetach { id } => {
+                    if let MuxConn::Live(live) = &mut mux_conn {
+                        live.terminal_attach_streams.retain(|sid, tid| {
+                            if tid == &id {
+                                live.mux.cancel_stream(sid);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        live.terminal_attach_seq.remove(&id);
                     }
                 }
-                Cmd::TerminalResize { session_id, id, attachment_id, cols, rows } => {
-                    if let Err(e) = rpc(
-                        port,
-                        &cookie,
-                        "terminal/resize",
-                        json!({"args": {"agentId": session_id, "id": id, "attachmentId": attachment_id, "cols": cols, "rows": rows}}),
-                    ) {
-                        eprintln!("[dsh-shell] terminal/resize FAILED: {e}");
+                Cmd::TerminalWrite { session_id, id, data } => {
+                    if let MuxConn::Live(live) = &mut mux_conn {
+                        let stream_id = live
+                            .terminal_attach_streams
+                            .iter()
+                            .find_map(|(sid, tid)| (tid == &id).then(|| sid.clone()));
+                        if let Some(sid) = stream_id {
+                            let max_chunk = live
+                                .terminal_max_input_bytes
+                                .get(&session_id)
+                                .copied()
+                                .unwrap_or(4096)
+                                .saturating_sub(256)
+                                .max(512);
+                            let seq_entry = live.terminal_attach_seq.entry(id.clone()).or_insert(1);
+                            for chunk in terminal_write_chunks(&data, max_chunk) {
+                                live.mux.send_item(&sid, terminal_write_item(*seq_entry, chunk));
+                                *seq_entry += 1;
+                            }
+                        } else {
+                            send(
+                                &ui,
+                                &waker,
+                                NetEvent::TerminalWriteError {
+                                    id,
+                                    error: "terminal attach stream inactive".to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+                Cmd::TerminalResize { session_id: _, id, cols, rows } => {
+                    if let MuxConn::Live(live) = &mut mux_conn {
+                        let stream_id = live
+                            .terminal_attach_streams
+                            .iter()
+                            .find_map(|(sid, tid)| (tid == &id).then(|| sid.clone()));
+                        if let Some(sid) = stream_id {
+                            let seq_entry = live.terminal_attach_seq.entry(id.clone()).or_insert(1);
+                            live.mux.send_item(&sid, terminal_resize_item(*seq_entry, cols, rows));
+                            *seq_entry += 1;
+                        }
                     }
                 }
                 Cmd::TerminalRename { session_id, id, title } => {
@@ -4832,7 +4967,7 @@ pub fn run(
                 }
                 Cmd::TerminalClose { session_id, id } => {
                     if let MuxConn::Live(live) = &mut mux_conn {
-                        live.terminal_follow_sids.retain(|sid, tid| {
+                        live.terminal_attach_streams.retain(|sid, tid| {
                             if tid == &id {
                                 live.mux.cancel_stream(sid);
                                 false
@@ -4840,6 +4975,7 @@ pub fn run(
                                 true
                             }
                         });
+                        live.terminal_attach_seq.remove(&id);
                         if let Some(rsid) = live.terminal_retain_sids.remove(&id) {
                             live.mux.cancel_stream(&rsid);
                         }
@@ -5832,7 +5968,7 @@ pub fn run(
             }
         }
         if death.is_none() {
-            if let MuxConn::Live(live) = &mux_conn {
+            if let MuxConn::Live(live) = &mut mux_conn {
                 match live.mux.rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(ev) => {
                         if let Some(cap) = capture.as_mut() {
@@ -6234,48 +6370,29 @@ pub fn run(
                                     absent,
                                 });
                             }
-                        } else if let Some(term_id) = live.terminal_follow_sids.get(&ev.stream_id).cloned() {
+                        } else if let Some(term_id) = live.terminal_attach_streams.get(&ev.stream_id).cloned() {
                             match ev.kind {
-                                StreamKind::Item => match inner.get("type").and_then(Value::as_str) {
-                                    Some("snapshot") => {
-                                        if let Some(info) = inner.get("info").and_then(parse_terminal_info) {
-                                            send(&ui, &waker, NetEvent::TerminalFrame {
-                                                id: term_id,
-                                                frame: TerminalFrameKind::Snapshot {
-                                                    sequence: inner.get("sequence").and_then(Value::as_u64).unwrap_or(0),
-                                                    screen: inner.get("screen").and_then(Value::as_str).unwrap_or("").to_string(),
-                                                    info,
-                                                },
-                                            });
-                                        }
+                                StreamKind::Item => {
+                                    if let Some(frame) = parse_terminal_frame_item(&inner) {
+                                        send(&ui, &waker, NetEvent::TerminalFrame { id: term_id, frame });
                                     }
-                                    Some("output") => {
-                                        send(&ui, &waker, NetEvent::TerminalFrame {
-                                            id: term_id,
-                                            frame: TerminalFrameKind::Output {
-                                                sequence: inner.get("sequence").and_then(Value::as_u64).unwrap_or(0),
-                                                data: inner.get("data").and_then(Value::as_str).unwrap_or("").to_string(),
-                                            },
-                                        });
-                                    }
-                                    Some("state") => {
-                                        if let Some(info) = inner.get("info").and_then(parse_terminal_info) {
-                                            send(&ui, &waker, NetEvent::TerminalFrame {
-                                                id: term_id,
-                                                frame: TerminalFrameKind::State { info },
-                                            });
-                                        }
-                                    }
-                                    _ => {}
-                                },
-                                StreamKind::End => send(&ui, &waker, NetEvent::TerminalFrame {
-                                    id: term_id,
-                                    frame: TerminalFrameKind::Closed(None),
-                                }),
-                                StreamKind::Error => send(&ui, &waker, NetEvent::TerminalFrame {
-                                    id: term_id,
-                                    frame: TerminalFrameKind::Closed(Some(preview(&inner, 240))),
-                                }),
+                                }
+                                StreamKind::End => {
+                                    live.terminal_attach_streams.remove(&ev.stream_id);
+                                    live.terminal_attach_seq.remove(&term_id);
+                                    send(&ui, &waker, NetEvent::TerminalFrame {
+                                        id: term_id,
+                                        frame: TerminalFrameKind::Closed(None),
+                                    });
+                                }
+                                StreamKind::Error => {
+                                    live.terminal_attach_streams.remove(&ev.stream_id);
+                                    live.terminal_attach_seq.remove(&term_id);
+                                    send(&ui, &waker, NetEvent::TerminalFrame {
+                                        id: term_id,
+                                        frame: TerminalFrameKind::Closed(Some(extract_stream_error(&inner, 240))),
+                                    });
+                                }
                             }
                         } else if let Some(sub_id) = live.subagent_follow_sids.get(&ev.stream_id).cloned() {
                             match ev.kind {
@@ -6676,5 +6793,80 @@ mod tests {
             write_err,
             Some(NetEvent::GoalActionResult { session_id, result: Err(_) }) if session_id == "session-044991c1"
         ));
+    }
+
+    #[test]
+    fn terminal_attach_wire_shapes_match_upstream() {
+        let p = terminal_attach_payload("sess-1", "term-1");
+        assert_eq!(p, json!({"args": {"agentId": "sess-1", "id": "term-1"}}));
+        assert!(p["args"].get("attachmentId").is_none());
+
+        assert_eq!(
+            terminal_write_item(1, "pwd\r"),
+            json!({"type": "write", "sequence": 1, "data": "pwd\r", "typed": true})
+        );
+        assert_eq!(
+            terminal_resize_item(2, 120, 40),
+            json!({"type": "resize", "sequence": 2, "cols": 120, "rows": 40})
+        );
+
+        let info = parse_terminal_info(&json!({
+            "id": "term-1",
+            "title": "C:\\WINDOWS\\system32\\cmd.exe",
+            "shell": {"path": "cmd.exe", "args": [], "name": "cmd.exe"},
+            "cwd": "C:\\proj",
+            "cols": 100,
+            "rows": 30,
+            "state": "running",
+            "origin": "user",
+            "control": "user",
+            "sandboxMode": "workspace-write"
+        }))
+        .expect("WebTerminalInfo");
+        assert_eq!(info.title, "cmd.exe");
+        assert_eq!(info.origin.as_deref(), Some("user"));
+        assert_eq!(info.control.as_deref(), Some("user"));
+        assert_eq!(info.sandbox_mode.as_deref(), Some("workspace-write"));
+
+        let snap = parse_terminal_frame_item(&json!({
+            "type": "snapshot",
+            "sequence": 12,
+            "screen": "ready>",
+            "writable": true,
+            "info": {
+                "id": "term-1",
+                "title": "cmd.exe",
+                "cwd": ".",
+                "cols": 100,
+                "rows": 30,
+                "state": "running",
+                "origin": "user",
+                "control": "user"
+            }
+        }));
+        assert!(matches!(
+            snap,
+            Some(TerminalFrameKind::Snapshot { sequence: 12, writable: true, .. })
+        ));
+
+        let ack = parse_terminal_frame_item(&json!({
+            "type": "ack",
+            "sequence": 3,
+            "refusal": "read-only"
+        }));
+        assert!(matches!(
+            ack,
+            Some(TerminalFrameKind::Ack { sequence: 3, refusal: Some(ref r) }) if r == "read-only"
+        ));
+
+        let chunks = terminal_write_chunks("你好世界abcdef", 6);
+        assert_eq!(chunks.concat(), "你好世界abcdef");
+        assert!(chunks.iter().all(|c| !c.is_empty()));
+    }
+
+    #[test]
+    fn extract_part_name_ignores_filename_prefix() {
+        let headers = "Content-Disposition: form-data; filename=\"blob\"; name=\"bytes-0\"";
+        assert_eq!(extract_part_name(headers).as_deref(), Some("bytes-0"));
     }
 }

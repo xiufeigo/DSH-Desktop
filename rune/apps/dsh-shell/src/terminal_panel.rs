@@ -102,10 +102,10 @@ pub(crate) struct TerminalTabState {
     pub(crate) state: String,
     pub(crate) exit_code: Option<i32>,
     pub(crate) error: Option<String>,
-    pub(crate) controller_id: Option<String>,
     pub(crate) origin: Option<String>,
+    pub(crate) control: Option<String>,
     pub(crate) sandboxed: bool,
-    pub(crate) attachment_id: String,
+    pub(crate) writable: bool,
     pub(crate) vt: Arc<Mutex<VtInner>>,
     pub(crate) selection: Option<(SelPoint, SelPoint)>,
     pub(crate) dragging: bool,
@@ -126,7 +126,7 @@ pub(crate) struct TerminalTabState {
 }
 
 impl TerminalTabState {
-    pub(crate) fn new(id: String, attachment_id: String, shell: Option<TerminalShell>) -> Self {
+    pub(crate) fn new(id: String, shell: Option<TerminalShell>) -> Self {
         let title = shell
             .as_ref()
             .map(|s| s.name.clone())
@@ -143,10 +143,10 @@ impl TerminalTabState {
             state: "creating".to_string(),
             exit_code: None,
             error: None,
-            controller_id: None,
             origin: None,
+            control: None,
             sandboxed: false,
-            attachment_id,
+            writable: false,
             vt: Arc::new(Mutex::new(VtInner::new(80, 24))),
             selection: None,
             dragging: false,
@@ -186,15 +186,29 @@ impl TerminalTabState {
         self.state = info.state.clone();
         self.exit_code = info.exit_code;
         self.error = info.error.clone();
-        self.controller_id = info.controller_id.clone();
         self.origin = info.origin.clone();
-        self.sandboxed = info.sandboxed;
+        self.control = info.control.clone();
+        self.sandboxed = info
+            .sandbox_mode
+            .as_deref()
+            .is_some_and(|m| m != "danger-full-access");
+        if info.control.is_some() {
+            self.writable = info.control.as_deref() != Some("agent") && self.state == "running";
+        }
         let cols = info.cols.max(20);
         let rows = info.rows.max(5);
         // 仅非控制方跟随远端窗口尺寸；控制方本地测量是权威源，防止延迟回声抽搐。
         if !self.is_writable() && (cols, rows) != (self.cols, self.rows) {
             self.resize_local(cols, rows);
         }
+        if !was_writable && self.is_writable() {
+            self.last_sent_size = (0, 0);
+        }
+    }
+
+    pub(crate) fn set_writable(&mut self, writable: bool) {
+        let was_writable = self.is_writable();
+        self.writable = writable;
         if !was_writable && self.is_writable() {
             self.last_sent_size = (0, 0);
         }
@@ -252,15 +266,11 @@ impl TerminalTabState {
     }
 
     pub(crate) fn is_writable(&self) -> bool {
-        self.state == "running" && self.controller_id.as_deref() == Some(self.attachment_id.as_str())
+        self.state == "running" && self.writable
     }
 
     pub(crate) fn is_readonly(&self) -> bool {
-        self.state == "running"
-            && self
-                .controller_id
-                .as_deref()
-                .is_some_and(|cid| !cid.is_empty() && cid != self.attachment_id)
+        self.state == "running" && !self.writable
     }
 
     pub(crate) fn scrollback_delta(&mut self, delta_lines: isize) {
@@ -886,11 +896,9 @@ pub(crate) fn handle_app_ime(s: &mut State, ime: &Ime, tx: &mut Tx) -> bool {
                 text.clone()
             };
             let tid = term.id.clone();
-            let aid = term.attachment_id.clone();
             s.send(Cmd::TerminalWrite {
                 session_id: sid,
                 id: tid,
-                attachment_id: aid,
                 data,
             });
             true
@@ -1026,11 +1034,9 @@ fn paste_text_into_terminal(s: &mut State, pane_idx: usize, tab_idx: usize, text
         text
     };
     let tid = term.id.clone();
-    let aid = term.attachment_id.clone();
     s.send(Cmd::TerminalWrite {
         session_id: sid,
         id: tid,
-        attachment_id: aid,
         data,
     });
 }
@@ -1139,11 +1145,9 @@ fn handle_terminal_key(
     term.selection = None;
     term.scroll_to_bottom();
     let tid = term.id.clone();
-    let aid = term.attachment_id.clone();
     s.send(Cmd::TerminalWrite {
         session_id: sid,
         id: tid,
-        attachment_id: aid,
         data: payload,
     });
     true
@@ -1255,16 +1259,15 @@ pub(crate) fn sync_terminal_resize(s: &mut State, sid: &str, pane_idx: usize, ta
         if t.last_sent_size != (fit_cols, fit_rows) {
             t.last_sent_size = (fit_cols, fit_rows);
             t.resize_local(fit_cols, fit_rows);
-            Some((t.id.clone(), t.attachment_id.clone(), fit_cols, fit_rows))
+            Some((t.id.clone(), fit_cols, fit_rows))
         } else {
             None
         }
     });
-    if let Some((tid, aid, fit_cols, fit_rows)) = req {
+    if let Some((tid, fit_cols, fit_rows)) = req {
         s.send(Cmd::TerminalResize {
             session_id: sid.to_string(),
             id: tid,
-            attachment_id: aid,
             cols: fit_cols,
             rows: fit_rows,
         });
@@ -1790,11 +1793,9 @@ pub(crate) fn terminal_view(
                 let btn = if delta < 0 { 64 } else { 65 };
                 let seq = format!("\x1b[<{btn};{c};{r}M");
                 let tid = t.id.clone();
-                let aid = t.attachment_id.clone();
                 s.send(Cmd::TerminalWrite {
                     session_id: sid,
                     id: tid,
-                    attachment_id: aid,
                     data: seq,
                 });
                 return true;
@@ -1827,7 +1828,6 @@ mod tests {
     fn vt100_ansi_sgr_cr_osc_title_and_scrollback() {
         let mut t = TerminalTabState::new(
             "t1".into(),
-            "a1".into(),
             Some(TerminalShell { path: r"C:\WINDOWS\system32\cmd.exe".into(), args: vec![], name: "cmd.exe".into() }),
         );
         t.append_output("\x1b]0;C:\\WINDOWS\\system32\\cmd.exe\x07\x1b[1;32mok\x1b[0m\r\nline2\r\n中文测试");
@@ -1841,7 +1841,7 @@ mod tests {
 
     #[test]
     fn vt100_cjk_wide_and_find_matches() {
-        let mut t = TerminalTabState::new("t2".into(), "a2".into(), None);
+        let mut t = TerminalTabState::new("t2".into(), None);
         t.append_output("alpha 中文 beta\r\nsecond alpha line\r\n");
         t.find_open = true;
         t.find_edit = text_edit_from("alpha");
@@ -1856,7 +1856,7 @@ mod tests {
 
     #[test]
     fn vt100_grid_row_rendering_safe_with_art_and_cjk() {
-        let mut t = TerminalTabState::new("t3".into(), "a3".into(), None);
+        let mut t = TerminalTabState::new("t3".into(), None);
         t.append_output("┌──┐\r\n│中│\r\n└──┘");
         let base_style = term_style(12.5);
         let (rows, cols, rcnt, _, _, _, _) = build_grid_rows(
@@ -1879,7 +1879,7 @@ mod tests {
 
     #[test]
     fn vt100_double_click_word_and_running_resize_reset() {
-        let mut t = TerminalTabState::new("t5".into(), "a5".into(), None);
+        let mut t = TerminalTabState::new("t5".into(), None);
         t.last_sent_size = (90, 26);
         let info_no_ctrl = TerminalInfo {
             id: "t5".into(),
@@ -1891,25 +1891,27 @@ mod tests {
             state: "running".into(),
             exit_code: None,
             error: None,
-            controller_id: None,
-            origin: None,
-            sandboxed: false,
+            origin: Some("agent".into()),
+            control: Some("agent".into()),
+            sandbox_mode: Some("workspace-write".into()),
         };
         t.apply_info(&info_no_ctrl);
         assert!(!t.is_writable());
+        assert!(t.sandboxed);
         assert_eq!(t.title, "cmd.exe");
         assert_eq!(t.cols, 90);
-        // Attaching controllerId transitions writable false -> true and resets last_sent_size
-        let info_ctrl = TerminalInfo {
-            controller_id: Some("a5".into()),
-            ..info_no_ctrl.clone()
-        };
-        t.apply_info(&info_ctrl);
+        // Receiving writable=true (or control="user") transitions writable false -> true and resets last_sent_size
+        t.set_writable(true);
         assert!(t.is_writable());
         assert_eq!(t.last_sent_size, (0, 0));
         // Delayed State frames must not shrink/overwrite VT size while writable
         t.resize_local(120, 48);
+        let info_ctrl = TerminalInfo {
+            control: Some("user".into()),
+            ..info_no_ctrl.clone()
+        };
         t.apply_info(&info_ctrl);
+        assert!(t.is_writable());
         assert_eq!((t.cols, t.rows), (120, 48));
         t.append_output("foo_bar baz");
         t.selection = t.word_selection_at(SelPoint { abs_row: 0, col: 4 });
@@ -1918,7 +1920,7 @@ mod tests {
 
     #[test]
     fn vt100_cursor_position_and_ctrl_sequences() {
-        let mut t = TerminalTabState::new("t4".into(), "a4".into(), None);
+        let mut t = TerminalTabState::new("t4".into(), None);
         t.append_output("hello");
         let guard = t.vt.lock().unwrap();
         assert_eq!(guard.parser.screen().cursor_position(), (0, 5));

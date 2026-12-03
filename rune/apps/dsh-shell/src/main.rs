@@ -457,6 +457,7 @@ pub(crate) struct State {
     pub(crate) account_balance: String,
     pub(crate) account_avatar_url: String,
     pub(crate) account_avatar_img: Option<rune::Image>,
+    pub(crate) account_avatar_landed: bool,
     /// 设置模态左 nav 当前节（官方五节：账号与余额/通用设置/模型/内置插件/Agent 预设）。
     pub(crate) settings_nav: String,
     /// 每组当前可见会话条数上限（默认 5，每次 +5 递增或收起重置为 5）。
@@ -550,6 +551,7 @@ pub(crate) struct State {
     pub(crate) catalog_error: Option<String>,
     pub(crate) sign_out_has_running_tasks: Option<Option<bool>>,
     pub(crate) md_image_cache: std::collections::HashMap<String, rune::Image>,
+    pub(crate) md_image_landed: std::collections::HashSet<String>,
     pub(crate) md_image_loading: std::collections::HashSet<String>,
     pub(crate) md_image_errors: std::collections::HashSet<String>,
     pub(crate) turn_nav_hovered: Option<usize>,
@@ -765,6 +767,7 @@ impl State {
             account_balance: String::new(),
             account_avatar_url: String::new(),
             account_avatar_img: None,
+            account_avatar_landed: false,
             settings_nav: "通用设置".to_string(),
             group_limits: std::collections::HashMap::new(),
             unread_done: std::collections::HashSet::new(),
@@ -849,6 +852,7 @@ impl State {
             catalog_error: None,
             sign_out_has_running_tasks: None,
             md_image_cache: std::collections::HashMap::new(),
+            md_image_landed: std::collections::HashSet::new(),
             md_image_loading: std::collections::HashSet::new(),
             md_image_errors: std::collections::HashSet::new(),
             turn_nav_hovered: None,
@@ -1182,6 +1186,7 @@ impl State {
         self.turn_nav_hovered = None;
         self.turn_nav_active = None;
         self.md_image_cache.clear();
+        self.md_image_landed.clear();
         self.md_image_loading.clear();
         self.md_image_errors.clear();
 
@@ -2016,7 +2021,24 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     let dev_tools = s.developer_tools;
     let engine = s.browser_engine.clone();
     s.right_dock.for_each_terminal_mut(|_, t| t.sync_find_query());
-    s.right_dock.for_each_doc_mut(|_, doc| doc.sync_state(dark, dev_tools, &engine));
+    if let Some(img) = &s.account_avatar_img
+        && !s.account_avatar_landed
+        && (img.is_ready() || img.error().is_some())
+    {
+        s.account_avatar_landed = true;
+        changed = true;
+    }
+    for (src, img) in &s.md_image_cache {
+        if !s.md_image_landed.contains(src) && (img.is_ready() || img.error().is_some()) {
+            s.md_image_landed.insert(src.clone());
+            changed = true;
+        }
+    }
+    s.right_dock.for_each_doc_mut(|_, doc| {
+        if doc.sync_state(dark, dev_tools, &engine) {
+            changed = true;
+        }
+    });
     for bev in s.browser_engine.drain_events() {
         changed = true;
         match bev {
@@ -2145,17 +2167,13 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                                     && matches!(term.state.as_str(), "running" | "creating")
                                     && !term.id.is_empty()
                                 {
-                                    attaches.push((
-                                        sid.clone(),
-                                        term.id.clone(),
-                                        term.attachment_id.clone(),
-                                    ));
+                                    attaches.push((sid.clone(), term.id.clone()));
                                 }
                             }
                         }
                     }
-                    for (sid, id, attachment_id) in attaches {
-                        s.send(Cmd::TerminalAttach { session_id: sid, id, attachment_id });
+                    for (sid, id) in attaches {
+                        s.send(Cmd::TerminalAttach { session_id: sid, id });
                     }
                 }
             }
@@ -2574,6 +2592,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                                             }
                                         } else {
                                             doc.image = cache.map(|c| c.load(fb.data.clone()));
+                                            doc.image_landed = false;
                                         }
                                         if cur_sel.as_deref() == Some(session_id.as_str())
                                             && let Some(ln) = doc.target_line
@@ -2610,6 +2629,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     md_loaded_img = s.image_cache.as_ref().map(|c| c.load(fb.data.clone()));
                 }
                 if let Some(img) = md_loaded_img {
+                    s.md_image_landed.remove(&path);
                     s.md_image_cache.insert(path, img);
                 }
             }
@@ -2661,9 +2681,11 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                         Ok(bytes) => {
                             if let Some(img) = s.image_cache.as_ref().map(|c| c.load(bytes)) {
                                 if for_avatar {
+                                    s.account_avatar_landed = false;
                                     s.account_avatar_img = Some(img.clone());
                                 }
                                 if for_md {
+                                    s.md_image_landed.remove(&url);
                                     s.md_image_cache.insert(url, img);
                                 }
                             } else {
@@ -2765,7 +2787,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
             }
             NetEvent::TerminalCreated { session_id, id, result } => {
-                let mut attach_id = None;
+                let mut should_attach = false;
                 s.right_dock.for_each_terminal_mut(|_, term| {
                     if term.id != id {
                         return;
@@ -2773,7 +2795,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     match &result {
                         Ok(info) => {
                             term.apply_info(info);
-                            attach_id = Some(term.attachment_id.clone());
+                            should_attach = true;
                         }
                         Err(e) => {
                             term.state = "failed".to_string();
@@ -2781,8 +2803,8 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                         }
                     }
                 });
-                if let Some(attachment_id) = attach_id {
-                    s.send(Cmd::TerminalAttach { session_id, id, attachment_id });
+                if should_attach {
+                    s.send(Cmd::TerminalAttach { session_id, id });
                 }
             }
             NetEvent::TerminalFrame { id, frame } => {
@@ -2791,8 +2813,8 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             NetEvent::TerminalWriteError { id, error } => {
                 s.right_dock.for_each_terminal_mut(|_, term| {
                     if term.id == id {
-                        if error.contains("control-unavailable") {
-                            term.controller_id = None;
+                        if error.contains("control-unavailable") || error.contains("read-only") {
+                            term.set_writable(false);
                         } else {
                             term.error = Some(error.clone());
                         }
@@ -2998,6 +3020,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 if s.account_avatar_url != avatar_url {
                     s.account_avatar_url = avatar_url.clone();
                     s.account_avatar_img = None;
+                    s.account_avatar_landed = false;
                     if is_http {
                         s.send(Cmd::FetchRemoteImage { url: avatar_url });
                     }
@@ -3343,11 +3366,38 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.settings_ui.discovering = false;
                 match result {
                     Ok(models) => {
-                        s.settings_ui.discovered_models = models;
-                        s.settings_ui.discover_err = None;
+                        if models.is_empty() {
+                            s.settings_ui.discovered_models.clear();
+                            s.settings_ui.discover_picker_open = false;
+                            s.settings_ui.discover_err = Some(
+                                if i18n::is_en(&s.locale) {
+                                    "The provider listed no models. Add them by hand."
+                                } else {
+                                    "该提供商没有列出任何模型，请手动添加。"
+                                }
+                                .to_string(),
+                            );
+                        } else {
+                            let target_rows = if s.settings_ui.discover_is_custom_new {
+                                &s.settings_ui.custom_models
+                            } else {
+                                &s.settings_ui.edit_models
+                            };
+                            s.settings_ui.discover_picker_selected = target_rows
+                                .iter()
+                                .map(|m| m.id.text.trim().to_string())
+                                .filter(|id| !id.is_empty())
+                                .collect();
+                            s.settings_ui.discovered_models = models;
+                            s.settings_ui.discover_err = None;
+                            s.settings_ui.discover_picker_search = TextEdit::default();
+                            s.settings_ui.discover_keep_one_err = false;
+                            s.settings_ui.discover_picker_open = true;
+                        }
                     }
                     Err(e) => {
                         s.settings_ui.discovered_models.clear();
+                        s.settings_ui.discover_picker_open = false;
                         s.settings_ui.discover_err = Some(e);
                     }
                 }
@@ -3365,6 +3415,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                         s.account_balance.clear();
                         s.account_avatar_url.clear();
                         s.account_avatar_img = None;
+                        s.account_avatar_landed = false;
                     }
                     let is_new_attempt = st.attempt_id.is_some()
                         && s.settings_ui.account_state.as_ref().and_then(|p| p.attempt_id.as_ref())
@@ -3831,6 +3882,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             if let Some(bytes) = base64_decode(&b64)
                 && let Some(img) = s.image_cache.as_ref().map(|c| c.load(bytes))
             {
+                s.md_image_landed.remove(&src);
                 s.md_image_cache.insert(src, img);
             } else {
                 s.md_image_errors.insert(src);
@@ -4013,6 +4065,12 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         } else {
             tx.wake_after(Duration::from_millis(((exp - clock) * 1000.0).ceil().clamp(100.0, 1000.0) as u64));
         }
+    }
+
+    if changed {
+        s.right_dock.for_each_doc_mut(|_, doc| {
+            let _ = doc.sync_state(dark, dev_tools, &engine);
+        });
     }
 
     changed
@@ -5909,6 +5967,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let left_shell_w = if left_collapsed { 0.0 } else { s.sidebar_width + 4.0 };
     let mut left_shell = col()
         .key("sidebar-shell")
+        .animated_changes()
         .h_full()
         .min_h(0.0)
         .w(left_shell_w)
@@ -5917,7 +5976,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .frame_motion(if s.sidebar_dragging {
             rune::Anim::INSTANT
         } else {
-            rune::Curve::tween(crate::theme::DS_SLOW, crate::theme::DS_EASE).into()
+            rune::Curve::tween(0.20, crate::theme::DS_EASE).into()
         });
     if !left_collapsed {
         let resize_handle = el()
@@ -5946,6 +6005,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             });
         left_shell = left_shell.child(
             row()
+                .instant_changes()
                 .w(s.sidebar_width + 4.0)
                 .h_full()
                 .min_h(0.0)
@@ -5963,6 +6023,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         let right_shell_w = if right_open { 4.0 + s.effective_right_width() } else { 0.0 };
         let mut right_shell = col()
             .key("right-sidebar-shell")
+            .animated_changes()
             .h_full()
             .min_h(0.0)
             .w(right_shell_w)
@@ -5971,11 +6032,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .frame_motion(if s.right_dock.dragging {
                 rune::Anim::INSTANT
             } else {
-                rune::Curve::tween(crate::theme::DS_SLOW, crate::theme::DS_EASE).into()
+                rune::Curve::tween(0.20, crate::theme::DS_EASE).into()
             });
         if right_open {
             right_shell = right_shell.child(
                 row()
+                    .instant_changes()
                     .w(4.0 + s.effective_right_width())
                     .h_full()
                     .min_h(0.0)
@@ -5988,13 +6050,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         right_pane = right_pane.child(
             col()
                 .key("right-sidebar-shell")
+                .animated_changes()
                 .grow(1.0)
                 .h_full()
                 .min_w(0.0)
                 .min_h(0.0)
                 .fill(d.base)
                 .clip_rounded(0.0)
-                .frame_motion(rune::Curve::tween(crate::theme::DS_BASE, crate::theme::DS_EASE))
+                .frame_motion(rune::Curve::tween(0.20, crate::theme::DS_EASE))
                 .child(right_sidebar::right_sidebar_view(s, &mut layers)),
         );
     }
@@ -6017,6 +6080,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         };
         let pill = row()
             .key("archive-toast")
+            .animated_changes()
             .h(38.0)
             .px(14.0)
             .gap(10.0)
@@ -6097,6 +6161,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         let bottom = if s.archive_toast.is_some() { 62.0 } else { 16.0 };
         let pill = row()
             .key("status-toast")
+            .animated_changes()
             .h(34.0)
             .px(14.0)
             .radius(10.0)
@@ -6323,8 +6388,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             s.shortcuts_ui.open = false;
                         } else if s.about_dialog_open {
                             s.about_dialog_open = false;
-                        } else if s.settings_ui.confirm_delete_model.is_some() {
-                            s.settings_ui.confirm_delete_model = None;
                         } else if s.settings_ui.discover_picker_open {
                             s.settings_ui.discover_picker_open = false;
                         } else if s.settings_ui.preset_guide_dialog {
@@ -6619,6 +6682,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
         });
     rune_kit::root(base, layers)
+        .instant_changes()
+        .motion(rune::Spring::NONE)
+        .hover_motion_within(
+            rune::Anim::INSTANT,
+            rune::Curve::tween(0.08, crate::theme::DS_EASE),
+        )
 }
 
 
@@ -6772,10 +6841,11 @@ pub(crate) fn push_headless_modal<F>(
             .clip_rounded(radius)
             .fill(d.layer_2)
             .border(0.5, d.border_l4)
-            .transition(rune::Transition::scale(0.96).combined(rune::Transition::opacity()))
+            .animated_changes()
+            .transition(rune::Transition::opacity())
             .transition_motion(
-                rune::Curve::tween(0.18, crate::theme::DS_EASE),
-                rune::Curve::tween(0.12, rune::Easing::EXIT),
+                rune::Curve::tween(0.10, crate::theme::DS_EASE),
+                rune::Curve::tween(0.06, rune::Easing::EXIT),
             ),
         &kit.elevation.overlay,
     );
@@ -6786,10 +6856,11 @@ pub(crate) fn push_headless_modal<F>(
             .w_full()
             .h_full()
             .fill(kit.c.scrim)
+            .animated_changes()
             .transition(rune::Transition::opacity())
             .transition_motion(
-                rune::Curve::tween(0.18, crate::theme::DS_EASE),
-                rune::Curve::tween(0.12, rune::Easing::EXIT),
+                rune::Curve::tween(0.10, crate::theme::DS_EASE),
+                rune::Curve::tween(0.06, rune::Easing::EXIT),
             )
             .a11y_hidden(),
     );
@@ -8064,8 +8135,11 @@ fn trajectory_scene(s: &mut State) {
 
 fn seed_rightbar_common(s: &mut State, left_tab: usize, right_tab: usize) {
     demo_scene(s);
+    s.window_width = 1100.0;
+    s.window_height = 760.0;
     let sid = s.selected.clone().unwrap_or_default();
     let root = "C:\\sensorsdata\\main\\program\\DSH-Desktop\\rune".to_string();
+    s.right_dock.width_user = None;
     s.right_dock.width = 680.0;
 
     let mut tree = files_panel::FilesTreeState::new(root.clone());
@@ -8102,11 +8176,11 @@ fn seed_rightbar_common(s: &mut State, left_tab: usize, right_tab: usize) {
 
     let mut term = terminal_panel::TerminalTabState::new(
         "term-demo".into(),
-        "att-demo".into(),
         Some(net::TerminalShell { path: "pwsh.exe".into(), args: vec![], name: "PowerShell 7".into() }),
     );
     term.cwd = root;
     term.state = "running".into();
+    term.writable = true;
     term.set_screen(concat!(
         "\x1b[36mPS C:\\sensorsdata\\DSH-Desktop\\rune>\x1b[0m cargo test -p dsh-shell\r\n",
         "\x1b[1;32m   Compiling\x1b[0m dsh-shell v0.1.0\r\n",
@@ -8810,6 +8884,36 @@ fn settings_models_scene(s: &mut State) {
     settings_scene(s);
     s.settings_nav = "模型".into();
     s.settings_ui.editing_provider = Some("deepseek".into());
+    s.settings_ui.edit_advanced_open = true;
+    s.settings_ui.edit_models_overridden = true;
+    s.settings_ui.edit_models = vec![
+        settings_view::CustomModelDraft {
+            id: right_sidebar::text_edit_from("k3.1-pro"),
+            name: right_sidebar::text_edit_from("Kimi K3.1 Pro"),
+            context_window: right_sidebar::text_edit_from("256K"),
+            max_tokens: right_sidebar::text_edit_from("128K"),
+            reasoning_enabled: true,
+            reasoning_entries: vec![
+                ("off".into(), TextEdit::default()),
+                ("low".into(), right_sidebar::text_edit_from("low")),
+                ("high".into(), right_sidebar::text_edit_from("high")),
+            ],
+            supports_text: true,
+            supports_image: true,
+            expanded: true,
+            ..Default::default()
+        },
+        settings_view::CustomModelDraft {
+            id: right_sidebar::text_edit_from("k3-256k"),
+            name: right_sidebar::text_edit_from("Kimi K3-256K"),
+            context_window: right_sidebar::text_edit_from("256K"),
+            max_tokens: right_sidebar::text_edit_from("128K"),
+            supports_text: true,
+            supports_image: true,
+            expanded: false,
+            ..Default::default()
+        },
+    ];
 }
 
 fn settings_account_scene(s: &mut State) {
