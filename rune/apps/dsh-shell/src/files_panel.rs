@@ -9,6 +9,7 @@ use rune::{
     Align, Color, Drag, El, Image, KeyEvent, NativeSurface, Phase, PointerButton, PointerEvent,
     ScrollSpec, Span, SurfaceFit, TextEdit, Tx, WheelEvent, col, el, icon, row, text, text_input,
 };
+use rune_kit::zoom_pan::{Canvas, ZoomPan};
 use rune_kit::{Placement, Popover};
 use std::collections::{BTreeSet, HashMap};
 
@@ -21,6 +22,10 @@ pub(crate) struct FilesTreeState {
     pub(crate) auto_refresh: bool,
     pub(crate) watching: BTreeSet<String>,
     pub(crate) filter_edit: TextEdit,
+    pub(crate) search_case_sensitive: bool,
+    pub(crate) search_whole_word: bool,
+    pub(crate) show_hidden: bool,
+    pub(crate) search_settings_open: bool,
 }
 
 impl FilesTreeState {
@@ -37,7 +42,29 @@ impl FilesTreeState {
             auto_refresh: true,
             watching: BTreeSet::new(),
             filter_edit: TextEdit::default(),
+            search_case_sensitive: false,
+            search_whole_word: false,
+            show_hidden: false,
+            search_settings_open: false,
         }
+    }
+}
+
+fn name_matches_filter(name: &str, needle: &str, case_sensitive: bool, whole_word: bool) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if whole_word {
+        let stem = name.rsplit_once('.').map(|(a, _)| a).unwrap_or(name);
+        if case_sensitive {
+            name == needle || stem == needle
+        } else {
+            name.eq_ignore_ascii_case(needle) || stem.eq_ignore_ascii_case(needle)
+        }
+    } else if case_sensitive {
+        name.contains(needle)
+    } else {
+        name.to_lowercase().contains(&needle.to_lowercase())
     }
 }
 
@@ -67,7 +94,15 @@ fn dir_matches_filter(tree: &FilesTreeState, dir_path: &str, needle: &str) -> bo
         return false;
     };
     for e in &listing.entries {
-        if e.name.to_lowercase().contains(needle) {
+        if !tree.show_hidden && e.name.starts_with('.') {
+            continue;
+        }
+        if name_matches_filter(
+            &e.name,
+            needle,
+            tree.search_case_sensitive,
+            tree.search_whole_word,
+        ) {
             return true;
         }
         if e.kind == "directory" {
@@ -176,11 +211,19 @@ fn render_dir_children(
                 db.cmp(&da).then_with(|| natural_cmp(&a.name, &b.name))
             });
             for entry in sorted {
+                if !tree.show_hidden && entry.name.starts_with('.') {
+                    continue;
+                }
                 let child_path = join_child_path(&listing.path, &entry.name);
                 let is_dir = entry.kind == "directory";
                 let is_other = entry.kind != "file" && !is_dir;
                 if !filter.is_empty() {
-                    let self_match = entry.name.to_lowercase().contains(filter);
+                    let self_match = name_matches_filter(
+                        &entry.name,
+                        filter,
+                        tree.search_case_sensitive,
+                        tree.search_whole_word,
+                    );
                     let child_match = is_dir && dir_matches_filter(tree, &child_path, filter);
                     if !self_match && !child_match {
                         continue;
@@ -269,8 +312,9 @@ fn render_dir_children(
     }
 }
 
-pub(crate) fn files_panel_view(s: &State) -> El {
+pub(crate) fn files_panel_view(s: &State, layers: &mut Vec<El>) -> El {
     let d = dsw(s.dark);
+    let kit = dsw_kit(s.dark);
     let sid = s.selected.clone().unwrap_or_default();
     let cwd = s
         .sessions
@@ -424,14 +468,113 @@ pub(crate) fn files_panel_view(s: &State) -> El {
     }
 
     let sid_f = sid.clone();
+    let en = crate::i18n::is_en(&s.locale);
+    let active_opts = (tree.search_case_sensitive as u8)
+        + (tree.search_whole_word as u8)
+        + (tree.show_hidden as u8);
+    let sid_pop = sid.clone();
+    let opt_row = |key_s: String, label_s: &'static str, checked: bool, on_tog: fn(&mut FilesTreeState)| {
+        let sid_o = sid.clone();
+        row()
+            .key(key_s)
+            .role("menuitemcheckbox")
+            .label(label_s)
+            .focusable(true)
+            .w_full()
+            .h(28.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .hover_fill(d.hover)
+            .child(
+                row()
+                    .w(14.0)
+                    .h(14.0)
+                    .radius(4.0)
+                    .center()
+                    .fill(if checked { d.blue } else { Color::TRANSPARENT })
+                    .border(0.8, if checked { d.blue } else { d.border_l3 })
+                    .child(if checked {
+                        icon(&icons::CHECK, 9.5).color(d.inverted_fg).into()
+                    } else {
+                        el().w(0.0).h(0.0).into()
+                    }),
+            )
+            .child(text(label_s).font(type_xxs12(400.0)).color(d.text))
+            .on_press(move |s: &mut State| {
+                if let Some(t) = s.right_dock.files_by_session.get_mut(&sid_o) {
+                    on_tog(t);
+                }
+            })
+    };
+    let search_pop_menu = col()
+        .min_w(168.0)
+        .py(4.0)
+        .gap(2.0)
+        .child(opt_row(
+            "files-opt-case".into(),
+            if en { "Match case" } else { "区分大小写" },
+            tree.search_case_sensitive,
+            |t| t.search_case_sensitive = !t.search_case_sensitive,
+        ))
+        .child(opt_row(
+            "files-opt-word".into(),
+            if en { "Whole word / filename" } else { "全字匹配" },
+            tree.search_whole_word,
+            |t| t.search_whole_word = !t.search_whole_word,
+        ))
+        .child(opt_row(
+            "files-opt-hidden".into(),
+            if en { "Show hidden files" } else { "显示隐藏文件" },
+            tree.show_hidden,
+            |t| t.show_hidden = !t.show_hidden,
+        ));
+    let search_settings_btn = Popover::new("files-search-settings-pop")
+        .label(if en { "Search settings" } else { "搜索设置" })
+        .trigger(
+            row()
+                .key("files-search-settings")
+                .w(24.0)
+                .h(24.0)
+                .radius(5.0)
+                .center()
+                .fill(if active_opts > 0 { d.blue.alpha(0.14) } else { Color::TRANSPARENT })
+                .hover_fill(d.hover)
+                .child(icon(&icons::SLIDERS_TWO, 11.5).color(if active_opts > 0 { d.blue } else { d.secondary })),
+        )
+        .open(tree.search_settings_open)
+        .placement(Placement::BottomEnd)
+        .gutter(4.0)
+        .padding(4.0)
+        .child(search_pop_menu)
+        .on_close(move |s: &mut State| {
+            if let Some(t) = s.right_dock.files_by_session.get_mut(&sid_pop) {
+                t.search_settings_open = false;
+            }
+        })
+        .build(&kit, layers)
+        .role("button")
+        .label(if en { "Search settings" } else { "搜索设置" })
+        .focusable(true)
+        .on_press(move |s: &mut State| {
+            let sid_cur = s.selected.clone().unwrap_or_default();
+            if let Some(t) = s.right_dock.files_by_session.get_mut(&sid_cur) {
+                t.search_settings_open = !t.search_settings_open;
+            }
+        });
+
     let filter_bar = row()
         .w_full()
         .px(8.0)
         .py(5.0)
+        .gap(5.0)
+        .center_y()
         .border_sides([0.0, 0.0, 0.8, 0.0], d.border_l1)
         .child(
             row()
-                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
                 .h(26.0)
                 .px(8.0)
                 .gap(5.0)
@@ -459,9 +602,10 @@ pub(crate) fn files_panel_view(s: &State) -> El {
                             }
                         }),
                 ),
-        );
+        )
+        .child(search_settings_btn);
 
-    let filter = tree.filter_edit.text.trim().to_lowercase();
+    let filter = tree.filter_edit.text.trim().to_string();
     let mut rows = Vec::new();
     let root = tree.root_path.clone();
     render_dir_children(s, tree, &root, 0, &filter, &mut rows);
@@ -500,17 +644,33 @@ pub(crate) enum DocViewerKind {
     Image,
     CsvTable,
     HtmlSource,
+    Pdf,
+    Office,
     Fallback,
 }
 
-#[derive(Clone)]
+impl DocViewerKind {
+    pub(crate) fn label(self, en: bool) -> &'static str {
+        match self {
+            DocViewerKind::Markdown => "Markdown",
+            DocViewerKind::Code => if en { "Code" } else { "代码" },
+            DocViewerKind::PlainText => if en { "Plain text" } else { "纯文本" },
+            DocViewerKind::Image => if en { "Image" } else { "图片" },
+            DocViewerKind::CsvTable => if en { "Table" } else { "表格" },
+            DocViewerKind::HtmlSource => "HTML",
+            DocViewerKind::Pdf => "PDF",
+            DocViewerKind::Office => "Office",
+            DocViewerKind::Fallback => if en { "Preview" } else { "预览" },
+        }
+    }
+}
+
 pub(crate) struct DocPreviewState {
     pub(crate) path: String,
     pub(crate) title: String,
     pub(crate) viewer: DocViewerKind,
     pub(crate) source_mode: bool,
     pub(crate) wrap: bool,
-    pub(crate) zoom: f32,
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
     pub(crate) text_content: String,
@@ -531,13 +691,18 @@ pub(crate) struct DocPreviewState {
     pub(crate) hl_cache_key: (String, usize, bool),
     pub(crate) hl_line_spans: Vec<Vec<Span>>,
     pub(crate) open_menu_open: bool,
-    pub(crate) fit_width: bool,
+    pub(crate) viewer_menu_open: bool,
+    pub(crate) nav_open: bool,
+    pub(crate) frontmatter_open: bool,
     pub(crate) target_line: Option<usize>,
     pub(crate) svg_pixels: Option<(rune::Pixels, (u32, u32))>,
+    pub(crate) zoom_pan: ZoomPan,
+    pub(crate) img_viewport: [f32; 2],
     pub(crate) html_tab_id: u64,
     pub(crate) html_surface: Option<NativeSurface>,
     pub(crate) html_viewport_px: (u32, u32),
     pub(crate) html_content_hash: u64,
+    pub(crate) pdf_temp_path: Option<String>,
 }
 
 impl std::fmt::Debug for DocPreviewState {
@@ -590,11 +755,143 @@ pub(crate) fn detect_viewer(path: &str) -> DocViewerKind {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" => DocViewerKind::Image,
         "csv" | "tsv" => DocViewerKind::CsvTable,
         "html" | "htm" => DocViewerKind::HtmlSource,
-        "pdf" | "doc" | "docx" | "ppt" | "pptx" | "xls" | "xlsx" | "zip" | "exe" | "dll" | "pdb"
-        | "bin" => DocViewerKind::Fallback,
+        "pdf" => DocViewerKind::Pdf,
+        "doc" | "docx" | "ppt" | "pptx" | "xls" | "xlsx" => DocViewerKind::Office,
+        "zip" | "exe" | "dll" | "pdb" | "bin" => DocViewerKind::Fallback,
         _ if !ext_lang(path).is_empty() => DocViewerKind::Code,
         _ => DocViewerKind::PlainText,
     }
+}
+
+pub(crate) fn split_yaml_frontmatter(src: &str) -> (Option<Vec<(String, String)>>, &str) {
+    let after_open = if let Some(rest) = src.strip_prefix("---\r\n") {
+        rest
+    } else if let Some(rest) = src.strip_prefix("---\n") {
+        rest
+    } else {
+        return (None, src);
+    };
+    let mut scan = 0usize;
+    let mut end_idx = None;
+    let mut body_start = None;
+    for line in after_open.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == "---" {
+            end_idx = Some(scan);
+            body_start = Some(scan + line.len());
+            break;
+        }
+        scan += line.len();
+    }
+    let (Some(ei), Some(bs)) = (end_idx, body_start) else {
+        return (None, src);
+    };
+    let yaml = &after_open[..ei];
+    let mut pairs = Vec::new();
+    for line in yaml.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            if !key.is_empty() {
+                pairs.push((key, val));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return (None, src);
+    }
+    (Some(pairs), &after_open[bs..])
+}
+
+pub(crate) fn normalize_rel_path(base_dir: &str, rel: &str) -> String {
+    let sep = if base_dir.contains('\\') { '\\' } else { '/' };
+    let mut parts: Vec<String> = Vec::new();
+    if !base_dir.is_empty() && base_dir != "." {
+        for p in base_dir.split(['/', '\\']).filter(|s| !s.is_empty()) {
+            parts.push(p.to_string());
+        }
+    }
+    for seg in rel.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() {
+                    parts.pop();
+                }
+            }
+            other => parts.push(other.to_string()),
+        }
+    }
+    if parts.is_empty() {
+        rel.to_string()
+    } else if base_dir.starts_with('/') {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join(&sep.to_string())
+    }
+}
+
+/// 将 Markdown 内相对路径图片（`![alt](./foo.png)` / `assets/bar.png`）解析为工作区路径，供预览缓存拉取。
+pub(crate) fn resolve_md_relative_images(doc_path: &str, md: &str) -> String {
+    let dir = doc_path
+        .rsplit_once(['/', '\\'])
+        .map(|(d, _)| d)
+        .unwrap_or("");
+    if dir.is_empty() {
+        return md.to_string();
+    }
+    let mut out = String::with_capacity(md.len());
+    let mut rest = md;
+    while let Some(idx) = rest.find("![") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        let Some(close_br) = after.find("](") else {
+            out.push_str("![");
+            rest = &after[2..];
+            continue;
+        };
+        let paren_start = close_br + 2;
+        let Some(rel_end) = after[paren_start..].find(')') else {
+            out.push_str("![");
+            rest = &after[2..];
+            continue;
+        };
+        let target_raw = after[paren_start..paren_start + rel_end].trim();
+        let (url_part, title_part) = if let Some((u, t)) = target_raw.split_once(char::is_whitespace) {
+            (u, Some(t))
+        } else {
+            (target_raw, None)
+        };
+        let clean = url_part.trim_matches(|c| c == '<' || c == '>');
+        let lower = clean.to_ascii_lowercase();
+        let is_abs_or_remote = clean.is_empty()
+            || clean.starts_with('/')
+            || clean.starts_with('\\')
+            || lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:")
+            || clean.get(1..3) == Some(":\\")
+            || clean.get(1..3) == Some(":/");
+        if is_abs_or_remote {
+            out.push_str(&after[..paren_start + rel_end + 1]);
+        } else {
+            let resolved = normalize_rel_path(dir, clean);
+            out.push_str(&after[..paren_start]);
+            out.push_str(&resolved);
+            if let Some(t) = title_part {
+                out.push(' ');
+                out.push_str(t);
+            }
+            out.push(')');
+        }
+        rest = &after[paren_start + rel_end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(crate) fn is_svg_path(path: &str) -> bool {
@@ -667,7 +964,6 @@ impl DocPreviewState {
             viewer,
             source_mode: false,
             wrap: true,
-            zoom: 1.0,
             loading: true,
             error: None,
             text_content: String::new(),
@@ -688,13 +984,18 @@ impl DocPreviewState {
             hl_cache_key: (String::new(), 0, false),
             hl_line_spans: Vec::new(),
             open_menu_open: false,
-            fit_width: true,
+            viewer_menu_open: false,
+            nav_open: false,
+            frontmatter_open: false,
             target_line: None,
             svg_pixels: None,
+            zoom_pan: ZoomPan::new(),
+            img_viewport: [480.0, 360.0],
             html_tab_id: 0,
             html_surface: None,
             html_viewport_px: (0, 0),
             html_content_hash: 0,
+            pdf_temp_path: None,
         }
     }
 
@@ -730,27 +1031,43 @@ impl DocPreviewState {
             self.find_last_query = self.find_edit.text.clone();
             self.recompute_find();
         }
-        if self.viewer == DocViewerKind::HtmlSource
-            && developer_tools
-            && !self.source_mode
-            && !self.text_content.is_empty()
-            && !rune::is_headless()
-        {
-            let h = fnv1a_bytes(self.text_content.as_bytes());
+        let desired_browser = if self.source_mode || rune::is_headless() {
+            None
+        } else if self.viewer == DocViewerKind::HtmlSource && developer_tools && !self.text_content.is_empty() {
+            Some((fnv1a_bytes(self.text_content.as_bytes()), BrowserCmd::SetHtml(self.text_content.clone())))
+        } else if matches!(self.viewer, DocViewerKind::Pdf | DocViewerKind::Office) {
+            let path_for_pdf = self
+                .pdf_temp_path
+                .as_deref()
+                .filter(|p| std::path::Path::new(p).is_file())
+                .or_else(|| {
+                    (self.viewer == DocViewerKind::Pdf && !self.absolute_path.is_empty() && std::path::Path::new(&self.absolute_path).is_file())
+                        .then_some(self.absolute_path.as_str())
+                });
+            path_for_pdf.map(|p| {
+                let norm = p.replace('\\', "/");
+                let url = if norm.starts_with('/') {
+                    format!("file://{norm}")
+                } else {
+                    format!("file:///{norm}")
+                };
+                (fnv1a_bytes(url.as_bytes()), BrowserCmd::Navigate(url))
+            })
+        } else {
+            None
+        };
+
+        if let Some((h, cmd)) = desired_browser {
             if self.html_tab_id == 0 {
                 let tid = engine.alloc_tab_id();
                 self.html_tab_id = tid;
-                self.html_surface = engine.start_tab(
-                    tid,
-                    true,
-                    Some(BrowserCmd::SetHtml(self.text_content.clone())),
-                );
+                self.html_surface = engine.start_tab(tid, true, Some(cmd));
                 self.html_content_hash = h;
             } else if self.html_content_hash != h {
                 self.html_content_hash = h;
-                engine.send(self.html_tab_id, BrowserCmd::SetHtml(self.text_content.clone()));
+                engine.send(self.html_tab_id, cmd);
             }
-        } else if self.html_tab_id != 0 && (!developer_tools || self.source_mode) {
+        } else if self.html_tab_id != 0 {
             engine.close_tab(self.html_tab_id);
             self.html_tab_id = 0;
             self.html_surface = None;
@@ -890,210 +1207,205 @@ pub(crate) fn document_preview_view(
 ) -> El {
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
+    let en = crate::i18n::is_en(&s.locale);
     let path_owned = doc.path.clone();
     let abs_or_rel = if doc.absolute_path.is_empty() {
         doc.path.clone()
     } else {
         doc.absolute_path.clone()
     };
+    let is_svg = is_svg_path(&doc.path);
+    let detected = detect_viewer(&doc.path);
+    let active_kind = if doc.source_mode {
+        if !ext_lang(&doc.path).is_empty() {
+            DocViewerKind::Code
+        } else {
+            DocViewerKind::PlainText
+        }
+    } else {
+        doc.viewer
+    };
+
+    // Viewer mode dropdown options
+    let mut viewer_opts: Vec<(DocViewerKind, bool)> = Vec::new();
+    match detected {
+        DocViewerKind::Markdown => {
+            viewer_opts.push((DocViewerKind::Markdown, false));
+            viewer_opts.push((DocViewerKind::Code, true));
+            viewer_opts.push((DocViewerKind::PlainText, true));
+        }
+        DocViewerKind::CsvTable => {
+            viewer_opts.push((DocViewerKind::CsvTable, false));
+            viewer_opts.push((DocViewerKind::PlainText, true));
+        }
+        DocViewerKind::HtmlSource => {
+            if s.developer_tools {
+                viewer_opts.push((DocViewerKind::HtmlSource, false));
+            }
+            viewer_opts.push((DocViewerKind::Code, true));
+            viewer_opts.push((DocViewerKind::PlainText, true));
+        }
+        DocViewerKind::Image => {
+            viewer_opts.push((DocViewerKind::Image, false));
+            if is_svg {
+                viewer_opts.push((DocViewerKind::Code, true));
+            }
+        }
+        DocViewerKind::Pdf => {
+            viewer_opts.push((DocViewerKind::Pdf, false));
+            viewer_opts.push((DocViewerKind::Fallback, false));
+        }
+        DocViewerKind::Office => {
+            viewer_opts.push((DocViewerKind::Office, false));
+            viewer_opts.push((DocViewerKind::Fallback, false));
+        }
+        DocViewerKind::Code => {
+            viewer_opts.push((DocViewerKind::Code, false));
+            viewer_opts.push((DocViewerKind::PlainText, false));
+        }
+        DocViewerKind::PlainText => {
+            viewer_opts.push((DocViewerKind::PlainText, false));
+            viewer_opts.push((DocViewerKind::Code, false));
+        }
+        DocViewerKind::Fallback => {
+            viewer_opts.push((DocViewerKind::Fallback, false));
+            viewer_opts.push((DocViewerKind::PlainText, false));
+        }
+    }
+
+    let mut viewer_menu_col = col().min_w(130.0).py(4.0).gap(2.0);
+    for (vk, src_mode_flag) in viewer_opts {
+        let lbl = vk.label(en);
+        let selected = active_kind == vk;
+        let path_v = doc.path.clone();
+        viewer_menu_col = viewer_menu_col.child(
+            row()
+                .role("menuitemradio")
+                .label(lbl)
+                .focusable(true)
+                .w_full()
+                .h(28.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if selected { d.hover } else { Color::TRANSPARENT })
+                .hover_fill(d.hover)
+                .child(text(lbl).font(type_xxs12(if selected { 500.0 } else { 400.0 })).color(d.text).grow(1.0))
+                .child(if selected {
+                    icon(&icons::CHECK, 11.0).color(d.blue).into()
+                } else {
+                    el().w(11.0).h(11.0).into()
+                })
+                .on_press(move |s: &mut State| {
+                    let needs_reload = {
+                        let Some(sid) = s.selected.clone() else { return };
+                        let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx) else { return };
+                        dp.viewer = if src_mode_flag { detected } else { vk };
+                        dp.source_mode = src_mode_flag;
+                        dp.viewer_menu_open = false;
+                        !src_mode_flag
+                            && matches!(vk, DocViewerKind::Pdf | DocViewerKind::Office)
+                            && dp.pdf_temp_path.is_none()
+                    };
+                    if needs_reload {
+                        s.reload_doc_preview(&path_v);
+                    }
+                }),
+        );
+    }
+    let viewer_dropdown = Popover::new(format!("doc-viewer-pop-{pane_idx}-{tab_idx}"))
+        .label(if en { "Viewer mode" } else { "预览模式" })
+        .trigger(
+            row()
+                .key(format!("doc-viewer-btn-{pane_idx}-{tab_idx}"))
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .radius(5.0)
+                .center_y()
+                .fill(d.layer_1)
+                .hover_fill(d.hover)
+                .child(text(active_kind.label(en)).font(type_t11(400.0)).color(d.secondary))
+                .child(icon(&icons::CHEVRON_DOWN, 10.0).color(d.tertiary)),
+        )
+        .open(doc.viewer_menu_open)
+        .placement(Placement::BottomEnd)
+        .gutter(4.0)
+        .padding(4.0)
+        .child(viewer_menu_col)
+        .on_close(move |s: &mut State| {
+            if let Some(sid) = s.selected.clone()
+                && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+            {
+                dp.viewer_menu_open = false;
+            }
+        })
+        .build(&kit, layers)
+        .role("button")
+        .label(if en { "Switch viewer" } else { "切换预览器" })
+        .focusable(true)
+        .on_press(move |s: &mut State| {
+            if let Some(sid) = s.selected.clone()
+                && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+            {
+                dp.viewer_menu_open = !dp.viewer_menu_open;
+            }
+        });
 
     let mut bar = row()
         .w_full()
-        .min_h(34.0)
+        .h(36.0)
         .px(10.0)
-        .py(4.0)
         .gap(6.0)
-        .flex_wrap()
         .center_y()
         .fill(d.base)
         .border_sides([0.0, 0.0, 0.8, 0.0], d.border_l1)
-        .child(icon(if doc.viewer == DocViewerKind::Image { &icons::IMAGE } else { &icons::FILE_TEXT }, 13.0).color(d.blue))
+        .child(
+            icon(
+                if doc.viewer == DocViewerKind::Image {
+                    &icons::IMAGE
+                } else {
+                    &icons::FILE_TEXT
+                },
+                13.0,
+            )
+            .color(d.blue),
+        )
         .child(
             text(doc.path.clone())
                 .font(type_xxs12(500.0))
                 .color(d.text)
                 .grow(1.0)
-                .min_w(84.0)
-                .truncate(),
-        );
+                .min_w(0.0)
+                .truncate()
+                .help(abs_or_rel.clone()),
+        )
+        .child(viewer_dropdown);
 
-    let is_svg = is_svg_path(&doc.path);
-    if matches!(doc.viewer, DocViewerKind::Markdown | DocViewerKind::CsvTable)
-        || (doc.viewer == DocViewerKind::HtmlSource && s.developer_tools)
-        || is_svg
-    {
-        let is_src = doc.source_mode;
-        bar = bar.child(
-            row()
-                .px(2.0)
-                .py(2.0)
-                .gap(2.0)
-                .radius(6.0)
-                .fill(d.layer_1)
-                .child(
-                    row()
-                        .key(format!("doc-mode-preview-{pane_idx}-{tab_idx}"))
-                        .role("button")
-                        .label(crate::i18n::tr(&s.locale, "渲染视图", "Rendered view"))
-                        .focusable(true)
-                        .h(20.0)
-                        .px(7.0)
-                        .radius(5.0)
-                        .center()
-                        .fill(if !is_src { d.active } else { d.layer_1 })
-                        .child(
-                            text(if doc.viewer == DocViewerKind::CsvTable {
-                                crate::i18n::tr(&s.locale, "表格", "Table")
-                            } else {
-                                crate::i18n::tr(&s.locale, "预览", "Preview")
-                            })
-                                .font(type_t11(if !is_src { 500.0 } else { 400.0 }))
-                                .color(if !is_src { d.text } else { d.secondary }),
-                        )
-                        .on_press(move |s: &mut State| {
-                            if let Some(sid) = s.selected.clone()
-                                && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
-                            {
-                                dp.source_mode = false;
-                            }
-                        }),
-                )
-                .child(
-                    row()
-                        .key(format!("doc-mode-source-{pane_idx}-{tab_idx}"))
-                        .role("button")
-                        .label(crate::i18n::tr(&s.locale, "源码视图", "Source view"))
-                        .focusable(true)
-                        .h(20.0)
-                        .px(7.0)
-                        .radius(5.0)
-                        .center()
-                        .fill(if is_src { d.active } else { d.layer_1 })
-                        .child(
-                            text(crate::i18n::tr(&s.locale, "源码", "Source"))
-                                .font(type_t11(if is_src { 500.0 } else { 400.0 }))
-                                .color(if is_src { d.text } else { d.secondary }),
-                        )
-                        .on_press(move |s: &mut State| {
-                            if let Some(sid) = s.selected.clone()
-                                && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
-                            {
-                                dp.source_mode = true;
-                            }
-                        }),
-                ),
-        );
-    }
-
-    if doc.viewer == DocViewerKind::Image && !doc.source_mode {
-        bar = bar
-            .child(
-                row()
-                    .key(format!("doc-img-fit-{pane_idx}-{tab_idx}"))
-                    .role("button")
-                    .label(if doc.fit_width {
-                        crate::i18n::tr(&s.locale, "切换到实际尺寸", "Switch to actual size")
-                    } else {
-                        crate::i18n::tr(&s.locale, "切换到适应宽度", "Fit to width")
-                    })
-                    .focusable(true)
-                    .h(22.0)
-                    .px(6.0)
-                    .radius(5.0)
-                    .center()
-                    .fill(if doc.fit_width { d.active } else { Color::TRANSPARENT })
-                    .hover_fill(d.hover)
-                    .child(
-                        text(if doc.fit_width {
-                            crate::i18n::tr(&s.locale, "适应", "Fit")
-                        } else {
-                            "1:1"
-                        })
-                        .font(type_t11(500.0))
-                        .color(if doc.fit_width { d.text } else { d.secondary }),
-                    )
-                    .on_press(move |s: &mut State| {
-                        if let Some(sid) = s.selected.clone()
-                            && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
-                        {
-                            dp.fit_width = !dp.fit_width;
-                        }
-                    }),
-            )
-            .child(
-                row()
-                    .key(format!("doc-zoom-out-{pane_idx}-{tab_idx}"))
-                    .role("button")
-                    .label(crate::i18n::tr(&s.locale, "缩小", "Zoom out"))
-                    .focusable(true)
-                    .w(22.0)
-                    .h(22.0)
-                    .radius(5.0)
-                    .center()
-                    .hover_fill(d.hover)
-                    .child(icon(&icons::ZOOM_OUT, 12.0).color(d.secondary))
-                    .on_press(move |s: &mut State| {
-                        if let Some(sid) = s.selected.clone()
-                            && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
-                        {
-                            dp.fit_width = false;
-                            dp.zoom = (dp.zoom - 0.25).clamp(0.25, 3.0);
-                        }
-                    }),
-            )
-            .child(
-                text(format!("{}%", (doc.zoom * 100.0).round() as u32))
-                    .font(type_t11(500.0))
-                    .color(d.secondary),
-            )
-            .child(
-                row()
-                    .key(format!("doc-zoom-in-{pane_idx}-{tab_idx}"))
-                    .role("button")
-                    .label(crate::i18n::tr(&s.locale, "放大", "Zoom in"))
-                    .focusable(true)
-                    .w(22.0)
-                    .h(22.0)
-                    .radius(5.0)
-                    .center()
-                    .hover_fill(d.hover)
-                    .child(icon(&icons::ZOOM_IN, 12.0).color(d.secondary))
-                    .on_press(move |s: &mut State| {
-                        if let Some(sid) = s.selected.clone()
-                            && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
-                        {
-                            dp.fit_width = false;
-                            dp.zoom = (dp.zoom + 0.25).clamp(0.25, 3.0);
-                        }
-                    }),
-            );
-    } else if doc.viewer != DocViewerKind::Fallback && doc.viewer != DocViewerKind::Image || doc.source_mode {
+    let show_wrap_btn = matches!(active_kind, DocViewerKind::Code | DocViewerKind::PlainText) || doc.source_mode;
+    if show_wrap_btn {
+        let wrap_tip = if doc.wrap {
+            if en { "Disable word wrap" } else { "关闭自动换行" }
+        } else if en {
+            "Enable word wrap"
+        } else {
+            "开启自动换行"
+        };
         bar = bar.child(
             row()
                 .key(format!("doc-wrap-{pane_idx}-{tab_idx}"))
                 .role("button")
-                .label(if doc.wrap {
-                    crate::i18n::tr(&s.locale, "关闭自动换行", "Disable word wrap")
-                } else {
-                    crate::i18n::tr(&s.locale, "开启自动换行", "Enable word wrap")
-                })
+                .label(wrap_tip)
                 .focusable(true)
-                .h(22.0)
-                .px(6.0)
-                .gap(4.0)
+                .w(24.0)
+                .h(24.0)
                 .radius(5.0)
-                .center_y()
+                .center()
+                .fill(if doc.wrap { d.hover } else { Color::TRANSPARENT })
                 .hover_fill(d.hover)
-                .child(icon(if doc.wrap { &icons::WRAP_FILL } else { &icons::NOWRAP_FILL }, 11.5).color(d.secondary))
-                .child(
-                    text(if doc.wrap {
-                        crate::i18n::tr(&s.locale, "换行", "Wrap")
-                    } else {
-                        crate::i18n::tr(&s.locale, "不换行", "No wrap")
-                    })
-                    .font(type_t11(400.0))
-                    .color(d.secondary),
-                )
+                .help(wrap_tip)
+                .child(icon(if doc.wrap { &icons::WRAP_FILL } else { &icons::NOWRAP_FILL }, 12.0).color(d.secondary))
                 .on_press(move |s: &mut State| {
                     if let Some(sid) = s.selected.clone()
                         && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
@@ -1108,78 +1420,17 @@ pub(crate) fn document_preview_view(
         doc.viewer,
         DocViewerKind::Code | DocViewerKind::PlainText | DocViewerKind::HtmlSource
     ) || ((doc.viewer == DocViewerKind::Markdown || doc.viewer == DocViewerKind::CsvTable || is_svg) && doc.source_mode);
-    if can_find {
-        bar = bar.child(
-            row()
-                .key(format!("doc-find-toggle-{pane_idx}-{tab_idx}"))
-                .role("button")
-                .label(crate::i18n::tr(&s.locale, "文内查找", "Find in document"))
-                .focusable(true)
-                .w(24.0)
-                .h(24.0)
-                .radius(5.0)
-                .center()
-                .fill(if doc.find_open { d.active } else { rune::Color::TRANSPARENT })
-                .hover_fill(d.hover)
-                .child(icon(&icons::SEARCH, 11.5).color(if doc.find_open { d.blue } else { d.secondary }))
-                .on_press_tx(move |s: &mut State, tx| {
-                    if let Some(sid) = s.selected.clone()
-                        && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
-                    {
-                        dp.find_open = !dp.find_open;
-                        if dp.find_open {
-                            dp.recompute_find();
-                            tx.focus(&format!("doc-find-input-{pane_idx}-{tab_idx}"), true);
-                        }
-                    }
-                }),
-        );
-    }
-
-    let copy_key = format!("doc-copy-{}", doc.path);
-    let copied = s.copied_feedback.as_ref().is_some_and(|(k, _)| k == &copy_key);
-    if !doc.text_content.is_empty() {
-        let to_copy = doc.text_content.clone();
-        bar = bar.child(
-            row()
-                .key(format!("doc-copy-btn-{pane_idx}-{tab_idx}"))
-                .role("button")
-                .label(crate::i18n::tr(&s.locale, "复制文件内容", "Copy file content"))
-                .focusable(true)
-                .h(22.0)
-                .px(6.0)
-                .gap(4.0)
-                .radius(5.0)
-                .center_y()
-                .hover_fill(d.hover)
-                .child(icon(if copied { &icons::CHECK } else { &icons::COPY }, 11.5).color(if copied { d.success } else { d.secondary }))
-                .child(
-                    text(if copied {
-                        crate::i18n::tr(&s.locale, "已复制", "Copied")
-                    } else {
-                        crate::i18n::tr(&s.locale, "复制", "Copy")
-                    })
-                    .font(type_t11(400.0))
-                    .color(if copied { d.success } else { d.secondary }),
-                )
-                .on_press_tx(move |s: &mut State, tx| {
-                    tx.copy(to_copy.clone());
-                    s.copied_feedback = Some((copy_key.clone(), s.last_clock + 1.5));
-                }),
-        );
-    }
 
     let reload_path = doc.path.clone();
+    let default_open_target = abs_or_rel.clone();
     let open_trigger = row()
         .key(format!("doc-open-app-{pane_idx}-{tab_idx}"))
         .h(24.0)
-        .px(6.0)
-        .gap(3.0)
+        .px(5.0)
         .radius(5.0)
-        .center_y()
+        .center()
         .hover_fill(d.hover)
-        .child(icon(&icons::RIGHT_UP, 12.0).color(d.secondary))
-        .child(icon(&icons::CHEVRON_DOWN, 9.5).color(d.tertiary));
+        .child(icon(&icons::CHEVRON_DOWN, 10.0).color(d.tertiary));
 
     let cached_apps = s.path_apps.get(&abs_or_rel);
     let mut open_menu = col().min_w(196.0).py(4.0).gap(1.0);
@@ -1323,6 +1574,38 @@ pub(crate) fn document_preview_view(
             }
         });
 
+    let open_split = row()
+        .h(24.0)
+        .radius(5.0)
+        .fill(d.layer_1)
+        .center_y()
+        .child(
+            row()
+                .key(format!("doc-open-default-{pane_idx}-{tab_idx}"))
+                .role("button")
+                .label(if en { "Open with default app" } else { "使用默认应用打开" })
+                .focusable(true)
+                .w(24.0)
+                .h(24.0)
+                .radius(5.0)
+                .center()
+                .hover_fill(d.hover)
+                .child(icon(&icons::RIGHT_UP, 12.0).color(d.secondary))
+                .on_press(move |s: &mut State| {
+                    let app_id = s
+                        .path_apps
+                        .get(&default_open_target)
+                        .and_then(|apps| apps.iter().find(|a| a.is_default).or_else(|| apps.first()))
+                        .map(|a| a.id.clone());
+                    s.send(Cmd::OpenWorkspacePath {
+                        path: default_open_target.clone(),
+                        application: app_id.clone(),
+                        reveal: app_id.is_none(),
+                    });
+                }),
+        )
+        .child(open_pop);
+
     bar = bar
         .child(
             row()
@@ -1340,7 +1623,28 @@ pub(crate) fn document_preview_view(
                     s.reload_doc_preview(&reload_path);
                 }),
         )
-        .child(open_pop);
+        .child(open_split)
+        .child(
+            row()
+                .key(format!("doc-nav-toggle-{pane_idx}-{tab_idx}"))
+                .role("button")
+                .label(if en { "Toggle file tree" } else { "展开/收起工作区文件树" })
+                .focusable(true)
+                .w(24.0)
+                .h(24.0)
+                .radius(5.0)
+                .center()
+                .fill(if doc.nav_open { d.hover } else { Color::TRANSPARENT })
+                .hover_fill(d.hover)
+                .child(icon(&icons::PANEL_LEFT, 12.0).color(if doc.nav_open { d.text } else { d.secondary }))
+                .on_press(move |s: &mut State| {
+                    if let Some(sid) = s.selected.clone()
+                        && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                    {
+                        dp.nav_open = !dp.nav_open;
+                    }
+                }),
+        );
 
     let mut root = col()
         .w_full()
@@ -1542,7 +1846,7 @@ pub(crate) fn document_preview_view(
         );
     }
 
-    if doc.loading && doc.text_content.is_empty() && doc.image.is_none() && doc.svg_pixels.is_none() {
+    if doc.loading && doc.text_content.is_empty() && doc.image.is_none() && doc.svg_pixels.is_none() && doc.pdf_temp_path.is_none() {
         return root
             .child(
                 col()
@@ -1603,55 +1907,121 @@ pub(crate) fn document_preview_view(
                         .map(|img| (img.pixels(), img.size().unwrap_or([320, 240])))
                 })
             {
-                if doc.fit_width {
-                    let ratio = (ih.max(1) as f32) / (iw.max(1) as f32);
-                    col()
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .scroll(ScrollSpec { stick_bottom: false })
-                        .child(
-                            col()
-                                .w_full()
-                                .p_or_zero(16.0)
-                                .center()
-                                .child(
-                                    el()
-                                        .w_full()
-                                        .max_w((iw.max(1) as f32).max(240.0))
-                                        .max_h(640.0_f32.max(240.0 * ratio))
-                                        .radius(6.0)
-                                        .border(0.8, d.border_l1)
-                                        .pixels_fit(px, SurfaceFit::Fit),
-                                ),
-                        )
-                        .into()
-                } else {
-                    let dw = ((iw as f32) * doc.zoom).clamp(48.0, 2400.0);
-                    let dh = ((ih as f32) * doc.zoom).clamp(48.0, 2400.0);
-                    col()
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .scroll_xy()
-                        .child(
-                            col()
-                                .w_full()
-                                .p_or_zero(16.0)
-                                .center()
-                                .child(
-                                    el()
-                                        .w(dw)
-                                        .h(dh)
-                                        .radius(6.0)
-                                        .border(0.8, d.border_l1)
-                                        .pixels_fit(px, SurfaceFit::Fit),
-                                ),
-                        )
-                        .into()
-                }
+                let nat_w = (iw.max(1) as f32).max(16.0);
+                let nat_h = (ih.max(1) as f32).max(16.0);
+                let vp = doc.img_viewport;
+                let pct = (doc.zoom_pan.scale() * 100.0).round() as u32;
+                let img_canvas = Canvas::new(
+                    move |s: &mut State| {
+                        let sid = s.selected.clone().unwrap_or_default();
+                        match s.right_dock.doc_mut(&sid, pane_idx, tab_idx) {
+                            Some(dp) => &mut dp.zoom_pan,
+                            None => &mut s.orphan_zoom_pan,
+                        }
+                    },
+                    [nat_w, nat_h],
+                    el().w(nat_w)
+                        .h(nat_h)
+                        .radius(6.0)
+                        .border(0.8, d.border_l1)
+                        .pixels_fit(px, SurfaceFit::Fit)
+                        .into(),
+                )
+                .key(format!("doc-img-zoom-{pane_idx}-{tab_idx}"))
+                .padding(16.0)
+                .label(doc.title.clone())
+                .build(&doc.zoom_pan, vp);
+
+                let zoom_controls = row()
+                    .pin(None, None, Some(14.0), Some(14.0))
+                    .h(30.0)
+                    .px(6.0)
+                    .gap(4.0)
+                    .radius(999.0)
+                    .center_y()
+                    .fill(d.floating_fill)
+                    .border(0.5, d.border_l3)
+                    .child(
+                        row()
+                            .key(format!("doc-zoom-out-{pane_idx}-{tab_idx}"))
+                            .role("button")
+                            .label(if en { "Zoom out" } else { "缩小" })
+                            .focusable(true)
+                            .w(22.0)
+                            .h(22.0)
+                            .radius(11.0)
+                            .center()
+                            .hover_fill(d.hover)
+                            .child(icon(&icons::ZOOM_OUT, 12.0).color(d.secondary))
+                            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                                if let Some(sid) = s.selected.clone()
+                                    && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                                {
+                                    dp.zoom_pan.zoom_by(1.0 / 1.25, tx);
+                                }
+                            }),
+                    )
+                    .child(
+                        row()
+                            .key(format!("doc-img-fit-{pane_idx}-{tab_idx}"))
+                            .role("button")
+                            .label(if en { "Fit image" } else { "适应窗口" })
+                            .focusable(true)
+                            .h(22.0)
+                            .px(6.0)
+                            .radius(11.0)
+                            .center()
+                            .hover_fill(d.hover)
+                            .child(text(format!("{pct}%")).font(mono_style(11.0, 14.0)).color(d.text))
+                            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                                if let Some(sid) = s.selected.clone()
+                                    && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                                {
+                                    dp.zoom_pan.fit(tx);
+                                }
+                            }),
+                    )
+                    .child(
+                        row()
+                            .key(format!("doc-zoom-in-{pane_idx}-{tab_idx}"))
+                            .role("button")
+                            .label(if en { "Zoom in" } else { "放大" })
+                            .focusable(true)
+                            .w(22.0)
+                            .h(22.0)
+                            .radius(11.0)
+                            .center()
+                            .hover_fill(d.hover)
+                            .child(icon(&icons::ZOOM_IN, 12.0).color(d.secondary))
+                            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                                if let Some(sid) = s.selected.clone()
+                                    && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                                {
+                                    dp.zoom_pan.zoom_by(1.25, tx);
+                                }
+                            }),
+                    );
+
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .on_layout_tx(move |s: &mut State, rect: [f32; 4], tx: &mut Tx| {
+                        let [_, _, w, h] = rect;
+                        if w > 10.0 && h > 10.0
+                            && let Some(sid) = s.selected.clone()
+                            && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                            && ((dp.img_viewport[0] - w).abs() > 1.0 || (dp.img_viewport[1] - h).abs() > 1.0)
+                        {
+                            dp.img_viewport = [w, h];
+                        }
+                        tx.live_only();
+                    })
+                    .child(img_canvas)
+                    .child(zoom_controls)
+                    .into()
             } else if let Some(err) = doc.image.as_ref().and_then(|img| img.error()) {
-                let msg = if crate::i18n::is_en(&s.locale) {
+                let msg = if en {
                     format!("Image decode failed: {err}")
                 } else {
                     format!("图片解码失败：{err}")
@@ -1664,9 +2034,11 @@ pub(crate) fn document_preview_view(
                     .into()
             } else {
                 let msg = if doc.image.is_some() {
-                    crate::i18n::tr(&s.locale, "正在解码图片…", "Decoding image…")
+                    if en { "Decoding image…" } else { "正在解码图片…" }
+                } else if en {
+                    "Loading image data…"
                 } else {
-                    crate::i18n::tr(&s.locale, "正在读取图片数据…", "Loading image data…")
+                    "正在读取图片数据…"
                 };
                 col()
                     .w_full()
@@ -1678,13 +2050,64 @@ pub(crate) fn document_preview_view(
         }
         DocViewerKind::Markdown if !doc.source_mode => {
             let key_seed = 0x5052_4556u64 ^ ((pane_idx as u64) << 16) ^ (tab_idx as u64);
-            let avail_w = (s.effective_right_width() - 48.0).max(320.0);
-            let mut inner = col()
-                .w_full()
-                .px(16.0)
-                .py(12.0)
-                .gap(8.0)
-                .child(timeline::assistant_md_w(s, key_seed, &doc.text_content, false, avail_w));
+            let nav_sub = if doc.nav_open { 196.0 } else { 0.0 };
+            let avail_w = (s.effective_right_width() - nav_sub - 48.0).max(280.0);
+            let (fm_opt, md_body_raw) = split_yaml_frontmatter(&doc.text_content);
+            let md_body = resolve_md_relative_images(&doc.path, md_body_raw);
+            let mut inner = col().w_full().px(16.0).py(12.0).gap(10.0);
+            if let Some(fm) = fm_opt {
+                let fm_open = doc.frontmatter_open;
+                let mut fm_card = col()
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(6.0)
+                    .radius(10.0)
+                    .fill(d.layer_1)
+                    .border(0.5, d.border_l2)
+                    .child(
+                        row()
+                            .key(format!("doc-fm-tog-{pane_idx}-{tab_idx}"))
+                            .role("button")
+                            .label(if en { "Toggle frontmatter" } else { "展开/收起文档属性" })
+                            .focusable(true)
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                icon(
+                                    if fm_open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT },
+                                    11.0,
+                                )
+                                .color(d.tertiary),
+                            )
+                            .child(text("Frontmatter").font(type_t11(500.0)).color(d.secondary))
+                            .child(
+                                text(format!("· {}", fm.len()))
+                                    .font(type_t11(400.0))
+                                    .color(d.tertiary),
+                            )
+                            .on_press(move |s: &mut State| {
+                                if let Some(sid) = s.selected.clone()
+                                    && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                                {
+                                    dp.frontmatter_open = !dp.frontmatter_open;
+                                }
+                            }),
+                    );
+                if fm_open {
+                    for (k, v) in fm {
+                        fm_card = fm_card.child(
+                            row()
+                                .w_full()
+                                .gap(10.0)
+                                .child(text(k).font(mono_style(11.0, 15.0)).color(d.tertiary).w(110.0).truncate())
+                                .child(text(v).font(mono_style(11.0, 15.0)).color(d.text).wrap().grow(1.0).min_w(0.0)),
+                        );
+                    }
+                }
+                inner = inner.child(fm_card);
+            }
+            inner = inner.child(timeline::assistant_md_w(s, key_seed, &md_body, false, avail_w));
             if !doc.eof {
                 let next_off = doc.lines_loaded.saturating_add(1).max(1);
                 let p_more = doc.path.clone();
@@ -1775,185 +2198,91 @@ pub(crate) fn document_preview_view(
                 .child(tbl)
                 .into()
         }
-        DocViewerKind::Fallback => {
-            let abs = if doc.absolute_path.is_empty() {
-                doc.path.clone()
+        DocViewerKind::Fallback | DocViewerKind::Pdf | DocViewerKind::Office => {
+            if matches!(doc.viewer, DocViewerKind::Pdf | DocViewerKind::Office)
+                && !doc.source_mode
+                && let Some(surface) = &doc.html_surface
+                && doc.html_tab_id != 0
+            {
+                browser_surface_preview_el(doc.html_tab_id, surface, pane_idx, tab_idx)
             } else {
-                doc.absolute_path.clone()
-            };
-            let ext = doc.path.rsplit('.').next().unwrap_or("file").to_ascii_uppercase();
-            let en = crate::i18n::is_en(&s.locale);
-            let note = match ext.as_str() {
-                "DOC" | "DOCX" | "PPT" | "PPTX" | "XLS" | "XLSX" => {
-                    if en {
-                        format!("Open {ext} Office documents in a system app for full formatting and formulas.")
-                    } else {
-                        format!("{ext} Office 文档建议使用系统应用打开以获得完整排版与公式视图。")
+                let abs = if doc.absolute_path.is_empty() {
+                    doc.path.clone()
+                } else {
+                    doc.absolute_path.clone()
+                };
+                let ext = doc.path.rsplit('.').next().unwrap_or("file").to_ascii_uppercase();
+                let note = match ext.as_str() {
+                    "DOC" | "DOCX" | "PPT" | "PPTX" | "XLS" | "XLSX" => {
+                        if en {
+                            format!("Unable to render {ext} inline here. Open it in a system app for full formatting and formulas.")
+                        } else {
+                            format!("{ext} Office 文档当前可点击下方按钮使用系统应用打开以获得完整排版与公式视图。")
+                        }
                     }
-                }
-                "PDF" => {
-                    if en {
-                        "Click below to open this PDF in your default system reader.".to_string()
-                    } else {
-                        "PDF 文档点击下方按钮即可在系统默认阅读器中打开。".to_string()
+                    "PDF" => {
+                        if en {
+                            "Click below to open this PDF in your default system reader.".to_string()
+                        } else {
+                            "PDF 文档点击下方按钮即可在系统默认阅读器中打开。".to_string()
+                        }
                     }
-                }
-                _ => {
-                    if en {
-                        "Inline text preview is not available for this file format or binary file. Open it in a system app.".to_string()
-                    } else {
-                        "该文件格式或二进制内容暂不支持内嵌文本预览，请使用系统应用打开。".to_string()
+                    _ => {
+                        if en {
+                            "Inline text preview is not available for this file format or binary file. Open it in a system app.".to_string()
+                        } else {
+                            "该文件格式或二进制内容暂不支持内嵌文本预览，请使用系统应用打开。".to_string()
+                        }
                     }
-                }
-            };
-            col()
-                .w_full()
-                .grow(1.0)
-                .center()
-                .px(20.0)
-                .gap(10.0)
-                .child(icon(&icons::FILE_TEXT, 24.0).color(d.tertiary))
-                .child(text(doc.title.clone()).font(type_xs13(600.0)).color(d.text))
-                .child(text(note).font(type_xxs12(400.0)).color(d.secondary).wrap())
-                .child(
-                    row()
-                        .key(format!("doc-fallback-open-{pane_idx}-{tab_idx}"))
-                        .role("button")
-                        .label(if en { "Open with system app" } else { "使用系统应用打开" })
-                        .focusable(true)
-                        .h(30.0)
-                        .px(12.0)
-                        .gap(6.0)
-                        .radius(7.0)
-                        .center_y()
-                        .fill(d.blue)
-                        .child(icon(&icons::RIGHT_UP, 12.5).color(d.inverted_fg))
-                        .child(
-                            text(if en { "Open in system app" } else { "在系统应用中打开" })
-                                .font(type_xxs12(500.0))
-                                .color(d.inverted_fg),
-                        )
-                        .on_press(move |s: &mut State| {
-                            let app_id = s
-                                .path_apps
-                                .get(&abs)
-                                .and_then(|apps| apps.iter().find(|a| a.is_default).or_else(|| apps.first()))
-                                .map(|a| a.id.clone());
-                            s.send(crate::net::Cmd::OpenWorkspacePath {
-                                path: abs.clone(),
-                                application: app_id.clone(),
-                                reveal: app_id.is_none(),
-                            });
-                        }),
-                )
-                .into()
+                };
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .center()
+                    .px(20.0)
+                    .gap(10.0)
+                    .child(icon(&icons::FILE_TEXT, 24.0).color(d.tertiary))
+                    .child(text(doc.title.clone()).font(type_xs13(600.0)).color(d.text))
+                    .child(text(note).font(type_xxs12(400.0)).color(d.secondary).wrap())
+                    .child(
+                        row()
+                            .key(format!("doc-fallback-open-{pane_idx}-{tab_idx}"))
+                            .role("button")
+                            .label(if en { "Open with system app" } else { "使用系统应用打开" })
+                            .focusable(true)
+                            .h(30.0)
+                            .px(12.0)
+                            .gap(6.0)
+                            .radius(7.0)
+                            .center_y()
+                            .fill(d.blue)
+                            .child(icon(&icons::RIGHT_UP, 12.5).color(d.inverted_fg))
+                            .child(
+                                text(if en { "Open in system app" } else { "在系统应用中打开" })
+                                    .font(type_xxs12(500.0))
+                                    .color(d.inverted_fg),
+                            )
+                            .on_press(move |s: &mut State| {
+                                let app_id = s
+                                    .path_apps
+                                    .get(&abs)
+                                    .and_then(|apps| apps.iter().find(|a| a.is_default).or_else(|| apps.first()))
+                                    .map(|a| a.id.clone());
+                                s.send(Cmd::OpenWorkspacePath {
+                                    path: abs.clone(),
+                                    application: app_id.clone(),
+                                    reveal: app_id.is_none(),
+                                });
+                            }),
+                    )
+                    .into()
+            }
         }
         DocViewerKind::HtmlSource if !doc.source_mode && s.developer_tools => {
             if let Some(surface) = &doc.html_surface
                 && doc.html_tab_id != 0
             {
-                let htid = doc.html_tab_id;
-                el().key(format!("html-preview-surface-{htid}"))
-                    .w_full()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .focusable(true)
-                    .no_focus_ring()
-                    .native_surface(surface, SurfaceFit::Fill)
-                    .surface_anchor(Align::Start, Align::Start)
-                    .surface_unscaled(true)
-                    .on_layout_tx(move |s: &mut State, [_, _, w, h], tx: &mut Tx| {
-                        let dpr = tx.scale().max(1.0);
-                        let pw = (w * dpr).round().max(120.0) as u32;
-                        let ph = (h * dpr).round().max(120.0) as u32;
-                        if let Some(sid) = s.selected.clone()
-                            && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
-                            && dp.html_viewport_px != (pw, ph)
-                        {
-                            dp.html_viewport_px = (pw, ph);
-                            s.browser_engine.send(
-                                htid,
-                                BrowserCmd::Resize {
-                                    width: w.round().max(120.0) as u32,
-                                    height: h.round().max(120.0) as u32,
-                                    dpr,
-                                },
-                            );
-                        }
-                        tx.live_only();
-                    })
-                    .on_pointer_move_local(move |s: &mut State, p: PointerEvent, tx: &mut Tx| {
-                        s.browser_engine.send(
-                            htid,
-                            BrowserCmd::MouseMove {
-                                x: p.x,
-                                y: p.y,
-                                mods: cdp_modifiers(tx.mods()),
-                            },
-                        );
-                        tx.live_only();
-                    })
-                    .on_drag(move |s: &mut State, dr: &mut Drag, tx: &mut Tx| {
-                        let mods = cdp_modifiers(tx.mods());
-                        let btn = match tx.button() {
-                            PointerButton::Middle => "middle",
-                            PointerButton::Secondary => "right",
-                            _ => "left",
-                        };
-                        let down = match dr.phase {
-                            Phase::Down => Some(true),
-                            Phase::Up => Some(false),
-                            Phase::Move => {
-                                s.browser_engine.send(htid, BrowserCmd::MouseMove { x: dr.x, y: dr.y, mods });
-                                tx.live_only();
-                                None
-                            }
-                        };
-                        if let Some(d_flag) = down {
-                            s.browser_engine.send(
-                                htid,
-                                BrowserCmd::MouseButton {
-                                    x: dr.x,
-                                    y: dr.y,
-                                    button: btn,
-                                    down: d_flag,
-                                    clicks: dr.clicks.clamp(1, 3),
-                                    mods,
-                                },
-                            );
-                        }
-                    })
-                    .on_wheel(move |s: &mut State, w: WheelEvent, tx: &mut Tx| {
-                        s.browser_engine.send(
-                            htid,
-                            BrowserCmd::Wheel {
-                                x: w.x,
-                                y: w.y,
-                                dx: -w.dx,
-                                dy: -w.dy,
-                                mods: cdp_modifiers(w.mods),
-                            },
-                        );
-                        tx.live_only();
-                        true
-                    })
-                    .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-                        let Some((key, txt)) = map_rune_key_to_cdp(ev) else {
-                            return false;
-                        };
-                        s.browser_engine.send(
-                            htid,
-                            BrowserCmd::Key {
-                                down: true,
-                                key,
-                                text: txt,
-                                mods: cdp_modifiers(ev.mods),
-                            },
-                        );
-                        tx.live_only();
-                        true
-                    })
+                browser_surface_preview_el(doc.html_tab_id, surface, pane_idx, tab_idx)
             } else {
                 col()
                     .w_full()
@@ -1963,16 +2292,16 @@ pub(crate) fn document_preview_view(
                     .gap(8.0)
                     .child(icon(&icons::GLOBE, 22.0).color(d.blue))
                     .child(
-                        text(crate::i18n::tr(&s.locale, "HTML 实时沙箱预览准备中", "Preparing HTML sandbox preview"))
+                        text(if en { "Preparing HTML sandbox preview" } else { "HTML 实时沙箱预览准备中" })
                             .font(type_xs13(500.0))
                             .color(d.text),
                     )
                     .child(
-                        text(crate::i18n::tr(
-                            &s.locale,
-                            "切至桌面运行窗口即可实时交互渲染该 HTML 页面。",
-                            "Switch to desktop window view to interactively render this HTML page.",
-                        ))
+                        text(if en {
+                            "Switch to desktop window view to interactively render this HTML page."
+                        } else {
+                            "切至桌面运行窗口即可实时交互渲染该 HTML 页面。"
+                        })
                         .font(type_t11(400.0))
                         .color(d.secondary),
                     )
@@ -2113,17 +2442,134 @@ pub(crate) fn document_preview_view(
         }
     };
 
-    root.child(content).into()
-}
-
-trait ElPadCompat {
-    fn p_or_zero(self, v: f32) -> Self;
-}
-
-impl ElPadCompat for rune::El {
-    fn p_or_zero(self, v: f32) -> Self {
-        self.px(v).py(v)
+    if doc.nav_open {
+        let nav_tree = col()
+            .w(196.0)
+            .h_full()
+            .min_h(0.0)
+            .border_sides([0.0, 0.8, 0.0, 0.0], d.border_l1)
+            .child(files_panel_view(s, layers));
+        root.child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(nav_tree)
+                .child(content),
+        )
+        .into()
+    } else {
+        root.child(content).into()
     }
+}
+
+fn browser_surface_preview_el(
+    htid: u64,
+    surface: &NativeSurface,
+    pane_idx: usize,
+    tab_idx: usize,
+) -> El {
+    el().key(format!("html-preview-surface-{htid}"))
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .focusable(true)
+        .no_focus_ring()
+        .native_surface(surface, SurfaceFit::Fill)
+        .surface_anchor(Align::Start, Align::Start)
+        .surface_unscaled(true)
+        .on_layout_tx(move |s: &mut State, [_, _, w, h], tx: &mut Tx| {
+            let dpr = tx.scale().max(1.0);
+            let pw = (w * dpr).round().max(120.0) as u32;
+            let ph = (h * dpr).round().max(120.0) as u32;
+            if let Some(sid) = s.selected.clone()
+                && let Some(dp) = s.right_dock.doc_mut(&sid, pane_idx, tab_idx)
+                && dp.html_viewport_px != (pw, ph)
+            {
+                dp.html_viewport_px = (pw, ph);
+                s.browser_engine.send(
+                    htid,
+                    BrowserCmd::Resize {
+                        width: w.round().max(120.0) as u32,
+                        height: h.round().max(120.0) as u32,
+                        dpr,
+                    },
+                );
+            }
+            tx.live_only();
+        })
+        .on_pointer_move_local(move |s: &mut State, p: PointerEvent, tx: &mut Tx| {
+            s.browser_engine.send(
+                htid,
+                BrowserCmd::MouseMove {
+                    x: p.x,
+                    y: p.y,
+                    mods: cdp_modifiers(tx.mods()),
+                },
+            );
+            tx.live_only();
+        })
+        .on_drag(move |s: &mut State, dr: &mut Drag, tx: &mut Tx| {
+            let mods = cdp_modifiers(tx.mods());
+            let btn = match tx.button() {
+                PointerButton::Middle => "middle",
+                PointerButton::Secondary => "right",
+                _ => "left",
+            };
+            let down = match dr.phase {
+                Phase::Down => Some(true),
+                Phase::Up => Some(false),
+                Phase::Move => {
+                    s.browser_engine.send(htid, BrowserCmd::MouseMove { x: dr.x, y: dr.y, mods });
+                    tx.live_only();
+                    None
+                }
+            };
+            if let Some(d_flag) = down {
+                s.browser_engine.send(
+                    htid,
+                    BrowserCmd::MouseButton {
+                        x: dr.x,
+                        y: dr.y,
+                        button: btn,
+                        down: d_flag,
+                        clicks: dr.clicks.clamp(1, 3),
+                        mods,
+                    },
+                );
+            }
+        })
+        .on_wheel(move |s: &mut State, w: WheelEvent, tx: &mut Tx| {
+            s.browser_engine.send(
+                htid,
+                BrowserCmd::Wheel {
+                    x: w.x,
+                    y: w.y,
+                    dx: -w.dx,
+                    dy: -w.dy,
+                    mods: cdp_modifiers(w.mods),
+                },
+            );
+            tx.live_only();
+            true
+        })
+        .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            let Some((key, txt)) = map_rune_key_to_cdp(ev) else {
+                return false;
+            };
+            s.browser_engine.send(
+                htid,
+                BrowserCmd::Key {
+                    down: true,
+                    key,
+                    text: txt,
+                    mods: cdp_modifiers(ev.mods),
+                },
+            );
+            tx.live_only();
+            true
+        })
 }
 
 #[cfg(test)]
@@ -2151,7 +2597,8 @@ mod tests {
         assert_eq!(detect_viewer("src/main.rs"), DocViewerKind::Code);
         assert_eq!(detect_viewer("metrics.csv"), DocViewerKind::CsvTable);
         assert_eq!(detect_viewer("index.html"), DocViewerKind::HtmlSource);
-        assert_eq!(detect_viewer("spec.pdf"), DocViewerKind::Fallback);
+        assert_eq!(detect_viewer("spec.pdf"), DocViewerKind::Pdf);
+        assert_eq!(detect_viewer("sheet.xlsx"), DocViewerKind::Office);
         assert_eq!(detect_viewer("NOTES"), DocViewerKind::PlainText);
     }
 

@@ -247,6 +247,7 @@ pub(crate) struct State {
     pub(crate) question_cards: Vec<QuestionCard>,
     /// 已移除卡片的编辑孤儿接收槽（on_edit 必须返回 &mut TextEdit，无处可写时落这里）。
     pub(crate) orphan_edit: TextEdit,
+    pub(crate) orphan_zoom_pan: rune_kit::zoom_pan::ZoomPan,
     /// smoke 自动应答：approve=true / deny=false（DSH_SHELL_SMOKE_ANSWER）。
     smoke_answer: Option<bool>,
     /// 工作指示动画节拍（poll 按 clock 推进）。
@@ -616,6 +617,7 @@ impl State {
             waterfalls: Vec::new(),
             question_cards: Vec::new(),
             orphan_edit: TextEdit::new(""),
+            orphan_zoom_pan: rune_kit::zoom_pan::ZoomPan::new(),
             smoke_answer: smoke_answer(),
             tick: 0,
             scroll_off: Rc::new(Cell::new(0.0)),
@@ -2511,6 +2513,22 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                                                 px.set(w, h, rgba);
                                                 doc.svg_pixels = Some((px, (w, h)));
                                             }
+                                        } else if doc.viewer == files_panel::DocViewerKind::Pdf {
+                                            doc.image = None;
+                                            let tmp = std::env::temp_dir().join(format!(
+                                                "dsh-preview-{:016x}.pdf",
+                                                files_panel::fnv1a_bytes(&fb.data)
+                                            ));
+                                            let tmp_s = tmp.to_string_lossy().to_string();
+                                            if std::fs::write(&tmp, &fb.data).is_ok() {
+                                                if let Some(old) = doc.pdf_temp_path.replace(tmp_s.clone())
+                                                    && old != tmp_s
+                                                {
+                                                    let _ = std::fs::remove_file(old);
+                                                }
+                                            } else {
+                                                doc.error = Some("PDF temp write failed".to_string());
+                                            }
                                         } else {
                                             doc.image = cache.map(|c| c.load(fb.data.clone()));
                                         }
@@ -2550,6 +2568,46 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
                 if let Some(img) = md_loaded_img {
                     s.md_image_cache.insert(path, img);
+                }
+            }
+            NetEvent::OfficeRendered { session_id, path, result } => {
+                if let Some(dock) = s.right_dock.sessions.get_mut(&session_id) {
+                    for pane in &mut dock.panes {
+                        for tab in &mut pane.tabs {
+                            if let right_sidebar::DockPanelKind::DocumentPreview(doc) = &mut tab.panel
+                                && doc.path == path
+                            {
+                                doc.loading = false;
+                                match &result {
+                                    Ok(fb) => {
+                                        doc.error = None;
+                                        doc.disk_changed = false;
+                                        doc.disk_absent = false;
+                                        doc.absolute_path = fb.absolute_path.clone();
+                                        doc.version = fb.version.clone();
+                                        doc.total_bytes = fb.bytes;
+                                        let tmp = std::env::temp_dir().join(format!(
+                                            "dsh-office-{:016x}.pdf",
+                                            files_panel::fnv1a_bytes(&fb.data)
+                                        ));
+                                        let tmp_s = tmp.to_string_lossy().to_string();
+                                        if std::fs::write(&tmp, &fb.data).is_ok() {
+                                            if let Some(old) = doc.pdf_temp_path.replace(tmp_s.clone())
+                                                && old != tmp_s
+                                            {
+                                                let _ = std::fs::remove_file(old);
+                                            }
+                                        } else {
+                                            doc.error = Some("Office PDF temp write failed".to_string());
+                                        }
+                                    }
+                                    Err(e) => {
+                                        doc.error = Some(e.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             NetEvent::RemoteImageLoaded { url, result } => {
@@ -3611,6 +3669,40 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     md_remote_imgs.push(src);
                 } else {
                     md_local_imgs.push(src);
+                }
+            }
+        }
+        if let Some(dock) = s.right_dock.sessions.get(&sid) {
+            for pane in &dock.panes {
+                for tab in &pane.tabs {
+                    if let right_sidebar::DockPanelKind::DocumentPreview(doc) = &tab.panel
+                        && doc.viewer == files_panel::DocViewerKind::Markdown
+                        && !doc.source_mode
+                        && !doc.text_content.is_empty()
+                    {
+                        let resolved_md = files_panel::resolve_md_relative_images(&doc.path, &doc.text_content);
+                        for src in extract_md_image_srcs(&resolved_md) {
+                            if s.md_image_cache.contains_key(&src)
+                                || s.md_image_loading.contains(&src)
+                                || s.md_image_errors.contains(&src)
+                            {
+                                continue;
+                            }
+                            let lower = src.to_ascii_lowercase();
+                            if lower.starts_with("data:image/") {
+                                if let Some((_, b64)) = src.split_once(";base64,") {
+                                    let b64_owned = b64.to_string();
+                                    md_data_uris.push((src, b64_owned));
+                                } else {
+                                    s.md_image_errors.insert(src);
+                                }
+                            } else if lower.starts_with("http://") || lower.starts_with("https://") {
+                                md_remote_imgs.push(src);
+                            } else {
+                                md_local_imgs.push(src);
+                            }
+                        }
+                    }
                 }
             }
         }

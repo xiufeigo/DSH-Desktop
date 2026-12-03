@@ -361,6 +361,7 @@ pub enum Cmd {
     WorkspaceFilesList { session_id: String, path: String },
     WorkspaceFilesRead { session_id: String, path: String, offset: Option<u64>, limit: Option<u64>, append: bool },
     WorkspaceFilesReadBytes { session_id: String, path: String },
+    OfficeRender { session_id: String, path: String },
     FetchRemoteImage { url: String },
     WorkspaceFilesStat { session_id: String, path: String },
     WorkspaceFilesWatch { session_id: String, path: String },
@@ -580,6 +581,7 @@ pub enum NetEvent {
     WorkspaceFilesListed { session_id: String, path: String, result: Result<WorkspaceDirListing, String> },
     WorkspaceFilesRead { session_id: String, path: String, append: bool, result: Result<WorkspaceFileText, String> },
     WorkspaceFilesBytesRead { session_id: String, path: String, result: Result<WorkspaceFileBytes, String> },
+    OfficeRendered { session_id: String, path: String, result: Result<WorkspaceFileBytes, String> },
     RemoteImageLoaded { url: String, result: Result<Vec<u8>, String> },
     WorkspaceFilesStated { session_id: String, path: String, result: Result<WorkspaceFileStat, String> },
     WorkspaceFileChanged { session_id: String, path: String, absolute_path: String, version: Option<String>, absent: bool },
@@ -1819,6 +1821,8 @@ pub struct TerminalInfo {
     pub exit_code: Option<i32>,
     pub error: Option<String>,
     pub controller_id: Option<String>,
+    pub origin: Option<String>,
+    pub sandboxed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2006,24 +2010,26 @@ pub fn parse_multipart_binary_rpc(content_type: &str, body: &[u8]) -> Result<(Va
     Ok((val, data))
 }
 
-fn workspace_files_read_bytes(port: u16, cookie: &str, session_id: &str, path: &str) -> Result<WorkspaceFileBytes, String> {
+fn post_multipart_binary_rpc(
+    port: u16,
+    cookie: &str,
+    method: &str,
+    api_path: &str,
+    args: Value,
+) -> Result<WorkspaceFileBytes, String> {
     let envelope = json!({
         "type": "client-request",
         "rpcId": uuid::Uuid::new_v4().to_string(),
-        "method": "workspaceFiles/readBytes",
+        "method": method,
         "payload": {
-            "args": {
-                "workspaceFileScopeId": session_id,
-                "path": path,
-                "options": {},
-            }
+            "args": args,
         }
     });
-    let body = serde_json::to_vec(&envelope).map_err(|e| format!("readBytes encode: {e}"))?;
-    let resp = wire_http::post_json(port, "/api/workspaceFiles/readBytes", cookie, &body)
-        .map_err(|e| format!("workspaceFiles/readBytes: {e}"))?;
+    let body = serde_json::to_vec(&envelope).map_err(|e| format!("{method} encode: {e}"))?;
+    let resp = wire_http::post_json(port, api_path, cookie, &body)
+        .map_err(|e| format!("{method}: {e}"))?;
     if resp.status != 200 {
-        return Err(format!("readBytes HTTP {}: {}", resp.status, resp.text_lossy()));
+        return Err(format!("{method} HTTP {}: {}", resp.status, resp.text_lossy()));
     }
     let ct = resp
         .headers
@@ -2042,14 +2048,42 @@ fn workspace_files_read_bytes(port: u16, cookie: &str, session_id: &str, path: &
             bytes: v.get("bytes").and_then(Value::as_u64),
         });
     }
-    let v: Value = serde_json::from_slice(&resp.body).map_err(|e| format!("readBytes json: {e}"))?;
+    let v: Value = serde_json::from_slice(&resp.body).map_err(|e| format!("{method} json: {e}"))?;
     let res = v.get("result").unwrap_or(&v);
     if res.get("ok").and_then(Value::as_bool) != Some(true) {
         let code = res.get("error").and_then(|e| e.get("code")).and_then(Value::as_str).unwrap_or("rpc");
         let msg = res.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("failed");
         return Err(format!("{code}: {msg}"));
     }
-    Err("readBytes: expected multipart binary response".to_string())
+    Err(format!("{method}: expected multipart binary response"))
+}
+
+fn workspace_files_read_bytes(port: u16, cookie: &str, session_id: &str, path: &str) -> Result<WorkspaceFileBytes, String> {
+    post_multipart_binary_rpc(
+        port,
+        cookie,
+        "workspaceFiles/readBytes",
+        "/api/workspaceFiles/readBytes",
+        json!({
+            "workspaceFileScopeId": session_id,
+            "path": path,
+            "options": {},
+        }),
+    )
+}
+
+fn office_kit_render(port: u16, cookie: &str, session_id: &str, path: &str) -> Result<WorkspaceFileBytes, String> {
+    post_multipart_binary_rpc(
+        port,
+        cookie,
+        "officeKit/render",
+        "/api/officeKit/render",
+        json!({
+            "workspaceFileScopeId": session_id,
+            "path": path,
+            "priority": "foreground",
+        }),
+    )
 }
 
 fn fetch_remote_image(url: &str) -> Result<Vec<u8>, String> {
@@ -2129,6 +2163,9 @@ fn parse_terminal_info(v: &Value) -> Option<TerminalInfo> {
         exit_code: v.get("exitCode").and_then(Value::as_i64).map(|x| x as i32),
         error: v.get("error").and_then(Value::as_str).map(str::to_string),
         controller_id: v.get("controllerId").and_then(Value::as_str).map(str::to_string),
+        origin: v.get("origin").and_then(Value::as_str).map(str::to_string),
+        sandboxed: v.get("sandboxed").and_then(Value::as_bool).unwrap_or(false)
+            || v.get("sandbox").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -4179,6 +4216,15 @@ pub fn run(
                 Cmd::WorkspaceFilesReadBytes { session_id, path } => {
                     let result = workspace_files_read_bytes(port, &cookie, &session_id, &path);
                     send(&ui, &waker, NetEvent::WorkspaceFilesBytesRead { session_id, path, result });
+                }
+                Cmd::OfficeRender { session_id, path } => {
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let cookie_bg = cookie.clone();
+                    std::thread::spawn(move || {
+                        let result = office_kit_render(port, &cookie_bg, &session_id, &path);
+                        send(&ui_bg, &waker_bg, NetEvent::OfficeRendered { session_id, path, result });
+                    });
                 }
                 Cmd::FetchRemoteImage { url } => {
                     let ui_bg = ui.clone();

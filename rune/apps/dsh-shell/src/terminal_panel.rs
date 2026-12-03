@@ -3,15 +3,14 @@
 use crate::net::{Cmd, TerminalInfo, TerminalShell};
 use crate::right_sidebar::text_edit_from;
 use crate::terminal_art::{UnderlineKind, draw_cell_art, draw_special_underline};
-use crate::theme::{dsw, dsw_kit, hexrgb, mono_style, type_t11, type_xxs12};
+use crate::theme::{dsw, hexrgb, mono_style, type_t11, type_xxs12};
 use crate::{State, icons};
 use base64::Engine;
 use rune::{
     Color, Cursor, Drag, El, GridRow, Ime, Key, KeyEvent, LineCap, Mods, Phase, PointerButton,
     PointerEvent, Shape, Span, TextEdit, TextStyle, Tx, WheelEvent, canvas, col, el, icon, row,
-    spacer, text, text_input,
+    text, text_input,
 };
-use rune_kit::{Placement, Popover};
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 use vt100::Callbacks;
@@ -103,6 +102,8 @@ pub(crate) struct TerminalTabState {
     pub(crate) exit_code: Option<i32>,
     pub(crate) error: Option<String>,
     pub(crate) controller_id: Option<String>,
+    pub(crate) origin: Option<String>,
+    pub(crate) sandboxed: bool,
     pub(crate) attachment_id: String,
     pub(crate) vt: Arc<Mutex<VtInner>>,
     pub(crate) selection: Option<(SelPoint, SelPoint)>,
@@ -142,6 +143,8 @@ impl TerminalTabState {
             exit_code: None,
             error: None,
             controller_id: None,
+            origin: None,
+            sandboxed: false,
             attachment_id,
             vt: Arc::new(Mutex::new(VtInner::new(80, 24))),
             selection: None,
@@ -183,6 +186,8 @@ impl TerminalTabState {
         self.exit_code = info.exit_code;
         self.error = info.error.clone();
         self.controller_id = info.controller_id.clone();
+        self.origin = info.origin.clone();
+        self.sandboxed = info.sandboxed;
         let cols = info.cols.max(20);
         let rows = info.rows.max(5);
         // 仅非控制方跟随远端窗口尺寸；控制方本地测量是权威源，防止延迟回声抽搐。
@@ -1163,7 +1168,7 @@ fn pointer_to_sel(
     })
 }
 
-fn commit_terminal_rename(s: &mut State, pane_idx: usize, tab_idx: usize) {
+pub(crate) fn commit_terminal_rename(s: &mut State, pane_idx: usize, tab_idx: usize) {
     let Some(sid) = s.selected.clone() else { return };
     let Some(term) = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx) else { return };
     let next = term.rename_edit.text.trim().to_string();
@@ -1269,18 +1274,11 @@ pub(crate) fn terminal_view(
     pane_idx: usize,
     tab_idx: usize,
     term: &TerminalTabState,
-    layers: &mut Vec<El>,
+    _layers: &mut Vec<El>,
 ) -> El {
     let d = dsw(s.dark);
-    let kit = dsw_kit(s.dark);
-    let sid = s.selected.clone().unwrap_or_default();
-    let (shells, host_terminals) = s
-        .right_dock
-        .terminal_env(&sid)
-        .map(|(_, sh, ts)| (sh.clone(), ts.clone()))
-        .unwrap_or_else(|| (Vec::new(), Vec::new()));
 
-    // 终端画布深/浅与官方 xterm 主题一致
+    // 终端画布深/浅与官方 xterm 主题一致：100% 占满面板，仅在找词或非运行态显示细条提示
     let term_bg = if s.dark { d.base } else { hexrgb(0xFFFFFF, 1.0) };
     let term_bar = if s.dark { d.layer_1 } else { hexrgb(0xF9FAFB, 1.0) };
     let term_fg = if s.dark { d.text } else { hexrgb(0x0F1115, 1.0) };
@@ -1291,378 +1289,14 @@ pub(crate) fn terminal_view(
     let sel_bg = d.blue.alpha(if s.dark { 0.32 } else { 0.22 });
     let find_bg = hexrgb(0xE5C07B, 0.30);
     let find_cur_bg = hexrgb(0xE5C07B, 0.58);
-    let compact_bar = term.pane_width > 0.0 && term.pane_width < 360.0;
-
-    let en = crate::i18n::is_en(&s.locale);
-    let (badge_txt, badge_fg, badge_bg) = match term.state.as_str() {
-        "running" if term.is_readonly() => (if en { "Read-only" } else { "只读" }, d.warn_label, d.warn.alpha(0.18)),
-        "running" => (if en { "Running" } else { "运行中" }, d.success, d.success.alpha(0.16)),
-        "exited" => (if en { "Exited" } else { "已退出" }, term_muted, term_chip_bg),
-        "failed" => (if en { "Error" } else { "错误" }, d.error, d.error.alpha(0.18)),
-        "disconnected" => (if en { "Disconnected" } else { "已断开" }, d.error, d.error.alpha(0.18)),
-        _ => (if en { "Starting" } else { "启动中" }, term_muted, term_chip_bg),
-    };
-
-    let mut header = row()
-        .w_full()
-        .min_h(34.0)
-        .px(10.0)
-        .py(4.0)
-        .gap(6.0)
-        .center_y()
-        .fill(term_bar)
-        .border_sides([0.0, 0.0, 0.8, 0.0], term_border)
-        .child(icon(&icons::TERMINAL, 13.0).color(term_muted));
-
-    if term.renaming {
-        header = header.child(
-            row()
-                .w(150.0)
-                .shrink()
-                .min_w(60.0)
-                .h(24.0)
-                .px(6.0)
-                .radius(5.0)
-                .center_y()
-                .fill(if s.dark { hexrgb(0x000000, 0.3) } else { d.base })
-                .border(0.8, d.blue)
-                .child(
-                    text_input(&term.rename_edit, type_xxs12(500.0))
-                        .key(format!("term-rename-input-{pane_idx}-{tab_idx}"))
-                        .label(if en { "Terminal name" } else { "终端名称" })
-                        .single_line()
-                        .color(term_fg)
-                        .w_full()
-                        .on_edit(move |s: &mut State| {
-                            let sid = s.selected.clone().unwrap_or_default();
-                            match s.right_dock.terminal_mut(&sid, pane_idx, tab_idx) {
-                                Some(t) => &mut t.rename_edit,
-                                None => &mut s.orphan_edit,
-                            }
-                        })
-                        .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-                            if matches!(ev.key, Key::Escape) {
-                                let sid = s.selected.clone().unwrap_or_default();
-                                if let Some(t) = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx) {
-                                    t.renaming = false;
-                                }
-                                tx.focus(&format!("term-grid-{pane_idx}-{tab_idx}"), false);
-                                return true;
-                            }
-                            false
-                        })
-                        .on_submit(move |s: &mut State, tx| {
-                            commit_terminal_rename(s, pane_idx, tab_idx);
-                            tx.focus(&format!("term-grid-{pane_idx}-{tab_idx}"), false);
-                        }),
-                ),
-        );
-    } else {
-        let title_label = if term.title.trim().is_empty() || term.title == "终端" {
-            if en { "Terminal".to_string() } else { "终端".to_string() }
-        } else {
-            term.title.clone()
-        };
-        header = header.child(
-            row()
-                .key(format!("term-title-{pane_idx}-{tab_idx}"))
-                .role("button")
-                .label(if en { "Rename terminal" } else { "重命名终端" })
-                .focusable(true)
-                .h(24.0)
-                .px(6.0)
-                .gap(4.0)
-                .radius(5.0)
-                .shrink()
-                .min_w(0.0)
-                .center_y()
-                .hover_fill(term_hover)
-                .child(text(title_label).font(type_xxs12(500.0)).color(term_fg).truncate().min_w(0.0))
-                .child(icon(&icons::EDIT, 11.0).color(term_muted))
-                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-                    let Some(sid) = s.selected.clone() else { return };
-                    if let Some(t) = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx) {
-                        t.renaming = true;
-                        t.rename_edit = text_edit_from(&t.title);
-                        tx.focus(&format!("term-rename-input-{pane_idx}-{tab_idx}"), true);
-                    }
-                }),
-        );
-    }
-
-    if !term.cwd.is_empty() && !compact_bar {
-        let short_cwd = term
-            .cwd
-            .rsplit(['/', '\\'])
-            .find(|s| !s.is_empty())
-            .unwrap_or(&term.cwd)
-            .to_string();
-        header = header.child(
-            text(short_cwd)
-                .font(type_t11(400.0))
-                .color(term_muted)
-                .truncate()
-                .min_w(0.0),
-        );
-    }
-
-    header = header
-        .child(
-            row()
-                .h(20.0)
-                .px(7.0)
-                .radius(10.0)
-                .center()
-                .fill(badge_bg)
-                .child(text(badge_txt).font(type_t11(500.0)).color(badge_fg)),
-        )
-        .child(spacer());
-
-    // "+ 新建 / 恢复" Popover：含可恢复终端（terminal/list）+ 可用 Shell
-    let en = crate::i18n::is_en(&s.locale);
-    let mut new_btn = row()
-        .key(format!("term-new-{pane_idx}-{tab_idx}"))
-        .h(24.0)
-        .px(if compact_bar { 6.0 } else { 7.0 })
-        .gap(4.0)
-        .radius(5.0)
-        .center_y()
-        .hover_fill(term_hover)
-        .help(if en { "New or attach terminal" } else { "新建或恢复终端" })
-        .child(icon(&icons::PLUS, 11.5).color(term_muted));
-    if !compact_bar {
-        new_btn = new_btn.child(text(if en { "New" } else { "新建" }).font(type_t11(500.0)).color(term_muted));
-    }
-
-    let mut pop_col = col().min_w(200.0).max_w(280.0).py(4.0).gap(2.0);
-    let recoverable: Vec<TerminalInfo> = host_terminals
-        .into_iter()
-        .filter(|ht| ht.state == "running" && ht.id != term.id)
-        .collect();
-    if !recoverable.is_empty() {
-        pop_col = pop_col.child(
-            text(if en { "Attach running terminal" } else { "恢复运行中终端" })
-                .font(type_t11(600.0))
-                .color(d.tertiary)
-                .px(10.0)
-                .py(4.0),
-        );
-        for ht in recoverable {
-            let ht_c = ht.clone();
-            let lbl = if ht.title.trim().is_empty() {
-                if en {
-                    format!("Terminal {}", &ht.id[..ht.id.len().min(6)])
-                } else {
-                    format!("终端 {}", &ht.id[..ht.id.len().min(6)])
-                }
-            } else {
-                ht.title.clone()
-            };
-            pop_col = pop_col.child(
-                row()
-                    .role("menuitem")
-                    .label(if en { format!("Attach {lbl}") } else { format!("恢复 {lbl}") })
-                    .focusable(true)
-                    .w_full()
-                    .h(28.0)
-                    .px(10.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(6.0)
-                    .hover_fill(d.hover)
-                    .child(el().w(6.0).h(6.0).radius(3.0).fill(d.success))
-                    .child(text(lbl).font(type_xxs12(400.0)).color(d.text).truncate())
-                    .on_press(move |s: &mut State| {
-                        let sid_cur = s.selected.clone().unwrap_or_default();
-                        if let Some(t) = s.right_dock.terminal_mut(&sid_cur, pane_idx, tab_idx) {
-                            t.shell_menu_open = false;
-                        }
-                        s.attach_existing_terminal(ht_c.clone());
-                    }),
-            );
-        }
-        pop_col = pop_col.child(el().w_full().h(0.5).my(3.0).fill(d.border_l1));
-    }
-    if shells.is_empty() {
-        let def_lbl = if en { "New default terminal" } else { "新建默认终端" };
-        pop_col = pop_col.child(
-            row()
-                .role("menuitem")
-                .label(def_lbl)
-                .focusable(true)
-                .w_full()
-                .h(28.0)
-                .px(10.0)
-                .gap(6.0)
-                .center_y()
-                .radius(6.0)
-                .hover_fill(d.hover)
-                .child(icon(&icons::TERMINAL, 12.0).color(d.secondary))
-                .child(text(def_lbl).font(type_xxs12(400.0)).color(d.text))
-                .on_press(move |s: &mut State| {
-                    let sid_cur = s.selected.clone().unwrap_or_default();
-                    if let Some(t) = s.right_dock.terminal_mut(&sid_cur, pane_idx, tab_idx) {
-                        t.shell_menu_open = false;
-                    }
-                    s.open_new_terminal_tab(None);
-                }),
-        );
-    } else {
-        for sh in &shells {
-            let sh_path = sh.path.clone();
-            let sh_name = sh.name.clone();
-            pop_col = pop_col.child(
-                row()
-                    .role("menuitem")
-                    .label(sh_name.clone())
-                    .focusable(true)
-                    .w_full()
-                    .h(28.0)
-                    .px(10.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(6.0)
-                    .hover_fill(d.hover)
-                    .child(icon(&icons::TERMINAL, 12.0).color(d.secondary))
-                    .child(text(sh_name).font(type_xxs12(400.0)).color(d.text).truncate())
-                    .on_press(move |s: &mut State| {
-                        let sid_cur = s.selected.clone().unwrap_or_default();
-                        if let Some(t) = s.right_dock.terminal_mut(&sid_cur, pane_idx, tab_idx) {
-                            t.shell_menu_open = false;
-                        }
-                        s.open_new_terminal_tab(Some(sh_path.clone()));
-                    }),
-            );
-        }
-    }
-
-    let en = crate::i18n::is_en(&s.locale);
-    let shell_menu = Popover::new(format!("term-shell-pop-{pane_idx}-{tab_idx}"))
-        .label(if en { "Terminal actions" } else { "终端操作" })
-        .trigger(new_btn)
-        .open(term.shell_menu_open)
-        .placement(Placement::BottomEnd)
-        .gutter(6.0)
-        .padding(4.0)
-        .child(rune_kit::popover::fit_scroll(pop_col).max_h(320.0))
-        .on_close(move |s: &mut State| {
-            let Some(sid) = s.selected.clone() else { return };
-            if let Some(t) = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx) {
-                t.shell_menu_open = false;
-            }
-        })
-        .build(&kit, layers)
-        .role("button")
-        .label(if en { "New or attach terminal" } else { "新建或恢复终端" })
-        .focusable(true)
-        .on_press(move |s: &mut State| {
-            let Some(sid) = s.selected.clone() else { return };
-            s.send(Cmd::TerminalLoadEnv { session_id: sid.clone() });
-            if let Some(t) = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx) {
-                t.shell_menu_open = !t.shell_menu_open;
-            }
-        });
-
-    let copy_key = format!("copy-term-{}", term.id);
-    let is_copied = s
-        .copied_feedback
-        .as_ref()
-        .is_some_and(|(k, _)| k == &copy_key);
-
-    let mut copy_btn = row()
-        .key(format!("term-copy-{pane_idx}-{tab_idx}"))
-        .role("button")
-        .label(if en { "Copy terminal text" } else { "复制终端文本" })
-        .focusable(true)
-        .h(24.0)
-        .px(if compact_bar { 6.0 } else { 6.0 })
-        .gap(4.0)
-        .radius(5.0)
-        .center_y()
-        .hover_fill(term_hover)
-        .help(if en { "Copy selection or all terminal output" } else { "复制选中或全部终端文本" })
-        .child(icon(if is_copied { &icons::CHECK } else { &icons::COPY }, 11.5).color(if is_copied { d.success } else { term_muted }));
-    if !compact_bar {
-        copy_btn = copy_btn.child(
-            text(if is_copied {
-                if en { "Copied" } else { "已复制" }
-            } else if en {
-                "Copy"
-            } else {
-                "复制"
-            })
-            .font(type_t11(400.0))
-            .color(if is_copied { d.success } else { term_muted }),
-        );
-    }
-    let copy_btn = copy_btn.on_press_tx(move |s: &mut State, tx| {
-        let Some(sid) = s.selected.clone() else { return };
-        if let Some(t) = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx) {
-            let payload = t.selected_text().unwrap_or_else(|| t.all_text());
-            tx.copy(payload);
-            s.copied_feedback = Some((copy_key.clone(), s.last_clock + 1.5));
-        }
-    });
-
-    header = header
-        .child(
-            row()
-                .key(format!("term-find-btn-{pane_idx}-{tab_idx}"))
-                .role("button")
-                .label(if en { "Find terminal text" } else { "查找终端文本" })
-                .focusable(true)
-                .w(24.0)
-                .h(24.0)
-                .radius(5.0)
-                .center()
-                .fill(if term.find_open {
-                    term_hover
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(term_hover)
-                .help(if en { "Find in terminal buffer" } else { "在终端缓冲区中查找" })
-                .child(icon(&icons::SEARCH, 11.5).color(term_muted))
-                .on_press_tx(move |s: &mut State, tx| {
-                    let Some(sid) = s.selected.clone() else { return };
-                    if let Some(t) = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx) {
-                        t.find_open = !t.find_open;
-                        if t.find_open {
-                            tx.focus(&format!("term-find-input-{pane_idx}-{tab_idx}"), true);
-                        } else {
-                            tx.focus(&format!("term-grid-{pane_idx}-{tab_idx}"), false);
-                        }
-                    }
-                }),
-        )
-        .child(shell_menu)
-        .child(copy_btn)
-        .child(
-            row()
-                .key(format!("term-close-pty-{pane_idx}-{tab_idx}"))
-                .role("button")
-                .label(if en { "Close terminal" } else { "关闭终端" })
-                .focusable(true)
-                .w(24.0)
-                .h(24.0)
-                .radius(5.0)
-                .center()
-                .hover_fill(d.error.alpha(0.22))
-                .help(if en { "Close terminal" } else { "关闭终端" })
-                .child(icon(&icons::TRASH, 11.5).color(d.error))
-                .on_press(move |s: &mut State| {
-                    s.close_terminal_and_tab(pane_idx, tab_idx);
-                }),
-        );
 
     let mut body = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .fill(term_bg)
-        .child(header);
+        .fill(term_bg);
 
-    // 终端内 Find 搜索条
+    // 终端内 Find 搜索条（仅 Ctrl+F 打开时显示）
     if term.find_open {
         let count_txt = if term.find_matches.is_empty() {
             "0/0".to_string()
@@ -1784,8 +1418,23 @@ pub(crate) fn terminal_view(
         );
     }
 
-    // 状态提示条
-    if term.is_readonly() {
+    // 状态提示条（仅加载中/只读/断开/退出/异常时显示）
+    if term.state == "creating" && term.error.is_none() {
+        body = body.child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .gap(6.0)
+                .center_y()
+                .fill(term_chip_bg)
+                .child(
+                    text(crate::i18n::tr(&s.locale, "正在启动终端会话…", "Starting terminal session…"))
+                        .font(type_t11(400.0))
+                        .color(term_muted),
+                ),
+        );
+    } else if term.is_readonly() {
         body = body.child(
             row()
                 .w_full()
@@ -2241,6 +1890,8 @@ mod tests {
             exit_code: None,
             error: None,
             controller_id: None,
+            origin: None,
+            sandboxed: false,
         };
         t.apply_info(&info_no_ctrl);
         assert!(!t.is_writable());
