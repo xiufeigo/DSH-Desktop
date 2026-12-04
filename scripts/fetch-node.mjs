@@ -63,7 +63,10 @@ const stage = join(cacheDir, 'node-extract')
 rmSync(stage, { recursive: true, force: true })
 mkdirSync(stage, { recursive: true })
 console.log('fetch-node: extracting with system tar')
-execFileSync('tar', ['-xf', archive, '-C', stage], { stdio: 'inherit' })
+const tar = process.platform === 'win32'
+  ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+  : 'tar'
+execFileSync(tar, ['-xf', archive, '-C', stage], { stdio: 'inherit' })
 
 const payloadNode = join(root, 'payload', 'node')
 rmSync(payloadNode, { recursive: true, force: true })
