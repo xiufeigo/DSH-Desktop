@@ -71,6 +71,7 @@ rmSync(outDir, { recursive: true, force: true })
 
 // 2. Production closure -> out/app/node_modules (mirrors after-pack.cjs sync logic).
 const destRoot = join(outDir, 'app', 'node_modules')
+const fetchedNode = join(root, 'payload', 'node')
 mkdirSync(destRoot, { recursive: true })
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 const ls = spawnSync(
@@ -273,6 +274,15 @@ const pruneSrcDirs = (dir) => {
 pruneSrcDirs(destRoot)
 console.log(`prepare-payload: pruned ${prunedFiles} non-runtime files + ${prunedDirs} non-runtime dir(s)`)
 
+run(
+  [
+    'scripts/optimize-payload-resolution.mjs',
+    plat === 'win' ? join(fetchedNode, 'node.exe') : join(fetchedNode, 'bin', 'node'),
+    destRoot,
+  ],
+  'installation resolution cache',
+)
+
 // 5. windowsHide 覆盖断言（不再修改上游源码）。
 //    GUI 进程自身没有控制台，dsh 通过 dsh-subprocess-local 拉起 pwsh / bash /
 //    taskkill 等控制台程序时若不设 windowsHide，Windows 会为每个子进程新开一个
@@ -307,7 +317,6 @@ console.log(`prepare-payload: pruned ${prunedFiles} non-runtime files + ${pruned
 
 // 6. The shell invokes only Node itself. npm, npx and corepack are not runtime
 // dependencies, so stage the executable and the upstream license only.
-const fetchedNode = join(root, 'payload', 'node')
 const stagedNode = join(outDir, 'node')
 mkdirSync(plat === 'win' ? stagedNode : join(stagedNode, 'bin'), { recursive: true })
 cpSync(

@@ -254,7 +254,7 @@ pub fn build_command(
             deploy, "app/node_modules", "@deepseek-ai/dsh/lib/bin.js"
         );
         format!(
-            "echo $$ > {pid} && exec {node} {bin} {args}",
+            "echo $$ > {pid} && exec {node} --expose-internals {bin} {args}",
             pid = shq(&pidfile),
             node = shq(&node),
             bin = shq(&bin),

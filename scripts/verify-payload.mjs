@@ -139,7 +139,9 @@ async function stopProcess(child) {
 async function smokeWeb() {
   const isolatedHome = mkdtempSync(join(tmpdir(), 'dsh-payload-smoke-'))
   let output = ''
-  const child = spawn(node, [dsh, '--profile', 'web', '--no-open', '--host', '127.0.0.1', '--port', '0'], {
+  const child = spawn(node, [
+    '--expose-internals', dsh, '--profile', 'web', '--no-open', '--host', '127.0.0.1', '--port', '0',
+  ], {
     cwd: join(payloadDir, 'app'),
     env: { ...process.env, DSH_HOME: isolatedHome },
     stdio: ['ignore', 'pipe', 'pipe'],

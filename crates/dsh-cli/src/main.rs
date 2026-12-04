@@ -30,7 +30,11 @@ fn main() -> ExitCode {
     // 代理偏好与 GUI 共用 %APPDATA%\dsh-desktop\settings.json；只注入到
     // dsh 进程树（插件/session/工具调用随之继承），不改系统环境。
     configure_proxy(&mut cmd);
-    let status = cmd.arg(dsh_script(&payload)).args(&args).status();
+    let status = cmd
+        .arg("--expose-internals")
+        .arg(dsh_script(&payload))
+        .args(&args)
+        .status();
 
     match status {
         Ok(st) => ExitCode::from(st.code().unwrap_or(1).clamp(0, 255) as u8),

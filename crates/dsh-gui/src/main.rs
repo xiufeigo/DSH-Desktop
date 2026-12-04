@@ -448,8 +448,15 @@ fn spawn_server() -> std::io::Result<(Child, Receiver<Result<startup::ServerEndp
         cmd = wsl::build_command(&backend, WSL_DEPLOY.get().unwrap());
     } else {
         cmd = Command::new(node_binary());
-        cmd.arg(dsh_script())
-            .args(["--profile", "web", "--no-open", "--host", "127.0.0.1", "--port", "0"]);
+        cmd.arg("--expose-internals").arg(dsh_script()).args([
+            "--profile",
+            "web",
+            "--no-open",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ]);
     }
     let _ = BACKEND_MODE.set(backend.mode.clone());
 

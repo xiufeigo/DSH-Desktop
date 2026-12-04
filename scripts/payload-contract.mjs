@@ -161,12 +161,62 @@ function assertNodePtyTarget(nodeModulesDir, target) {
   }
 }
 
+function assertResolutionCache(nodeModulesDir) {
+  const cachePath = join(nodeModulesDir, '.dsh-installation-resolution.json')
+  if (!existsSync(cachePath)) throw new Error('payload contract: installation resolution cache is missing')
+  const snapshot = JSON.parse(readFileSync(cachePath, 'utf8'))
+  const dshManifestPath = join(nodeModulesDir, '@deepseek-ai', 'dsh', 'package.json')
+  const dshManifest = JSON.parse(readFileSync(dshManifestPath, 'utf8'))
+  if (snapshot.format !== 1 || snapshot.dshVersion !== dshManifest.version || !Array.isArray(snapshot.entries) || snapshot.entries.length < 500) {
+    throw new Error('payload contract: installation resolution cache format or dsh version is invalid')
+  }
+  for (const row of snapshot.entries) {
+    const valid =
+      typeof row?.name === 'string' &&
+      typeof row.version === 'string' &&
+      typeof row.packageDir === 'string' &&
+      typeof row.declarer === 'string' &&
+      !row.packageDir.startsWith('../') &&
+      !row.declarer.startsWith('../') &&
+      !/^(?:[A-Za-z]:)?[/\\]/.test(row.packageDir) &&
+      !/^(?:[A-Za-z]:)?[/\\]/.test(row.declarer)
+    if (!valid) throw new Error(`payload contract: installation resolution cache has an invalid row for ${String(row?.name)}`)
+    const packageManifestPath = join(nodeModulesDir, row.packageDir, 'package.json')
+    const declarerPath = join(nodeModulesDir, row.declarer)
+    if (!existsSync(packageManifestPath) || !existsSync(declarerPath)) {
+      throw new Error(`payload contract: installation resolution cache row is stale for ${row.name}`)
+    }
+    const packageManifest = JSON.parse(readFileSync(packageManifestPath, 'utf8'))
+    if (packageManifest.name !== row.name || packageManifest.version !== row.version) {
+      throw new Error(`payload contract: installation resolution cache version is stale for ${row.name}`)
+    }
+  }
+
+  const copies = findPackageCopies(nodeModulesDir, '@deepseek-ai/dsh-app-boot')
+  if (copies.length !== 2) {
+    throw new Error(`payload contract: expected original plus override dsh-app-boot copies, found ${String(copies.length)}`)
+  }
+  const overrideCopy = copies.find((copy) => portablePath(copy.manifestPath).includes('/@deepseek-ai/node_modules/@deepseek-ai/dsh-app-boot/package.json'))
+  if (!overrideCopy) throw new Error('payload contract: dsh-app-boot override copy is missing')
+  const dshRequire = createRequire(dshManifestPath)
+  const resolved = portablePath(dshRequire.resolve('@deepseek-ai/dsh-app-boot/package.json')).toLowerCase()
+  const expected = portablePath(overrideCopy.manifestPath).toLowerCase()
+  if (resolved !== expected) {
+    throw new Error(`payload contract: dsh resolves dsh-app-boot to ${resolved}, not the patched override ${expected}`)
+  }
+  const overrideSource = readFileSync(join(overrideCopy.packageDir, 'lib', 'index.js'), 'utf8')
+  if (!overrideSource.includes('readPrecomputedInstallationScope')) {
+    throw new Error('payload contract: dsh-app-boot override is missing the resolution cache fast path')
+  }
+}
+
 function collectFacts(payloadDir, target) {
   const nodeModulesDir = join(payloadDir, 'app', 'node_modules')
   if (!existsSync(nodeModulesDir)) throw new Error('payload contract: app/node_modules is missing')
   assertMinimalNodeRuntime(payloadDir, target)
   assertPrunedFiles(payloadDir)
   assertNodePtyTarget(nodeModulesDir, target)
+  assertResolutionCache(nodeModulesDir)
   return {
     frontend: resolveFrontend(nodeModulesDir),
     nativeModules: collectNativeModules(payloadDir),
