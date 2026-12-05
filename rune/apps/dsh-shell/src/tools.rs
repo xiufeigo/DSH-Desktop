@@ -291,6 +291,15 @@ fn scaled_mono(font_scale: f32, base: f32, lh: f32) -> rune::tok::TextStyle {
     mono_style((base * scale * 2.0).round() / 2.0, (lh * scale * 2.0).round() / 2.0)
 }
 
+fn code_mono(s: &State, base: f32, lh: f32) -> rune::tok::TextStyle {
+    let scale = (s.code_font_size / 13.0).clamp(10.0 / 13.0, 22.0 / 13.0);
+    crate::theme::mono_style_custom(
+        (base * scale * 2.0).round() / 2.0,
+        (lh * scale * 2.0).round() / 2.0,
+        &s.code_font_family,
+    )
+}
+
 fn parse_json_args(raw: &str) -> Option<Value> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -720,7 +729,7 @@ fn copy_chip(s: &State, key: String, payload: String, tip: &'static str) -> El {
 
 fn details_table(s: &State, pairs: Vec<(String, String)>, is_error: bool) -> El {
     let d = dsw(s.dark);
-    let m_font = scaled_mono(s.font_size, 11.5, 16.0);
+    let m_font = code_mono(s, 11.5, 16.0);
     let mut table = col()
         .w_full()
         .radius(8.0)
@@ -757,7 +766,7 @@ fn details_table(s: &State, pairs: Vec<(String, String)>, is_error: bool) -> El 
 
 fn code_or_output_box(s: &State, key: &str, header_label: &str, body: &str, is_error: bool, max_h: f32) -> El {
     let d = dsw(s.dark);
-    let m_font = scaled_mono(s.font_size, 11.5, 16.5);
+    let m_font = code_mono(s, 11.5, 16.5);
     let empty_msg = crate::i18n::tr(&s.locale, "（无输出）", "(no output)");
     let trimmed = if body.is_empty() { empty_msg } else { body };
     col()
@@ -803,7 +812,7 @@ fn code_or_output_box(s: &State, key: &str, header_label: &str, body: &str, is_e
 
 fn render_diff_lines(s: &State, lang: &str, lines: &[(char, String)], max_h: f32) -> El {
     let d = dsw(s.dark);
-    let m_font = scaled_mono(s.font_size, 11.5, 16.0);
+    let m_font = code_mono(s, 11.5, 16.0);
     let mut body = col()
         .w_full()
         .max_h(max_h)
@@ -886,7 +895,7 @@ fn open_file_preview_chip(s: &State, key: String, path: String, line: Option<usi
 
 fn render_read_block(s: &State, key_base: &str, path: &str, offset_opt: Option<usize>, raw: &str, is_err: bool) -> El {
     let d = dsw(s.dark);
-    let m_font = scaled_mono(s.font_size, 11.5, 16.0);
+    let m_font = code_mono(s, 11.5, 16.0);
     let (xml_path, cleaned_raw) = strip_read_xml(raw);
     let cleaned = localize_cap_suffix(&strip_ansi(&cleaned_raw), &s.locale);
     let effective_path = if !path.is_empty() {
@@ -1309,7 +1318,7 @@ fn render_web_block(s: &State, key_base: &str, is_fetch: bool, url_arg: Option<&
                 .px(10.0)
                 .py(8.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(text(if cleaned.trim().is_empty() { crate::i18n::tr(&s.locale, "（无内容）", "(no content)") } else { &cleaned }).font(scaled_mono(s.font_size, 11.5, 16.5)).color(d.secondary).wrap().selectable(true)),
+                .child(text(if cleaned.trim().is_empty() { crate::i18n::tr(&s.locale, "（无内容）", "(no content)") } else { &cleaned }).font(code_mono(s, 11.5, 16.5)).color(d.secondary).wrap().selectable(true)),
         )
         .into()
 }
@@ -1353,7 +1362,7 @@ fn render_expanded_body(s: &State, key_base: &str, ti: &ToolRowInfo, args: Optio
                             .border_sides([0.0, 0.0, 0.8, 0.0], d.border_l1)
                             .child(
                                 text(header)
-                                    .font(scaled_mono(s.font_size, 11.5, 16.0))
+                                    .font(code_mono(s, 11.5, 16.0))
                                     .color(d.text)
                                     .grow(1.0)
                                     .min_w(0.0)
@@ -1380,7 +1389,7 @@ fn render_expanded_body(s: &State, key_base: &str, ti: &ToolRowInfo, args: Optio
                                 } else {
                                     &out_raw
                                 })
-                                    .font(scaled_mono(s.font_size, 11.5, 16.5))
+                                    .font(code_mono(s, 11.5, 16.5))
                                     .color(if err { d.error } else { d.secondary })
                                     .w_full()
                                     .wrap()
@@ -1473,7 +1482,8 @@ fn render_expanded_body(s: &State, key_base: &str, ti: &ToolRowInfo, args: Optio
                         .w_full()
                         .gap(8.0)
                         .center_y()
-                        .child(text(path).font(mono_style(11.5, 16.0)).color(d.secondary).truncate().grow(1.0).min_w(0.0))
+                        .flex_wrap()
+                        .child(text(path).font(code_mono(s, 11.5, 16.0)).color(d.secondary).truncate().grow(1.0).min_w(0.0))
                         .child(open_file_preview_chip(s, format!("{key_base}-prev"), path.to_string(), offset_opt)),
                 );
             }
@@ -1752,7 +1762,7 @@ fn render_expanded_body(s: &State, key_base: &str, ti: &ToolRowInfo, args: Optio
         "run_code" | "execute_code" | "python" | "eval" => {
             let code = args.and_then(|v| arg_str(v, &["code", "script", "source"])).unwrap_or(&ti.args_full);
             let code_lang = if lower == "python" { "python" } else { "ts" };
-            let m_font = scaled_mono(s.font_size, 11.5, 16.5);
+            let m_font = code_mono(s, 11.5, 16.5);
             let hl = crate::files_panel::compute_line_spans(code_lang, code, s.dark);
             let mut code_body = col().w_full().max_h(190.0).py(6.0).scroll(ScrollSpec { stick_bottom: false });
             for (li, ln) in code.lines().take(200).enumerate() {
@@ -1869,7 +1879,11 @@ fn render_expanded_body(s: &State, key_base: &str, ti: &ToolRowInfo, args: Optio
 /// 单行工具调用卡片（可递归承载 PTC `sub_calls`）。
 pub(crate) fn render_tool_row(s: &State, r: &Row, ti: &ToolRowInfo, depth: usize) -> El {
     let d = dsw(s.dark);
-    let expand_key = if depth == 0 { r.id } else { fnv1a_sub_key(&ti.call_id, depth) };
+    let expand_key = if depth == 0 {
+        State::row_expand_key(r)
+    } else {
+        fnv1a_sub_key(&ti.call_id, depth)
+    };
     let expanded = s.is_tool_expanded(expand_key);
     let parsed_args = parse_json_args(&ti.args_full);
     let (sem_icon, action_label, target) = tool_presentation(
@@ -1942,23 +1956,25 @@ pub(crate) fn render_tool_row(s: &State, r: &Row, ti: &ToolRowInfo, depth: usize
     if !target.is_empty() {
         if let Some(fp) = full_path.filter(|_| is_read_tool || is_edit_or_write) {
             let line_jump = if is_read_tool { offset_line } else { None };
-            hdr = hdr.child(
-                row()
-                    .key(format!("tool-open-{expand_key}"))
-                    .role("button")
-                    .label(fp.clone())
-                    .focusable(true)
-                    .px(4.0)
-                    .py(1.0)
-                    .radius(4.0)
-                    .hover_fill(d.active)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(text(target).font(scaled_mono(s.font_size, 11.5, 16.0)).color(d.blue).truncate().grow(1.0).min_w(0.0))
-                    .on_press(move |s: &mut State| {
-                        s.open_doc_preview_at_line(&fp, line_jump);
-                    }),
-            );
+            hdr = hdr
+                .child(
+                    row()
+                        .key(format!("tool-open-{expand_key}"))
+                        .role("button")
+                        .label(fp.clone())
+                        .focusable(true)
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .hover_fill(d.active)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(text(target).font(scaled_mono(s.font_size, 11.5, 16.0)).color(d.blue).truncate().shrink().min_w(0.0))
+                        .on_press(move |s: &mut State| {
+                            s.open_doc_preview_at_line(&fp, line_jump);
+                        }),
+                )
+                .child(spacer());
         } else {
             hdr = hdr.child(
                 text(target)

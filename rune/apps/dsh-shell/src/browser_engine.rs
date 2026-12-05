@@ -198,12 +198,17 @@ impl BrowserEngine {
         Some(surface)
     }
 
-    pub(crate) fn send(&self, tab_id: u64, cmd: BrowserCmd) {
-        if let Ok(guard) = self.inner.lock()
-            && let Some(tx) = guard.tabs.get(&tab_id)
-        {
-            let _ = tx.send(cmd);
+    pub(crate) fn send(&self, tab_id: u64, cmd: BrowserCmd) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        if let Some(tx) = guard.tabs.get(&tab_id) {
+            if tx.send(cmd).is_ok() {
+                return true;
+            }
+            guard.tabs.remove(&tab_id);
         }
+        false
     }
 
     pub(crate) fn broadcast(&self, cmd: BrowserCmd) {
@@ -244,7 +249,13 @@ impl BrowserEngine {
     }
 }
 
+static LAUNCH_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+
 fn ensure_chromium(inner: &Arc<Mutex<EngineInner>>) -> Result<(u16, String), String> {
+    let _launch_guard = LAUNCH_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "Browser launch lock poisoned".to_string())?;
     if let Ok(mut guard) = inner.lock()
         && let Some(proc_ref) = guard.proc.as_mut()
         && proc_ref.is_alive()
@@ -386,6 +397,38 @@ fn next_cdp_id() -> u64 {
     REQ_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
+/// 文档预览（沙箱页）不把每一张截图都送进界面。浏览器标签页仍然逐帧送。
+pub(crate) fn push_screencast_frame(document_preview: bool, since_last_ms: u128) -> bool {
+    !document_preview || since_last_ms >= 50
+}
+
+fn start_screencast<S>(ws: &mut tungstenite::WebSocket<S>, max_w: u32, max_h: u32, document_preview: bool)
+where
+    S: std::io::Read + std::io::Write,
+{
+    let mut params = json!({
+        "format": "jpeg",
+        "quality": if document_preview { 60 } else { 85 },
+        "maxWidth": max_w,
+        "maxHeight": max_h,
+    });
+    if document_preview {
+        params["everyNthFrame"] = json!(2);
+    }
+    send_cdp(ws, "Page.startScreencast", params);
+}
+
+fn dispatch_mouse_move<S>(ws: &mut tungstenite::WebSocket<S>, x: f32, y: f32, mods: u32)
+where
+    S: std::io::Read + std::io::Write,
+{
+    send_cdp(
+        ws,
+        "Input.dispatchMouseEvent",
+        json!({"type": "mouseMoved", "x": x, "y": y, "modifiers": mods}),
+    );
+}
+
 fn send_cdp<S>(ws: &mut tungstenite::WebSocket<S>, method: &str, params: Value) -> u64
 where
     S: std::io::Read + std::io::Write,
@@ -414,6 +457,16 @@ enum PendingHistAction {
     Forward,
 }
 
+struct TabCleanup(u64, Arc<Mutex<EngineInner>>);
+
+impl Drop for TabCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.1.lock() {
+            guard.tabs.remove(&self.0);
+        }
+    }
+}
+
 fn run_tab_worker(
     tab_id: u64,
     mut sandbox: bool,
@@ -423,6 +476,7 @@ fn run_tab_worker(
     event_tx: mpsc::Sender<BrowserEvent>,
     waker: Option<Waker>,
 ) {
+    let _cleanup = TabCleanup(tab_id, Arc::clone(&inner));
     let (port, browser_ws) = match ensure_chromium(&inner) {
         Ok(x) => x,
         Err(e) => {
@@ -457,6 +511,7 @@ fn run_tab_worker(
     let mut cur_w: u32 = 800;
     let mut cur_h: u32 = 600;
     let mut cur_dpr: f32 = 1.0;
+    let mut cur_zoom: f32 = 1.0;
     let mut frame_seq: u64 = 1;
     let mut hist_reqs: HashMap<u64, PendingHistAction> = HashMap::new();
     let mut nav_reqs: HashMap<u64, String> = HashMap::new();
@@ -488,14 +543,19 @@ fn run_tab_worker(
         "Page.setDownloadBehavior",
         json!({"behavior": if sandbox { "deny" } else { "default" }}),
     );
-    send_cdp(
-        &mut ws,
-        "Page.startScreencast",
-        json!({"format": "jpeg", "quality": 85, "maxWidth": cur_w, "maxHeight": cur_h}),
-    );
+    start_screencast(&mut ws, cur_w, cur_h, sandbox);
+    let mut last_frame_push = Instant::now() - Duration::from_millis(500);
+    let mut last_move: Option<(f32, f32, u32)> = None;
 
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
+            if let BrowserCmd::MouseMove { x, y, mods } = cmd {
+                last_move = Some((x, y, mods));
+                continue;
+            }
+            if let Some((x, y, mods)) = last_move.take() {
+                dispatch_mouse_move(&mut ws, x, y, mods);
+            }
             match cmd {
                 BrowserCmd::Close => {
                     send_cdp(&mut ws, "Page.close", json!({}));
@@ -560,25 +620,12 @@ fn run_tab_worker(
                             }),
                         );
                         send_cdp(&mut ws, "Page.stopScreencast", json!({}));
-                        send_cdp(
-                            &mut ws,
-                            "Page.startScreencast",
-                            json!({
-                                "format": "jpeg",
-                                "quality": 85,
-                                "maxWidth": (cur_w as f32 * cur_dpr).round() as u32,
-                                "maxHeight": (cur_h as f32 * cur_dpr).round() as u32,
-                            }),
-                        );
+                        let max_w = (cur_w as f32 * cur_dpr).round() as u32;
+                        let max_h = (cur_h as f32 * cur_dpr).round() as u32;
+                        start_screencast(&mut ws, max_w, max_h, sandbox);
                     }
                 }
-                BrowserCmd::MouseMove { x, y, mods } => {
-                    send_cdp(
-                        &mut ws,
-                        "Input.dispatchMouseEvent",
-                        json!({"type": "mouseMoved", "x": x, "y": y, "modifiers": mods}),
-                    );
-                }
+                BrowserCmd::MouseMove { x, y, mods } => dispatch_mouse_move(&mut ws, x, y, mods),
                 BrowserCmd::MouseButton { x, y, button, down, clicks, mods } => {
                     let ty = if down { "mousePressed" } else { "mouseReleased" };
                     send_cdp(
@@ -654,6 +701,7 @@ fn run_tab_worker(
                 }
                 BrowserCmd::SetZoom(z) => {
                     let clamped = z.clamp(0.5, 2.0);
+                    cur_zoom = clamped;
                     send_cdp(
                         &mut ws,
                         "Runtime.evaluate",
@@ -661,6 +709,9 @@ fn run_tab_worker(
                     );
                 }
             }
+        }
+        if let Some((x, y, mods)) = last_move.take() {
+            dispatch_mouse_move(&mut ws, x, y, mods);
         }
 
         loop {
@@ -780,6 +831,10 @@ fn run_tab_worker(
                             if let Some(sid) = params.get("sessionId").and_then(Value::as_i64) {
                                 send_cdp(&mut ws, "Page.screencastFrameAck", json!({"sessionId": sid}));
                             }
+                            let since_ms = last_frame_push.elapsed().as_millis();
+                            if !push_screencast_frame(sandbox, since_ms) {
+                                continue;
+                            }
                             if let Some(b64) = params.get("data").and_then(Value::as_str)
                                 && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64)
                                 && let Ok(img) = image::load_from_memory(&raw)
@@ -800,6 +855,7 @@ fn run_tab_worker(
                                 let fid = frame_seq;
                                 frame_seq += 1;
                                 let _ = surface.push_bytes(frame, fid);
+                                last_frame_push = Instant::now();
                             }
                         }
                         "Page.frameStartedLoading" => {
@@ -819,6 +875,13 @@ fn run_tab_worker(
                             if is_top {
                                 if method == "Page.loadEventFired" {
                                     emit(&event_tx, &waker, BrowserEvent::Loading { tab_id, loading: false });
+                                }
+                                if (cur_zoom - 1.0).abs() > 0.01 && method != "Page.navigatedWithinDocument" {
+                                    send_cdp(
+                                        &mut ws,
+                                        "Runtime.evaluate",
+                                        json!({"expression": format!("document.documentElement.style.zoom = '{cur_zoom:.2}'")}),
+                                    );
                                 }
                                 if method != "Page.frameNavigated" || (nav_url != "about:blank" && !nav_url.is_empty()) {
                                     let id = send_cdp(&mut ws, "Page.getNavigationHistory", json!({}));
@@ -878,7 +941,18 @@ fn run_tab_worker(
                 {
                     break;
                 }
-                Err(_) => return,
+                Err(_) => {
+                    emit(&event_tx, &waker, BrowserEvent::Loading { tab_id, loading: false });
+                    emit(
+                        &event_tx,
+                        &waker,
+                        BrowserEvent::Error {
+                            tab_id,
+                            message: "Browser CDP connection closed".to_string(),
+                        },
+                    );
+                    return;
+                }
             }
         }
     }
@@ -941,7 +1015,13 @@ pub(crate) fn cdp_modifiers(mods: Mods) -> u32 {
 
 pub(crate) fn map_rune_key_to_cdp(ev: &KeyEvent) -> Option<(String, Option<String>)> {
     match &ev.key {
-        Key::Text(t) => Some((t.clone(), Some(t.clone()))),
+        Key::Text(t) => {
+            if (ev.mods.ctrl || ev.mods.cmd || ev.mods.alt) && !(ev.mods.ctrl && ev.mods.alt) {
+                Some((t.clone(), None))
+            } else {
+                Some((t.clone(), Some(t.clone())))
+            }
+        }
         Key::Enter => Some(("Enter".to_string(), Some("\r".to_string()))),
         Key::Backspace => Some(("Backspace".to_string(), None)),
         Key::Tab => Some(("Tab".to_string(), Some("\t".to_string()))),
@@ -972,6 +1052,14 @@ mod tests {
         if let Some(p) = found {
             assert!(p.is_file());
         }
+    }
+
+    #[test]
+    fn a_document_preview_does_not_upload_every_screencast_frame() {
+        assert!(!push_screencast_frame(true, 0));
+        assert!(!push_screencast_frame(true, 49));
+        assert!(push_screencast_frame(true, 50));
+        assert!(push_screencast_frame(false, 0));
     }
 
     #[test]

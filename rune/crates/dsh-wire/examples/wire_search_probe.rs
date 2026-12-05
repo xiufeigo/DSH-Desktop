@@ -36,7 +36,7 @@ fn main() {
             profile: None,
             boot_timeout: Duration::from_secs(90),
         },
-        &SpawnExtras { env: vec![], launcher_args: vec!["--patch", overlay.as_str()], args: vec![] },
+        &SpawnExtras { env: vec![], node_args: vec![], launcher_args: vec!["--patch", overlay.as_str()], args: vec![] },
     )
     .expect("spawn host");
     println!("host booted with --patch overlay, temp home {}", temp_home_str);

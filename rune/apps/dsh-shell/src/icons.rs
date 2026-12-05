@@ -114,6 +114,14 @@ pub static COMPARE_SPLIT: Icon = Icon::svg("dsh-compare-split", r#"<svg viewBox=
 pub static FULLSCREEN: Icon = Icon::svg("dsh-fullscreen", r#"<svg viewBox="0 0 16 16"><path d="M2.33154 9.40576V13.1685C2.3318 13.4444 2.55556 13.6685 2.83154 13.6685H6.49463V14.6685H2.83154C2.00328 14.6685 1.3318 13.9967 1.33154 13.1685V9.40576H2.33154ZM13.1685 1.33154C13.9964 1.33199 14.6683 2.00352 14.6685 2.83154V6.40576H13.6685V2.83154C13.6683 2.5558 13.4441 2.33199 13.1685 2.33154H9.49463V1.33154H13.1685Z" fill="currentColor"/><path d="M9.4292 6.57077L13.914 2.08594" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.57077 9.4292L2.08594 13.914" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
 pub static CODE: Icon = Icon::svg("dsh-code", r#"<svg viewBox="0 0 16 16"><path d="M6.27612 1.5L4.52612 14.5" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.4739 1.5L9.72388 14.5" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.39868 5.5H14.0681" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M1.93188 10.5H13.6013" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
 pub static SHIELD: Icon = Icon::svg("dsh-shield", r#"<svg viewBox="0 0 16 16"><path d="M6.80132 2.14853C7.70663 1.80917 8.70422 1.80919 9.60952 2.14859L14.1296 3.84317V7.11961C14.1296 11.6089 10.7615 13.5975 8.20543 14.5779C5.64931 13.5975 2.28052 11.6089 2.28052 7.11961V3.84317L6.80132 2.14853Z" stroke="currentColor" stroke-linejoin="round" stroke-width="1" stroke-linecap="round"/></svg>"#);
+/// 官方 PermissionIconReadOnlyRegular：盾内对勾。
+pub static PERM_READ: Icon = Icon::svg("dsh-perm-read", r#"<svg viewBox="0 0 16 16"><path d="M5.08545 8.13775L7.18455 10.2368C7.26636 10.3187 7.4003 10.3142 7.47649 10.2271L11.5148 5.61194" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.59624 2.14853C7.50155 1.80917 8.49914 1.80919 9.40444 2.14859L13.9245 3.84317V7.11961C13.9245 11.6089 10.5565 13.5975 8.00035 14.5779C5.44423 13.5975 2.07544 11.6089 2.07544 7.11961V3.84317L6.59624 2.14853Z" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/></svg>"#);
+/// 官方 PermissionIconWorkspaceWriteRegular：实心盾、两行字、笔尖。
+pub static PERM_WRITE: Icon = Icon::svg("dsh-perm-write", r#"<svg viewBox="0 0 16 16"><path d="M6.4209 1.68067C7.43922 1.299 8.56177 1.29898 9.58008 1.68067L14.0996 3.375C14.2946 3.44811 14.4236 3.63455 14.4238 3.84278V6.89063C14.1115 6.71853 13.7761 6.58312 13.4238 6.48926V4.18946L9.22852 2.61621C8.43657 2.31947 7.56341 2.31939 6.77148 2.61621L2.5752 4.18946V7.11914C2.5752 11.1796 5.52369 13.056 8 14.0391C8.27653 13.9293 8.55827 13.8067 8.8418 13.6729C9.07101 13.9468 9.33228 14.1929 9.62012 14.4053C9.12409 14.6579 8.63578 14.8696 8.17871 15.0449C8.0637 15.0889 7.93628 15.0889 7.82129 15.0449C5.22011 14.0472 1.5752 11.9381 1.5752 7.11914V3.84278C1.57541 3.63469 1.70463 3.44821 1.89941 3.375L6.4209 1.68067Z" fill="currentColor"/><path d="M5.26392 6.60339H10.7361" stroke="currentColor" stroke-width="1"/><path d="M5.26392 9.86902H8.32833" stroke="currentColor" stroke-width="1"/><path d="M10.0317 13.2229C10.263 13.3929 10.4943 13.563 10.7256 13.733C10.7932 13.6482 10.8608 13.5634 10.9284 13.4786C12.1455 11.9522 13.3626 10.4258 14.5798 8.89935C14.6474 8.81455 14.715 8.72975 14.7826 8.64495C14.4143 8.37419 14.046 8.10344 13.6777 7.83268C13.6169 7.92252 13.5562 8.01236 13.4954 8.10219C12.4016 9.71926 11.3078 11.3363 10.214 12.9534C10.1532 13.0432 10.0924 13.1331 10.0317 13.2229Z" fill="currentColor"/><path d="M12.6516 12.6696C12.6516 12.925 12.6516 13.1804 12.6516 13.4359C12.6952 13.4378 12.7387 13.4398 12.7823 13.4417C13.5663 13.4768 14.3504 13.5118 15.1345 13.5469C15.178 13.5488 15.2216 13.5508 15.2651 13.5527C15.2651 13.2194 15.2651 12.8861 15.2651 12.5527C15.2216 12.5547 15.178 12.5566 15.1345 12.5586C14.3504 12.5936 13.5663 12.6287 12.7823 12.6637C12.7387 12.6657 12.6952 12.6676 12.6516 12.6696Z" fill="currentColor"/></svg>"#);
+/// 官方 PermissionIconFullAccessRegular：盾内感叹号。
+pub static PERM_FULL: Icon = Icon::svg("dsh-perm-full", r#"<svg viewBox="0 0 16 16"><path d="M6.59624 2.14853C7.50155 1.80917 8.49914 1.80919 9.40444 2.14859L13.9245 3.84317V7.11961C13.9245 11.6089 10.5565 13.5975 8.00035 14.5779C5.44423 13.5975 2.07544 11.6089 2.07544 7.11961V3.84317L6.59624 2.14853Z" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/><path d="M8 4.39209V9.89209" stroke="currentColor" stroke-width="1" stroke-linecap="round"/><path d="M8 10.8081V11.8081" stroke="currentColor" stroke-width="1" stroke-linecap="round"/></svg>"#);
+/// 官方 PermissionIconAutoReviewRegular：盾内字母 A。
+pub static PERM_AUTO: Icon = Icon::svg("dsh-perm-auto", r#"<svg viewBox="0 0 16 16"><path d="M6.59624 2.14853C7.50155 1.80917 8.49914 1.80919 9.40444 2.14859L13.9245 3.84317V7.11961C13.9245 11.6089 10.5565 13.5975 8.00035 14.5779C5.44423 13.5975 2.07544 11.6089 2.07544 7.11961V3.84317L6.59624 2.14853Z" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/><path d="M5.75 10.15L8 4.95L10.25 10.15M6.43 8.59H9.57" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
 pub static WARNING_TRIANGLE: Icon = Icon::svg("dsh-warning-triangle", r#"<svg viewBox="0 0 16 16"><path d="M6.87 2.6a1.33 1.33 0 0 1 2.26 0l5.34 9.33A1.33 1.33 0 0 1 13.33 14H2.67a1.33 1.33 0 0 1-1.14-2.07Z" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 6v3m0 2.33h.01" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
 pub static QUESTION: Icon = Icon::svg("dsh-question", r#"<svg viewBox="0 0 16 16"><path d="M8 14.5C11.5899 14.5 14.5 11.5899 14.5 8C14.5 4.41015 11.5899 1.5 8 1.5C4.41015 1.5 1.5 4.41015 1.5 8C1.5 11.5899 4.41015 14.5 8 14.5Z" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.75 6.69646C5.75 6.29865 5.88196 5.90976 6.12919 5.57899C6.37643 5.24821 6.72783 4.99041 7.13896 4.83817C7.5501 4.68593 8.0025 4.6461 8.43895 4.72371C8.87541 4.80132 9.27632 4.99289 9.59099 5.27419C9.90566 5.55549 10.12 5.91388 10.2068 6.30406C10.2936 6.69423 10.249 7.09866 10.0787 7.4662C9.90843 7.83373 9.62004 8.14787 9.25003 8.36889C9.19476 8.4019 9.13803 8.43262 9.08004 8.46099C8.52566 8.73217 8 9.20817 8 9.82532" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 10.7416V11.7416" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
 pub static PLAN: Icon = Icon::svg("dsh-plan", r#"<svg viewBox="0 0 16 16"><path d="M4.9375 5.90295H11.0625" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.9375 9.02991H8.27841" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 1.32617C13.3039 1.32617 14 1.95171 14 2.77637V7.61328L13 8.68164V2.77637C13 2.55186 12.8007 2.32617 12.5 2.32617H3.5C3.1993 2.32617 3 2.55186 3 2.77637V13.2246C3.00044 13.4489 3.19963 13.6738 3.5 13.6738H8.32812L7.39258 14.6738H3.5C2.69637 14.6738 2.00042 14.0489 2 13.2246V2.77637C2 1.95171 2.69613 1.32617 3.5 1.32617H12.5Z" fill="currentColor"/><path d="M8.97212 14.3693C9.17511 14.5723 9.37811 14.7753 9.5811 14.9783C9.67012 14.8953 9.75914 14.8123 9.84815 14.7293C11.4505 13.2352 13.0528 11.7411 14.6551 10.247C14.7441 10.164 14.8331 10.081 14.9221 9.99803C14.5989 9.6748 14.2756 9.35157 13.9524 9.02834C13.8694 9.11736 13.7864 9.20637 13.7034 9.29539C12.2093 10.8977 10.7152 12.5 9.22113 14.1023C9.13813 14.1913 9.05513 14.2803 8.97212 14.3693Z" fill="currentColor"/><path d="M11.6323 13.7841C11.6323 14.0395 11.6323 14.295 11.6323 14.5504C11.6812 14.5523 11.7301 14.5543 11.779 14.5562C12.659 14.5913 13.539 14.6263 14.419 14.6614C14.4679 14.6633 14.5168 14.6653 14.5657 14.6672C14.5657 14.3339 14.5657 14.0006 14.5657 13.6672C14.5168 13.6692 14.4679 13.6711 14.419 13.6731C13.539 13.7081 12.659 13.7432 11.779 13.7783C11.7301 13.7802 11.6812 13.7821 11.6323 13.7841Z" fill="currentColor"/></svg>"#);
@@ -153,11 +161,131 @@ pub static KEYBOARD: Icon = Icon::svg("dsh-keyboard", r#"<svg viewBox="0 0 16 16
 pub static KEY: Icon = Icon::svg("dsh-key", r#"<svg viewBox="0 0 16 16"><circle cx="5.2" cy="10.2" r="2.7" stroke="currentColor" stroke-width="1"/><path d="M7.2 8.2L13.5 2M11 4.5L12.8 6.3M9.5 6L11 7.5" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
 pub static PACKAGE: Icon = Icon::svg("dsh-package", r#"<svg viewBox="0 0 16 16"><path d="M8 1.5L13.8 4.6V11.4L8 14.5L2.2 11.4V4.6L8 1.5Z" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/><path d="M2.4 4.8L8 7.8L13.6 4.8M8 7.8V14.3M5.1 3.2L10.9 6.2" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
 pub static POWER: Icon = Icon::svg("dsh-power", r#"<svg viewBox="0 0 16 16"><path d="M8 1.8V7.5" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/><path d="M4.5 3.6A5.5 5.5 0 1 0 11.5 3.6" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>"#);
+/// 官方 IconPaperPlaneOutlineMedium。
+pub static PAPER_PLANE: Icon = Icon::svg("dsh-paper-plane", r#"<svg viewBox="0 0 16 16"><path d="M4.74024 9.11029L1.82882 7.79865C1.75022 7.76323 1.75026 7.65161 1.82889 7.61626L12.9665 2.60943C13.0354 2.57846 13.1125 2.63213 13.1073 2.70749L12.3914 13.1388C12.3864 13.2117 12.3073 13.2548 12.2433 13.2194L6.12677 9.83657" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.44336 11.0825L6.2832 13.2843C6.22048 13.3482 6.11182 13.3038 6.11182 13.2143V9.86772C6.11182 9.84165 6.122 9.8166 6.1402 9.79793L12.972 2.78748" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
+/// 官方账号菜单 LogoutIcon。
+pub static LOGOUT: Icon = Icon::svg("dsh-logout", r#"<svg viewBox="0 0 16 16"><g transform="translate(1.168 1.214)"><path d="M3.9961 1.40039C3.37842 1.40039 2.96028 1.40039 2.63867 1.42871C2.32631 1.45627 2.17171 1.50666 2.06641 1.56543C1.85606 1.68288 1.68189 1.85605 1.56446 2.06641C1.50569 2.17173 1.45625 2.32627 1.42871 2.63867C1.40036 2.9603 1.39942 3.37827 1.39942 3.9961L1.39942 9.5752C1.39942 10.193 1.40036 10.611 1.42871 10.9326C1.45625 11.245 1.50569 11.3996 1.56445 11.5049C1.68188 11.7153 1.85605 11.8884 2.06641 12.0059C2.17171 12.0646 2.32631 12.115 2.63867 12.1426C2.96028 12.1709 3.37842 12.1709 3.9961 12.1709V13.5713C3.4033 13.5713 2.91297 13.5721 2.51563 13.5371C2.10906 13.5013 1.73277 13.4233 1.38379 13.2285C0.946838 12.9845 0.585697 12.6235 0.341799 12.1865C0.14725 11.8377 0.0700118 11.4621 0.0341815 11.0557C-0.000847399 10.6583 1.58129e-06 10.1681 1.85029e-06 9.5752L2.09416e-06 3.9961C1.83027e-06 3.40325 -0.000846367 2.91297 0.0341818 2.51563C0.0700164 2.10924 0.147239 1.73362 0.341799 1.38477C0.585703 0.947758 0.946825 0.586744 1.38379 0.342775C1.73277 0.148001 2.10906 0.0700381 2.51563 0.0341813C2.91297 -0.000823893 3.40331 1.37805e-06 3.9961 1.71712e-06L3.9961 1.40039Z" fill="currentColor"/><path d="M13.6426 6.51953C13.6705 6.6957 13.6705 6.8756 13.6426 7.05176C13.5902 7.38188 13.4302 7.64112 13.2539 7.86035C13.0857 8.06937 12.8546 8.29971 12.6006 8.55371L9.3086 11.8447L8.31836 10.8545L11.6104 7.56348C11.637 7.53681 11.6628 7.51104 11.6875 7.48633H3.74317V6.08594H11.6885C11.6635 6.06088 11.6374 6.03487 11.6104 6.00781L8.31836 2.7168L9.3086 1.72656L12.6006 5.01758C12.8547 5.27169 13.0857 5.50185 13.2539 5.71094C13.4303 5.93018 13.5902 6.18939 13.6426 6.51953Z" fill="currentColor"/></g></svg>"#);
 pub static HISTORY: Icon = Icon::svg("dsh-history", r#"<svg viewBox="0 0 16 16"><path d="M2.2 8A5.8 5.8 0 1 0 4 3.9L2 5.6M2 2.2V5.6H5.4" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 4.8V8.2L10.3 9.7" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
 pub static HOME_DIR: Icon = Icon::svg("dsh-home-dir", r#"<svg viewBox="0 0 16 16"><path d="M2 7.2L8 2.2L14 7.2V13.2C14 13.65 13.65 14 13.2 14H2.8C2.35 14 2 13.65 2 13.2V7.2Z" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/><path d="M6.2 14V9.5H9.8V14" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/></svg>"#);
 pub static EYE: Icon = Icon::svg("dsh-eye", r#"<svg viewBox="0 0 16 16"><path d="M1.5 8C2.9 5 5.2 3.5 8 3.5C10.8 3.5 13.1 5 14.5 8C13.1 11 10.8 12.5 8 12.5C5.2 12.5 2.9 11 1.5 8Z" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/><circle cx="8" cy="8" r="1.8" stroke="currentColor" stroke-width="1"/></svg>"#);
 
-/// PNG 字节缓存为 rune::Pixels（如 /open-in-app/icon/<id> 图标）。
+const FILE_BODY: &str = "M8.48924 28H19.5108C21.6479 28 22.7165 28 23.5594 27.6509C24.6833 27.1853 25.5762 26.2924 26.0417 25.1685C26.3909 24.3256 26.3909 23.257 26.3909 21.1199V8.79443C26.3909 8.32877 26.3909 8.09593 26.3471 7.87507C26.2887 7.58058 26.173 7.30042 26.0067 7.05048C25.882 6.86303 25.7177 6.69799 25.3893 6.36792L20.0611 1.01354C19.7304 0.681235 19.5651 0.515081 19.3769 0.38885C19.126 0.220541 18.8443 0.103463 18.5481 0.0443412C18.3259 0 18.0915 0 17.6226 0H8.48924C6.35209 0 5.28351 0 4.4406 0.349145C3.31672 0.814671 2.4238 1.70759 1.95828 2.83147C1.60913 3.67438 1.60913 4.74296 1.60913 6.88011V21.1199C1.60913 23.257 1.60913 24.3256 1.95828 25.1685C2.4238 26.2924 3.31672 27.1853 4.4406 27.6509C5.28351 28 6.35209 28 8.48924 28Z";
+const FILE_FOLD: &str = "M26.3909 7.37445L19.0525 0V3.77445C19.0525 4.89271 19.0525 5.45184 19.2352 5.89289C19.4788 6.48096 19.946 6.94818 20.5341 7.19176C20.9751 7.37445 21.5342 7.37445 22.6525 7.37445H26.3909Z";
+
+fn bake_file(name: &'static str, inner: String) -> Icon {
+    let svg = format!(r#"<svg viewBox="0 0 28 28" fill="none">{inner}</svg>"#);
+    let leaked: &'static str = Box::leak(svg.into_boxed_str());
+    Icon::svg(name, leaked)
+}
+
+fn file_page(color: &str, mark: &str, transform: &str) -> String {
+    let group = if transform.is_empty() {
+        format!(r##"<g fill='white'>{mark}</g>"##)
+    } else {
+        format!(r##"<g fill='white' transform="{transform}">{mark}</g>"##)
+    };
+    format!(
+        r##"<path d="{FILE_BODY}" fill="{color}"/><path d="{FILE_FOLD}" fill='white' fill-opacity="0.7"/>{group}"##
+    )
+}
+
+const MARK_LARGE: &str = "translate(14 16) scale(1.22) translate(-14 -16)";
+const MARK_SMALL: &str = "translate(14 16) scale(1.12) translate(-14 -16)";
+
+static FILE_MARKDOWN: OnceLock<Icon> = OnceLock::new();
+static FILE_SHEET: OnceLock<Icon> = OnceLock::new();
+static FILE_WORD: OnceLock<Icon> = OnceLock::new();
+static FILE_PDF: OnceLock<Icon> = OnceLock::new();
+static FILE_SLIDES: OnceLock<Icon> = OnceLock::new();
+static FILE_PICTURE: OnceLock<Icon> = OnceLock::new();
+static FILE_CODE: OnceLock<Icon> = OnceLock::new();
+static FILE_GENERIC: OnceLock<Icon> = OnceLock::new();
+
+/// 官方 FileTypeIcon。颜色是设计平台的静态色，不跟着 currentColor 走。
+pub fn file_type_glyph(kind: &str) -> &'static Icon {
+    match kind {
+        "markdown" => FILE_MARKDOWN.get_or_init(|| {
+            bake_file(
+                "dsh-file-md",
+                file_page(
+                    "#4176E6",
+                    r##"<path d="M8.7588 19.5V14.6H9.8998L11.9298 17.932H11.3278L13.3018 14.6H14.4428L14.4568 19.5H13.1828L13.1688 16.539H13.3858L11.9088 19.017H11.2928L9.7738 16.539H10.0398V19.5H8.7588ZM15.4375 19.5V14.6H17.7545C18.2958 14.6 18.7718 14.7003 19.1825 14.901C19.5932 15.1017 19.9128 15.384 20.1415 15.748C20.3748 16.112 20.4915 16.546 20.4915 17.05C20.4915 17.5493 20.3748 17.9833 20.1415 18.352C19.9128 18.716 19.5932 18.9983 19.1825 19.199C18.7718 19.3997 18.2958 19.5 17.7545 19.5H15.4375ZM16.8235 18.394H17.6985C17.9785 18.394 18.2212 18.3427 18.4265 18.24C18.6365 18.1327 18.7998 17.9787 18.9165 17.778C19.0332 17.5727 19.0915 17.33 19.0915 17.05C19.0915 16.7653 19.0332 16.5227 18.9165 16.322C18.7998 16.1213 18.6365 15.9697 18.4265 15.867C18.2212 15.7597 17.9785 15.706 17.6985 15.706H16.8235V18.394Z" fill='white'/>"##,
+                    MARK_LARGE,
+                ),
+            )
+        }),
+        "excel" => FILE_SHEET.get_or_init(|| {
+            bake_file(
+                "dsh-file-sheet",
+                file_page(
+                    "#22C55E",
+                    r##"<path d="M14 11.5H11.4C10.5599 11.5 10.1399 11.5 9.81901 11.6635C9.53677 11.8073 9.3073 12.0368 9.16349 12.319C9 12.6399 9 13.0599 9 13.9V16.5M14 11.5H16.6C17.4401 11.5 17.8601 11.5 18.181 11.6635C18.4632 11.8073 18.6927 12.0368 18.8365 12.319C19 12.6399 19 13.0599 19 13.9V16.5M14 11.5V21.5M14 21.5H16.6C17.4401 21.5 17.8601 21.5 18.181 21.3365C18.4632 21.1927 18.6927 20.9632 18.8365 20.681C19 20.3601 19 19.9401 19 19.1V16.5M14 21.5H11.4C10.5599 21.5 10.1399 21.5 9.81901 21.3365C9.53677 21.1927 9.3073 20.9632 9.16349 20.681C9 20.3601 9 19.9401 9 19.1V16.5M19 16.5H9" stroke='white' stroke-width="1.2" fill="none"/>"##,
+                    "",
+                ),
+            )
+        }),
+        "word" => FILE_WORD.get_or_init(|| {
+            bake_file(
+                "dsh-file-word",
+                file_page(
+                    "#5686FE",
+                    r##"<path d="M10.5118 20.5L8.24179 13.5H10.2818L12.1918 19.56H11.1618L13.1718 13.5H14.9918L16.8918 19.56H15.9018L17.8718 13.5H19.7618L17.4918 20.5H15.3718L13.7518 15.35H14.3218L12.6318 20.5H10.5118Z" fill='white'/>"##,
+                    MARK_LARGE,
+                ),
+            )
+        }),
+        "pdf" => FILE_PDF.get_or_init(|| {
+            bake_file(
+                "dsh-file-pdf",
+                file_page(
+                    "#EC1313",
+                    r##"<path d="M6.80616 19.5V14.6H9.04616C9.49416 14.6 9.87916 14.6723 10.2012 14.817C10.5278 14.9617 10.7798 15.1717 10.9572 15.447C11.1345 15.7177 11.2232 16.0397 11.2232 16.413C11.2232 16.7817 11.1345 17.1013 10.9572 17.372C10.7798 17.6427 10.5278 17.8527 10.2012 18.002C9.87916 18.1467 9.49416 18.219 9.04616 18.219H7.57616L8.19216 17.617V19.5H6.80616ZM8.19216 17.764L7.57616 17.127H8.96216C9.2515 17.127 9.46616 17.064 9.60616 16.938C9.75083 16.812 9.82316 16.637 9.82316 16.413C9.82316 16.1843 9.75083 16.007 9.60616 15.881C9.46616 15.755 9.2515 15.692 8.96216 15.692H7.57616L8.19216 15.055V17.764ZM11.8989 19.5V14.6H14.2159C14.7573 14.6 15.2333 14.7003 15.6439 14.901C16.0546 15.1017 16.3743 15.384 16.6029 15.748C16.8363 16.112 16.9529 16.546 16.9529 17.05C16.9529 17.5493 16.8363 17.9833 16.6029 18.352C16.3743 18.716 16.0546 18.9983 15.6439 19.199C15.2333 19.3997 14.7573 19.5 14.2159 19.5H11.8989ZM13.2849 18.394H14.1599C14.4399 18.394 14.6826 18.3427 14.8879 18.24C15.0979 18.1327 15.2613 17.9787 15.3779 17.778C15.4946 17.5727 15.5529 17.33 15.5529 17.05C15.5529 16.7653 15.4946 16.5227 15.3779 16.322C15.2613 16.1213 15.0979 15.9697 14.8879 15.867C14.6826 15.7597 14.4399 15.706 14.1599 15.706H13.2849V18.394ZM17.6821 19.5V14.6H21.5251V15.671H19.0681V19.5H17.6821ZM18.9701 17.82V16.749H21.2311V17.82H18.9701Z" fill='white'/>"##,
+                    MARK_LARGE,
+                ),
+            )
+        }),
+        "ppt" => FILE_SLIDES.get_or_init(|| {
+            bake_file(
+                "dsh-file-ppt",
+                file_page(
+                    "#F59E0B",
+                    r#"<path d="M11.0132 20.5V13.5H14.2132C14.8532 13.5 15.4032 13.6033 15.8632 13.81C16.3299 14.0167 16.6899 14.3167 16.9432 14.71C17.1966 15.0967 17.3232 15.5567 17.3232 16.09C17.3232 16.6167 17.1966 17.0733 16.9432 17.46C16.6899 17.8467 16.3299 18.1467 15.8632 18.36C15.4032 18.5667 14.8532 18.67 14.2132 18.67H12.1132L12.9932 17.81V20.5H11.0132ZM12.9932 18.02L12.1132 17.11H14.0932C14.5066 17.11 14.8132 17.02 15.0132 16.84C15.2199 16.66 15.3232 16.41 15.3232 16.09C15.3232 15.7633 15.2199 15.51 15.0132 15.33C14.8132 15.15 14.5066 15.06 14.0932 15.06H12.1132L12.9932 14.15V18.02Z" fill='white'/>"#,
+                    MARK_LARGE,
+                ),
+            )
+        }),
+        "image" => FILE_PICTURE.get_or_init(|| {
+            bake_file(
+                "dsh-file-image",
+                file_page(
+                    "#8B76F6",
+                    r#"<path d="M10.4212 15.9204C10.5756 15.6558 10.9579 15.6558 11.1123 15.9204L13.6493 20.2696C13.8048 20.5362 13.6125 20.8711 13.3037 20.8711H8.22974C7.92102 20.8711 7.72868 20.5362 7.88423 20.2696L10.4212 15.9204Z" fill='white'/><path d="M15.4981 13.186C15.6505 12.9117 16.0451 12.9117 16.1975 13.186L20.1368 20.2769C20.2849 20.5435 20.0922 20.8711 19.7872 20.8711H11.9084C11.6034 20.8711 11.4107 20.5435 11.5588 20.2769L15.4981 13.186Z" fill='white'/><path d="M11.8603 11.3997C11.8603 12.286 11.1418 13.0045 10.2555 13.0045C9.36924 13.0045 8.65076 12.286 8.65076 11.3997C8.65076 10.5134 9.36924 9.79492 10.2555 9.79492C11.1418 9.79492 11.8603 10.5134 11.8603 11.3997Z" fill='white'/>"#,
+                    MARK_SMALL,
+                ),
+            )
+        }),
+        "code" => FILE_CODE.get_or_init(|| {
+            bake_file(
+                "dsh-file-code",
+                file_page(
+                    "#4176E6",
+                    r#"<path d="M10.0053 13.126L7.0236 16.3788C6.96052 16.4476 6.96052 16.5532 7.0236 16.622L10.0053 19.8748" stroke='white' stroke-width="1.35" fill="none"/><path d="M17.9941 13.126L20.9759 16.3788C21.039 16.4476 21.039 16.5532 20.9759 16.622L17.9941 19.8748" stroke='white' stroke-width="1.35" fill="none"/><path d="M15.2652 12.957L12.7344 20.0433" stroke='white' stroke-width="1.35" fill="none"/>"#,
+                    "",
+                ),
+            )
+        }),
+        _ => FILE_GENERIC.get_or_init(|| {
+            bake_file(
+                "dsh-file-generic",
+                format!(
+                    r#"<path d="{FILE_BODY}" fill="{body}"/><path d="{FILE_FOLD}" fill="{fold}"/>"#,
+                    body = "#CFD3D6",
+                    fold = "#A2A4A6",
+                ),
+            )
+        }),
+    }
+}
 pub fn cached_png_icon(key: &str, png: &[u8]) -> Option<rune::Pixels> {
     static CACHE: OnceLock<Mutex<HashMap<String, rune::Pixels>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -169,6 +297,13 @@ pub fn cached_png_icon(key: &str, png: &[u8]) -> Option<rune::Pixels> {
     p.set(img.width(), img.height(), img.into_raw());
     cache.lock().unwrap().insert(key.to_string(), p.clone());
     Some(p)
+}
+
+/// `data:image/...;base64,` 应用图标。解不出来就当没有图标。
+pub fn cached_data_url_icon(key: &str, data_url: &str) -> Option<rune::Pixels> {
+    let b64 = data_url.split_once(";base64,")?.1;
+    let bytes = crate::base64_decode(b64)?;
+    cached_png_icon(key, &bytes)
 }
 
 /// /open-in-app 支持应用的展示名称（dsh-client-ui-open-in-app 词典全集，按 locale 本地化）。

@@ -32,12 +32,18 @@
 //!   hasMore = 页下界 > 0。翻更老页：beforeSeq = 已加载最老 seq，返回与窗口严格相接、
 //!   无重叠。实证样例：deny 会话 26 条，ts=25 bq=14 mm=1 → seqs [11,12,13] hasMore=true。
 //! - follow 请求的 request 同样可以带 maxMessages/turnWindow 控制 opening 快照页大小
-//!   （实证 mm=2 → snapshot 仅 [16..25] hasMore=true）；本 shell 不传（默认全量小会话，
-//!   hasMore 自然为 true 时再分页）。
+//!   （实证 mm=2 → snapshot 仅 [16..25] hasMore=true）。省略时 host 默认只留 50 条
+//!   message，长回合会从中间切开，用户原话和 turn/start 都不在页里。opening 与翻页
+//!   都传官方 HISTORY_PAGE_OPTIONS：maxMessages 500、minMessages 50、minTurns 2。
 
 use dsh_host::{HostProcess, SpawnExtras, SpawnOptions};
-use dsh_wire::{Mux, StreamKind, authenticate, http as wire_http, rpc};
+use dsh_wire::{Mux, StreamKind, authenticate, http as wire_http, rpc, rpc_with_timeout};
 use serde_json::{Value, json};
+
+fn rpc_long(port: u16, cookie: &str, endpoint: &str, payload: Value) -> dsh_wire::Result<Value> {
+    rpc_with_timeout(port, cookie, endpoint, payload, std::time::Duration::from_secs(90))
+}
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -58,12 +64,79 @@ pub const DSH_BIN: &str =
 pub const DESKTOP_BOOT_JS: &str =
     "C:/sensorsdata/main/program/DSH-Desktop/scripts/boot-desktop-profile.mjs";
 
+/// 产物 app 目录（`<payload>/app`，内含 `node_modules` 与 `boot-desktop-profile.mjs`）。
+///
+/// 发现顺序：`DSH_PAYLOAD_APP_DIR`（显式，dev/验证用）→ exe 同级 `app/`（`pack-rune.mjs`
+/// 的发布布局）。产物树带裁剪闭包、zod hoist 与 installation resolution cache；实测同一
+/// desktop profile 下后端 ready 比 repo 开发树快约 2.1s，所以它优先于 repo 树。
+fn payload_app_dir() -> Option<std::path::PathBuf> {
+    if let Ok(raw) = std::env::var("DSH_PAYLOAD_APP_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let dir = std::path::PathBuf::from(trimmed);
+            if dir.is_dir() {
+                return Some(dir);
+            }
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.join("app");
+    dir.is_dir().then_some(dir)
+}
+
+fn payload_dsh_bin(app_dir: &std::path::Path) -> std::path::PathBuf {
+    app_dir
+        .join("node_modules")
+        .join("@deepseek-ai")
+        .join("dsh")
+        .join("lib")
+        .join("bin.js")
+}
+
+fn payload_desktop_boot_js(app_dir: &std::path::Path) -> std::path::PathBuf {
+    app_dir.join("boot-desktop-profile.mjs")
+}
+
+fn payload_node_exe(app_dir: &std::path::Path) -> std::path::PathBuf {
+    app_dir.join("..").join("node").join(if cfg!(windows) {
+        "node.exe"
+    } else {
+        "bin/node"
+    })
+}
+
+/// desktop boot 入口解析顺序：显式 `DSH_DESKTOP_BOOT_JS` → 产物内置入口 → repo 脚本。
+fn resolve_desktop_boot_js_with(
+    env_override: Option<&str>,
+    payload_boot: Option<&str>,
+    repo_boot: &str,
+) -> String {
+    if let Some(p) = env_override.map(str::trim).filter(|s| !s.is_empty())
+        && std::path::Path::new(p).is_file()
+    {
+        return p.to_string();
+    }
+    if let Some(p) = payload_boot.map(str::trim).filter(|s| !s.is_empty())
+        && std::path::Path::new(p).is_file()
+    {
+        return p.to_string();
+    }
+    repo_boot.to_string()
+}
+
+/// dsh bin 解析顺序：显式 `DSH_BIN_JS` → 产物树 → repo 开发树 → 全局 npm → repo 常量兜底。
 fn resolve_dsh_bin_with(
     env_override: Option<&str>,
+    payload_bin: Option<&str>,
     repo_bin: &str,
     appdata: Option<&str>,
 ) -> String {
     if let Some(p) = env_override.map(str::trim).filter(|s| !s.is_empty())
+        && std::path::Path::new(p).is_file()
+    {
+        return p.to_string();
+    }
+    if let Some(p) = payload_bin.map(str::trim).filter(|s| !s.is_empty())
         && std::path::Path::new(p).is_file()
     {
         return p.to_string();
@@ -89,25 +162,17 @@ fn resolve_dsh_bin_with(
 pub(crate) fn resolve_dsh_bin() -> String {
     let env_override = std::env::var("DSH_BIN_JS").ok();
     let appdata = std::env::var("APPDATA").ok();
-    let resolved = resolve_dsh_bin_with(env_override.as_deref(), DSH_BIN, appdata.as_deref());
-    if std::path::Path::new(&resolved).is_file() {
-        return resolved;
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let bundled = dir
-            .join("app")
-            .join("node_modules")
-            .join("@deepseek-ai")
-            .join("dsh")
-            .join("lib")
-            .join("bin.js");
-        if bundled.is_file() {
-            return bundled.to_string_lossy().replace('\\', "/");
-        }
-    }
-    resolved
+    // 产物优先：exe 同级 app/ 或 DSH_PAYLOAD_APP_DIR 指向的那棵树。
+    let payload_bin = payload_app_dir()
+        .map(|dir| payload_dsh_bin(&dir))
+        .filter(|path| path.is_file())
+        .map(|path| path.to_string_lossy().replace('\\', "/"));
+    resolve_dsh_bin_with(
+        env_override.as_deref(),
+        payload_bin.as_deref(),
+        DSH_BIN,
+        appdata.as_deref(),
+    )
 }
 
 fn resolve_node_exe() -> String {
@@ -115,6 +180,13 @@ fn resolve_node_exe() -> String {
         && std::path::Path::new(&p).is_file()
     {
         return p;
+    }
+    // 产物自带的 node 与产物树配套（`<payload>/app` + `<payload>/node`）。
+    if let Some(dir) = payload_app_dir() {
+        let bundled = payload_node_exe(&dir);
+        if bundled.is_file() {
+            return bundled.to_string_lossy().into_owned();
+        }
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -159,19 +231,23 @@ pub(crate) fn resolve_spawn_plan() -> (String, String) {
         .map(|h| h.join("profiles").join("desktop").join("package.json").is_file())
         .unwrap_or(false);
     let boot_js_env = std::env::var("DSH_DESKTOP_BOOT_JS").ok();
-    let boot_js = boot_js_env
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DESKTOP_BOOT_JS);
-    let boot_js_exists = std::path::Path::new(boot_js).is_file();
+    let payload_boot = payload_app_dir()
+        .map(|dir| payload_desktop_boot_js(&dir))
+        .filter(|path| path.is_file())
+        .map(|path| path.to_string_lossy().replace('\\', "/"));
+    let boot_js = resolve_desktop_boot_js_with(
+        boot_js_env.as_deref(),
+        payload_boot.as_deref(),
+        DESKTOP_BOOT_JS,
+    );
+    let boot_js_exists = std::path::Path::new(&boot_js).is_file();
     let dsh_bin = resolve_dsh_bin();
     resolve_spawn_plan_with(
         env_profile.as_deref(),
         desktop_pkg_exists,
         boot_js_exists,
         &dsh_bin,
-        boot_js,
+        &boot_js,
     )
 }
 
@@ -191,22 +267,42 @@ pub(crate) fn extract_stream_error(v: &Value, max_len: usize) -> String {
 
 /// host spawn 参数单源：首次 boot 与崩溃重生共用。
 fn spawn_host() -> std::io::Result<HostProcess> {
+    #[cfg(target_os = "android")]
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "android client does not spawn a node host",
+        ));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
     // 全文搜索启用：host 部署默认 `openAt: never`（cordis.patch.yml 实证——
     // 搜索是 opt-in），启用路径是官方文档化的 `--patch` overlay 机制。
     // 按 web 部署自己的 restatement 形状：`:memory:` + `first-search`——
     // 首次搜索才 import node:sqlite，Node 22 启动保持安静；launcher_args
     // 只作用于我们 spawn 的 host 进程，不侵入用户共享的 profile 配置。
-    let overlay = std::env::temp_dir().join("dsh-shell-search-patch.yml");
+    let overlay = std::env::temp_dir().join("dsh-shell-host-patch.yml");
     let yaml = concat!(
-        "# dsh-shell 生成：启用全文会话搜索（host 默认 openAt:never 是 opt-out）\n",
+        "# dsh-shell 生成：启用全文会话搜索 + 运行期调优（上游源码不动）\n",
         "# 形状照 web 部署 restatement——:memory: + first-search（cordis.patch.yml 文档实证）\n",
+        "# overlay 语义：条目级合并、config 整块替换——必填字段必须原样重述，否则 host 拒绝启动。\n",
         "- id: session-query-sqlite\n",
         "  config:\n",
         "    path: ':memory:'\n",
         "    openAt: first-search\n",
+        "    # 冷会话 follow 复用的已准备 observation 数（默认 5）。本机实测 5→32：\n",
+        "    # 6 个大会话轮转时 follow 冷开 81ms→47ms、二次 80ms→44ms。\n",
+        "    preparedSessionCacheSize: 32\n",
+        "    # 批量冷读并发（默认 4）；list 热读约 -9%。\n",
+        "    persistedReadConcurrency: 8\n",
+        "- id: session-persistence-jsonl\n",
+        "  config:\n",
+        "    root: !!js dshHomePath('sessions')\n",
+        "    # 列表 header/stat 并发上限（默认 3）。\n",
+        "    listConcurrency: 16\n",
     );
     if let Err(e) = std::fs::write(&overlay, yaml) {
-        eprintln!("[dsh-shell] search patch overlay 写入失败（搜索将不可用）: {e}");
+        eprintln!("[dsh-shell] host patch overlay 写入失败（搜索与调优配置不生效）: {e}");
     }
     let overlay_str = overlay.to_string_lossy().replace('\\', "/");
     let (bin_js, profile_name) = resolve_spawn_plan();
@@ -221,11 +317,14 @@ fn spawn_host() -> std::io::Result<HostProcess> {
         },
         &SpawnExtras {
             env: Vec::new(),
+            // cordis-plugin-loader 的 fast path；本机实测启动约 -50ms（Tauri/CLI 路径早已加）。
+            node_args: vec!["--expose-internals"],
             // 同步消费：spawn_ext 返回前 launcher_args 已用完，局部借用生命周期足够。
             launcher_args: vec!["--patch", overlay_str.as_str()],
             args: Vec::new(),
         },
     )
+    }
 }
 
 /// modelCatalog 的一组（provider 维度）模型。serde 全字段解析实证见 wire-facts。
@@ -427,6 +526,7 @@ pub enum Cmd {
     /// 回答 waterfall：value 是 outcome 的返回值——审批用词汇表字符串
     ///（"allowed-once"/"rejected"），user-questions 用 `{"answers":[…]}` 对象。
     AnswerWaterfall { event_id: String, value: Value },
+    RejectWaterfall { event_id: String, name: String, code: String, message: String },
     /// 翻更老一页历史：through_seq = follow opening 的固定 cursor（cut），
     /// before_seq = 已加载最老 seq（排他——页覆盖严格更老的事件）。
     LoadOlder { session_id: String, through_seq: i64, before_seq: i64 },
@@ -452,7 +552,7 @@ pub enum Cmd {
     AccountSignOut,
     FetchPluginsAll,
     FetchPluginTabsData,
-    FetchMeterQuota { provider: String, model: String },
+    FetchMeterQuota { provider: String, model: String, force: bool },
     MeterSaveSetup { family: String, cookie: String },
     MeterStartLogin { family: String },
     MeterCancelLogin { family: String },
@@ -480,14 +580,18 @@ pub enum Cmd {
     FetchSchedules,
     FetchScheduleHistory { session_id: String, id: String, limit: u32, before: Option<String>, append: bool },
     UpdateSchedule {
-        session_id: String,
         id: String,
-        expected: Value,
+        expected_updated_at: Option<String>,
         title: Option<String>,
         prompt: Option<String>,
-        change: Option<Value>,
+        timing: Option<Value>,
+        active: Option<bool>,
     },
-    DeleteSchedule { session_id: String, id: String },
+    DeleteSchedule {
+        id: String,
+        expected_updated_at: Option<String>,
+    },
+    RunScheduleNow { id: String },
     ClearInactiveSchedules,
     DirPickerList { path: Option<String> },
     DirPickerPreview { path: String },
@@ -499,7 +603,18 @@ pub enum Cmd {
     CheckRunningAccountTasks,
     RefreshCatalog,
     SetLocale(String),
+    /// UI 提交一条已解析的直连或 FRP 链接。网络线程持有套接字，把 cookie 写回事件。
+    Connect(dsh_wire::Link),
     Shutdown,
+}
+
+/// 壳持有的远程会话。Ready 里的 origin 是 `scheme://host:port`，cookie 是握手拿到的那一张。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Session {
+    Idle,
+    Opening,
+    Ready { origin: String, cookie: String },
+    Failed { message: String },
 }
 
 /// net → UI 事件。
@@ -527,6 +642,8 @@ fn parse_workspace(v: &Value) -> Option<WorkspaceInfo> {
 }
 
 pub enum NetEvent {
+    /// 远程会话相位。网络线程在握手结束后写入 cookie。
+    Session(Session),
     /// job/list roster 整集替换（空 vec = 无任务——条带隐藏信号）。
     JobsRoster { jobs: Vec<JobInfo> },
     /// fileReferences/list 响应：query 回显防过期（快速键入时乱序帧丢弃）。
@@ -596,6 +713,7 @@ pub enum NetEvent {
     SearchResults { query: String, result: Result<(Vec<(String, String)>, bool), String> },
     Sessions(Vec<SessionInfo>),
     SessionCreated(String),
+    CreateSessionFailed(String),
     FollowItem { session_id: String, value: Value },
     /// session_id 保留 wire 对称性（handler 抑制流噪声后不读——语义锚留档）。
     #[allow(dead_code)]
@@ -679,9 +797,12 @@ pub enum NetEvent {
         ok: bool,
         message: String,
     },
+    SettingsDocumentChanged,
     PluginOpDone { message: Result<String, String> },
+    PluginToggleDone { is_bundle: bool, target: String, message: Result<String, String> },
+    PluginBundleUpdated { name: String, message: Result<String, String> },
     PluginInspected(Result<Value, String>),
-    PluginInstallFinished(Result<Value, String>),
+    PluginInstallFinished { request_id: String, result: Result<Value, String> },
     PluginManagerChanged,
     BundleDetailLoaded { name: String, result: Result<Option<String>, String> },
     BundleVersionsLoaded { name: String, result: Result<BundleVersionsDto, String> },
@@ -1056,17 +1177,68 @@ fn answer_waterfall(port: u16, cookie: &str, client_id: &str, event_id: &str, va
         .map_err(|e| format!("$events/result: {e}"))
 }
 
+fn reject_waterfall(
+    port: u16,
+    cookie: &str,
+    client_id: &str,
+    event_id: &str,
+    name: &str,
+    code: &str,
+    message: &str,
+) -> Result<(), String> {
+    let payload = json!({"args":{
+        "clientId": client_id,
+        "eventId": event_id,
+        "outcome": {
+            "kind": "rejected",
+            "error": {
+                "name": name,
+                "message": message,
+                "code": code,
+            }
+        },
+    }});
+    eprintln!("[dsh-shell] waterfall: rejecting eventId={event_id} code={code}");
+    rpc(port, cookie, "$events/result", payload)
+        .map(|v| eprintln!("[dsh-shell] waterfall: rejection accepted, response {}", preview(&v, 160)))
+        .map_err(|e| format!("$events/result: {e}"))
+}
+
+/// 官方 `HISTORY_PAGE_OPTIONS`：最多 500 条 message，凑满 50 条且见到 2 个
+/// turn/start 后才在回合边界收页。只有一个长回合时不会中途截断。
+fn history_page_window() -> Value {
+    let mut min_messages = 50u64;
+    let mut min_turns = 2u64;
+    // `DSH_SHELL_HISTORY_WINDOW=<minMessages>,<minTurns>` 覆盖两个下限（maxMessages 保持 500）。
+    // 实测 20,1：开场快照 2.14MB→0.54MB、host 冷开 47ms→21ms；代价是开场只留最后一个回合，
+    // 更早历史靠 session/page 翻页取。默认保持官方 50,2。
+    if let Ok(raw) = std::env::var("DSH_SHELL_HISTORY_WINDOW") {
+        let mut parts = raw.split(',').map(|s| s.trim().parse::<u64>().ok());
+        if let (Some(Some(mm)), Some(Some(mt))) = (parts.next(), parts.next())
+            && mm > 0
+            && mm <= 500
+            && mt > 0
+        {
+            min_messages = mm;
+            min_turns = mt;
+        }
+    }
+    json!({
+        "maxMessages": 500,
+        "turnWindow": {"minMessages": min_messages, "minTurns": min_turns},
+    })
+}
+
 /// session/page：翻更老一页。through_seq 固定（follow opening 的 cursor），
-/// before_seq 排他（页 = seq < before_seq）。页大小对齐官方 web 客户端的
-/// HISTORY_PAGE_OPTIONS 缩小版：maxMessages 50、turnWindow{minMessages:20,minTurns:1}
-/// ——message 组对齐，边界不断组（host 语义：满足双下限后在 turn 边界收页）。
+/// before_seq 排他（页 = seq < before_seq）。页窗口与 opening 快照相同。
 fn load_page(port: u16, cookie: &str, session_id: &str, through_seq: i64, before_seq: i64) -> Result<(Vec<Value>, bool), String> {
+    let window = history_page_window();
     let payload = json!({"args":{"request":{
         "address": {"kind": "session", "sessionId": session_id},
         "throughSeq": through_seq,
         "beforeSeq": before_seq,
-        "maxMessages": 50,
-        "turnWindow": {"minMessages": 20, "minTurns": 1},
+        "maxMessages": window["maxMessages"],
+        "turnWindow": window["turnWindow"],
     }}});
     let v = rpc(port, cookie, "session/page", payload).map_err(|e| format!("session/page: {e}"))?;
     let records = v.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1074,9 +1246,8 @@ fn load_page(port: u16, cookie: &str, session_id: &str, through_seq: i64, before
     Ok((records, has_more))
 }
 
-/// session/follow 开流 payload。`DSH_SHELL_PAGE_MM=<n>` 测试钩子：给 request 注入
-/// maxMessages+turnWindow，强制 opening 快照分页（实证 host 接受——mm=2 时长会话
-/// snapshot 只带末尾一页 hasMore=true），用于小规模会话上端到端验证翻页链路。
+/// session/follow 开流 payload。默认带官方整轮窗口。`DSH_SHELL_PAGE_MM=<n>`
+/// 测试钩子改成 maxMessages=n、minTurns=1，用来在小会话上验证翻页。
 fn follow_request_payload(session_id: &str, parent_id: Option<&str>) -> Value {
     // subagent 子会话寻址（schema 实证）：kind:"subagent" + 父子双 id + mode。
     // mode 用 "unknown"——客户端不知子会话续命性，host 侧按实际模式解析；
@@ -1088,9 +1259,13 @@ fn follow_request_payload(session_id: &str, parent_id: Option<&str>) -> Value {
         }),
         _ => json!({"kind": "session", "sessionId": session_id}),
     };
+    let window = history_page_window();
     let mut request = json!({"address": address, "assistantStream": true});
+    request["maxMessages"] = window["maxMessages"].clone();
+    request["turnWindow"] = window["turnWindow"].clone();
     if let Ok(mm) = std::env::var("DSH_SHELL_PAGE_MM")
         && let Ok(n) = mm.parse::<u64>()
+        && n > 0
     {
         request["maxMessages"] = json!(n);
         request["turnWindow"] = json!({"minMessages": n, "minTurns": 1});
@@ -1683,6 +1858,44 @@ fn dispatch_bg(job: impl FnOnce() + Send + 'static) {
                     }
                 });
         }
+        tx
+    });
+    let _ = tx.send(Box::new(job));
+}
+
+/// 单线程 FIFO 后台队列：保证设置读写、凭据更新与列表查询在后台线程严格按发起顺序执行，
+/// 既不阻塞网络主循环，又不破坏同命名空间写入/读取的先后顺序。
+/// 点击触发的 unary HTTP。单线程是为了保住原来在网络线程上的先后顺序
+/// （置顶再取消、先建会话再发消息）。网络线程只负责把任务放进来。
+fn dispatch_ui(job: impl FnOnce() + Send + 'static) {
+    use std::sync::{OnceLock, mpsc};
+    type Task = Box<dyn FnOnce() + Send>;
+    static UI_TX: OnceLock<mpsc::Sender<Task>> = OnceLock::new();
+    let tx = UI_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Task>();
+        let _ = std::thread::Builder::new().name("dsh-ui-rpc".to_string()).spawn(move || {
+            while let Ok(task) = rx.recv() {
+                task();
+            }
+        });
+        tx
+    });
+    let _ = tx.send(Box::new(job));
+}
+
+fn dispatch_settings(job: impl FnOnce() + Send + 'static) {
+    use std::sync::{OnceLock, mpsc};
+    type Task = Box<dyn FnOnce() + Send>;
+    static SETTINGS_TX: OnceLock<mpsc::Sender<Task>> = OnceLock::new();
+    let tx = SETTINGS_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Task>();
+        let _ = std::thread::Builder::new()
+            .name("dsh-settings-rpc".to_string())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    task();
+                }
+            });
         tx
     });
     let _ = tx.send(Box::new(job));
@@ -2399,7 +2612,8 @@ pub(crate) fn parse_terminal_frame_item(inner: &Value) -> Option<TerminalFrameKi
 
 fn export_session_zip(port: u16, cookie: &str, session_id: &str, dest_path: &str) -> Result<String, String> {
     let path = format!("/api/session.export?sessionId={}&includeDescendants=true", url_encode(session_id));
-    let resp = wire_http::get(port, &path, Some(cookie)).map_err(|e| format!("session.export: {e}"))?;
+    let resp = wire_http::get_timeout(port, &path, Some(cookie), Duration::from_secs(90))
+        .map_err(|e| format!("session.export: {e}"))?;
     if resp.status != 200 {
         return Err(format!("export HTTP {}: {}", resp.status, resp.text_lossy()));
     }
@@ -2515,6 +2729,7 @@ pub struct BundleInfoDto {
     pub removable: bool,
     pub update: Option<String>,
     pub availability: Option<String>,
+    pub install_target: Option<String>,
     pub read_only_reason: Option<String>,
     pub error_code: Option<String>,
     pub error_diagnostic: Option<String>,
@@ -2632,6 +2847,7 @@ pub struct MarketSearchResultDto {
     pub total: usize,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DesktopProfilePluginDto {
     pub name: String,
@@ -2712,6 +2928,7 @@ pub(crate) fn scan_desktop_profile_extra_bundles() -> Vec<DesktopProfilePluginDt
                 || raw_spec.starts_with("http://")
                 || raw_spec.starts_with("https://")
                 || raw_spec.starts_with("file:")
+                || raw_spec.starts_with("link:")
             {
                 raw_spec.to_string()
             } else {
@@ -2722,25 +2939,27 @@ pub(crate) fn scan_desktop_profile_extra_bundles() -> Vec<DesktopProfilePluginDt
             }
         }
     }
-    if let Some(bundles) = pkg
+    let listed_bundles: std::collections::HashSet<String> = pkg
         .get("dsh")
         .and_then(|d| d.get("profile"))
         .and_then(|p| p.get("bundles"))
         .and_then(Value::as_array)
-    {
-        for item in bundles {
-            if let Some(name) = item.as_str()
-                && !BUILTIN.contains(&name)
-                && seen.insert(name.to_string())
-            {
-                specs.push((name.to_string(), name.to_string()));
-            }
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    for name in &listed_bundles {
+        if !BUILTIN.contains(&name.as_str()) && seen.insert(name.clone()) {
+            specs.push((name.clone(), name.clone()));
         }
     }
 
     specs
         .into_iter()
-        .map(|(name, spec)| {
+        .filter_map(|(name, spec)| {
             let mut title = name
                 .strip_prefix("@deepseek-ai/")
                 .unwrap_or(&name)
@@ -2749,6 +2968,7 @@ pub(crate) fn scan_desktop_profile_extra_bundles() -> Vec<DesktopProfilePluginDt
                 .to_string();
             let mut description = String::new();
             let mut has_client_ui = false;
+            let mut has_dsh_meta = listed_bundles.contains(&name);
             let mod_pkg = desktop_dir.join("node_modules").join(&name).join("package.json");
             if let Ok(m_raw) = std::fs::read_to_string(mod_pkg)
                 && let Ok(m_json) = serde_json::from_str::<Value>(&m_raw)
@@ -2757,6 +2977,7 @@ pub(crate) fn scan_desktop_profile_extra_bundles() -> Vec<DesktopProfilePluginDt
                     description = d.trim().to_string();
                 }
                 if let Some(dsh_meta) = m_json.get("dsh") {
+                    has_dsh_meta = true;
                     has_client_ui = dsh_meta.get("client").is_some();
                     if let Some(t) = dsh_meta.get("title").and_then(Value::as_str)
                         && !t.trim().is_empty()
@@ -2770,7 +2991,10 @@ pub(crate) fn scan_desktop_profile_extra_bundles() -> Vec<DesktopProfilePluginDt
                     title = dn.trim().to_string();
                 }
             }
-            DesktopProfilePluginDto { name, spec, title, description, has_client_ui }
+            if !has_dsh_meta {
+                return None;
+            }
+            Some(DesktopProfilePluginDto { name, spec, title, description, has_client_ui })
         })
         .collect()
 }
@@ -2831,11 +3055,15 @@ pub(crate) fn parse_meter_quota_value(v: &Value) -> Option<MeterQuotaDto> {
     })
 }
 
-fn fetch_meter_quota(port: u16, cookie: &str, provider: &str, model: &str) -> Option<MeterQuotaDto> {
+fn fetch_meter_quota(port: u16, cookie: &str, provider: &str, model: &str, force: bool) -> Option<MeterQuotaDto> {
+    if cookie.trim().is_empty() {
+        return None;
+    }
     let path = format!(
-        "/plugins/dsh-meter/quota?provider={}&model={}",
+        "/plugins/dsh-meter/quota?provider={}&model={}{}",
         percent_encode_component(provider),
         percent_encode_component(model),
+        if force { "&force=1" } else { "" },
     );
     let resp = wire_http::get(port, &path, Some(cookie)).ok()?;
     if resp.status != 200 {
@@ -2912,6 +3140,9 @@ pub struct ScheduleEntryDto {
     pub time_zone: String,
     pub weekdays: Vec<u8>,
     pub expression: String,
+    pub rrule: String,
+    pub target_kind: String,
+    pub updated_at: Option<String>,
     pub last_delivery: Option<ScheduleDeliveryDto>,
     pub raw_record: Value,
 }
@@ -3084,6 +3315,7 @@ pub(crate) fn derive_key_ref(provider: &str) -> String {
     format!("{base}_API_KEY")
 }
 
+#[cfg(test)]
 pub(crate) fn strip_schedule_expected_fields(expected: &Value) -> Value {
     let Some(obj) = expected.as_object() else {
         return expected.clone();
@@ -3367,6 +3599,11 @@ fn fetch_plugin_bundles(port: u16, cookie: &str, locale: &str) -> Result<Vec<Bun
                 removable: b.get("removable").and_then(Value::as_bool).unwrap_or(false),
                 update: b.get("update").and_then(Value::as_str).map(str::to_string),
                 availability: b.get("availability").and_then(Value::as_str).map(str::to_string),
+                install_target: b
+                    .get("installTarget")
+                    .and_then(|t| t.get("spec"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 read_only_reason: b.get("readOnlyReason").and_then(Value::as_str).map(str::to_string),
                 error_code: err_obj.and_then(|e| e.get("code")).and_then(Value::as_str).map(str::to_string),
                 error_diagnostic: err_obj.and_then(|e| e.get("diagnostic")).and_then(Value::as_str).map(str::to_string),
@@ -3693,7 +3930,19 @@ pub fn parse_schedule_catalog(v: &Value) -> Vec<ScheduleEntryDto> {
     arr.iter()
         .filter_map(|it| {
             let id = it.get("id").and_then(Value::as_str)?.to_string();
-            let session_id = it.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string();
+            let target_kind = it
+                .get("target")
+                .and_then(|t| t.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("session")
+                .to_string();
+            let session_id = it
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .or_else(|| it.get("target").and_then(|t| t.get("sessionId")).and_then(Value::as_str))
+                .or_else(|| it.get("lastDelivery").and_then(|d| d.get("targetSessionId")).and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
             let kind = it.get("kind").and_then(Value::as_str).unwrap_or("after").to_string();
             let title = it.get("title").and_then(Value::as_str).unwrap_or("").to_string();
             let prompt = it.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
@@ -3718,6 +3967,9 @@ pub fn parse_schedule_catalog(v: &Value) -> Vec<ScheduleEntryDto> {
                 time_zone: it.get("timeZone").and_then(Value::as_str).unwrap_or("").to_string(),
                 weekdays,
                 expression: it.get("expression").and_then(Value::as_str).unwrap_or("").to_string(),
+                rrule: it.get("rrule").and_then(Value::as_str).unwrap_or("").to_string(),
+                target_kind,
+                updated_at: it.get("updatedAt").and_then(Value::as_str).map(str::to_string),
                 last_delivery: it.get("lastDelivery").and_then(parse_delivery),
                 raw_record: it.clone(),
             })
@@ -4043,12 +4295,291 @@ fn turn_end_kind(inner: &Value) -> Option<String> {
     }
 }
 
+static NET_THREAD: std::sync::Mutex<Option<std::thread::Thread>> = std::sync::Mutex::new(None);
+
+fn bind_net_thread() {
+    if let Ok(mut slot) = NET_THREAD.lock() {
+        *slot = Some(std::thread::current());
+    }
+}
+
+pub(crate) fn wake_net() {
+    if let Ok(slot) = NET_THREAD.lock()
+        && let Some(thread) = slot.as_ref()
+    {
+        thread.unpark();
+    }
+}
+
+fn send_cmd(tx: &mpsc::Sender<Cmd>, cmd: Cmd) {
+    let _ = tx.send(cmd);
+    wake_net();
+}
+
+struct BootSession {
+    port: u16,
+    cookie: String,
+    origin: dsh_wire::Origin,
+    web_url: String,
+    host_attached: bool,
+}
+
+fn prepare_session(
+    ui: &mpsc::Sender<NetEvent>,
+    waker: &rune::Waker,
+    cmd: &mpsc::Receiver<Cmd>,
+    host: &SharedHost,
+    smoke: bool,
+    capture: &mut Option<std::fs::File>,
+    t_boot: Instant,
+) -> Option<BootSession> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (host, smoke, capture, t_boot);
+        prepare_android(ui, waker, cmd)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = cmd;
+        prepare_desktop(ui, waker, host, smoke, capture, t_boot)
+    }
+}
+
+#[cfg(target_os = "android")]
+fn adopt_connected_link(
+    link: &dsh_wire::Link,
+    port: &mut u16,
+    cookie: &mut String,
+    mux_conn: &mut MuxConn,
+    follow_session: &mut Option<String>,
+    follow_parent: &mut Option<String>,
+    client_id: &mut String,
+    ui: &mpsc::Sender<NetEvent>,
+    waker: &rune::Waker,
+    host: &SharedHost,
+) {
+    send(ui, waker, NetEvent::Session(Session::Opening));
+    match open_link(link) {
+        Ok(boot) => {
+            *port = boot.port;
+            *cookie = boot.cookie.clone();
+            dsh_wire::install_dial(&boot.origin);
+            *follow_session = None;
+            *follow_parent = None;
+            client_id.clear();
+            *mux_conn = MuxConn::Dead { attempt: 0, next_attempt: Instant::now() };
+            send(
+                ui,
+                waker,
+                NetEvent::Session(Session::Ready {
+                    origin: boot.origin.authority(),
+                    cookie: boot.cookie,
+                }),
+            );
+            send(
+                ui,
+                waker,
+                NetEvent::Booted { port: *port, host: Arc::clone(host), web_url: boot.web_url },
+            );
+            let port_now = *port;
+            let cookie_bg = cookie.clone();
+            let ui_bg = ui.clone();
+            let waker_bg = waker.clone();
+            std::thread::spawn(move || match list_sessions(port_now, &cookie_bg) {
+                Ok(list) => send(&ui_bg, &waker_bg, NetEvent::Sessions(list)),
+                Err(e) => send(&ui_bg, &waker_bg, NetEvent::Error(e)),
+            });
+        }
+        Err(message) => send(ui, waker, NetEvent::Session(Session::Failed { message })),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn prepare_android(ui: &mpsc::Sender<NetEvent>, waker: &rune::Waker, cmd: &mpsc::Receiver<Cmd>) -> Option<BootSession> {
+    loop {
+        match cmd.recv_timeout(Duration::from_millis(200)) {
+            Ok(Cmd::Shutdown) => return None,
+            Ok(Cmd::Connect(link)) => {
+                send(ui, waker, NetEvent::Session(Session::Opening));
+                match open_link(&link) {
+                    Ok(boot) => {
+                        send(
+                            ui,
+                            waker,
+                            NetEvent::Session(Session::Ready {
+                                origin: boot.origin.authority(),
+                                cookie: boot.cookie.clone(),
+                            }),
+                        );
+                        return Some(boot);
+                    }
+                    Err(message) => send(ui, waker, NetEvent::Session(Session::Failed { message })),
+                }
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn open_link(link: &dsh_wire::Link) -> Result<BootSession, String> {
+    match link {
+        dsh_wire::Link::Direct { origin, token } => {
+            let cookie = dsh_wire::authenticate_origin(origin, token).map_err(|e| e.to_string())?;
+            let web_url = format!("{}/?token={token}", origin.authority());
+            Ok(BootSession {
+                port: origin.port,
+                cookie,
+                origin: origin.clone(),
+                web_url,
+                host_attached: true,
+            })
+        }
+        dsh_wire::Link::Frp { secret, bind_port, fingerprint, .. } => {
+            let toml = dsh_wire::render_visitor_toml(link)?;
+            let _ = write_visitor_toml(&toml);
+            let Some(bin) = dsh_wire::frpc_binary() else {
+                return Err("隧道程序缺失（tunnel binary is missing），配置已保存".into());
+            };
+            let path = write_visitor_toml(&toml).ok_or_else(|| "无法写入 frpc 配置".to_string())?;
+            let child = std::process::Command::new(bin)
+                .arg("-c")
+                .arg(&path)
+                .spawn()
+                .map_err(|e| format!("frpc: {e}"))?;
+            keep_frpc(child);
+            let pin = dsh_wire::optional_pin(fingerprint.as_deref())?;
+            let origin = dsh_wire::Origin {
+                host: "127.0.0.1".into(),
+                port: *bind_port,
+                tls: true,
+                pin,
+            };
+            let mut last = "gateway login failed".to_string();
+            for _ in 0..20 {
+                match dsh_wire::gateway_login(&origin, secret, "android") {
+                    Ok(cookie) => {
+                        let web_url = origin.authority();
+                        return Ok(BootSession {
+                            port: origin.port,
+                            cookie,
+                            origin,
+                            web_url,
+                            host_attached: true,
+                        });
+                    }
+                    Err(e) => last = e.to_string(),
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(last)
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn write_visitor_toml(toml: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join("dsh-android");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("frpc-visitor.toml");
+    std::fs::write(&path, toml).ok()?;
+    Some(path)
+}
+
+#[cfg(target_os = "android")]
+fn keep_frpc(child: std::process::Child) {
+    static SLOT: Mutex<Option<std::process::Child>> = Mutex::new(None);
+    let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut old) = slot.take() {
+        let _ = old.kill();
+        let _ = old.wait();
+    }
+    *slot = Some(child);
+}
+
+#[cfg(not(target_os = "android"))]
+fn prepare_desktop(
+    ui: &mpsc::Sender<NetEvent>,
+    waker: &rune::Waker,
+    host: &SharedHost,
+    smoke: bool,
+    capture: &mut Option<std::fs::File>,
+    t_boot: Instant,
+) -> Option<BootSession> {
+    let attached_url = if !smoke {
+        std::env::var("DSH_HOST_URL").ok().filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    let (port, token, host_attached) = if let Some((ap, at)) = attached_url.as_deref().and_then(dsh_host::parse_banner) {
+        eprintln!("[dsh-shell] lifecycle: host-attached port={ap} host_boot_ms=0");
+        (ap, at, true)
+    } else {
+        eprintln!("[dsh-shell] net: spawning host (real home)…");
+        let booted = match spawn_host() {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("[dsh-shell] net: host boot FAILED: {e}");
+                send(ui, waker, NetEvent::Session(Session::Failed { message: e.to_string() }));
+                send(ui, waker, NetEvent::BootFailed(format!("{e}")));
+                if smoke {
+                    smoke_exit(host, capture, 3, "host boot failed");
+                }
+                return None;
+            }
+        };
+        let port = booted.port;
+        let token = booted.token.clone();
+        let pid = booted.pid();
+        if let Ok(mut g) = host.lock() {
+            *g = Some(booted);
+        }
+        eprintln!(
+            "[dsh-shell] lifecycle: host-ready port={port} pid={pid} host_boot_ms={}",
+            t_boot.elapsed().as_millis()
+        );
+        (port, token, false)
+    };
+
+    let t_auth = Instant::now();
+    let cookie = match authenticate(port, &token) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[dsh-shell] net: auth FAILED: {e}");
+            send(ui, waker, NetEvent::Session(Session::Failed { message: e.to_string() }));
+            send(ui, waker, NetEvent::BootFailed(format!("auth: {e}")));
+            if smoke {
+                smoke_exit(host, capture, 3, "auth failed");
+            }
+            return None;
+        }
+    };
+    eprintln!(
+        "[dsh-shell] lifecycle: auth-ok auth_ms={} total_ms={}",
+        t_auth.elapsed().as_millis(),
+        t_boot.elapsed().as_millis()
+    );
+    let origin = dsh_wire::Origin::loopback(port);
+    send(
+        ui,
+        waker,
+        NetEvent::Session(Session::Ready { origin: origin.authority(), cookie: cookie.clone() }),
+    );
+    let web_url = format!("http://127.0.0.1:{port}/?token={token}");
+    Some(BootSession { port, cookie, origin, web_url, host_attached })
+}
+
 pub fn run(
     ui: mpsc::Sender<NetEvent>,
+    cmd_tx: mpsc::Sender<Cmd>,
     cmd: mpsc::Receiver<Cmd>,
     waker: rune::Waker,
     smoke: bool,
 ) {
+    bind_net_thread();
+    dsh_wire::mux::set_frame_wake(wake_net);
     // smoke 硬性超时：DSH_SHELL_SMOKE_TIMEOUT 秒（默认 120），从 net 启动计时，
     // 覆盖 boot 卡死、turn 永不结束、follow 流静默等一切「不出结果」形态。
     let smoke_deadline = smoke.then(|| {
@@ -4081,61 +4612,15 @@ pub fn run(
 
     let t_boot = Instant::now();
     let host: SharedHost = Arc::new(Mutex::new(None));
-    let attached_url = if !smoke {
-        std::env::var("DSH_HOST_URL").ok().filter(|s| !s.trim().is_empty())
-    } else {
-        None
+    let Some(boot) = prepare_session(&ui, &waker, &cmd, &host, smoke, &mut capture, t_boot) else {
+        return;
     };
-    let (mut port, token, host_attached) = if let Some((ap, at)) = attached_url.as_deref().and_then(dsh_host::parse_banner) {
-        eprintln!("[dsh-shell] lifecycle: host-attached port={ap} host_boot_ms=0");
-        (ap, at, true)
-    } else {
-        eprintln!("[dsh-shell] net: spawning host (real home)…");
-        let booted = match spawn_host() {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("[dsh-shell] net: host boot FAILED: {e}");
-                send(&ui, &waker, NetEvent::BootFailed(format!("{e}")));
-                if smoke {
-                    smoke_exit(&host, &mut capture, 3, "host boot failed");
-                }
-                return;
-            }
-        };
-        let port = booted.port;
-        let token = booted.token.clone();
-        let pid = booted.pid();
-        if let Ok(mut g) = host.lock() {
-            *g = Some(booted);
-        }
-        eprintln!(
-            "[dsh-shell] lifecycle: host-ready port={port} pid={pid} host_boot_ms={}",
-            t_boot.elapsed().as_millis()
-        );
-        (port, token, false)
-    };
-
-    let t_auth = Instant::now();
-    let mut cookie = match authenticate(port, &token) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("[dsh-shell] net: auth FAILED: {e}");
-            send(&ui, &waker, NetEvent::BootFailed(format!("auth: {e}")));
-            if smoke {
-                smoke_exit(&host, &mut capture, 3, "auth failed");
-            }
-            return;
-        }
-    };
-    eprintln!(
-        "[dsh-shell] lifecycle: auth-ok auth_ms={} total_ms={}",
-        t_auth.elapsed().as_millis(),
-        t_boot.elapsed().as_millis()
-    );
-
-    // web GUI 表面 URL（browser-auth token 实证：无 token 一律 401，见 dsh-gui startup.rs）——
-    // React 兼容层按需打开的唯一入口；host 重生后 port/token 双变，必须随事件更新。
-    let web_url = format!("http://127.0.0.1:{port}/?token={token}");
+    let mut port = boot.port;
+    let mut cookie = boot.cookie;
+    let host_attached = boot.host_attached;
+    dsh_wire::install_dial(&boot.origin);
+    // web GUI 表面 URL。远程 origin 用握手得到的 authority，桌面仍是 127.0.0.1。
+    let web_url = boot.web_url;
     send(&ui, &waker, NetEvent::Booted { port, host: Arc::clone(&host), web_url });
 
     // 启动元数据 6 路并发拉取：与 Mux::connect 重叠执行，消除串行 RPC 瀑布延迟。
@@ -4198,40 +4683,46 @@ pub fn run(
     }
 
     let t_mux = Instant::now();
-    let mux = match Mux::connect(port, &cookie) {
-        Ok(m) => m,
+    let mut mux_conn = match Mux::connect(port, &cookie) {
+        Ok(mux) => {
+            let events_sid = mux.open_stream("$events", dsh_wire::mux::events_payload());
+            let workspace_sid = mux.open_stream("workspace/follow", json!({"args":{}}));
+            eprintln!(
+                "[dsh-shell] lifecycle: mux-ready $events={events_sid} workspace={workspace_sid} mux_ms={} total_ms={}",
+                t_mux.elapsed().as_millis(),
+                t_boot.elapsed().as_millis()
+            );
+            send(&ui, &waker, NetEvent::MuxReady);
+            MuxConn::Live(Live {
+                mux,
+                events_sid,
+                workspace_sid,
+                follow_sid: None,
+                jobs_sid: None,
+                job_follow_sid: None,
+                file_watch_sids: std::collections::HashMap::new(),
+                terminal_attach_streams: std::collections::HashMap::new(),
+                terminal_attach_seq: std::collections::HashMap::new(),
+                terminal_max_input_bytes: std::collections::HashMap::new(),
+                terminal_retain_sids: std::collections::HashMap::new(),
+                subagent_follow_sids: std::collections::HashMap::new(),
+            })
+        }
         Err(e) => {
             eprintln!("[dsh-shell] net: mux connect FAILED: {e}");
             send(&ui, &waker, NetEvent::Error(format!("mux: {e}")));
             if smoke {
                 smoke_exit(&host, &mut capture, 3, "mux connect failed");
             }
-            return;
+            if cfg!(target_os = "android") {
+                // 认证已经成功，HTTP 仍可用。实时通道失败留在会话里，换主机从设置走。
+                MuxConn::Dead { attempt: 1, next_attempt: Instant::now() + Duration::from_secs(30) }
+            } else {
+                return;
+            }
         }
     };
-    let events_sid = mux.open_stream("$events", dsh_wire::mux::events_payload());
-    let workspace_sid = mux.open_stream("workspace/follow", json!({"args":{}}));
-    eprintln!(
-        "[dsh-shell] lifecycle: mux-ready $events={events_sid} workspace={workspace_sid} mux_ms={} total_ms={}",
-        t_mux.elapsed().as_millis(),
-        t_boot.elapsed().as_millis()
-    );
     let _ = host_attached;
-    send(&ui, &waker, NetEvent::MuxReady);
-    let mut mux_conn = MuxConn::Live(Live {
-        mux,
-        events_sid,
-        workspace_sid,
-        follow_sid: None,
-        jobs_sid: None,
-        job_follow_sid: None,
-        file_watch_sids: std::collections::HashMap::new(),
-        terminal_attach_streams: std::collections::HashMap::new(),
-        terminal_attach_seq: std::collections::HashMap::new(),
-        terminal_max_input_bytes: std::collections::HashMap::new(),
-        terminal_retain_sids: std::collections::HashMap::new(),
-        subagent_follow_sids: std::collections::HashMap::new(),
-    });
 
     // 期望状态：要 follow 的会话。跨连接存活——mux 死亡时流句柄作废，重连后按期望重开。
     let mut follow_session: Option<String> = None;
@@ -4396,6 +4887,12 @@ pub fn run(
         }
     }
 
+    // workspace 注册表镜像（baseline 全集 + upsert/remove/order 增量维护）——
+    // 必须跨主循环持久保留，任何变化即全集上行（Pinned/Archived 同范式：消费端零 diff 逻辑）。
+    let mut ws_items: Vec<WorkspaceInfo> = Vec::new();
+    let account_signin_gen = Arc::new(AtomicU64::new(0));
+    let meter_login_gen = Arc::new(AtomicU64::new(0));
+
     loop {
         // smoke 硬超时：每圈检查（recv 100ms / dead 50ms 节拍保证粒度足够）。
         if let Some(deadline) = smoke_deadline
@@ -4408,8 +4905,15 @@ pub fn run(
             && last_at.elapsed() >= Duration::from_secs(180)
         {
             *last_at = Instant::now();
-            let q = fetch_meter_quota(port, &cookie, mp, mm);
-            send(&ui, &waker, NetEvent::MeterQuota(q));
+            let mp_bg = mp.clone();
+            let mm_bg = mm.clone();
+            let cookie_bg = cookie.clone();
+            let ui_bg = ui.clone();
+            let waker_bg = waker.clone();
+            dispatch_bg(move || {
+                let q = fetch_meter_quota(port, &cookie_bg, &mp_bg, &mm_bg, false);
+                send(&ui_bg, &waker_bg, NetEvent::MeterQuota(q));
+            });
         }
 
         // smoke cancel 到期：发出中断（幂等——turn 若恰好先完结，idle cancel 也无害，
@@ -4469,9 +4973,20 @@ pub fn run(
             // 重生链路：reap 尸体 → 重 spawn（新 port/token）→ 重认证 → 更新
             // port/cookie ——之后 mux 重连走同一条路径，会话数据由 host 落盘保住。
             let host_dead = host.lock().ok().map(|mut g| g.as_mut().is_some_and(|h| !h.is_alive())).unwrap_or(false);
-            if host_dead || force_respawn {
+            if (host_dead || force_respawn) && !cfg!(target_os = "android") {
                 force_respawn = false;
                 eprintln!("[dsh-shell] host: respawning (dead={host_dead})");
+                if let Ok(mut g) = host.lock()
+                    && let Some(h) = g.as_mut()
+                {
+                    let code = h.exit_status().ok().flatten().and_then(|s| s.code());
+                    let tail = h.stderr_tail(30);
+                    if tail.trim().is_empty() {
+                        eprintln!("[dsh-shell] host: exited code={code:?} (stderr empty)");
+                    } else {
+                        eprintln!("[dsh-shell] host: exited code={code:?}\n{tail}");
+                    }
+                }
                 send(&ui, &waker, NetEvent::HostRestarting);
                 kill_shared_host(&host); // reap 尸体（幂等原语）
                 match spawn_host() {
@@ -4540,13 +5055,16 @@ pub fn run(
                     mux_conn = MuxConn::Live(live);
                     client_id.clear();
                     send(&ui, &waker, NetEvent::MuxReady);
-                    match query_catalog(port, &cookie) {
-                        Ok(c) => send(&ui, &waker, NetEvent::ModelCatalog(c)),
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || match query_catalog(port, &cookie_bg) {
+                        Ok(c) => send(&ui_bg, &waker_bg, NetEvent::ModelCatalog(c)),
                         Err(e) => {
                             eprintln!("[dsh-shell] catalog: requery FAILED: {e}");
-                            send(&ui, &waker, NetEvent::ModelCatalogError(e));
+                            send(&ui_bg, &waker_bg, NetEvent::ModelCatalogError(e));
                         }
-                    }
+                    });
                 }
                 Err(e) => {
                     let attempt = attempt + 1;
@@ -4561,34 +5079,42 @@ pub fn run(
         // 重同步后快照自然包含断连期间的全部进展）。
         while let Ok(c) = cmd.try_recv() {
             match c {
-                Cmd::RefreshSessions => match list_sessions(port, &cookie) {
-                    Ok(list) => {
-                        eprintln!("[dsh-shell] lifecycle: sessions-listed count={}", list.len());
-                        send(&ui, &waker, NetEvent::Sessions(list));
-                    }
-                    Err(e) => send(&ui, &waker, NetEvent::Error(e)),
-                },
-                Cmd::CreateSession { cwd } => match create_session(port, &cookie, if cwd.trim().is_empty() { None } else { Some(cwd.as_str()) }) {
-                    Ok(id) => {
-                        if let MuxConn::Live(live) = &mut mux_conn {
-                            open_follow(live, &id, None);
+                Cmd::RefreshSessions => {
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || match list_sessions(port, &cookie_bg) {
+                        Ok(list) => {
+                            eprintln!("[dsh-shell] lifecycle: sessions-listed count={}", list.len());
+                            send(&ui_bg, &waker_bg, NetEvent::Sessions(list));
                         }
-                        follow_session = Some(id.clone());
-                        // DSH_SHELL_MODEL=provider/model：新会话创建后切模型（实证流程用
-                        // stepfun/step-5-preview；不设则沿用 host/profile 默认）。
-                        if let Ok(spec) = std::env::var("DSH_SHELL_MODEL")
-                            && let Some((provider, model)) = spec.split_once('/')
-                            && !provider.is_empty() && !model.is_empty()
-                        {
-                            match select_model(port, &cookie, &id, provider, model, None) {
-                                Ok(()) => eprintln!("[dsh-shell] net: model selected {spec} on {id}"),
-                                Err(e) => eprintln!("[dsh-shell] net: selectModel FAILED: {e}"),
+                        Err(e) => send(&ui_bg, &waker_bg, NetEvent::Error(e)),
+                    });
+                }
+                Cmd::CreateSession { cwd } => {
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let cmd_bg = cmd_tx.clone();
+                    dispatch_ui(move || match create_session(port, &cookie_bg, if cwd.trim().is_empty() { None } else { Some(cwd.as_str()) }) {
+                        Ok(id) => {
+                            // DSH_SHELL_MODEL=provider/model：新会话创建后切模型（实证流程用
+                            // stepfun/step-5-preview；不设则沿用 host/profile 默认）。
+                            if let Ok(spec) = std::env::var("DSH_SHELL_MODEL")
+                                && let Some((provider, model)) = spec.split_once('/')
+                                && !provider.is_empty() && !model.is_empty()
+                            {
+                                match select_model(port, &cookie_bg, &id, provider, model, None) {
+                                    Ok(()) => eprintln!("[dsh-shell] net: model selected {spec} on {id}"),
+                                    Err(e) => eprintln!("[dsh-shell] net: selectModel FAILED: {e}"),
+                                }
                             }
+                            send_cmd(&cmd_bg, Cmd::Follow { id: id.clone(), parent_id: None });
+                            send(&ui_bg, &waker_bg, NetEvent::SessionCreated(id));
                         }
-                        send(&ui, &waker, NetEvent::SessionCreated(id));
-                    }
-                    Err(e) => send(&ui, &waker, NetEvent::Error(e)),
-                },
+                        Err(e) => send(&ui_bg, &waker_bg, NetEvent::CreateSessionFailed(e)),
+                    });
+                }
                 Cmd::Follow { id, parent_id } => {
                     if follow_session.as_deref() != Some(id.as_str()) {
                         if let MuxConn::Live(live) = &mut mux_conn {
@@ -4650,24 +5176,32 @@ pub fn run(
                     continue;
                 }
                 Cmd::KillJob { session_id, job_id } => {
-                    match kill_job(port, &cookie, &session_id, &job_id) {
+                    let cookie_bg = cookie.clone();
+                    dispatch_ui(move || match kill_job(port, &cookie_bg, &session_id, &job_id) {
                         Ok(v) => eprintln!("[dsh-shell] job/kill {job_id}: {}", preview(&v, 120)),
                         Err(e) => eprintln!("[dsh-shell] job/kill {job_id} FAILED: {e}"),
-                    }
-                    continue;
+                    });
                 }
                 Cmd::Prompt { session_id, text, images, files, file_receipts, mode } => {
-                    let result = send_prompt(port, &cookie, &session_id, &text, &images, &files, &file_receipts, &mode);
-                    if let Err(e) = &result {
-                        eprintln!("[dsh-shell] net: prompt error: {e}");
-                    }
-                    send(&ui, &waker, NetEvent::PromptResult { session_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let result = send_prompt(port, &cookie_bg, &session_id, &text, &images, &files, &file_receipts, &mode);
+                        if let Err(e) = &result {
+                            eprintln!("[dsh-shell] net: prompt error: {e}");
+                        }
+                        send(&ui_bg, &waker_bg, NetEvent::PromptResult { session_id, result });
+                    });
                 }
                 Cmd::InitializeDefaultWorkspace => {
-                    match initialize_default_workspace(port, &cookie) {
-                        Ok(workspace) => send(&ui, &waker, NetEvent::DefaultWorkspaceInitialized { workspace, error: None }),
-                        Err(e) => send(&ui, &waker, NetEvent::DefaultWorkspaceInitialized { workspace: None, error: Some(e) }),
-                    }
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || match initialize_default_workspace(port, &cookie_bg) {
+                        Ok(workspace) => send(&ui_bg, &waker_bg, NetEvent::DefaultWorkspaceInitialized { workspace, error: None }),
+                        Err(e) => send(&ui_bg, &waker_bg, NetEvent::DefaultWorkspaceInitialized { workspace: None, error: Some(e) }),
+                    });
                 }
                 Cmd::FetchOpenInApps => {
                     let cookie_bg = cookie.clone();
@@ -4679,8 +5213,13 @@ pub fn run(
                     });
                 }
                 Cmd::OpenInApp { app_id, path } => {
-                    let result = open_in_app(port, &cookie, &app_id, &path);
-                    send(&ui, &waker, NetEvent::OpenInAppResult { app_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let result = open_in_app(port, &cookie_bg, &app_id, &path);
+                        send(&ui_bg, &waker_bg, NetEvent::OpenInAppResult { app_id, result });
+                    });
                 }
                 Cmd::FetchPathApps { path } => {
                     let cookie_bg = cookie.clone();
@@ -4692,18 +5231,28 @@ pub fn run(
                     });
                 }
                 Cmd::OpenWorkspacePath { path, application, reveal } => {
-                    let result = open_workspace_path(
-                        port,
-                        &cookie,
-                        &path,
-                        application.as_deref(),
-                        reveal,
-                    );
-                    send(&ui, &waker, NetEvent::OpenWorkspacePathResult { result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let result = open_workspace_path(
+                            port,
+                            &cookie_bg,
+                            &path,
+                            application.as_deref(),
+                            reveal,
+                        );
+                        send(&ui_bg, &waker_bg, NetEvent::OpenWorkspacePathResult { result });
+                    });
                 }
                 Cmd::UploadFileBinary { session_id, local_id, name, bytes } => {
-                    let result = upload_file_binary(port, &cookie, &session_id, &name, &bytes);
-                    send(&ui, &waker, NetEvent::FileUploadDone { session_id, local_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = upload_file_binary(port, &cookie_bg, &session_id, &name, &bytes);
+                        send(&ui_bg, &waker_bg, NetEvent::FileUploadDone { session_id, local_id, result });
+                    });
                 }
                 Cmd::SessionRefCandidates { session_id, query } => {
                     let cookie_bg = cookie.clone();
@@ -4715,8 +5264,13 @@ pub fn run(
                     });
                 }
                 Cmd::SteerQueued { session_id, item_id } => {
-                    let result = steer_queued(port, &cookie, &session_id, &item_id);
-                    send(&ui, &waker, NetEvent::QueueUpdated { session_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let result = steer_queued(port, &cookie_bg, &session_id, &item_id);
+                        send(&ui_bg, &waker_bg, NetEvent::QueueUpdated { session_id, result });
+                    });
                 }
                 Cmd::GoalAction { session_id, kind } => {
                     if matches!(kind, GoalActionKind::Get) {
@@ -4735,24 +5289,37 @@ pub fn run(
                             }
                         });
                     } else {
-                        match run_goal_action(port, &cookie, &session_id, &kind) {
-                            Ok(Some(active)) => send(&ui, &waker, NetEvent::GoalActivation { session_id, active }),
-                            Ok(None) => send(&ui, &waker, NetEvent::GoalActionResult { session_id, result: Ok(()) }),
+                        let cookie_bg = cookie.clone();
+                        let ui_bg = ui.clone();
+                        let waker_bg = waker.clone();
+                        dispatch_ui(move || match run_goal_action(port, &cookie_bg, &session_id, &kind) {
+                            Ok(Some(active)) => send(&ui_bg, &waker_bg, NetEvent::GoalActivation { session_id, active }),
+                            Ok(None) => send(&ui_bg, &waker_bg, NetEvent::GoalActionResult { session_id, result: Ok(()) }),
                             Err(e) => {
                                 if let Some(ev) = classify_goal_error(&session_id, false, e) {
-                                    send(&ui, &waker, ev);
+                                    send(&ui_bg, &waker_bg, ev);
                                 }
                             }
-                        }
+                        });
                     }
                 }
                 Cmd::SessionFeedback { session_id, category, text } => {
-                    let result = record_session_feedback(port, &cookie, &session_id, category.as_deref(), text.as_deref());
-                    send(&ui, &waker, NetEvent::SessionFeedbackResult { result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let result = record_session_feedback(port, &cookie_bg, &session_id, category.as_deref(), text.as_deref());
+                        send(&ui_bg, &waker_bg, NetEvent::SessionFeedbackResult { result });
+                    });
                 }
                 Cmd::ExportSession { session_id, dest_path } => {
-                    let result = export_session_zip(port, &cookie, &session_id, &dest_path);
-                    send(&ui, &waker, NetEvent::SessionExportResult { result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = export_session_zip(port, &cookie_bg, &session_id, &dest_path);
+                        send(&ui_bg, &waker_bg, NetEvent::SessionExportResult { result });
+                    });
                 }
                 Cmd::FetchChangesSummary { session_id, seq } => {
                     let cookie_bg = cookie.clone();
@@ -4773,9 +5340,14 @@ pub fn run(
                     });
                 }
                 Cmd::OpenChangedFile { session_id, seq, index } => {
-                    if let Err(e) = open_changed_file(port, &cookie, &session_id, seq, index) {
-                        send(&ui, &waker, NetEvent::Error(e));
-                    }
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        if let Err(e) = open_changed_file(port, &cookie_bg, &session_id, seq, index) {
+                            send(&ui_bg, &waker_bg, NetEvent::Error(e));
+                        }
+                    });
                 }
                 Cmd::WorkspaceFilesList { session_id, path } => {
                     let cookie_bg = cookie.clone();
@@ -4869,8 +5441,13 @@ pub fn run(
                     });
                 }
                 Cmd::TerminalCreate { session_id, id, cols, rows, shell_path } => {
-                    let result = terminal_create(port, &cookie, &session_id, &id, cols, rows, shell_path.as_deref());
-                    send(&ui, &waker, NetEvent::TerminalCreated { session_id, id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let result = terminal_create(port, &cookie_bg, &session_id, &id, cols, rows, shell_path.as_deref());
+                        send(&ui_bg, &waker_bg, NetEvent::TerminalCreated { session_id, id, result });
+                    });
                 }
                 Cmd::TerminalAttach { session_id, id } => {
                     if let MuxConn::Live(live) = &mut mux_conn {
@@ -4956,14 +5533,17 @@ pub fn run(
                     }
                 }
                 Cmd::TerminalRename { session_id, id, title } => {
-                    if let Err(e) = rpc(
-                        port,
-                        &cookie,
-                        "terminal/rename",
-                        json!({"args": {"agentId": session_id, "id": id, "title": title}}),
-                    ) {
-                        eprintln!("[dsh-shell] terminal/rename FAILED: {e}");
-                    }
+                    let cookie_bg = cookie.clone();
+                    dispatch_ui(move || {
+                        if let Err(e) = rpc(
+                            port,
+                            &cookie_bg,
+                            "terminal/rename",
+                            json!({"args": {"agentId": session_id, "id": id, "title": title}}),
+                        ) {
+                            eprintln!("[dsh-shell] terminal/rename FAILED: {e}");
+                        }
+                    });
                 }
                 Cmd::TerminalClose { session_id, id } => {
                     if let MuxConn::Live(live) = &mut mux_conn {
@@ -4980,10 +5560,15 @@ pub fn run(
                             live.mux.cancel_stream(&rsid);
                         }
                     }
-                    let result = rpc(port, &cookie, "terminal/close", json!({"args": {"agentId": session_id, "id": id}}))
-                        .map(|_| ())
-                        .map_err(|e| format!("terminal/close: {e}"));
-                    send(&ui, &waker, NetEvent::TerminalClosed { id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let result = rpc(port, &cookie_bg, "terminal/close", json!({"args": {"agentId": session_id, "id": id}}))
+                            .map(|_| ())
+                            .map_err(|e| format!("terminal/close: {e}"));
+                        send(&ui_bg, &waker_bg, NetEvent::TerminalClosed { id, result });
+                    });
                 }
                 Cmd::FetchSubagentSnapshot { session_id, parent_id } => {
                     if let MuxConn::Live(live) = &mut mux_conn {
@@ -5015,30 +5600,40 @@ pub fn run(
                     }
                 }
                 Cmd::SubagentPrompt { parent_session_id, child_session_id, text, delivery } => {
-                    let req_id = uuid::Uuid::new_v4().to_string();
-                    let payload = json!({"args": {"request": {
-                        "requestId": req_id,
-                        "parentSessionId": parent_session_id,
-                        "childSessionId": child_session_id,
-                        "mode": "continuable",
-                        "delivery": delivery,
-                        "content": [{"type": "text", "text": text}],
-                    }}});
-                    let result = rpc(port, &cookie, "subagents/prompt", payload)
-                        .map(|_| ())
-                        .map_err(|e| format!("subagents/prompt: {e}"));
-                    send(&ui, &waker, NetEvent::SubagentActionResult { child_id: child_session_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let req_id = uuid::Uuid::new_v4().to_string();
+                        let payload = json!({"args": {"request": {
+                            "requestId": req_id,
+                            "parentSessionId": parent_session_id,
+                            "childSessionId": child_session_id,
+                            "mode": "continuable",
+                            "delivery": delivery,
+                            "content": [{"type": "text", "text": text}],
+                        }}});
+                        let result = rpc(port, &cookie_bg, "subagents/prompt", payload)
+                            .map(|_| ())
+                            .map_err(|e| format!("subagents/prompt: {e}"));
+                        send(&ui_bg, &waker_bg, NetEvent::SubagentActionResult { child_id: child_session_id, result });
+                    });
                 }
                 Cmd::SubagentInterrupt { parent_session_id, child_session_id } => {
-                    let payload = json!({"args": {
-                        "childSessionId": child_session_id,
-                        "parentSessionId": parent_session_id,
-                        "mode": "continuable",
-                    }});
-                    let result = rpc(port, &cookie, "subagents/interruptByParent", payload)
-                        .map(|_| ())
-                        .map_err(|e| format!("subagents/interruptByParent: {e}"));
-                    send(&ui, &waker, NetEvent::SubagentActionResult { child_id: child_session_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let payload = json!({"args": {
+                            "childSessionId": child_session_id,
+                            "parentSessionId": parent_session_id,
+                            "mode": "continuable",
+                        }});
+                        let result = rpc(port, &cookie_bg, "subagents/interruptByParent", payload)
+                            .map(|_| ())
+                            .map_err(|e| format!("subagents/interruptByParent: {e}"));
+                        send(&ui_bg, &waker_bg, NetEvent::SubagentActionResult { child_id: child_session_id, result });
+                    });
                 }
                 Cmd::AnswerWaterfall { event_id, value } => {
                     if client_id.is_empty() {
@@ -5049,31 +5644,73 @@ pub fn run(
                         });
                         continue;
                     }
-                    let result = answer_waterfall(port, &cookie, &client_id, &event_id, &value);
-                    if let Err(e) = &result {
-                        eprintln!("[dsh-shell] approval: answer FAILED: {e}");
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let client_bg = client_id.clone();
+                    dispatch_ui(move || {
+                        let result = answer_waterfall(port, &cookie_bg, &client_bg, &event_id, &value);
+                        if let Err(e) = &result {
+                            eprintln!("[dsh-shell] approval: answer FAILED: {e}");
+                        }
+                        send(&ui_bg, &waker_bg, NetEvent::WaterfallAnswered { event_id, result });
+                    });
+                }
+                Cmd::RejectWaterfall { event_id, name, code, message } => {
+                    if client_id.is_empty() {
+                        eprintln!("[dsh-shell] waterfall: no clientId yet，无法发送拒绝");
+                        send(&ui, &waker, NetEvent::WaterfallAnswered {
+                            event_id,
+                            result: Err("events 流 ready 未到（或重连中），无 clientId".into()),
+                        });
+                        continue;
                     }
-                    send(&ui, &waker, NetEvent::WaterfallAnswered { event_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let client_bg = client_id.clone();
+                    dispatch_ui(move || {
+                        let result = reject_waterfall(port, &cookie_bg, &client_bg, &event_id, &name, &code, &message);
+                        if let Err(e) = &result {
+                            eprintln!("[dsh-shell] waterfall: reject FAILED: {e}");
+                        }
+                        send(&ui_bg, &waker_bg, NetEvent::WaterfallAnswered { event_id, result });
+                    });
                 }
                 Cmd::CancelSession { session_id } => {
                     eprintln!("[dsh-shell] cancel: requesting {session_id}");
-                    let result = cancel_session(port, &cookie, &session_id);
-                    if let Err(e) = &result {
-                        eprintln!("[dsh-shell] cancel: FAILED: {e}");
-                    }
-                    send(&ui, &waker, NetEvent::CancelResult { session_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let result = cancel_session(port, &cookie_bg, &session_id);
+                        if let Err(e) = &result {
+                            eprintln!("[dsh-shell] cancel: FAILED: {e}");
+                        }
+                        send(&ui_bg, &waker_bg, NetEvent::CancelResult { session_id, result });
+                    });
                 }
                 Cmd::EditQueued { session_id, item_id, text } => {
-                    let result = edit_queued(port, &cookie, &session_id, &item_id, &text);
-                    send(&ui, &waker, NetEvent::QueueUpdated { session_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let result = edit_queued(port, &cookie_bg, &session_id, &item_id, &text);
+                        send(&ui_bg, &waker_bg, NetEvent::QueueUpdated { session_id, result });
+                    });
                 }
                 Cmd::RemoveQueued { session_id, item_id } => {
                     eprintln!("[dsh-shell] queue: removing {item_id} from {session_id}");
-                    let result = remove_queued(port, &cookie, &session_id, &item_id);
-                    if let Err(e) = &result {
-                        eprintln!("[dsh-shell] queue: remove FAILED: {e}");
-                    }
-                    send(&ui, &waker, NetEvent::QueueUpdated { session_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let result = remove_queued(port, &cookie_bg, &session_id, &item_id);
+                        if let Err(e) = &result {
+                            eprintln!("[dsh-shell] queue: remove FAILED: {e}");
+                        }
+                        send(&ui_bg, &waker_bg, NetEvent::QueueUpdated { session_id, result });
+                    });
                 }
                 Cmd::FetchCommands { session_id } => {
                     let cookie_bg = cookie.clone();
@@ -5103,7 +5740,11 @@ pub fn run(
                     });
                 }
                 Cmd::SelectAgentPreset { session_id, preset } => {
-                    let r = rpc(port, &cookie, "agentPresets/select", json!({"args": {"agentId": session_id, "agentPreset": preset}}));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                    let r = rpc(port, &cookie_bg, "agentPresets/select", json!({"args": {"agentId": session_id, "agentPreset": preset}}));
                     let result = match r {
                         Ok(v) => {
                             // domain union：{ok,value}/{ok,error}——错误面钻孔（feedback 同款教训）。
@@ -5116,11 +5757,16 @@ pub fn run(
                         }
                         Err(e) => Err(format!("agentPresets/select: {e}")),
                     };
-                    send(&ui, &waker, NetEvent::AgentPresetSelected { session_id, result });
+                    send(&ui_bg, &waker_bg, NetEvent::AgentPresetSelected { session_id, result });
+                    });
                 }
                 Cmd::RunCommand { session_id, line } => {
                     eprintln!("[dsh-shell] command: executing {line:?} in {session_id}");
-                    let result = execute_command(port, &cookie, &session_id, &line);
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                    let result = execute_command(port, &cookie_bg, &session_id, &line);
                     match &result {
                         Ok(CommandOutcome::Matched { text, error }) => {
                             eprintln!("[dsh-shell] command: matched error={error} text={}", text.as_deref().unwrap_or("(none)"));
@@ -5128,7 +5774,8 @@ pub fn run(
                         Ok(CommandOutcome::NoMatch) => eprintln!("[dsh-shell] command: no match — UI 回退 prompt"),
                         Err(e) => eprintln!("[dsh-shell] command: execute FAILED: {e}"),
                     }
-                    send(&ui, &waker, NetEvent::CommandResult { session_id, line, result });
+                    send(&ui_bg, &waker_bg, NetEvent::CommandResult { session_id, line, result });
+                    });
                 }
             Cmd::FeedbackList { session_id } => {
                 let cookie_bg = cookie.clone();
@@ -5170,7 +5817,11 @@ pub fn run(
                 if let Some(nt) = note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     req["note"] = json!(nt);
                 }
-                let r = rpc(port, &cookie, "messageFeedback/put", json!({"args": {"request": req}})).map_err(|e| e.to_string());
+                let cookie_bg = cookie.clone();
+                let ui_bg = ui.clone();
+                let waker_bg = waker.clone();
+                dispatch_ui(move || {
+                let r = rpc(port, &cookie_bg, "messageFeedback/put", json!({"args": {"request": req}})).map_err(|e| e.to_string());
                 let done = match r {
                     Ok(v) => {
                         // domain union：{ok:false,error:{code,message,current?}} 走业务错误面
@@ -5194,11 +5845,16 @@ pub fn run(
                 if let Err(e) = &done {
                     eprintln!("[dsh-shell] feedback put FAILED: {e}");
                 }
-                send(&ui, &waker, NetEvent::FeedbackDone { session_id, message_id, result: done });
+                send(&ui_bg, &waker_bg, NetEvent::FeedbackDone { session_id, message_id, result: done });
+                });
             }
             Cmd::FeedbackDelete { session_id, message_id, version } => {
                 let req = json!({"sessionId": session_id, "messageId": message_id, "ifVersion": version});
-                let r = rpc(port, &cookie, "messageFeedback/delete", json!({"args": {"request": req}})).map_err(|e| e.to_string());
+                let cookie_bg = cookie.clone();
+                let ui_bg = ui.clone();
+                let waker_bg = waker.clone();
+                dispatch_ui(move || {
+                let r = rpc(port, &cookie_bg, "messageFeedback/delete", json!({"args": {"request": req}})).map_err(|e| e.to_string());
                 let done = match r {
                     Ok(_) => Ok(None),
                     Err(e) => {
@@ -5206,51 +5862,69 @@ pub fn run(
                         Err(e)
                     }
                 };
-                send(&ui, &waker, NetEvent::FeedbackDone { session_id, message_id, result: done });
+                send(&ui_bg, &waker_bg, NetEvent::FeedbackDone { session_id, message_id, result: done });
+                });
             }
             Cmd::ForkSession { session_id, at_seq } => {
-                    let result = fork_session(port, &cookie, &session_id, at_seq);
-                    send(&ui, &waker, NetEvent::ForkResult { result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = fork_session(port, &cookie_bg, &session_id, at_seq);
+                        send(&ui_bg, &waker_bg, NetEvent::ForkResult { result });
+                    });
             }
             Cmd::PinSession { session_id } => {
-                    match pin_session(port, &cookie, &session_id) {
-                        Ok(ids) => send(&ui, &waker, NetEvent::PinnedSessions(ids)),
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || match pin_session(port, &cookie_bg, &session_id) {
+                        Ok(ids) => send(&ui_bg, &waker_bg, NetEvent::PinnedSessions(ids)),
                         Err(e) => eprintln!("[dsh-shell] workspace: pin FAILED: {e}"),
-                    }
+                    });
             }
             Cmd::UnpinSession { session_id } => {
-                    match unpin_session(port, &cookie, &session_id) {
-                        Ok(ids) => send(&ui, &waker, NetEvent::PinnedSessions(ids)),
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || match unpin_session(port, &cookie_bg, &session_id) {
+                        Ok(ids) => send(&ui_bg, &waker_bg, NetEvent::PinnedSessions(ids)),
                         Err(e) => eprintln!("[dsh-shell] workspace: unpin FAILED: {e}"),
-                    }
+                    });
             }
             Cmd::UnarchiveSession { session_id } => {
                     eprintln!("[dsh-shell] workspace: unarchiving {session_id}");
-                    match unarchive_session(port, &cookie, &session_id) {
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || match unarchive_session(port, &cookie_bg, &session_id) {
                         Ok(ids) => {
                             eprintln!("[dsh-shell] workspace: unarchived ok, set size {}", ids.len());
-                            send(&ui, &waker, NetEvent::ArchivedSessions(ids));
+                            send(&ui_bg, &waker_bg, NetEvent::ArchivedSessions(ids));
                         }
                         Err(e) => {
                             eprintln!("[dsh-shell] workspace: unarchive FAILED: {e}");
                         }
-                    }
+                    });
             }
             Cmd::ArchiveSession {
                 session_id,
                 stop_activity,
             } => {
                 eprintln!("[dsh-shell] workspace: archiving {session_id} (stop={stop_activity})");
-                match archive_session(port, &cookie, &session_id, stop_activity) {
+                let cookie_bg = cookie.clone();
+                let ui_bg = ui.clone();
+                let waker_bg = waker.clone();
+                dispatch_ui(move || match archive_session(port, &cookie_bg, &session_id, stop_activity) {
                         Ok(ids) => {
                             eprintln!("[dsh-shell] workspace: archived ok, set size {}", ids.len());
-                            send(&ui, &waker, NetEvent::ArchivedSessions(ids));
+                            send(&ui_bg, &waker_bg, NetEvent::ArchivedSessions(ids));
                         }
                         Err(e) => {
                             eprintln!("[dsh-shell] workspace: archive FAILED: {e}");
-                            send(&ui, &waker, NetEvent::ArchiveError { session_id, error: e });
+                            send(&ui_bg, &waker_bg, NetEvent::ArchiveError { session_id, error: e });
                         }
-                    }
+                    });
                 }
                 Cmd::SearchSessions { query } => {
                     let cookie_bg = cookie.clone();
@@ -5266,49 +5940,73 @@ pub fn run(
                 }
                 Cmd::RenameSession { session_id, title } => {
                     eprintln!("[dsh-shell] rename: {session_id} → {title:?}");
-                    let result = rename_session(port, &cookie, &session_id, &title);
-                    if let Err(e) = &result {
-                        eprintln!("[dsh-shell] rename: FAILED: {e}");
-                    }
-                    send(&ui, &waker, NetEvent::SessionRenamed { session_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let result = rename_session(port, &cookie_bg, &session_id, &title);
+                        if let Err(e) = &result {
+                            eprintln!("[dsh-shell] rename: FAILED: {e}");
+                        }
+                        send(&ui_bg, &waker_bg, NetEvent::SessionRenamed { session_id, result });
+                    });
                 }
                 Cmd::RenameWorkspace { workspace_id, title } => {
                     // 成功回声走 workspace/follow upsert（全集上行已实证）——
                     // 仅错误需日志 surfacing（name-conflict/not-found 族）。
-                    if let Err(e) = rename_workspace(port, &cookie, &workspace_id, &title) {
-                        eprintln!("[dsh-shell] workspace rename FAILED: {e}");
-                    }
+                    let cookie_bg = cookie.clone();
+                    dispatch_ui(move || {
+                        if let Err(e) = rename_workspace(port, &cookie_bg, &workspace_id, &title) {
+                            eprintln!("[dsh-shell] workspace rename FAILED: {e}");
+                        }
+                    });
                 }
                 Cmd::CreateWorkspace { path } => {
                     // 同上——upsert 增量即权威回声；invalid-path 错误族日志。
-                    if let Err(e) = create_workspace(port, &cookie, &path) {
-                        eprintln!("[dsh-shell] workspace create FAILED: {e}");
-                    }
+                    let cookie_bg = cookie.clone();
+                    dispatch_ui(move || {
+                        if let Err(e) = create_workspace(port, &cookie_bg, &path) {
+                            eprintln!("[dsh-shell] workspace create FAILED: {e}");
+                        }
+                    });
                 }
                 Cmd::DeleteWorkspace { workspace_id } => {
-                    let result = delete_workspace(port, &cookie, &workspace_id);
-                    if let Err(e) = &result {
-                        eprintln!("[dsh-shell] workspace delete FAILED: {e}");
-                    }
-                    send(&ui, &waker, NetEvent::WorkspaceDeleteResult { workspace_id, result });
-                }
-                Cmd::CreateSessionInWorkspace { workspace_id } => match create_session_in_workspace(port, &cookie, &workspace_id) {
-                    Ok(id) => {
-                        if let MuxConn::Live(live) = &mut mux_conn {
-                            open_follow(live, &id, None);
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let result = delete_workspace(port, &cookie_bg, &workspace_id);
+                        if let Err(e) = &result {
+                            eprintln!("[dsh-shell] workspace delete FAILED: {e}");
                         }
-                        follow_session = Some(id.clone());
-                        send(&ui, &waker, NetEvent::SessionCreated(id));
-                    }
-                    Err(e) => send(&ui, &waker, NetEvent::Error(e)),
-                },
+                        send(&ui_bg, &waker_bg, NetEvent::WorkspaceDeleteResult { workspace_id, result });
+                    });
+                }
+                Cmd::CreateSessionInWorkspace { workspace_id } => {
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let cmd_bg = cmd_tx.clone();
+                    dispatch_ui(move || match create_session_in_workspace(port, &cookie_bg, &workspace_id) {
+                        Ok(id) => {
+                            send_cmd(&cmd_bg, Cmd::Follow { id: id.clone(), parent_id: None });
+                            send(&ui_bg, &waker_bg, NetEvent::SessionCreated(id));
+                        }
+                        Err(e) => send(&ui_bg, &waker_bg, NetEvent::CreateSessionFailed(e)),
+                    });
+                }
                 Cmd::SelectModel { session_id, provider, model, effort } => {
                     eprintln!("[dsh-shell] model: selecting {provider}/{model} effort={effort:?} for {session_id}");
-                    let result = select_model(port, &cookie, &session_id, &provider, &model, effort.as_deref());
-                    if let Err(e) = &result {
-                        eprintln!("[dsh-shell] model: selectModel FAILED: {e}");
-                    }
-                    send(&ui, &waker, NetEvent::ModelSelected { session_id, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let result = select_model(port, &cookie_bg, &session_id, &provider, &model, effort.as_deref());
+                        if let Err(e) = &result {
+                            eprintln!("[dsh-shell] model: selectModel FAILED: {e}");
+                        }
+                        send(&ui_bg, &waker_bg, NetEvent::ModelSelected { session_id, result });
+                    });
                 }
                 Cmd::LoadOlder { session_id, through_seq, before_seq } => {
                     let cookie_bg = cookie.clone();
@@ -5325,6 +6023,25 @@ pub fn run(
                         }
                     });
                 }
+                Cmd::Connect(link) => {
+                    #[cfg(target_os = "android")]
+                    adopt_connected_link(
+                        &link,
+                        &mut port,
+                        &mut cookie,
+                        &mut mux_conn,
+                        &mut follow_session,
+                        &mut follow_parent,
+                        &mut client_id,
+                        &ui,
+                        &waker,
+                        &host,
+                    );
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = link;
+                    }
+                }
                 Cmd::Shutdown => {
                     eprintln!("[dsh-shell] net: shutdown");
                     return;
@@ -5339,55 +6056,80 @@ pub fn run(
                     });
                 }
                 Cmd::MutateSettings { ns, ops, expected_revision } => {
-                    let result = mutate_settings(port, &cookie, &ns, &ops, expected_revision);
-                    send(&ui, &waker, NetEvent::SettingsMutated { ns, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_settings(move || {
+                        let result = mutate_settings(port, &cookie_bg, &ns, &ops, expected_revision);
+                        send(&ui_bg, &waker_bg, NetEvent::SettingsMutated { ns, result });
+                    });
                 }
                 Cmd::UpdateSettings { ns, patch, expected_revision } => {
-                    let result = update_settings(port, &cookie, &ns, &patch, expected_revision);
-                    send(&ui, &waker, NetEvent::SettingsMutated { ns, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_settings(move || {
+                        let result = update_settings(port, &cookie_bg, &ns, &patch, expected_revision);
+                        send(&ui_bg, &waker_bg, NetEvent::SettingsMutated { ns, result });
+                    });
                 }
                 Cmd::OpenSettingsDocument => {
-                    let result = rpc(port, &cookie, "settings/openSettingsDocument", json!({"args":{}}))
-                        .map(|_| ())
-                        .map_err(|e| format!("settings/openSettingsDocument: {e}"));
-                    send(&ui, &waker, NetEvent::SettingsDocOpened(result));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_settings(move || {
+                        let result = rpc(port, &cookie_bg, "settings/openSettingsDocument", json!({"args":{}}))
+                            .map(|_| ())
+                            .map_err(|e| format!("settings/openSettingsDocument: {e}"));
+                        send(&ui_bg, &waker_bg, NetEvent::SettingsDocOpened(result));
+                    });
                 }
                 Cmd::DescribeCredentials { refs } => {
                     let cookie_bg = cookie.clone();
                     let ui_bg = ui.clone();
                     let waker_bg = waker.clone();
-                    dispatch_bg(move || {
+                    dispatch_settings(move || {
                         let result = describe_credentials(port, &cookie_bg, &refs);
                         send(&ui_bg, &waker_bg, NetEvent::CredentialsLoaded(result));
                     });
                 }
                 Cmd::SetCredential { cred_ref, value } => {
-                    let result = if !is_valid_credential_ref(&cred_ref) {
-                        Err(format!("invalid credential ref: {cred_ref}"))
-                    } else if value.is_empty() {
-                        Err("API key cannot be empty".to_string())
-                    } else {
-                        rpc(port, &cookie, "credentials/set", json!({"args": {"ref": cred_ref, "value": value}}))
-                            .map(|_| ())
-                            .map_err(|e| format!("credentials/set: {e}"))
-                    };
-                    send(&ui, &waker, NetEvent::CredentialUpdated { cred_ref, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_settings(move || {
+                        let result = if !is_valid_credential_ref(&cred_ref) {
+                            Err(format!("invalid credential ref: {cred_ref}"))
+                        } else if value.is_empty() {
+                            Err("API key cannot be empty".to_string())
+                        } else {
+                            rpc(port, &cookie_bg, "credentials/set", json!({"args": {"ref": cred_ref, "value": value}}))
+                                .map(|_| ())
+                                .map_err(|e| format!("credentials/set: {e}"))
+                        };
+                        send(&ui_bg, &waker_bg, NetEvent::CredentialUpdated { cred_ref, result });
+                    });
                 }
                 Cmd::UnsetCredential { cred_ref } => {
-                    let result = if !is_valid_credential_ref(&cred_ref) {
-                        Err(format!("invalid credential ref: {cred_ref}"))
-                    } else {
-                        rpc(port, &cookie, "credentials/unset", json!({"args": {"ref": cred_ref}}))
-                            .map(|_| ())
-                            .map_err(|e| format!("credentials/unset: {e}"))
-                    };
-                    send(&ui, &waker, NetEvent::CredentialUpdated { cred_ref, result });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_settings(move || {
+                        let result = if !is_valid_credential_ref(&cred_ref) {
+                            Err(format!("invalid credential ref: {cred_ref}"))
+                        } else {
+                            rpc(port, &cookie_bg, "credentials/unset", json!({"args": {"ref": cred_ref}}))
+                                .map(|_| ())
+                                .map_err(|e| format!("credentials/unset: {e}"))
+                        };
+                        send(&ui_bg, &waker_bg, NetEvent::CredentialUpdated { cred_ref, result });
+                    });
                 }
                 Cmd::ListConfigurableProviders => {
                     let cookie_bg = cookie.clone();
                     let ui_bg = ui.clone();
                     let waker_bg = waker.clone();
-                    dispatch_bg(move || {
+                    dispatch_settings(move || {
                         let result = list_configurable_providers(port, &cookie_bg);
                         send(&ui_bg, &waker_bg, NetEvent::ConfigurableProviders(result));
                     });
@@ -5445,34 +6187,80 @@ pub fn run(
                     });
                 }
                 Cmd::AccountStartSignIn { callback_origin } => {
-                    let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": &rpc_loc, "timezoneOffsetSeconds": 28800});
-                    let result = rpc(
-                        port,
-                        &cookie,
-                        "account/startSignIn",
-                        json!({"args": {"client": client, "callbackOrigin": callback_origin, "loginSource": "desktop"}}),
-                    )
-                    .map(|v| parse_account_view(&v, Vec::new(), Vec::new()))
-                    .map_err(|e| format!("account/startSignIn: {e}"));
-                    send(&ui, &waker, NetEvent::AccountStateUpdated(result));
+                    let attempt_gen = account_signin_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    let gen_ref = Arc::clone(&account_signin_gen);
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let loc_bg = rpc_loc.clone();
+                    std::thread::spawn(move || {
+                        let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": &loc_bg, "timezoneOffsetSeconds": 28800});
+                        let result = rpc(
+                            port,
+                            &cookie_bg,
+                            "account/startSignIn",
+                            json!({"args": {"client": client, "callbackOrigin": callback_origin, "loginSource": "desktop"}}),
+                        )
+                        .map(|v| parse_account_view(&v, Vec::new(), Vec::new()))
+                        .map_err(|e| format!("account/startSignIn: {e}"));
+                        let should_poll = result.as_ref().is_ok_and(|st| {
+                            st.status == "signing-in"
+                                || st.attempt_phase.as_deref() == Some("waiting-browser")
+                        });
+                        send(&ui_bg, &waker_bg, NetEvent::AccountStateUpdated(result));
+                        if should_poll {
+                            for _ in 0..60 {
+                                std::thread::sleep(Duration::from_millis(1500));
+                                if gen_ref.load(Ordering::Relaxed) != attempt_gen {
+                                    break;
+                                }
+                                if let Ok(st) = fetch_account_state(port, &cookie_bg, &loc_bg) {
+                                    let still_waiting = st.status == "signing-in"
+                                        || st.attempt_phase.as_deref() == Some("waiting-browser");
+                                    if st.status == "credential-stored"
+                                        && let Ok((name, contact, balance, avatar_url)) = query_account(port, &cookie_bg, &loc_bg)
+                                    {
+                                        send(&ui_bg, &waker_bg, NetEvent::AccountProfile { name, contact, balance, avatar_url });
+                                    }
+                                    send(&ui_bg, &waker_bg, NetEvent::AccountStateUpdated(Ok(st)));
+                                    if !still_waiting {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
                 }
                 Cmd::AccountCancelSignIn { attempt_id } => {
-                    let result = rpc(
-                        port,
-                        &cookie,
-                        "account/cancelSignIn",
-                        json!({"args": {"attemptId": attempt_id}}),
-                    )
-                    .map(|v| parse_account_view(&v, Vec::new(), Vec::new()))
-                    .map_err(|e| format!("account/cancelSignIn: {e}"));
-                    send(&ui, &waker, NetEvent::AccountStateUpdated(result));
+                    account_signin_gen.fetch_add(1, Ordering::Relaxed);
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = rpc(
+                            port,
+                            &cookie_bg,
+                            "account/cancelSignIn",
+                            json!({"args": {"attemptId": attempt_id}}),
+                        )
+                        .map(|v| parse_account_view(&v, Vec::new(), Vec::new()))
+                        .map_err(|e| format!("account/cancelSignIn: {e}"));
+                        send(&ui_bg, &waker_bg, NetEvent::AccountStateUpdated(result));
+                    });
                 }
                 Cmd::AccountSignOut => {
-                    let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": &rpc_loc, "timezoneOffsetSeconds": 28800});
-                    let result = rpc(port, &cookie, "account/signOut", json!({"args": {"client": client}}))
-                        .map(|v| parse_account_view(&v, Vec::new(), Vec::new()))
-                        .map_err(|e| format!("account/signOut: {e}"));
-                    send(&ui, &waker, NetEvent::AccountStateUpdated(result));
+                    account_signin_gen.fetch_add(1, Ordering::Relaxed);
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let loc_bg = rpc_loc.clone();
+                    dispatch_bg(move || {
+                        let client = json!({"version": env!("CARGO_PKG_VERSION"), "locale": &loc_bg, "timezoneOffsetSeconds": 28800});
+                        let result = rpc(port, &cookie_bg, "account/signOut", json!({"args": {"client": client}}))
+                            .map(|v| parse_account_view(&v, Vec::new(), Vec::new()))
+                            .map_err(|e| format!("account/signOut: {e}"));
+                        send(&ui_bg, &waker_bg, NetEvent::AccountStateUpdated(result));
+                    });
                 }
                 Cmd::FetchPluginsAll => {
                     let cookie_bg = cookie.clone();
@@ -5520,56 +6308,72 @@ pub fn run(
                         );
                     });
                 }
-                Cmd::FetchMeterQuota { provider, model } => {
+                Cmd::FetchMeterQuota { provider, model, force } => {
                     last_meter_target = Some((provider.clone(), model.clone(), Instant::now()));
                     let cookie_bg = cookie.clone();
                     let ui_bg = ui.clone();
                     let waker_bg = waker.clone();
                     dispatch_bg(move || {
-                        let quota = fetch_meter_quota(port, &cookie_bg, &provider, &model);
+                        let quota = fetch_meter_quota(port, &cookie_bg, &provider, &model, force);
                         send(&ui_bg, &waker_bg, NetEvent::MeterQuota(quota));
                     });
                 }
                 Cmd::MeterSaveSetup { family, cookie: raw_cookie } => {
-                    let path = format!("/plugins/dsh-meter/setup?family={}", percent_encode_component(&family));
-                    match post_json_http(port, &cookie, &path, &json!({ "cookie": raw_cookie })) {
-                        Ok(v) if v.get("status").and_then(Value::as_str) == Some("ok") => {
-                            send(&ui, &waker, NetEvent::MeterOpResult { ok: true, message: "已绑定".into() });
-                            if let Some((mp, mm, _)) = &last_meter_target {
-                                send(&ui, &waker, NetEvent::MeterQuota(fetch_meter_quota(port, &cookie, mp, mm)));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let target_bg = last_meter_target.as_ref().map(|(p, m, _)| (p.clone(), m.clone()));
+                    dispatch_bg(move || {
+                        let path = format!("/plugins/dsh-meter/setup?family={}", percent_encode_component(&family));
+                        match post_json_http(port, &cookie_bg, &path, &json!({ "cookie": raw_cookie })) {
+                            Ok(v) if v.get("status").and_then(Value::as_str) == Some("ok") => {
+                                send(&ui_bg, &waker_bg, NetEvent::MeterOpResult { ok: true, message: "已绑定".into() });
+                                if let Some((mp, mm)) = &target_bg {
+                                    send(&ui_bg, &waker_bg, NetEvent::MeterQuota(fetch_meter_quota(port, &cookie_bg, mp, mm, true)));
+                                }
                             }
+                            Ok(v) => {
+                                let msg = v.get("message").and_then(Value::as_str).unwrap_or("绑定失败").to_string();
+                                send(&ui_bg, &waker_bg, NetEvent::MeterOpResult { ok: false, message: msg });
+                            }
+                            Err(e) => send(&ui_bg, &waker_bg, NetEvent::MeterOpResult { ok: false, message: e }),
                         }
-                        Ok(v) => {
-                            let msg = v.get("message").and_then(Value::as_str).unwrap_or("绑定失败").to_string();
-                            send(&ui, &waker, NetEvent::MeterOpResult { ok: false, message: msg });
-                        }
-                        Err(e) => send(&ui, &waker, NetEvent::MeterOpResult { ok: false, message: e }),
-                    }
+                    });
                 }
                 Cmd::MeterStartLogin { family } => {
-                    let path = format!("/plugins/dsh-meter/login/start?family={}&mode=auto", percent_encode_component(&family));
-                    match post_json_http(port, &cookie, &path, &json!({})) {
-                        Ok(v) => {
-                            let phase = v.get("phase").and_then(Value::as_str).unwrap_or("starting").to_string();
-                            let message = v.get("message").and_then(Value::as_str).unwrap_or("").to_string();
-                            send(&ui, &waker, NetEvent::MeterLoginPhase { family: family.clone(), phase: phase.clone(), message });
-                            if matches!(phase.as_str(), "starting" | "checking" | "waiting" | "verifying") {
-                                let cookie_bg = cookie.clone();
-                                let ui_bg = ui.clone();
-                                let waker_bg = waker.clone();
-                                let fam_bg = family.clone();
-                                let target_bg = last_meter_target.as_ref().map(|(p, m, _)| (p.clone(), m.clone()));
-                                std::thread::spawn(move || {
+                    let attempt_gen = meter_login_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    let gen_ref = Arc::clone(&meter_login_gen);
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let target_bg = last_meter_target.as_ref().map(|(p, m, _)| (p.clone(), m.clone()));
+                    std::thread::spawn(move || {
+                        let path = format!("/plugins/dsh-meter/login/start?family={}&mode=auto", percent_encode_component(&family));
+                        match post_json_http(port, &cookie_bg, &path, &json!({})) {
+                            Ok(v) => {
+                                if gen_ref.load(Ordering::Relaxed) != attempt_gen {
+                                    return;
+                                }
+                                let phase = v.get("phase").and_then(Value::as_str).unwrap_or("starting").to_string();
+                                let message = v.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+                                send(&ui_bg, &waker_bg, NetEvent::MeterLoginPhase { family: family.clone(), phase: phase.clone(), message });
+                                if matches!(phase.as_str(), "starting" | "checking" | "waiting" | "verifying") {
                                     for _ in 0..80 {
                                         std::thread::sleep(Duration::from_millis(1500));
-                                        let sp = format!("/plugins/dsh-meter/login/status?family={}", percent_encode_component(&fam_bg));
+                                        if gen_ref.load(Ordering::Relaxed) != attempt_gen {
+                                            break;
+                                        }
+                                        let sp = format!("/plugins/dsh-meter/login/status?family={}", percent_encode_component(&family));
                                         let Some(sv) = fetch_json_http(port, &cookie_bg, &sp) else { continue };
+                                        if gen_ref.load(Ordering::Relaxed) != attempt_gen {
+                                            break;
+                                        }
                                         let ph = sv.get("phase").and_then(Value::as_str).unwrap_or("idle").to_string();
                                         let msg = sv.get("message").and_then(Value::as_str).unwrap_or("").to_string();
-                                        send(&ui_bg, &waker_bg, NetEvent::MeterLoginPhase { family: fam_bg.clone(), phase: ph.clone(), message: msg });
+                                        send(&ui_bg, &waker_bg, NetEvent::MeterLoginPhase { family: family.clone(), phase: ph.clone(), message: msg });
                                         if ph == "bound" {
                                             if let Some((mp, mm)) = &target_bg {
-                                                send(&ui_bg, &waker_bg, NetEvent::MeterQuota(fetch_meter_quota(port, &cookie_bg, mp, mm)));
+                                                send(&ui_bg, &waker_bg, NetEvent::MeterQuota(fetch_meter_quota(port, &cookie_bg, mp, mm, true)));
                                             }
                                             let (mp2, mb2, rc2, rs2) = fetch_plugin_tabs_snapshot(port, &cookie_bg);
                                             send(&ui_bg, &waker_bg, NetEvent::PluginTabsLoaded { meter_providers: mp2, meter_balances: mb2, remote_config: rc2, remote_status: rs2 });
@@ -5579,108 +6383,156 @@ pub fn run(
                                             break;
                                         }
                                     }
-                                });
+                                }
+                            }
+                            Err(e) => {
+                                if gen_ref.load(Ordering::Relaxed) == attempt_gen {
+                                    send(&ui_bg, &waker_bg, NetEvent::MeterLoginPhase { family, phase: "error".into(), message: e });
+                                }
                             }
                         }
-                        Err(e) => send(&ui, &waker, NetEvent::MeterLoginPhase { family, phase: "error".into(), message: e }),
-                    }
+                    });
                 }
                 Cmd::MeterCancelLogin { family } => {
-                    let path = format!("/plugins/dsh-meter/login/cancel?family={}", percent_encode_component(&family));
-                    let _ = post_json_http(port, &cookie, &path, &json!({}));
-                    send(&ui, &waker, NetEvent::MeterLoginPhase { family, phase: "cancelled".into(), message: String::new() });
+                    meter_login_gen.fetch_add(1, Ordering::Relaxed);
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let path = format!("/plugins/dsh-meter/login/cancel?family={}", percent_encode_component(&family));
+                        let _ = post_json_http(port, &cookie_bg, &path, &json!({}));
+                        send(&ui_bg, &waker_bg, NetEvent::MeterLoginPhase { family, phase: "cancelled".into(), message: String::new() });
+                    });
                 }
                 Cmd::MeterSyncEdge { family } => {
-                    let path = format!("/plugins/dsh-meter/login/sync-edge?family={}", percent_encode_component(&family));
-                    match post_json_http(port, &cookie, &path, &json!({})) {
-                        Ok(v) if v.get("status").and_then(Value::as_str) == Some("ok") => {
-                            let b = v.get("browser").and_then(Value::as_str).unwrap_or("Edge");
-                            send(&ui, &waker, NetEvent::MeterOpResult { ok: true, message: format!("已从 {b} 同步绑定") });
-                            if let Some((mp, mm, _)) = &last_meter_target {
-                                send(&ui, &waker, NetEvent::MeterQuota(fetch_meter_quota(port, &cookie, mp, mm)));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    let target_bg = last_meter_target.as_ref().map(|(p, m, _)| (p.clone(), m.clone()));
+                    dispatch_bg(move || {
+                        let path = format!("/plugins/dsh-meter/login/sync-edge?family={}", percent_encode_component(&family));
+                        match post_json_http(port, &cookie_bg, &path, &json!({})) {
+                            Ok(v) if v.get("status").and_then(Value::as_str) == Some("ok") => {
+                                let b = v.get("browser").and_then(Value::as_str).unwrap_or("Edge");
+                                send(&ui_bg, &waker_bg, NetEvent::MeterOpResult { ok: true, message: format!("已从 {b} 同步绑定") });
+                                if let Some((mp, mm)) = &target_bg {
+                                    send(&ui_bg, &waker_bg, NetEvent::MeterQuota(fetch_meter_quota(port, &cookie_bg, mp, mm, true)));
+                                }
                             }
+                            Ok(v) => {
+                                let msg = v.get("message").and_then(Value::as_str).unwrap_or("同步失败").to_string();
+                                send(&ui_bg, &waker_bg, NetEvent::MeterOpResult { ok: false, message: msg });
+                            }
+                            Err(e) => send(&ui_bg, &waker_bg, NetEvent::MeterOpResult { ok: false, message: e }),
                         }
-                        Ok(v) => {
-                            let msg = v.get("message").and_then(Value::as_str).unwrap_or("同步失败").to_string();
-                            send(&ui, &waker, NetEvent::MeterOpResult { ok: false, message: msg });
-                        }
-                        Err(e) => send(&ui, &waker, NetEvent::MeterOpResult { ok: false, message: e }),
-                    }
+                    });
                 }
                 Cmd::MeterGatewayAction { payload } => {
-                    match post_json_http(port, &cookie, "/plugins/dsh-meter/gateways", &payload) {
-                        Ok(v) if v.get("status").and_then(Value::as_str) == Some("ok") => {
-                            send(&ui, &waker, NetEvent::MeterOpResult { ok: true, message: "网关映射已更新".into() });
-                            let (meter_providers, meter_balances, remote_config, remote_status) =
-                                fetch_plugin_tabs_snapshot(port, &cookie);
-                            send(&ui, &waker, NetEvent::PluginTabsLoaded { meter_providers, meter_balances, remote_config, remote_status });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        match post_json_http(port, &cookie_bg, "/plugins/dsh-meter/gateways", &payload) {
+                            Ok(v) if v.get("status").and_then(Value::as_str) == Some("ok") => {
+                                send(&ui_bg, &waker_bg, NetEvent::MeterOpResult { ok: true, message: "网关映射已更新".into() });
+                                let (meter_providers, meter_balances, remote_config, remote_status) =
+                                    fetch_plugin_tabs_snapshot(port, &cookie_bg);
+                                send(&ui_bg, &waker_bg, NetEvent::PluginTabsLoaded { meter_providers, meter_balances, remote_config, remote_status });
+                            }
+                            Ok(v) => {
+                                let msg = v.get("message").and_then(Value::as_str).unwrap_or("更新失败").to_string();
+                                send(&ui_bg, &waker_bg, NetEvent::MeterOpResult { ok: false, message: msg });
+                            }
+                            Err(e) => send(&ui_bg, &waker_bg, NetEvent::MeterOpResult { ok: false, message: e }),
                         }
-                        Ok(v) => {
-                            let msg = v.get("message").and_then(Value::as_str).unwrap_or("更新失败").to_string();
-                            send(&ui, &waker, NetEvent::MeterOpResult { ok: false, message: msg });
-                        }
-                        Err(e) => send(&ui, &waker, NetEvent::MeterOpResult { ok: false, message: e }),
-                    }
+                    });
                 }
                 Cmd::RemoteSaveConfig { payload } => {
-                    match post_json_http(port, &cookie, "/dsh-remote/config", &payload) {
-                        Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
-                            send(&ui, &waker, NetEvent::RemoteOpResult { ok: true, message: "已保存并重启网关（几秒后生效）".into() });
-                            let (meter_providers, meter_balances, remote_config, remote_status) =
-                                fetch_plugin_tabs_snapshot(port, &cookie);
-                            send(&ui, &waker, NetEvent::PluginTabsLoaded { meter_providers, meter_balances, remote_config, remote_status });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        match post_json_http(port, &cookie_bg, "/dsh-remote/config", &payload) {
+                            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+                                send(&ui_bg, &waker_bg, NetEvent::RemoteOpResult { ok: true, message: "已保存并重启网关（几秒后生效）".into() });
+                                std::thread::sleep(Duration::from_millis(2500));
+                                let (meter_providers, meter_balances, remote_config, remote_status) =
+                                    fetch_plugin_tabs_snapshot(port, &cookie_bg);
+                                send(&ui_bg, &waker_bg, NetEvent::PluginTabsLoaded { meter_providers, meter_balances, remote_config, remote_status });
+                            }
+                            Ok(v) => {
+                                let msg = v.get("errors").and_then(Value::as_array)
+                                    .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("；"))
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "保存失败".into());
+                                send(&ui_bg, &waker_bg, NetEvent::RemoteOpResult { ok: false, message: msg });
+                            }
+                            Err(e) => send(&ui_bg, &waker_bg, NetEvent::RemoteOpResult { ok: false, message: e }),
                         }
-                        Ok(v) => {
-                            let msg = v.get("errors").and_then(Value::as_array)
-                                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("；"))
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| "保存失败".into());
-                            send(&ui, &waker, NetEvent::RemoteOpResult { ok: false, message: msg });
-                        }
-                        Err(e) => send(&ui, &waker, NetEvent::RemoteOpResult { ok: false, message: e }),
-                    }
+                    });
                 }
                 Cmd::RemoteRestart => {
-                    match post_json_http(port, &cookie, "/dsh-remote/restart", &json!({})) {
-                        Ok(_) => {
-                            send(&ui, &waker, NetEvent::RemoteOpResult { ok: true, message: "重启指令已发出".into() });
-                            let (meter_providers, meter_balances, remote_config, remote_status) =
-                                fetch_plugin_tabs_snapshot(port, &cookie);
-                            send(&ui, &waker, NetEvent::PluginTabsLoaded { meter_providers, meter_balances, remote_config, remote_status });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        match post_json_http(port, &cookie_bg, "/dsh-remote/restart", &json!({})) {
+                            Ok(_) => {
+                                send(&ui_bg, &waker_bg, NetEvent::RemoteOpResult { ok: true, message: "重启指令已发出".into() });
+                                std::thread::sleep(Duration::from_millis(2500));
+                                let (meter_providers, meter_balances, remote_config, remote_status) =
+                                    fetch_plugin_tabs_snapshot(port, &cookie_bg);
+                                send(&ui_bg, &waker_bg, NetEvent::PluginTabsLoaded { meter_providers, meter_balances, remote_config, remote_status });
+                            }
+                            Err(e) => send(&ui_bg, &waker_bg, NetEvent::RemoteOpResult { ok: false, message: e }),
                         }
-                        Err(e) => send(&ui, &waker, NetEvent::RemoteOpResult { ok: false, message: e }),
-                    }
+                    });
                 }
                 Cmd::SetBundleEnabled { name, enabled } => {
-                    let message = rpc(
-                        port,
-                        &cookie,
-                        "pluginManager/setBundleEnabled",
-                        json!({"args": {"name": name, "enabled": enabled}}),
-                    )
-                    .map_err(|e| format!("pluginManager/setBundleEnabled: {e}"))
-                    .and_then(|v| format_plugin_change_result(&v, "已更新插件开关"));
-                    send(&ui, &waker, NetEvent::PluginOpDone { message });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let message = rpc_long(
+                            port,
+                            &cookie_bg,
+                            "pluginManager/setBundleEnabled",
+                            json!({"args": {"name": name, "enabled": enabled}}),
+                        )
+                        .map_err(|e| format!("pluginManager/setBundleEnabled: {e}"))
+                        .and_then(|v| format_plugin_change_result(&v, "已更新插件开关"));
+                        send(&ui_bg, &waker_bg, NetEvent::PluginToggleDone { is_bundle: true, target: name, message });
+                    });
                 }
                 Cmd::SetPluginEnabled { id, enabled } => {
-                    let message = rpc(
-                        port,
-                        &cookie,
-                        "pluginManager/setPluginEnabled",
-                        json!({"args": {"id": id, "enabled": enabled}}),
-                    )
-                    .map_err(|e| format!("pluginManager/setPluginEnabled: {e}"))
-                    .and_then(|v| format_plugin_change_result(&v, "已更新组件开关"));
-                    send(&ui, &waker, NetEvent::PluginOpDone { message });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let message = rpc_long(
+                            port,
+                            &cookie_bg,
+                            "pluginManager/setPluginEnabled",
+                            json!({"args": {"id": id, "enabled": enabled}}),
+                        )
+                        .map_err(|e| format!("pluginManager/setPluginEnabled: {e}"))
+                        .and_then(|v| format_plugin_change_result(&v, "已更新组件开关"));
+                        send(&ui_bg, &waker_bg, NetEvent::PluginToggleDone { is_bundle: false, target: id, message });
+                    });
                 }
                 Cmd::InspectPluginSpec { spec, registry } => {
-                    let mut args = json!({"spec": spec});
-                    if let Some(reg) = registry.filter(|s| !s.is_empty()) {
-                        args["options"] = json!({"registry": reg});
-                    }
-                    let res = rpc(port, &cookie, "pluginManager/inspect", json!({"args": args}))
-                        .map_err(|e| format!("pluginManager/inspect: {e}"));
-                    send(&ui, &waker, NetEvent::PluginInspected(res));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let mut args = json!({"spec": spec});
+                        if let Some(reg) = registry.filter(|s| !s.is_empty()) {
+                            args["options"] = json!({"registry": reg});
+                        }
+                        let res = rpc_long(port, &cookie_bg, "pluginManager/inspect", json!({"args": args}))
+                            .map_err(|e| format!("pluginManager/inspect: {e}"));
+                        send(&ui_bg, &waker_bg, NetEvent::PluginInspected(res));
+                    });
                 }
                 Cmd::InstallPluginBundle { spec, registry, request_id, approved_builds } => {
                     let mut opts = json!({"enabled": false, "requestId": request_id});
@@ -5693,42 +6545,53 @@ pub fn run(
                     let cookie_bg = cookie.clone();
                     let ui_bg = ui.clone();
                     let waker_bg = waker.clone();
+                    let req_id_bg = request_id.clone();
                     std::thread::spawn(move || {
-                        let res = rpc(
+                        let res = rpc_long(
                             port,
                             &cookie_bg,
                             "pluginManager/installBundle",
                             json!({"args": {"spec": spec, "options": opts}}),
                         )
                         .map_err(|e| format!("pluginManager/installBundle: {e}"));
-                        send(&ui_bg, &waker_bg, NetEvent::PluginInstallFinished(res));
+                        send(&ui_bg, &waker_bg, NetEvent::PluginInstallFinished { request_id: req_id_bg, result: res });
                     });
                 }
                 Cmd::CancelPluginInstall { request_id } => {
-                    let message = rpc(
-                        port,
-                        &cookie,
-                        "pluginManager/cancelInstall",
-                        json!({"args": {"requestId": request_id}}),
-                    )
-                    .map(|v| match v.get("status").and_then(Value::as_str) {
-                        Some("cancelled") => "已取消安装".to_string(),
-                        Some("too-late") => "正在应用安装包，无法取消".to_string(),
-                        _ => "安装任务已结束".to_string(),
-                    })
-                    .map_err(|e| format!("pluginManager/cancelInstall: {e}"));
-                    send(&ui, &waker, NetEvent::PluginOpDone { message });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let message = rpc(
+                            port,
+                            &cookie_bg,
+                            "pluginManager/cancelInstall",
+                            json!({"args": {"requestId": request_id}}),
+                        )
+                        .map(|v| match v.get("status").and_then(Value::as_str) {
+                            Some("cancelled") => "已取消安装".to_string(),
+                            Some("too-late") => "正在应用安装包，无法取消".to_string(),
+                            _ => "安装任务已结束".to_string(),
+                        })
+                        .map_err(|e| format!("pluginManager/cancelInstall: {e}"));
+                        send(&ui_bg, &waker_bg, NetEvent::PluginOpDone { message });
+                    });
                 }
                 Cmd::RemovePluginBundle { name } => {
-                    let message = rpc(
-                        port,
-                        &cookie,
-                        "pluginManager/removeBundle",
-                        json!({"args": {"name": name}}),
-                    )
-                    .map_err(|e| format!("pluginManager/removeBundle: {e}"))
-                    .and_then(|v| format_plugin_change_result(&v, "已卸载插件"));
-                    send(&ui, &waker, NetEvent::PluginOpDone { message });
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let message = rpc_long(
+                            port,
+                            &cookie_bg,
+                            "pluginManager/removeBundle",
+                            json!({"args": {"name": name}}),
+                        )
+                        .map_err(|e| format!("pluginManager/removeBundle: {e}"))
+                        .and_then(|v| format_plugin_change_result(&v, "已卸载插件"));
+                        send(&ui_bg, &waker_bg, NetEvent::PluginOpDone { message });
+                    });
                 }
                 Cmd::FetchBundleDetail { name, language } => {
                     let cookie_bg = cookie.clone();
@@ -5757,7 +6620,7 @@ pub fn run(
                         if let Some(reg) = registry.filter(|s| !s.is_empty()) {
                             opts["registry"] = json!(reg);
                         }
-                        let message = rpc(
+                        let message = rpc_long(
                             port,
                             &cookie_bg,
                             "pluginManager/updateBundle",
@@ -5776,7 +6639,7 @@ pub fn run(
                                 }
                             }
                         });
-                        send(&ui_bg, &waker_bg, NetEvent::PluginOpDone { message });
+                        send(&ui_bg, &waker_bg, NetEvent::PluginBundleUpdated { name, message });
                     });
                 }
                 Cmd::FetchPluginMarketIndexes => {
@@ -5807,16 +6670,21 @@ pub fn run(
                     });
                 }
                 Cmd::SetPluginMarketIndexes { urls } => {
-                    let urls_ok = urls.clone();
-                    let res = rpc(
-                        port,
-                        &cookie,
-                        "pluginMarket/setIndexes",
-                        json!({"args": {"urls": urls}}),
-                    )
-                    .map(|_| urls_ok)
-                    .map_err(|e| format!("pluginMarket/setIndexes: {e}"));
-                    send(&ui, &waker, NetEvent::PluginMarketIndexesSaved(res));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let urls_ok = urls.clone();
+                        let res = rpc(
+                            port,
+                            &cookie_bg,
+                            "pluginMarket/setIndexes",
+                            json!({"args": {"urls": urls}}),
+                        )
+                        .map(|_| urls_ok)
+                        .map_err(|e| format!("pluginMarket/setIndexes: {e}"));
+                        send(&ui_bg, &waker_bg, NetEvent::PluginMarketIndexesSaved(res));
+                    });
                 }
                 Cmd::FetchSchedules => {
                     let cookie_bg = cookie.clone();
@@ -5836,60 +6704,103 @@ pub fn run(
                         send(&ui_bg, &waker_bg, NetEvent::ScheduleHistoryLoaded { id, append, result });
                     });
                 }
-                Cmd::UpdateSchedule { session_id, id, expected, title, prompt, change } => {
-                    let clean_expected = strip_schedule_expected_fields(&expected);
-                    let mut req = json!({"sessionId": session_id, "id": id, "expected": clean_expected});
+                Cmd::UpdateSchedule { id, expected_updated_at, title, prompt, timing, active } => {
+                    let mut patch = serde_json::Map::new();
                     if let Some(t) = title {
-                        req["title"] = json!(t);
+                        patch.insert("title".into(), json!(t));
                     }
                     if let Some(p) = prompt {
-                        req["prompt"] = json!(p);
+                        patch.insert("prompt".into(), json!(p));
                     }
-                    if let Some(c) = change {
-                        req["change"] = c;
+                    if let Some(tm) = timing {
+                        patch.insert("timing".into(), tm);
                     }
-                    let result = rpc(port, &cookie, "schedule/update", json!({"args": {"request": req}}))
-                        .map_err(|e| format!("schedule/update: {e}"))
-                        .and_then(|v| {
-                            if v.get("record").is_some() {
-                                if v.get("updated").and_then(Value::as_bool) == Some(false) {
-                                    Ok("规则未变更".to_string())
+                    if let Some(a) = active {
+                        patch.insert("active".into(), json!(a));
+                    }
+                    if patch.is_empty() {
+                        send(&ui, &waker, NetEvent::ScheduleMutated {
+                            id,
+                            result: Ok("规则未变更".to_string()),
+                        });
+                        continue;
+                    }
+                    let mut req = json!({"id": id, "action": "update", "patch": Value::Object(patch)});
+                    if let Some(ts) = expected_updated_at {
+                        req["expectedUpdatedAt"] = json!(ts);
+                    }
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = rpc(port, &cookie_bg, "schedule/edit", json!({"args": {"request": req}}))
+                            .map_err(|e| format!("schedule/edit: {e}"))
+                            .and_then(|v| {
+                                if let Some(code) = v.get("code").and_then(Value::as_str) {
+                                    let msg = v.get("message").and_then(Value::as_str).unwrap_or("");
+                                    Err(if msg.is_empty() { code.to_string() } else { format!("{code}: {msg}") })
                                 } else {
                                     Ok("自动化任务已更新".to_string())
                                 }
-                            } else if v.get("updated").and_then(Value::as_bool) == Some(true) {
-                                Ok("自动化任务已更新".to_string())
-                            } else {
-                                let code = v.get("code").and_then(Value::as_str).unwrap_or("error");
+                            });
+                        send(&ui_bg, &waker_bg, NetEvent::ScheduleMutated { id, result });
+                    });
+                }
+                Cmd::DeleteSchedule { id, expected_updated_at } => {
+                    let mut req = json!({"id": id, "action": "delete"});
+                    if let Some(ts) = expected_updated_at {
+                        req["expectedUpdatedAt"] = json!(ts);
+                    }
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = rpc(port, &cookie_bg, "schedule/edit", json!({"args": {"request": req}}))
+                            .map_err(|e| format!("schedule/edit: {e}"))
+                            .and_then(|v| {
+                                if let Some(code) = v.get("code").and_then(Value::as_str) {
+                                    let msg = v.get("message").and_then(Value::as_str).unwrap_or("");
+                                    Err(if msg.is_empty() { code.to_string() } else { format!("{code}: {msg}") })
+                                } else {
+                                    Ok("自动化任务已删除".to_string())
+                                }
+                            });
+                        send(&ui_bg, &waker_bg, NetEvent::ScheduleMutated { id, result });
+                    });
+                }
+                Cmd::RunScheduleNow { id } => {
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = rpc(
+                            port,
+                            &cookie_bg,
+                            "schedule/run",
+                            json!({"args": {"request": {"id": id}}}),
+                        )
+                        .map_err(|e| format!("schedule/run: {e}"))
+                        .and_then(|v| {
+                            if let Some(code) = v.get("code").and_then(Value::as_str) {
                                 let msg = v.get("message").and_then(Value::as_str).unwrap_or("");
                                 Err(if msg.is_empty() { code.to_string() } else { format!("{code}: {msg}") })
+                            } else {
+                                Ok("已触发立即执行".to_string())
                             }
                         });
-                    send(&ui, &waker, NetEvent::ScheduleMutated { id, result });
-                }
-                Cmd::DeleteSchedule { session_id, id } => {
-                    let result = rpc(
-                        port,
-                        &cookie,
-                        "schedule/delete",
-                        json!({"args": {"request": {"sessionId": session_id, "id": id}}}),
-                    )
-                    .map_err(|e| format!("schedule/delete: {e}"))
-                    .and_then(|v| {
-                        if v.get("deleted").and_then(Value::as_bool) == Some(true) {
-                            Ok("自动化任务已删除".to_string())
-                        } else {
-                            let code = v.get("code").and_then(Value::as_str).unwrap_or("schedule_not_found");
-                            Err(format!("删除失败：{code}"))
-                        }
+                        send(&ui_bg, &waker_bg, NetEvent::ScheduleMutated { id, result });
                     });
-                    send(&ui, &waker, NetEvent::ScheduleMutated { id, result });
                 }
                 Cmd::ClearInactiveSchedules => {
-                    let result = rpc(port, &cookie, "schedule/deleteInactive", json!({"args": {}}))
-                        .map_err(|e| format!("schedule/deleteInactive: {e}"))
-                        .map(|v| v.get("deleted").and_then(Value::as_u64).unwrap_or(0));
-                    send(&ui, &waker, NetEvent::SchedulesCleared(result));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_bg(move || {
+                        let result = rpc(port, &cookie_bg, "schedule/deleteInactive", json!({"args": {}}))
+                            .map_err(|e| format!("schedule/deleteInactive: {e}"))
+                            .map(|v| v.get("deleted").and_then(Value::as_u64).unwrap_or(0));
+                        send(&ui_bg, &waker_bg, NetEvent::SchedulesCleared(result));
+                    });
                 }
                 Cmd::DirPickerList { path } => {
                     let cookie_bg = cookie.clone();
@@ -5911,13 +6822,25 @@ pub fn run(
                     });
                 }
                 Cmd::DirPickerCreate { path, name } => {
-                    let res = dir_picker_create_rpc_or_local(port, &cookie, &path, &name);
-                    send(&ui, &waker, NetEvent::DirPickerCreated(res));
+                    let cookie_bg = cookie.clone();
+                    let ui_bg = ui.clone();
+                    let waker_bg = waker.clone();
+                    dispatch_ui(move || {
+                        let res = dir_picker_create_rpc_or_local(port, &cookie_bg, &path, &name);
+                        send(&ui_bg, &waker_bg, NetEvent::DirPickerCreated(res));
+                    });
                 }
                 Cmd::RestartHost => {
                     eprintln!("[dsh-shell] host: user requested restart");
                     force_respawn = true;
+                    ws_items.clear();
+                    client_id.clear();
+                    let was_live = matches!(mux_conn, MuxConn::Live(_));
                     mux_conn = MuxConn::Dead { attempt: 0, next_attempt: Instant::now() };
+                    if was_live {
+                        send(&ui, &waker, NetEvent::MuxDied { reason: "user requested host restart".into() });
+                    }
+                    break;
                 }
                 Cmd::ReadAgentPreset { preset_id } => {
                     let cookie_bg = cookie.clone();
@@ -5955,9 +6878,6 @@ pub fn run(
         // ── 死亡检测聚合：终止事件（空 streamId + Error kind，先于 channel 断开
         // 到达且带诊断细节）、channel 断开、测试钩子强制。统一在圈尾做死亡转移。
         let mut death: Option<String> = None;
-        // workspace 注册表镜像（baseline 全集 + upsert/remove/order 增量维护）——
-        // 任何变化即全集上行（Pinned/Archived 同范式：消费端零 diff 逻辑）。
-        let mut ws_items: Vec<WorkspaceInfo> = Vec::new();
         if let Some(kill_at) = mux_kill_at
             && Instant::now() >= kill_at
         {
@@ -5969,7 +6889,7 @@ pub fn run(
         }
         if death.is_none() {
             if let MuxConn::Live(live) = &mut mux_conn {
-                match live.mux.rx.recv_timeout(Duration::from_millis(100)) {
+                match live.mux.rx.try_recv() {
                     Ok(ev) => {
                         if let Some(cap) = capture.as_mut() {
                             use std::io::Write;
@@ -6069,15 +6989,20 @@ pub fn run(
                                         // 立即答 {kind:"next"} 传给下一个 listener，避免阻塞整条瀑布链
                                         //（host 无其他 handler 时落到默认 fail-closed，语义正确）。
                                         if !client_id.is_empty() {
-                                            let payload = json!({"args":{
-                                                "clientId": client_id,
-                                                "eventId": event_id,
-                                                "outcome": {"kind": "next"},
-                                            }});
-                                            match rpc(port, &cookie, "$events/result", payload) {
-                                                Ok(_) => eprintln!("[dsh-shell] waterfall {event}: answered next（未实现类型，传递）"),
-                                                Err(e) => eprintln!("[dsh-shell] waterfall {event}: next answer FAILED: {e}"),
-                                            }
+                                            let cookie_bg = cookie.clone();
+                                            let client_bg = client_id.clone();
+                                            let event_bg = event.to_string();
+                                            dispatch_bg(move || {
+                                                let payload = json!({"args":{
+                                                    "clientId": client_bg,
+                                                    "eventId": event_id,
+                                                    "outcome": {"kind": "next"},
+                                                }});
+                                                match rpc(port, &cookie_bg, "$events/result", payload) {
+                                                    Ok(_) => eprintln!("[dsh-shell] waterfall {event_bg}: answered next（未实现类型，传递）"),
+                                                    Err(e) => eprintln!("[dsh-shell] waterfall {event_bg}: next answer FAILED: {e}"),
+                                                }
+                                            });
                                         }
                                     }
                                 }
@@ -6149,16 +7074,22 @@ pub fn run(
                                             }
                                         }
                                         "permission-presets/catalog-changed" => {
-                                            match fetch_permission_catalog(port, &cookie) {
-                                                Ok(cat) => send(&ui, &waker, NetEvent::PermissionCatalog(cat)),
+                                            let cookie_bg = cookie.clone();
+                                            let ui_bg = ui.clone();
+                                            let waker_bg = waker.clone();
+                                            dispatch_bg(move || match fetch_permission_catalog(port, &cookie_bg) {
+                                                Ok(cat) => send(&ui_bg, &waker_bg, NetEvent::PermissionCatalog(cat)),
                                                 Err(e) => eprintln!("[dsh-shell] permissionPresets/catalog refetch FAILED: {e}"),
-                                            }
+                                            });
                                         }
                                         "schedule/changed" => {
                                             send(&ui, &waker, NetEvent::ScheduleChanged);
                                         }
                                         "plugin-manager/changed" => {
                                             send(&ui, &waker, NetEvent::PluginManagerChanged);
+                                        }
+                                        "settings/document-updated" | "settings/changed" => {
+                                            send(&ui, &waker, NetEvent::SettingsDocumentChanged);
                                         }
                                         "goal/activation-changed" => {
                                             let sid = args
@@ -6168,10 +7099,15 @@ pub fn run(
                                                 .or_else(|| follow_session.as_deref())
                                                 .unwrap_or("")
                                                 .to_string();
-                                            if !sid.is_empty()
-                                                && let Ok(Some(active)) = run_goal_action(port, &cookie, &sid, &GoalActionKind::Get)
-                                            {
-                                                send(&ui, &waker, NetEvent::GoalActivation { session_id: sid, active });
+                                            if !sid.is_empty() {
+                                                let cookie_bg = cookie.clone();
+                                                let ui_bg = ui.clone();
+                                                let waker_bg = waker.clone();
+                                                dispatch_bg(move || {
+                                                    if let Ok(Some(active)) = run_goal_action(port, &cookie_bg, &sid, &GoalActionKind::Get) {
+                                                        send(&ui_bg, &waker_bg, NetEvent::GoalActivation { session_id: sid, active });
+                                                    }
+                                                });
                                             }
                                         }
                                         // 其他家族：噪声或未知——计数进 Global 不逐帧打扰。
@@ -6409,14 +7345,17 @@ pub fn run(
                         }
                         // 不再跟踪的旧 follow 流的尾帧：丢掉。
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(mpsc::TryRecvError::Empty) => {
+                        // 命令入队和 mux 帧都会 unpark。100ms 只留给重连和 smoke 定时器。
+                        std::thread::park_timeout(Duration::from_millis(100));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
                         death = Some("channel disconnected without terminal event".into());
                     }
                 }
             } else {
-                // Dead 状态不空转：50ms 节拍（命令延迟上限可忽略）。
-                std::thread::sleep(Duration::from_millis(50));
+                // Dead 时同样停在 park 上，命令进来立刻醒来。50ms 是重连检查的上限。
+                std::thread::park_timeout(Duration::from_millis(50));
             }
         }
 
@@ -6430,6 +7369,7 @@ pub fn run(
             if let MuxConn::Live(live) = prev {
                 drop(live);
             }
+            ws_items.clear();
             client_id.clear();
             eprintln!("[dsh-shell] net: mux died — {reason}；自动重连已排起");
             send(&ui, &waker, NetEvent::MuxDied { reason });
@@ -6532,6 +7472,37 @@ mod tests {
         assert_eq!(items[0].status, "active");
         assert_eq!(items[1].every_seconds, Some(1800));
         assert_eq!(items[1].status, "inactive");
+
+        let modern = json!([
+            {
+                "id": "sch-target",
+                "target": { "kind": "session", "sessionId": "sess-target" },
+                "kind": "rrule",
+                "rrule": "FREQ=WEEKLY;BYDAY=MO,FR",
+                "updatedAt": "2026-12-03T10:00:00Z",
+                "status": "paused"
+            },
+            {
+                "id": "sch-delivery",
+                "target": { "kind": "isolated-session" },
+                "kind": "every",
+                "everySeconds": 90,
+                "lastDelivery": {
+                    "targetSessionId": "sess-delivered",
+                    "status": "succeeded"
+                },
+                "status": "active"
+            }
+        ]);
+        let parsed = parse_schedule_catalog(&modern);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].session_id, "sess-target");
+        assert_eq!(parsed[0].target_kind, "session");
+        assert_eq!(parsed[0].rrule, "FREQ=WEEKLY;BYDAY=MO,FR");
+        assert_eq!(parsed[0].updated_at.as_deref(), Some("2026-12-03T10:00:00Z"));
+        assert_eq!(parsed[0].status, "paused");
+        assert_eq!(parsed[1].session_id, "sess-delivered");
+        assert_eq!(parsed[1].target_kind, "isolated-session");
     }
 
     #[test]
@@ -6625,6 +7596,15 @@ mod tests {
         let root_req = follow_request_payload("sess-1", None);
         assert_eq!(root_req["args"]["request"]["assistantStream"], json!(true));
         assert_eq!(root_req["args"]["request"]["address"]["kind"], "session");
+        assert_eq!(root_req["args"]["request"]["maxMessages"], json!(500));
+        assert_eq!(
+            root_req["args"]["request"]["turnWindow"]["minMessages"],
+            json!(50)
+        );
+        assert_eq!(
+            root_req["args"]["request"]["turnWindow"]["minTurns"],
+            json!(2)
+        );
 
         let sub_req = follow_request_payload("sub-1", Some("sess-1"));
         assert_eq!(sub_req["args"]["request"]["assistantStream"], json!(true));
@@ -6679,11 +7659,12 @@ mod tests {
     }
 
     #[test]
-    fn resolve_dsh_bin_with_respects_override_then_repo_then_global() {
+    fn resolve_dsh_bin_with_prefers_override_then_payload_then_repo_then_global() {
         let tmp = std::env::temp_dir().join(format!("dsh-bin-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
         let fake_repo = tmp.join("repo-bin.js");
         let fake_env = tmp.join("env-bin.js");
+        let fake_payload = tmp.join("payload-bin.js");
         let fake_appdata = tmp.join("appdata");
         let fake_global = fake_appdata
             .join("npm")
@@ -6699,6 +7680,7 @@ mod tests {
         assert_eq!(
             resolve_dsh_bin_with(
                 None,
+                None,
                 &missing.to_string_lossy(),
                 Some(&fake_appdata.to_string_lossy())
             ),
@@ -6709,16 +7691,40 @@ mod tests {
         assert_eq!(
             resolve_dsh_bin_with(
                 None,
+                None,
                 &fake_repo.to_string_lossy(),
                 Some(&fake_appdata.to_string_lossy())
             ),
             fake_repo.to_string_lossy()
         );
 
+        // 产物优先于 repo 树；产物路径不存在时回落到 repo。
+        std::fs::write(&fake_payload, "// payload").unwrap();
+        assert_eq!(
+            resolve_dsh_bin_with(
+                None,
+                Some(&fake_payload.to_string_lossy()),
+                &fake_repo.to_string_lossy(),
+                Some(&fake_appdata.to_string_lossy())
+            ),
+            fake_payload.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_dsh_bin_with(
+                None,
+                Some(&missing.to_string_lossy()),
+                &fake_repo.to_string_lossy(),
+                Some(&fake_appdata.to_string_lossy())
+            ),
+            fake_repo.to_string_lossy()
+        );
+
+        // 显式覆盖仍然最高。
         std::fs::write(&fake_env, "// env").unwrap();
         assert_eq!(
             resolve_dsh_bin_with(
                 Some(&fake_env.to_string_lossy()),
+                Some(&fake_payload.to_string_lossy()),
                 &fake_repo.to_string_lossy(),
                 Some(&fake_appdata.to_string_lossy())
             ),
@@ -6726,6 +7732,73 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_desktop_boot_js_with_prefers_override_then_payload_then_repo() {
+        let tmp = std::env::temp_dir().join(format!("dsh-boot-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let repo_boot = tmp.join("repo-boot.mjs");
+        let payload_boot = tmp.join("payload-boot.mjs");
+        let env_boot = tmp.join("env-boot.mjs");
+        let missing = tmp.join("missing.mjs");
+        std::fs::write(&repo_boot, "// repo").unwrap();
+
+        assert_eq!(
+            resolve_desktop_boot_js_with(None, None, &repo_boot.to_string_lossy()),
+            repo_boot.to_string_lossy()
+        );
+
+        std::fs::write(&payload_boot, "// payload").unwrap();
+        assert_eq!(
+            resolve_desktop_boot_js_with(
+                None,
+                Some(&payload_boot.to_string_lossy()),
+                &repo_boot.to_string_lossy()
+            ),
+            payload_boot.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_desktop_boot_js_with(
+                None,
+                Some(&missing.to_string_lossy()),
+                &repo_boot.to_string_lossy()
+            ),
+            repo_boot.to_string_lossy()
+        );
+
+        std::fs::write(&env_boot, "// env").unwrap();
+        assert_eq!(
+            resolve_desktop_boot_js_with(
+                Some(&env_boot.to_string_lossy()),
+                Some(&payload_boot.to_string_lossy()),
+                &repo_boot.to_string_lossy()
+            ),
+            env_boot.to_string_lossy()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn payload_paths_match_pack_rune_layout() {
+        let app = std::path::Path::new("C:/dist/app");
+        let bin = payload_dsh_bin(app).to_string_lossy().replace('\\', "/");
+        assert!(
+            bin.ends_with("app/node_modules/@deepseek-ai/dsh/lib/bin.js"),
+            "{bin}"
+        );
+        let boot = payload_desktop_boot_js(app)
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert!(boot.ends_with("app/boot-desktop-profile.mjs"), "{boot}");
+        let node = payload_node_exe(app).to_string_lossy().replace('\\', "/");
+        let expected = if cfg!(windows) {
+            "dist/app/../node/node.exe"
+        } else {
+            "dist/app/../node/bin/node"
+        };
+        assert!(node.ends_with(expected), "{node}");
     }
 
     #[test]
@@ -6868,5 +7941,50 @@ mod tests {
     fn extract_part_name_ignores_filename_prefix() {
         let headers = "Content-Disposition: form-data; filename=\"blob\"; name=\"bytes-0\"";
         assert_eq!(extract_part_name(headers).as_deref(), Some("bytes-0"));
+    }
+
+    #[test]
+    fn parked_net_thread_sees_a_command_without_waiting_out_the_poll() {
+        let (tx, rx) = mpsc::channel::<std::time::Instant>();
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<u128>();
+        let worker = std::thread::spawn(move || {
+            bind_net_thread();
+            ready_tx.send(()).expect("ready");
+            std::thread::park_timeout(Duration::from_millis(500));
+            let t0 = rx.recv_timeout(Duration::from_millis(50)).expect("command missing after wake");
+            done_tx.send(t0.elapsed().as_micros()).expect("done");
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).expect("worker did not arm");
+        std::thread::sleep(Duration::from_millis(20));
+        let t0 = std::time::Instant::now();
+        tx.send(t0).unwrap();
+        wake_net();
+        let us = done_rx.recv_timeout(Duration::from_secs(2)).expect("net thread did not wake");
+        worker.join().unwrap();
+        assert!(us < 30_000, "command sat for {us}us; the poll is still in front of it");
+    }
+
+    #[test]
+    fn ui_http_returns_to_the_caller_and_keeps_click_order() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        dispatch_ui(|| {});
+        std::thread::sleep(Duration::from_millis(20));
+        let started = std::time::Instant::now();
+        let first = std::sync::Arc::clone(&log);
+        dispatch_ui(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            first.lock().expect("log").push(1);
+        });
+        assert!(started.elapsed() < Duration::from_millis(30), "HTTP lane blocked the caller");
+        let second = std::sync::Arc::clone(&log);
+        dispatch_ui(move || {
+            second.lock().expect("log").push(2);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && log.lock().expect("log").len() < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(log.lock().expect("log").as_slice(), &[1, 2]);
     }
 }

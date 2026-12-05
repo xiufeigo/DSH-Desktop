@@ -1,6 +1,6 @@
 # DSH node 启动性能诊断与优化记录
 
-状态：已完成第一轮实现。本文记录 2026-12-04 在本机 Windows 环境得到的启动链路数据、根因判断、已落地优化和剩余风险。测量对象是 `0.2.2-rc.5` 上游载荷和本仓库的 Windows wrapper。
+状态：已完成第一轮实现，并完成第二轮「产物优先 + 打包内置 desktop boot 入口」（2026-12-05）。本文记录 2026-12-04 与 12-05 在本机 Windows 环境得到的启动链路数据、根因判断、已落地优化和剩余风险。测量对象是 `0.2.2-rc.5` 上游载荷和本仓库的 Windows wrapper。
 
 ## 结论
 
@@ -202,6 +202,68 @@ web profile 只选择 `@deepseek-ai/dsh-base` 和 `@deepseek-ai/dsh-web-app`，�
 
 artifact 在 `.work/gui-startup-ab2/summary.json`。这个真实 GUI 结果和 staged node benchmark 的方向一致，但 server_listening 的 delta 更小，因为 GUI 还有 webview 创建、代理初始化、页面导航和前端 interactive 成本。
 
+## 第二轮：产物优先 + 打包内置 desktop boot 入口（2026-12-05）
+
+### 问题
+
+第一轮的 resolution cache 只存在于打包产物里。真实 shell 的 spawn 计划却硬编码 repo 开发树（`DSH_BIN`、`DESKTOP_BOOT_JS` 两个常量），而 repo 树里既没有 shadow 副本 `@deepseek-ai/node_modules/@deepseek-ai/dsh-app-boot`，也没有 `.dsh-installation-resolution.json`。结果是真实 shell 加载未打补丁的原版，fast path 代码根本没被加载，第一轮优化在真实 shell 里等于没开。
+
+### 实现
+
+1. `scripts/payload-boot-desktop-profile.mjs`（新）：与 `scripts/boot-desktop-profile.mjs` 同构，但 `createRequire` 锚在 `<app>/node_modules/@deepseek-ai/dsh/package.json`，因此解析到 shadow 副本与 cache。`scripts/prepare-payload.mjs` 在写 manifest 之前把它拷到 `<payload>/app/boot-desktop-profile.mjs`。
+2. `scripts/payload-contract.mjs`：新增 `assertDesktopBootEntry()`，fail-fast 校验入口存在、锚点正则与两个 specifier（`@deepseek-ai/dsh/profile-boot`、`@deepseek-ai/dsh-app-boot`）；`collectFacts` 记录 `desktopBootEntry`；`verifyPayloadContract` 增加 staging 后被改动的比对。
+3. `scripts/verify-payload.mjs`：新增 `smokeDesktopBootEntry()`，用隔离 DSH_HOME 加最小 desktop profile（bundles 只有 base 与 web-app，patch 与 cordis 配置为空）实跑一次入口，遥测指向 `127.0.0.1:9`。
+4. `rune/apps/dsh-shell/src/net.rs`：新增 `payload_app_dir()`（`DSH_PAYLOAD_APP_DIR` → exe 同级 `app/`，即 `pack-rune.mjs` 的发布布局）与 `payload_dsh_bin`、`payload_desktop_boot_js`、`payload_node_exe`、`resolve_desktop_boot_js_with`。
+
+解析顺序：
+
+| 项 | 顺序 |
+|---|---|
+| dsh bin | `DSH_BIN_JS` → 产物 `app/node_modules/@deepseek-ai/dsh/lib/bin.js` → repo 开发树 → 全局 npm → repo 常量兜底 |
+| desktop boot 入口 | `DSH_DESKTOP_BOOT_JS` → 产物 `app/boot-desktop-profile.mjs` → repo `scripts/boot-desktop-profile.mjs` |
+| node | `DSH_NODE_EXE` → 产物 `<payload>/node/node.exe` → exe 同级 `node/` → PATH `node` |
+
+本机没有 bundled `app/` 且不设环境变量时，行为与改动前完全一致（repo 开发树），dev 流程不受影响。
+
+### 真实 shell 端到端验证
+
+用重建后的 `rune/target/release/dsh-shell.exe`（固定工具链 1.97.1）跑真实启动。探针经 `NODE_OPTIONS=--import` 注入，只旁路观察，不改任何 boot 入口。计时臂不注册任何 hook；事实臂才注册 ESM resolve hook，直接看实际加载的 app-boot 文件。
+
+计时臂（3 轮交错加 1 轮预热，单位 ms，括号内为区间）：
+
+| 臂 | endpoint | ready | wall |
+|---|---:|---:|---:|
+| 默认（repo 树） | 4284 (4231–4323) | 6185 (6107–6227) | 6335 (6253–6387) |
+| 产物优先（只设 `DSH_PAYLOAD_APP_DIR`） | 2324 (2312–2332) | 3926 (3919–3939) | 4057 (4052–4068) |
+| delta | -1960 (-45.8%) | -2259 (-36.5%) | -2278 (-36.0%) |
+
+三个口径的区间都不重叠。
+
+解析证据（进程内 `argv` 与 `execPath`，加 resolve hook 直接观察）：
+
+| 臂 | `argv[1]` | node | 实际加载的 `dsh-app-boot` |
+|---|---|---|---|
+| 默认 | repo `scripts/boot-desktop-profile.mjs` | `C:/Program Files/nodejs/node.exe` v24.18.0 | 原版，无 fast path，无 cache 文件 |
+| 产物优先 | `<payload>/app/boot-desktop-profile.mjs` | `<payload>/node/node.exe` v24.23.0 | shadow 副本，含 fast path，cache 在场 |
+| 显式覆盖（`DSH_PAYLOAD_APP_DIR` 加 `DSH_DESKTOP_BOOT_JS`） | repo 脚本 | 产物 node | 原版 |
+
+产物优先臂 9 次 app-boot 导入全部落在 `<payload>/app/node_modules/@deepseek-ai/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js`，`skippedBundles` 为空。三臂窗口都起来（`MainWindowHandle` 非 0），无残留 node 进程，启动前没有其它 dsh-shell。
+
+口径与注意：
+
+- `ready` 是 banner URL 的首个 HTTP 响应。真实 desktop profile 下裸 GET 返回 401（shell 自己走 `dsh_wire::authenticate`），不等于前端可用；两臂同口径。
+- 事实臂注册 resolve hook 本身会拖慢 boot（repo 臂 ready 8317ms，计时臂 6185ms），所以计时只用无 hook 的臂。
+- 产物臂同时换掉了 node（v24.23.0 对 PATH v24.18.0），delta 里包含这部分。
+- 验证全程把遥测指向 `127.0.0.1:9`，只按自己拉起的 PID 杀进程。
+
+### 本轮验证结果
+
+- `cargo test -p dsh-session -p dsh-shell`：dsh-shell 103 passed / 0 failed（原 101，新增 `resolve_desktop_boot_js_with_prefers_override_then_payload_then_repo` 与 `payload_paths_match_pack_rune_layout`，`resolve_dsh_bin_with_*` 改名并覆盖产物顺序）。
+- `npm test`：4/4。
+- `node scripts/prepare-payload.mjs win .work/payload-win`：staged `app/boot-desktop-profile.mjs`，14931 files / 477.2 MiB，resolution cache 586 rows（198.3ms fresh → 8.1ms cached）。
+- `node scripts/verify-payload.mjs win .work/payload-win`：contract、bundled Node v24.23.0、`dsh --version`、node-pty smoke、web smoke、desktop boot entry smoke 全部通过。
+- rustfmt：本次改动的行段已 `--edition 2024 --check` 干净。`net.rs` 仍有大量既有格式漂移（与 HEAD 逐字相同），没有做整文件 `cargo fmt`，以免改动他人未提交代码。
+
 ## 复现命令
 
 生成 staged payload：
@@ -228,4 +290,11 @@ BENCH_DSH_BIN='C:/sensorsdata/main/program/DSH-Desktop/.work/payload-win/app/nod
 
 ```bash
 DSH_RESOLUTION_CACHE_DISABLE=1 ./payload/node/node.exe .work/bench-dsh-startup.mjs 1 --expose-internals
+```
+
+真实 shell 的产物优先验证（探针 `.work/real-shell-probe.mjs` 与 `.work/real-shell-probe-hook.mjs`，驱动 `.work/real-shell-payload-first.mjs`）：
+
+```powershell
+node .work/real-shell-payload-first.mjs 3 warmup   # 计时臂 3 轮交错，加事实臂
+node .work/real-shell-payload-first.mjs 0           # 只跑事实臂
 ```

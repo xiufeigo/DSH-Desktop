@@ -11,7 +11,8 @@ use crate::theme::{
     Dsw, dsw, dsw_kit, mono_style, type_s14, type_s16, type_t11, type_xs13, type_xxs12,
 };
 use crate::{
-    State, detect_system_dark, icons, open_in_browser, push_headless_modal, save_settings,
+    State, detect_system_dark, icons, open_in_browser, push_headless_modal, push_headless_modal_pad,
+    save_settings,
 };
 use rune::{
     Color, Cursor, Drag, El, Key, KeyEvent, Phase, ScrollSpec, TextEdit, Tx, col, el, icon, row,
@@ -138,6 +139,7 @@ pub(crate) struct SettingsUiState {
     pub(crate) edit_display_name_orig: String,
     pub(crate) edit_api_orig: String,
     pub(crate) edit_cred_env_orig: Option<String>,
+    pub(crate) synced_provider_id: String,
     pub(crate) delete_provider_confirm: Option<(String, String)>,
     pub(crate) api_key_revealed: bool,
     pub(crate) api_key_clear_pending: bool,
@@ -171,6 +173,8 @@ pub(crate) struct SettingsUiState {
     pub(crate) status_notice: Option<String>,
     pub(crate) account_state: Option<AccountStateDto>,
     pub(crate) open_menu: Option<String>,
+    /// 手机上先看分节列表。桌面忽略这个字段，目录和内容仍然并排。
+    pub(crate) phone_list: bool,
 }
 
 impl SettingsUiState {
@@ -340,8 +344,49 @@ pub(crate) fn resolve_provider_cred_ref(
     derive_key_ref(provider)
 }
 
+/// 弹出系统文件夹对话框。取消什么都不做。对话框打不开时才打开自绘浏览器。
+pub(crate) fn launch_native_folder_pick(s: &mut State, tx: &mut Tx, target: DirPickerTarget) {
+    let seed = if target == DirPickerTarget::SetNewSessionCwd {
+        s.new_session_cwd.text.trim().to_string()
+    } else {
+        s.current_cwd()
+    };
+    let directory = (!seed.is_empty() && std::path::Path::new(&seed).is_dir())
+        .then(|| std::path::PathBuf::from(seed));
+    let options = rune::FileDialogOptions {
+        title: if crate::i18n::is_en(&s.locale) {
+            "Choose workspace directory"
+        } else {
+            "选择工作区目录"
+        }
+        .into(),
+        directory,
+        ..Default::default()
+    };
+    s.folder_pick_inflight = true;
+    tx.open_folder(options, move |s: &mut State, res, _| {
+        s.folder_pick_inflight = false;
+        match res {
+            Ok(Some(path)) => adopt_picked_workspace(s, target, path.display().to_string()),
+            Ok(None) => {}
+            Err(err) if err.0.contains("already open") => {}
+            Err(_) => s.open_browse_dir_picker(target),
+        }
+    });
+}
+
+pub(crate) fn adopt_picked_workspace(s: &mut State, target: DirPickerTarget, path: String) {
+    if target == DirPickerTarget::SetNewSessionCwd {
+        s.new_session_cwd = text_edit_from(&path);
+    }
+    s.dir_picker.open = false;
+    s.send(Cmd::CreateWorkspace { path });
+}
+
 impl State {
     pub(crate) fn open_settings(&mut self, nav: &str) {
+        self.dismiss_phone_drawer();
+        self.settings_ui.phone_list = false;
         self.settings_nav = nav.to_string();
         self.settings_open = true;
         self.settings_ui.open_menu = None;
@@ -359,7 +404,17 @@ impl State {
         self.send(Cmd::FetchPluginTabsData);
     }
 
+    /// 加号、选择工作区、快捷键都先走系统文件夹对话框。自绘浏览器只在系统对话框打不开时出现。
     pub(crate) fn open_dir_picker(&mut self, target: DirPickerTarget) {
+        self.dir_picker.open = false;
+        if self.folder_pick_inflight {
+            return;
+        }
+        self.pending_folder_pick = Some(target);
+    }
+
+    pub(crate) fn open_browse_dir_picker(&mut self, target: DirPickerTarget) {
+        self.pending_folder_pick = None;
         self.dir_picker.open = true;
         self.dir_picker.target = target;
         self.dir_picker.loading = true;
@@ -400,7 +455,7 @@ impl State {
         save_settings(self);
     }
 
-    pub(crate) fn apply_settings_snapshot(&mut self, snap: SettingsSnapshot) {
+    fn sync_general_from_snapshot(&mut self, snap: &SettingsSnapshot) {
         if let Some(perm) = snap.namespaces.get("permission")
             && let Some(p) = perm.value.get("defaultPreset").and_then(Value::as_str)
             && !p.is_empty()
@@ -435,6 +490,21 @@ impl State {
             if let Some(fs) = theme_ns.value.get("fontSize").and_then(Value::as_f64) {
                 self.font_size = (fs as f32).clamp(10.0, 22.0);
             }
+            if let Some(cfs) = theme_ns.value.get("codeFontSize").and_then(Value::as_f64) {
+                self.code_font_size = (cfs as f32).clamp(10.0, 22.0);
+            }
+            if let Some(tfs) = theme_ns.value.get("terminalFontSize").and_then(Value::as_f64) {
+                self.terminal_font_size = (tfs as f32).clamp(10.0, 22.0);
+            }
+            if let Some(tff) = theme_ns.value.get("textFontFamily").and_then(Value::as_str) {
+                self.text_font_family = tff.trim().to_string();
+            }
+            if let Some(cff) = theme_ns.value.get("codeFontFamily").and_then(Value::as_str) {
+                self.code_font_family = cff.trim().to_string();
+            }
+            if let Some(tmff) = theme_ns.value.get("terminalFontFamily").and_then(Value::as_str) {
+                self.terminal_font_family = tmff.trim().to_string();
+            }
         }
         if let Some(chat_ns) = snap.namespaces.get("ui-chat") {
             if let Some(tv) = chat_ns.value.get("transcriptView").and_then(Value::as_str) {
@@ -446,6 +516,16 @@ impl State {
                 if !mapped.is_empty() {
                     self.transcript_view = mapped.to_string();
                 }
+            }
+            if let Some(ct) = chat_ns.value.get("collapseTiming").and_then(Value::as_str)
+                && matches!(ct, "completion" | "next-input")
+            {
+                self.collapse_timing = ct.to_string();
+            }
+            if let Some(fr) = chat_ns.value.get("foldedReplies").and_then(Value::as_str)
+                && matches!(fr, "all" | "final")
+            {
+                self.folded_replies = fr.to_string();
             }
             if let Some(pu) = chat_ns.value.get("performanceUsage").and_then(Value::as_str)
                 && matches!(pu, "compact" | "detailed")
@@ -470,6 +550,10 @@ impl State {
             self.busy_enter_mode = be.to_string();
         }
         save_settings(self);
+    }
+
+    pub(crate) fn apply_settings_snapshot(&mut self, snap: SettingsSnapshot) {
+        self.sync_general_from_snapshot(&snap);
         let refs = self.collect_valid_cred_refs(&snap);
         self.settings_ui.snapshot = Some(snap);
         self.settings_ui.loading = false;
@@ -482,8 +566,14 @@ impl State {
 
     pub(crate) fn apply_mutated_namespace(&mut self, view: SettingsNamespaceView) {
         let ns_name = view.ns.clone();
-        if let Some(snap) = &mut self.settings_ui.snapshot {
+        let updated_snap = if let Some(snap) = &mut self.settings_ui.snapshot {
             snap.namespaces.insert(ns_name, view);
+            Some(snap.clone())
+        } else {
+            None
+        };
+        if let Some(snap) = updated_snap {
+            self.sync_general_from_snapshot(&snap);
         }
         self.sync_provider_drafts();
     }
@@ -531,6 +621,16 @@ impl State {
             })
             .unwrap_or_else(|| "deepseek".to_string());
         self.settings_ui.selected_provider = sel.clone();
+        let same_provider = self.settings_ui.synced_provider_id == sel;
+        let has_dirty_edits = self.settings_ui.base_url_edit.text != self.settings_ui.edit_base_url_orig
+            || self.settings_ui.edit_display_name.text != self.settings_ui.edit_display_name_orig
+            || self.settings_ui.edit_api != self.settings_ui.edit_api_orig
+            || !self.settings_ui.api_key_edit.text.is_empty()
+            || self.settings_ui.edit_models_dirty
+            || self.settings_ui.edit_retry_dirty;
+        if same_provider && has_dirty_edits {
+            return;
+        }
 
         let (base_url, disp_name, api_proto, cred_env_orig, seed_models, models_overridden, retry_mode, retry_max, retry_init, retry_cap, retry_jitter, retry_codes) = self
             .settings_ui
@@ -654,6 +754,7 @@ impl State {
         self.settings_ui.edit_retry_dirty = false;
         self.settings_ui.edit_models = seed_models;
         self.settings_ui.edit_models_overridden = models_overridden;
+        self.settings_ui.synced_provider_id = sel.clone();
         self.settings_ui.edit_models_provider = Some(sel);
         self.settings_ui.edit_models_dirty = false;
         self.settings_ui.model_drag_from = None;
@@ -1851,6 +1952,7 @@ pub(crate) fn toggle_switch(key_s: &str, aria: &str, on: bool, d: Dsw) -> El {
     let mut track = row()
         .key(key_s.to_string())
         .role("switch")
+        .checked(on)
         .label(aria.to_string())
         .focusable(true)
         .w(36.0)
@@ -1870,7 +1972,7 @@ pub(crate) fn toggle_switch(key_s: &str, aria: &str, on: bool, d: Dsw) -> El {
 pub(crate) fn flat_divider_row(title: &str, desc: Option<&str>, control: El, has_divider: bool, d: Dsw) -> El {
     let mut text_col = col()
         .grow(1.0)
-        .min_w(0.0)
+        .min_w(96.0)
         .pr(36.0)
         .gap(4.0)
         .child(text(title.to_string()).font(type_s14(400.0)).color(d.text).wrap());
@@ -2718,25 +2820,25 @@ fn render_general_section(
     let code_fs = theme_val
         .and_then(|v| v.get("codeFontSize"))
         .and_then(Value::as_u64)
-        .unwrap_or(13) as i64;
+        .unwrap_or(s.code_font_size.round() as u64) as i64;
     let term_fs = theme_val
         .and_then(|v| v.get("terminalFontSize"))
         .and_then(Value::as_u64)
-        .unwrap_or(13) as i64;
+        .unwrap_or(s.terminal_font_size.round() as u64) as i64;
     let cur_text_ff = theme_val
         .and_then(|v| v.get("textFontFamily"))
         .and_then(Value::as_str)
-        .unwrap_or("")
+        .unwrap_or(&s.text_font_family)
         .to_string();
     let cur_code_ff = theme_val
         .and_then(|v| v.get("codeFontFamily"))
         .and_then(Value::as_str)
-        .unwrap_or("")
+        .unwrap_or(&s.code_font_family)
         .to_string();
     let cur_term_ff = theme_val
         .and_then(|v| v.get("terminalFontFamily"))
         .and_then(Value::as_str)
-        .unwrap_or("")
+        .unwrap_or(&s.terminal_font_family)
         .to_string();
     let more_fonts_lbl = crate::i18n::tr(&s.locale, "更多字体设置", "More font settings");
     let mut fonts_box = col().w_full().border_sides([0.0, 0.0, 0.5, 0.0], d.border_l2);
@@ -2805,6 +2907,12 @@ fn render_general_section(
                                 .hover_fill(d.hover)
                                 .child(text("−").font(type_xs13(500.0)).color(if cur_px > 10 { d.text } else { d.caption }))
                                 .on_press(move |s: &mut State| {
+                                    if host_field == "codeFontSize" {
+                                        s.code_font_size = dec_next as f32;
+                                    } else {
+                                        s.terminal_font_size = dec_next as f32;
+                                    }
+                                    save_settings(s);
                                     s.mutate_host_setting(
                                         "ui-theme",
                                         json!([{"op": "set", "path": [host_field], "value": dec_next}]),
@@ -2825,6 +2933,12 @@ fn render_general_section(
                                 .hover_fill(d.hover)
                                 .child(text("+").font(type_xs13(500.0)).color(if cur_px < 22 { d.text } else { d.caption }))
                                 .on_press(move |s: &mut State| {
+                                    if host_field == "codeFontSize" {
+                                        s.code_font_size = inc_next as f32;
+                                    } else {
+                                        s.terminal_font_size = inc_next as f32;
+                                    }
+                                    save_settings(s);
                                     s.mutate_host_setting(
                                         "ui-theme",
                                         json!([{"op": "set", "path": [host_field], "value": inc_next}]),
@@ -2885,10 +2999,23 @@ fn render_general_section(
                         )
                         .on_press(move |s: &mut State| {
                             let val = match fkey {
-                                "text" => s.settings_ui.text_font_edit.text.trim().to_string(),
-                                "code" => s.settings_ui.code_font_edit.text.trim().to_string(),
-                                _ => s.settings_ui.terminal_font_edit.text.trim().to_string(),
+                                "text" => {
+                                    let v = s.settings_ui.text_font_edit.text.trim().to_string();
+                                    s.text_font_family = v.clone();
+                                    v
+                                }
+                                "code" => {
+                                    let v = s.settings_ui.code_font_edit.text.trim().to_string();
+                                    s.code_font_family = v.clone();
+                                    v
+                                }
+                                _ => {
+                                    let v = s.settings_ui.terminal_font_edit.text.trim().to_string();
+                                    s.terminal_font_family = v.clone();
+                                    v
+                                }
                             };
+                            save_settings(s);
                             s.mutate_host_setting(
                                 "ui-theme",
                                 json!([{"op": "set", "path": [host_field], "value": val}]),
@@ -2955,7 +3082,7 @@ fn render_general_section(
     let collapse_timing = chat_ns_val
         .and_then(|v| v.get("collapseTiming"))
         .and_then(Value::as_str)
-        .unwrap_or("completion")
+        .unwrap_or(&s.collapse_timing)
         .to_string();
     let collapse_lbl = crate::i18n::tr(&s.locale, "工作步骤收起时机", "When to collapse work steps");
     let collapse_disp = if collapse_timing == "next-input" {
@@ -2976,6 +3103,8 @@ fn render_general_section(
         collapse_timing,
         om == Some("set-collapse-menu"),
         |s, val| {
+            s.collapse_timing = val.clone();
+            save_settings(s);
             s.mutate_host_setting(
                 "ui-chat",
                 json!([{"op": "set", "path": ["collapseTiming"], "value": val}]),
@@ -3000,7 +3129,7 @@ fn render_general_section(
     let folded_replies = chat_ns_val
         .and_then(|v| v.get("foldedReplies"))
         .and_then(Value::as_str)
-        .unwrap_or("all")
+        .unwrap_or(&s.folded_replies)
         .to_string();
     let folded_lbl = crate::i18n::tr(&s.locale, "收起后显示的回复", "Replies kept after collapsing");
     let folded_disp = if folded_replies == "final" {
@@ -3021,6 +3150,8 @@ fn render_general_section(
         folded_replies,
         om == Some("set-folded-menu"),
         |s, val| {
+            s.folded_replies = val.clone();
+            save_settings(s);
             s.mutate_host_setting(
                 "ui-chat",
                 json!([{"op": "set", "path": ["foldedReplies"], "value": val}]),
@@ -4630,6 +4761,7 @@ fn render_models_section(
                                         s.settings_ui.edit_retry_dirty = false;
                                     }
                                     if !ops.is_empty() {
+                                        s.settings_ui.synced_provider_id.clear();
                                         s.mutate_host_setting(&pns_save, Value::Array(ops));
                                     }
                                 }
@@ -7457,31 +7589,118 @@ fn render_agent_presets_section(s: &State, d: Dsw) -> El {
 
 // ── 设置主弹窗 (dsh-client-ui-settings-general SettingsPanel 1:1) ──
 
-pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
+fn phone_settings_bar(title: &str, back: bool, d: Dsw) -> El {
+    let mut bar = row().w_full().h(52.0).px(8.0).gap(4.0).center_y();
+    if back {
+        bar = bar.child(
+            row()
+                .key("settings-back")
+                .role("button")
+                .label("返回设置分节")
+                .focusable(true)
+                .w(36.0)
+                .h(36.0)
+                .radius(8.0)
+                .center()
+                .hover_fill(d.hover)
+                .child(icon(&icons::CHEVRON_LEFT, 16.0).color(d.text))
+                .on_press(|s: &mut State| {
+                    s.settings_ui.phone_list = true;
+                    s.settings_ui.open_menu = None;
+                }),
+        );
+    } else {
+        bar = bar.child(el().w(8.0));
+    }
+    bar.child(
+        text(title.to_string())
+            .font(type_s16(500.0))
+            .color(d.text)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    )
+    .child(
+        row()
+            .key("settings-close")
+            .role("button")
+            .label("关闭设置")
+            .focusable(true)
+            .w(36.0)
+            .h(36.0)
+            .radius(8.0)
+            .center()
+            .hover_fill(d.hover)
+            .child(icon(&icons::CLOSE, 16.0).color(d.text))
+            .on_press(|s: &mut State| {
+                s.settings_ui.open_menu = None;
+                s.settings_ui.phone_list = false;
+                s.settings_open = false;
+            }),
+    )
+}
+
+/// 手机上的设置页贴着系统安全区。桌面弹窗四边留 24。
+pub(crate) fn settings_page_pad(phone: bool, safe: [f32; 4]) -> [f32; 4] {
+    if phone { [safe[0], safe[1], safe[2], safe[3]] } else { [24.0; 4] }
+}
+
+/// 这个按钮让跑 Node 的那台电脑打开 settings.json。手机上看不到那个编辑器。
+pub(crate) fn show_settings_document_button(remote: bool, has_document: bool, loaded: bool) -> bool {
+    !remote && (has_document || !loaded)
+}
+
+fn change_host_row(en: bool, d: Dsw) -> El {
+    let label = if en { "Switch host" } else { "更换主机" };
+    row()
+        .key("settings-change-host")
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .w_full()
+        .h(48.0)
+        .px(16.0)
+        .center_y()
+        .hover_fill(d.hover)
+        .child(text(label).font(type_s14(500.0)).color(d.text))
+        .on_press(|s: &mut State| {
+            s.settings_ui.open_menu = None;
+            s.settings_ui.phone_list = false;
+            s.settings_open = false;
+            s.sessions.clear();
+            s.selected = None;
+            s.session = crate::net::Session::Idle;
+        })
+}
+
+/// 手机不把目录和内容并排。目录是一页，点进去才是这一节的内容。
+pub(crate) fn settings_chrome(phone: bool, list: bool) -> &'static str {
+    if !phone {
+        "columns"
+    } else if list {
+        "section-list"
+    } else {
+        "section"
+    }
+}
+
+pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>, safe: [f32; 4]) {
     if !s.settings_open {
         return;
     }
     let d = dsw(s.dark);
     let kit = dsw_kit(s.dark);
     let en = crate::i18n::is_en(&s.locale);
+    let phone = s.uses_phone_drawers();
     let mut modal_popups = Vec::new();
 
-    let signed_in = !s.account_name.is_empty()
-        || !s.account_contact.is_empty()
-        || s.settings_ui
-            .account_state
-            .as_ref()
-            .is_some_and(|st| st.status == "credential-stored");
-
     let mut nav_items: Vec<(&str, &str, &str, &'static rune::Icon)> = Vec::new();
-    if signed_in {
-        nav_items.push((
-            "account",
-            "账号与余额",
-            if en { "Account & balance" } else { "账号与余额" },
-            &icons::USER,
-        ));
-    }
+    nav_items.push((
+        "account",
+        "账号与余额",
+        if en { "Account & balance" } else { "账号与余额" },
+        &icons::USER,
+    ));
     nav_items.extend([
         ("general", "通用设置", if en { "General" } else { "通用设置" }, &icons::SETTINGS_REGULAR),
         ("models", "模型", if en { "Models" } else { "模型" }, &icons::DATABASE),
@@ -7511,6 +7730,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
             .child(text(disp_lbl).font(type_s14(400.0)).color(d.text).truncate())
             .on_press(move |s: &mut State| {
                 s.settings_nav = key_owned.clone();
+                s.settings_ui.phone_list = false;
                 s.settings_ui.status_notice = None;
                 s.settings_ui.open_menu = None;
                 if key_owned == "内置插件" && !s.settings_ui.remote_form_loaded {
@@ -7520,30 +7740,12 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
         nav_list = nav_list.child(item);
     }
 
-    let left_nav = col()
-        .w(188.0)
-        .h_full()
-        .min_h(0.0)
-        .pt(22.0)
-        .px(12.0)
-        .pb(16.0)
-        .gap(18.0)
-        .child(
-            text(if en { "Settings" } else { "设置" })
-                .font(type_s16(500.0))
-                .color(d.text)
-                .px(12.0),
-        )
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(nav_list),
-        );
-
     let has_doc = s.settings_ui.snapshot.as_ref().is_some_and(|sn| sn.has_document);
+    let show_doc = show_settings_document_button(
+        cfg!(target_os = "android"),
+        has_doc,
+        s.settings_ui.snapshot.is_some(),
+    );
     let mut right_header = row()
         .w_full()
         .h(54.0)
@@ -7555,7 +7757,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
         .center_y()
         .fill(d.layer_2)
         .child(spacer());
-    if has_doc || s.settings_ui.snapshot.is_none() {
+    if show_doc {
         right_header = right_header.child(
             chip_btn(
                 "set-open-doc".into(),
@@ -7584,7 +7786,7 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
             }),
     );
 
-    let mut options_inner = col().w_full().px(24.0).pb(24.0).gap(10.0);
+    let mut options_inner = col().w_full().px(if phone { 16.0 } else { 24.0 }).pb(24.0).gap(10.0);
     if let Some(msg) = &s.settings_ui.status_notice {
         options_inner = options_inner.child(
             row()
@@ -7614,12 +7816,16 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
         );
     }
 
-    let section_el: El = match s.settings_nav.as_str() {
-        "账号与余额" if signed_in => render_account_section(s, d),
+    let section_el: El = if phone && s.settings_ui.phone_list {
+        el()
+    } else {
+        match s.settings_nav.as_str() {
+        "账号与余额" => render_account_section(s, d),
         "模型" => render_models_section(s, d, &kit, &mut modal_popups),
         "内置插件" => render_plugins_settings_section(s, d, &kit, &mut modal_popups),
         "Agent 预设" => render_agent_presets_section(s, d),
         _ => render_general_section(s, d, &kit, &mut modal_popups),
+        }
     };
     options_inner = options_inner.child(
         col()
@@ -7628,39 +7834,128 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
             .child(section_el),
     );
 
-    let right_col = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
-        .clip_rounded(0.0)
-        .child(right_header)
-        .child(
-            col()
-                .key("settings-scroll")
-                .label(if en { "Settings content" } else { "设置内容" })
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .clip_rounded(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(options_inner),
-        );
-
-    let modal_h = if s.window_height > 0.0 {
+    let pad = settings_page_pad(phone, safe);
+    let modal_h = if phone {
+        (s.window_height - pad[0] - pad[2]).max(360.0)
+    } else if s.window_height > 0.0 {
         (s.window_height - 48.0).clamp(520.0, 800.0)
     } else {
         640.0
     };
     let top_sub_open = s.settings_ui.discover_picker_open
         || s.settings_ui.preset_guide_dialog
-        || s.settings_ui.preset_yaml_dialog.is_some();
-    let shell = row().w_full().h(modal_h).min_h(0.0).child(left_nav).child(right_col);
-    push_headless_modal(
+        || s.settings_ui.preset_yaml_dialog.is_some()
+        || s.settings_ui.perm_danger_confirm
+        || s.shortcuts_ui.open
+        || s.settings_ui.custom_provider_open
+        || s.dir_picker.open;
+    let chrome = settings_chrome(phone, s.settings_ui.phone_list);
+    let shell = if chrome == "columns" {
+        let left_nav = col()
+            .w(188.0)
+            .h_full()
+            .min_h(0.0)
+            .pt(22.0)
+            .px(12.0)
+            .pb(16.0)
+            .gap(18.0)
+            .child(
+                text(if en { "Settings" } else { "设置" })
+                    .font(type_s16(500.0))
+                    .color(d.text)
+                    .px(12.0),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(nav_list),
+            );
+        let right_col = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .clip_rounded(0.0)
+            .child(right_header)
+            .child(
+                col()
+                    .key("settings-scroll")
+                    .label(if en { "Settings content" } else { "设置内容" })
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .clip_rounded(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(options_inner),
+            );
+        row().w_full().h(modal_h).min_h(0.0).child(left_nav).child(right_col)
+    } else if chrome == "section-list" {
+        let _desktop_body = options_inner;
+        let mut page = col()
+            .w_full()
+            .h(modal_h)
+            .min_h(0.0)
+            .child(phone_settings_bar(if en { "Settings" } else { "设置" }, false, d))
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .px(8.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(nav_list),
+            );
+        if cfg!(target_os = "android") {
+            page = page.child(change_host_row(en, d));
+        }
+        page
+    } else {
+        let _section_nav = nav_list;
+        let mut page = col()
+            .w_full()
+            .h(modal_h)
+            .min_h(0.0)
+            .child(phone_settings_bar(&s.settings_nav, true, d));
+        if show_doc {
+            page = page.child(
+                row()
+                    .w_full()
+                    .px(16.0)
+                    .pb(8.0)
+                    .child(
+                        chip_btn(
+                            "set-open-doc".into(),
+                            if en { "Open config file" } else { "打开配置文件" }.into(),
+                            false,
+                            d,
+                        )
+                        .on_press(|s: &mut State| s.send(Cmd::OpenSettingsDocument)),
+                    ),
+            );
+        }
+        page = page.child(
+            col()
+                .key("settings-scroll")
+                .label(if en { "Settings content" } else { "设置内容" })
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(options_inner),
+        );
+        if cfg!(target_os = "android") {
+            page = page.child(change_host_row(en, d));
+        }
+        page
+    };
+    push_headless_modal_pad(
         "settings",
         if en { "Settings" } else { "设置" },
-        800.0,
-        28.0,
+        if phone { s.window_width.max(320.0) } else { 800.0 },
+        if phone { 0.0 } else { 28.0 },
         s.settings_ui.open_menu.is_none() && !top_sub_open,
         shell.into(),
         |s: &mut State| {
@@ -7668,14 +7963,29 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
             s.settings_open = false;
         },
         s.dark,
+        pad,
         layers,
     );
     layers.extend(modal_popups);
 
     if s.settings_ui.discover_picker_open {
         let q = s.settings_ui.discover_picker_search.text.trim().to_lowercase();
-        let all_count = s.settings_ui.discovered_models.len();
-        let all_selected = all_count > 0 && s.settings_ui.discover_picker_selected.len() >= all_count;
+        let filtered_ids: Vec<String> = s
+            .settings_ui
+            .discovered_models
+            .iter()
+            .filter(|dm| {
+                let dm_name = dm.name.as_deref().unwrap_or(&dm.id);
+                q.is_empty()
+                    || dm.id.to_lowercase().contains(&q)
+                    || dm_name.to_lowercase().contains(&q)
+            })
+            .map(|dm| dm.id.clone())
+            .collect();
+        let all_selected = !filtered_ids.is_empty()
+            && filtered_ids
+                .iter()
+                .all(|id| s.settings_ui.discover_picker_selected.contains(id));
         let mut picker_list = col().w_full().gap(4.0);
         let mut match_count = 0usize;
         for dm in &s.settings_ui.discovered_models {
@@ -7699,6 +8009,11 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
             }
             picker_list = picker_list.child(
                 row()
+                    .key(format!("disc-pick-{dm_id}"))
+                    .role("checkbox")
+                    .label(dm_name.clone())
+                    .checked(checked)
+                    .focusable(true)
                     .w_full()
                     .px(10.0)
                     .py(7.0)
@@ -7706,20 +8021,15 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
                     .radius(10.0)
                     .center_y()
                     .hover_fill(d.hover)
-                    .child(
-                        Checkbox::new(checked)
-                            .label(dm_name.clone())
-                            .on_toggle(move |s: &mut State| {
-                                s.settings_ui.discover_keep_one_err = false;
-                                if !s.settings_ui.discover_picker_selected.remove(&dm_id_t) {
-                                    s.settings_ui.discover_picker_selected.insert(dm_id_t.clone());
-                                }
-                            })
-                            .build(&kit)
-                            .key(format!("disc-pick-{dm_id}")),
-                    )
+                    .child(Checkbox::new(checked).build(&kit).inert())
                     .child(text(dm_id).font(type_t11(400.0)).color(d.tertiary).truncate().grow(1.0).min_w(0.0))
-                    .child(text(specs.join(" · ")).font(type_t11(400.0)).color(d.caption)),
+                    .child(text(specs.join(" · ")).font(type_t11(400.0)).color(d.caption))
+                    .on_press(move |s: &mut State| {
+                        s.settings_ui.discover_keep_one_err = false;
+                        if !s.settings_ui.discover_picker_selected.remove(&dm_id_t) {
+                            s.settings_ui.discover_picker_selected.insert(dm_id_t.clone());
+                        }
+                    }),
             );
         }
         if match_count == 0 {
@@ -7778,18 +8088,16 @@ pub(crate) fn settings_dialog(s: &State, layers: &mut Vec<El>) {
                             false,
                             d,
                         )
-                        .on_press(|s: &mut State| {
+                        .on_press(move |s: &mut State| {
                             s.settings_ui.discover_keep_one_err = false;
-                            let all: HashSet<String> = s
-                                .settings_ui
-                                .discovered_models
-                                .iter()
-                                .map(|m| m.id.clone())
-                                .collect();
-                            if s.settings_ui.discover_picker_selected.len() >= all.len() {
-                                s.settings_ui.discover_picker_selected.clear();
+                            if all_selected {
+                                for id in &filtered_ids {
+                                    s.settings_ui.discover_picker_selected.remove(id);
+                                }
                             } else {
-                                s.settings_ui.discover_picker_selected = all;
+                                for id in &filtered_ids {
+                                    s.settings_ui.discover_picker_selected.insert(id.clone());
+                                }
                             }
                         }),
                     ),
@@ -9061,12 +9369,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                     };
                     tx.open_folder(options, move |s: &mut State, res, _| {
                         if let Ok(Some(path)) = res {
-                            let p = path.display().to_string();
-                            s.dir_picker.open = false;
-                            if target == DirPickerTarget::SetNewSessionCwd {
-                                s.new_session_cwd = text_edit_from(&p);
-                            }
-                            s.send(Cmd::CreateWorkspace { path: p });
+                            adopt_picked_workspace(s, target, path.display().to_string());
                         }
                     });
                 }),
@@ -9082,11 +9385,7 @@ pub(crate) fn dir_picker_dialog(s: &State, layers: &mut Vec<El>) {
                     if cur_open.is_empty() {
                         return;
                     }
-                    s.dir_picker.open = false;
-                    if target == DirPickerTarget::SetNewSessionCwd {
-                        s.new_session_cwd = text_edit_from(&cur_open);
-                    }
-                    s.send(Cmd::CreateWorkspace { path: cur_open.clone() });
+                    adopt_picked_workspace(s, target, cur_open.clone());
                 },
             ),
         );

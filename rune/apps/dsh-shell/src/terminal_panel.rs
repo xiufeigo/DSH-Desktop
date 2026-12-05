@@ -4,7 +4,7 @@ use crate::net::{Cmd, TerminalInfo, TerminalShell};
 #[cfg(test)]
 use crate::right_sidebar::text_edit_from;
 use crate::terminal_art::{UnderlineKind, draw_cell_art, draw_special_underline};
-use crate::theme::{dsw, hexrgb, mono_style, type_t11, type_xxs12};
+use crate::theme::{dsw, hexrgb, type_t11, type_xxs12};
 use crate::{State, icons};
 use base64::Engine;
 use rune::{
@@ -123,6 +123,7 @@ pub(crate) struct TerminalTabState {
     pub(crate) pane_width: f32,
     pub(crate) pane_height: f32,
     pub(crate) last_sequence: u64,
+    pub(crate) focused: bool,
 }
 
 impl TerminalTabState {
@@ -164,6 +165,7 @@ impl TerminalTabState {
             pane_width: 0.0,
             pane_height: 0.0,
             last_sequence: 0,
+            focused: false,
         }
     }
 
@@ -418,9 +420,33 @@ impl TerminalTabState {
                 continue;
             }
             guard.parser.screen_mut().set_scrollback(sb_off);
-            let c0 = if abs_r == start.abs_row { start.col } else { 0 };
+            let c0 = if abs_r == start.abs_row {
+                let mut sc = start.col.min(cols.saturating_sub(1));
+                if sc > 0
+                    && guard
+                        .parser
+                        .screen()
+                        .cell(vis_r, sc)
+                        .is_some_and(|c| c.is_wide_continuation())
+                {
+                    sc -= 1;
+                }
+                sc
+            } else {
+                0
+            };
             let c1 = if abs_r == end.abs_row {
-                end.col.min(cols.saturating_sub(1))
+                let ec = end.col.min(cols.saturating_sub(1));
+                if guard
+                    .parser
+                    .screen()
+                    .cell(vis_r, ec)
+                    .is_some_and(|c| c.is_wide())
+                {
+                    (ec + 1).min(cols.saturating_sub(1))
+                } else {
+                    ec
+                }
             } else {
                 cols.saturating_sub(1)
             };
@@ -548,15 +574,16 @@ impl TerminalTabState {
     }
 }
 
-fn term_style(size: f32) -> TextStyle {
-    let mut st = mono_style(size, (size * 1.38).round());
+fn term_style(size: f32, family: &str) -> TextStyle {
+    let sz = size.clamp(10.0, 22.0);
+    let mut st = crate::theme::mono_style_custom(sz, (sz * 1.38).round(), family);
     st.features = "'calt' 0, 'liga' 0";
     st
 }
 
-fn measure_cell(size: f32, scale: f32) -> (f32, f32, TextStyle) {
+fn measure_cell(size: f32, family: &str, scale: f32) -> (f32, f32, TextStyle) {
     let scale = if scale > 0.0 { scale } else { 1.0 };
-    let mut st = term_style(size);
+    let mut st = term_style(size, family);
     let mut st0 = st;
     st0.tracking = 0.0;
     let adv = rune::text::advance("MMMMMMMMMM", st0) / 10.0;
@@ -835,9 +862,19 @@ fn build_grid_rows(
             && abs_r >= sa.abs_row
             && abs_r <= sb.abs_row
         {
-            let sc0 = if abs_r == sa.abs_row { sa.col } else { 0 };
+            let sc0 = if abs_r == sa.abs_row {
+                let mut sc = sa.col.min(cols.saturating_sub(1));
+                if sc > 0 && screen.cell(r, sc).is_some_and(|c| c.is_wide_continuation()) {
+                    sc -= 1;
+                }
+                sc
+            } else {
+                0
+            };
             let sc1 = if abs_r == sb.abs_row {
-                (sb.col + 1).min(cols)
+                let ec = sb.col.min(cols.saturating_sub(1));
+                let w = if screen.cell(r, ec).is_some_and(|c| c.is_wide()) { 2 } else { 1 };
+                (ec + w).min(cols)
             } else {
                 cols
             };
@@ -876,6 +913,9 @@ pub(crate) fn handle_app_ime(s: &mut State, ime: &Ime, tx: &mut Tx) -> bool {
             let next = (!text.is_empty()).then(|| text.clone());
             let changed = term.ime_preedit != next;
             term.ime_preedit = next;
+            if !text.is_empty() {
+                term.scroll_to_bottom();
+            }
             changed || !text.is_empty()
         }
         Ime::Commit(text) => {
@@ -953,6 +993,8 @@ fn encode_terminal_key(ev: &KeyEvent, app_cursor: bool) -> Option<String> {
         Key::Backspace => {
             if m.alt {
                 Some("\x1b\x7f".to_string())
+            } else if m.ctrl {
+                Some("\x08".to_string())
             } else {
                 Some("\x7f".to_string())
             }
@@ -965,16 +1007,40 @@ fn encode_terminal_key(ev: &KeyEvent, app_cursor: bool) -> Option<String> {
             }
         }
         Key::Escape => Some("\x1b".to_string()),
-        Key::Up => Some(if app_cursor { "\x1bOA" } else { "\x1b[A" }.to_string()),
-        Key::Down => Some(if app_cursor { "\x1bOB" } else { "\x1b[B" }.to_string()),
-        Key::Right => Some(if app_cursor { "\x1bOC" } else { "\x1b[C" }.to_string()),
-        Key::Left => Some(if app_cursor { "\x1bOD" } else { "\x1b[D" }.to_string()),
-        Key::Home => Some(if app_cursor { "\x1bOH" } else { "\x1b[H" }.to_string()),
-        Key::End => Some(if app_cursor { "\x1bOF" } else { "\x1b[F" }.to_string()),
-        Key::Insert => Some("\x1b[2~".to_string()),
-        Key::Delete => Some("\x1b[3~".to_string()),
-        Key::PageUp => Some("\x1b[5~".to_string()),
-        Key::PageDown => Some("\x1b[6~".to_string()),
+        Key::Up | Key::Down | Key::Right | Key::Left | Key::Home | Key::End => {
+            let (letter, ss3) = match ev.key {
+                Key::Up => ('A', "\x1bOA"),
+                Key::Down => ('B', "\x1bOB"),
+                Key::Right => ('C', "\x1bOC"),
+                Key::Left => ('D', "\x1bOD"),
+                Key::Home => ('H', "\x1bOH"),
+                Key::End => ('F', "\x1bOF"),
+                _ => return None,
+            };
+            let mod_param = 1u8 + u8::from(m.shift) + u8::from(m.alt) * 2 + u8::from(m.ctrl) * 4;
+            if mod_param > 1 {
+                Some(format!("\x1b[1;{mod_param}{letter}"))
+            } else if app_cursor {
+                Some(ss3.to_string())
+            } else {
+                Some(format!("\x1b[{letter}"))
+            }
+        }
+        Key::Insert | Key::Delete | Key::PageUp | Key::PageDown => {
+            let code = match ev.key {
+                Key::Insert => 2,
+                Key::Delete => 3,
+                Key::PageUp => 5,
+                Key::PageDown => 6,
+                _ => return None,
+            };
+            let mod_param = 1u8 + u8::from(m.shift) + u8::from(m.alt) * 2 + u8::from(m.ctrl) * 4;
+            if mod_param > 1 {
+                Some(format!("\x1b[{code};{mod_param}~"))
+            } else {
+                Some(format!("\x1b[{code}~"))
+            }
+        }
         Key::Function(n) => Some(
             match n {
                 1 => "\x1bOP",
@@ -1246,12 +1312,14 @@ pub(crate) fn sync_terminal_resize(s: &mut State, sid: &str, pane_idx: usize, ta
         .and_then(|(env_res, _, _)| env_res.as_ref().ok())
         .map(|env| (env.max_cols.max(20), env.max_rows.max(5)))
         .unwrap_or((240, 120));
+    let term_fs = s.terminal_font_size;
+    let term_ff = s.terminal_font_family.clone();
     let req = s.right_dock.terminal_mut(sid, pane_idx, tab_idx).and_then(|t| {
         if t.pane_width <= 40.0 || t.pane_height <= 20.0 || !t.is_writable() {
             return None;
         }
         let scale = if t.last_scale > 0.0 { t.last_scale } else { 1.0 };
-        let (cw, ch, _) = measure_cell(12.5, scale);
+        let (cw, ch, _) = measure_cell(term_fs, &term_ff, scale);
         let bw = (t.pane_width - PAD_X * 2.0).max(cw * 20.0);
         let bh = (t.pane_height - PAD_Y * 2.0).max(ch * 5.0);
         let fit_cols = ((bw / cw).floor() as u16).clamp(20, max_cols);
@@ -1455,22 +1523,6 @@ pub(crate) fn terminal_view(
                         .font(type_t11(400.0))
                         .color(d.warn_label)
                         .grow(1.0),
-                )
-                .child(
-                    row()
-                        .key(format!("term-takeover-{pane_idx}-{tab_idx}"))
-                        .role("button")
-                        .label(crate::i18n::tr(&s.locale, "接管输入", "Take control"))
-                        .focusable(true)
-                        .h(22.0)
-                        .px(8.0)
-                        .radius(5.0)
-                        .center()
-                        .fill(d.blue)
-                        .child(text(crate::i18n::tr(&s.locale, "接管输入", "Take control")).font(type_t11(500.0)).color(d.inverted_fg))
-                        .on_press(move |s: &mut State| {
-                            s.reattach_terminal(pane_idx, tab_idx);
-                        }),
                 ),
         );
     } else if term.state == "disconnected" {
@@ -1567,7 +1619,7 @@ pub(crate) fn terminal_view(
 
     // 测量字符盒并构建 rune::grid GPU 网格
     let scale = if term.last_scale > 0.0 { term.last_scale } else { 1.0_f32 };
-    let (cell_w, cell_h, base_style) = measure_cell(12.5, scale);
+    let (cell_w, cell_h, base_style) = measure_cell(s.terminal_font_size, &s.terminal_font_family, scale);
     let (grid_rows, cols, rows, hide_cur, (cur_row, cur_col), sb_len, sb_off) = build_grid_rows(
         term,
         base_style,
@@ -1594,6 +1646,13 @@ pub(crate) fn terminal_view(
         .h(grid_h)
         .focusable(true)
         .no_focus_ring()
+        .on_focus_change(move |s: &mut State, focused, _| {
+            if let Some(sid) = s.selected.clone()
+                && let Some(t) = s.right_dock.terminal_mut(&sid, pane_idx, tab_idx)
+            {
+                t.focused = focused;
+            }
+        })
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             handle_terminal_drag(s, pane_idx, tab_idx, &gkey_grid, d, tx, 0.0, 0.0, cell_w, cell_h);
         });
@@ -1607,29 +1666,30 @@ pub(crate) fn terminal_view(
         .h(grid_h)
         .child(grid_el);
 
+    let cx = cur_col.min(cols.saturating_sub(1)) as f32 * cell_w;
+    let cy = cur_row.min(rows.saturating_sub(1)) as f32 * cell_h;
     if !hide_cur {
-        let cx = cur_col.min(cols.saturating_sub(1)) as f32 * cell_w;
-        let cy = cur_row.min(rows.saturating_sub(1)) as f32 * cell_h;
         let cur_shape = Shape::new().fill(
             vec![[0.0, 0.0], [cell_w, 0.0], [cell_w, cell_h], [0.0, cell_h]],
             if s.dark { hexrgb(0xE6E9F0, 0.65) } else { hexrgb(0x0F1115, 0.45) },
         );
-        screen_layer = screen_layer
-            .child(
-                canvas(cur_shape)
-                    .key(format!("term-cursor-{pane_idx}-{tab_idx}"))
-                    .a11y_hidden()
-                    .absolute(cx, cy)
-                    .size(cell_w, cell_h)
-                    .inert(),
-            )
-            .child(
-                el().key(format!("term-ime-{pane_idx}-{tab_idx}"))
-                    .absolute(cx, cy)
-                    .size(cell_w, cell_h)
-                    .a11y_hidden()
-                    .ime_cursor(),
-            );
+        screen_layer = screen_layer.child(
+            canvas(cur_shape)
+                .key(format!("term-cursor-{pane_idx}-{tab_idx}"))
+                .a11y_hidden()
+                .absolute(cx, cy)
+                .size(cell_w, cell_h)
+                .inert(),
+        );
+    }
+    if term.focused && term.is_writable() && term.state == "running" {
+        screen_layer = screen_layer.child(
+            el().key(format!("term-ime-{pane_idx}-{tab_idx}"))
+                .absolute(cx, cy)
+                .size(cell_w, cell_h)
+                .a11y_hidden()
+                .ime_cursor(),
+        );
         if let Some(pre) = &term.ime_preedit
             && !pre.is_empty()
         {
@@ -1786,12 +1846,32 @@ pub(crate) fn terminal_view(
                 .map(|g| g.parser.screen().mouse_protocol_mode())
                 .unwrap_or(vt100::MouseProtocolMode::None);
             if !matches!(mouse_mode, vt100::MouseProtocolMode::None) && t.state == "running" && !t.is_readonly() {
+                let encoding = t
+                    .vt
+                    .lock()
+                    .ok()
+                    .map(|g| g.parser.screen().mouse_protocol_encoding())
+                    .unwrap_or(vt100::MouseProtocolEncoding::Default);
                 let lx = (ev.x - PAD_X).max(0.0);
                 let ly = (ev.y - PAD_Y).max(0.0);
                 let c = ((lx / cell_w).floor() as u16) + 1;
                 let r = ((ly / cell_h).floor() as u16) + 1;
-                let btn = if delta < 0 { 64 } else { 65 };
-                let seq = format!("\x1b[<{btn};{c};{r}M");
+                let btn = if delta > 0 { 64 } else { 65 };
+                let seq = match encoding {
+                    vt100::MouseProtocolEncoding::Sgr => format!("\x1b[<{btn};{c};{r}M"),
+                    _ => {
+                        if c <= 223 && r <= 223 {
+                            format!(
+                                "\x1b[M{}{}{}",
+                                char::from((btn as u8) + 32),
+                                char::from((c as u8) + 32),
+                                char::from((r as u8) + 32)
+                            )
+                        } else {
+                            return true;
+                        }
+                    }
+                };
                 let tid = t.id.clone();
                 s.send(Cmd::TerminalWrite {
                     session_id: sid,
@@ -1800,7 +1880,7 @@ pub(crate) fn terminal_view(
                 });
                 return true;
             }
-            t.scrollback_delta(delta);
+            t.scrollback_delta(-delta);
             true
         })
         .on_secondary_press_local(move |s: &mut State, _p: PointerEvent, tx: &mut Tx| {
@@ -1858,7 +1938,7 @@ mod tests {
     fn vt100_grid_row_rendering_safe_with_art_and_cjk() {
         let mut t = TerminalTabState::new("t3".into(), None);
         t.append_output("┌──┐\r\n│中│\r\n└──┘");
-        let base_style = term_style(12.5);
+        let base_style = term_style(12.5, "");
         let (rows, cols, rcnt, _, _, _, _) = build_grid_rows(
             &t,
             base_style,

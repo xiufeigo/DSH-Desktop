@@ -31,9 +31,30 @@ function parseArgs(argv) {
   return { profile, patchFiles, args };
 }
 
+function benignStreamError(err) {
+  const code = err && err.code;
+  return code === "EADDRINUSE" || code === "EPIPE" || code === "ERR_STREAM_DESTROYED" || String(err).includes("EADDRINUSE");
+}
+
+// stdout 的读取端关掉时，node 会把下一次 console.log 抛成 EPIPE。
+// 那是日志管道断了，不是 host 死了。不挂监听的话它会变成 uncaughtException 把进程带走。
+let loggedStreamError = false;
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", (err) => {
+    if (!loggedStreamError) {
+      loggedStreamError = true;
+      const code = (err && err.code) || "";
+      const message = (err && err.message) || err;
+      try {
+        process.stderr.write(`[boot-desktop-profile] stream ${code} ${message}\n`);
+      } catch {}
+    }
+  });
+}
+
 process.on("uncaughtException", (err) => {
-  if (err && (err.code === "EADDRINUSE" || String(err).includes("EADDRINUSE"))) {
-    console.error("[boot-desktop-profile] non-fatal port conflict (Electron desktop likely active):", err.message || err);
+  if (benignStreamError(err)) {
+    console.error("[boot-desktop-profile] non-fatal stream error:", (err && err.code) || "", err && err.message ? err.message : err);
     return;
   }
   console.error("[boot-desktop-profile] uncaughtException:", err);
@@ -41,8 +62,8 @@ process.on("uncaughtException", (err) => {
 });
 
 process.on("unhandledRejection", (reason) => {
-  if (reason && (reason.code === "EADDRINUSE" || String(reason).includes("EADDRINUSE"))) {
-    console.error("[boot-desktop-profile] non-fatal rejection (EADDRINUSE):", reason.message || reason);
+  if (benignStreamError(reason)) {
+    console.error("[boot-desktop-profile] non-fatal rejection:", reason && reason.message ? reason.message : reason);
     return;
   }
   console.error("[boot-desktop-profile] unhandledRejection:", reason);

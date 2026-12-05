@@ -338,6 +338,17 @@ appendFileSync(
   `\n${readFileSync(rustManifest, 'utf8')}`,
 )
 
+// 8. Desktop profile boot entry for the packaged shell. It anchors resolution inside the
+//    payload's own @deepseek-ai/dsh package, so dsh-app-boot hits the shadow copy that carries
+//    the installation resolution cache fast path (see optimize-payload-resolution.mjs).
+const bootEntrySrc = join(root, 'scripts', 'payload-boot-desktop-profile.mjs')
+const bootEntryDest = join(outDir, 'app', 'boot-desktop-profile.mjs')
+if (!existsSync(bootEntrySrc)) {
+  throw new Error('prepare-payload: scripts/payload-boot-desktop-profile.mjs is missing')
+}
+cpSync(bootEntrySrc, bootEntryDest, { force: true })
+console.log('prepare-payload: staged app/boot-desktop-profile.mjs')
+
 const manifest = writePayloadManifest(outDir, plat)
 verifyPayloadContract(outDir, plat)
 console.log(

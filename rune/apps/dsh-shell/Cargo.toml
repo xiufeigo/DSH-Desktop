@@ -4,6 +4,15 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "dsh_shell"
+path = "src/main.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "dsh-shell"
+path = "src/bin/dsh-shell.rs"
+
 [dependencies]
 rune = { workspace = true }
 # rune-kit 与 rune 同 repo 同 rev（workspace 已声明）；追加启用 markdown / mermaid / math。
@@ -12,6 +21,8 @@ rune-notify = { workspace = true }
 vt100 = "0.18"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+quick-xml = "0.41"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 tungstenite = "0.26"
 dsh-host = { path = "../../crates/dsh-host" }
 dsh-session = { path = "../../crates/dsh-session" }

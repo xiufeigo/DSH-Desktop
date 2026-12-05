@@ -580,9 +580,9 @@ fn three_lane_timeline(s: &State, entries: &[&TrajectoryEntry]) -> El {
                 s.traj_timeline_w = w;
             }
         })
-        .on_drag(|s: &mut State, drag: &mut Drag, _tx| {
+        .on_drag(move |s: &mut State, drag: &mut Drag, _tx| {
             let w = s.traj_timeline_w.max(200.0);
-            let frac = |x: f32| (x / w).clamp(0.0, 1.0);
+            let frac = |x: f32| (win_s + (x / w).clamp(0.0, 1.0) * win_len).clamp(0.0, 1.0);
             match drag.phase {
                 Phase::Down => {
                     s.traj_brush_anchor = Some(frac(drag.x));
@@ -590,7 +590,7 @@ fn three_lane_timeline(s: &State, entries: &[&TrajectoryEntry]) -> El {
                 Phase::Move => {
                     if let Some(a0) = s.traj_brush_anchor {
                         let b = frac(drag.x);
-                        if (b - a0).abs() > 0.02 {
+                        if (b - a0).abs() > 0.02 * win_len {
                             s.traj_brush = Some((a0.min(b), a0.max(b)));
                         }
                     }
@@ -598,7 +598,7 @@ fn three_lane_timeline(s: &State, entries: &[&TrajectoryEntry]) -> El {
                 Phase::Up => {
                     if let Some(a0) = s.traj_brush_anchor.take() {
                         let b = frac(drag.x);
-                        if (b - a0).abs() > 0.02 {
+                        if (b - a0).abs() > 0.02 * win_len {
                             s.traj_brush = Some((a0.min(b), a0.max(b)));
                         }
                     }
@@ -1498,7 +1498,7 @@ pub(crate) fn trajectory_view(s: &State, _layers: &mut Vec<El>) -> El {
             .map(|(_, e)| *e)
             .collect()
     } else {
-        queried
+        queried.clone()
     };
     let turn_keys = collect_turn_keys(&filtered);
 
@@ -1802,7 +1802,7 @@ pub(crate) fn trajectory_view(s: &State, _layers: &mut Vec<El>) -> El {
         .min_w(0.0)
         .h_full()
         .child(trajectory_toolbar(s, &turn_keys))
-        .child(three_lane_timeline(s, &filtered))
+        .child(three_lane_timeline(s, &queried))
         .child(
             col()
                 .key("trajectory-scroll")

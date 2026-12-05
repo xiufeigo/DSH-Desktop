@@ -3,17 +3,89 @@
 use crate::icons;
 use crate::net::{self, Cmd, SessionInfo};
 use crate::theme::{
-    dsw, dsw_kit, type_s14, type_s14_row, type_t10, type_t11, type_xs13, type_xxs12,
+    dsw, dsw_kit, dsw_kit_popover, type_s14, type_s14_row, type_t10, type_t11, type_xs13,
+    type_xxs12,
 };
 use crate::{
     ArchivedFilter, Conn, SessionOrderBy, State, WorkspaceGroupBy, commit_rename,
     commit_ws_rename, rel_time_compact_in, save_settings,
 };
-use rune::{Color, El, LoopSpec, ScrollSpec, TextEdit, col, el, icon, row, spacer, text, text_input};
-use rune_kit::{Menu, MenuItem, Placement};
+use rune::{
+    Color, El, LoopSpec, ScrollSpec, TextEdit, TextStyle, col, el, icon, row, spacer, text,
+    text_input,
+};
+use rune_kit::{Menu, MenuItem, Placement, Popover};
 use std::collections::{HashMap, HashSet};
 
 const COLLAPSED_SESSION_LIMIT: usize = 5;
+
+/// 官方 AccountMenu 登录后按钮。高 44，内边距 6，间距 8，圆角 12，头像 24，左右再收 2。
+pub(crate) const ACCOUNT_TRIGGER_H: f32 = 44.0;
+pub(crate) const ACCOUNT_TRIGGER_PAD: f32 = 6.0;
+pub(crate) const ACCOUNT_TRIGGER_GAP: f32 = 8.0;
+pub(crate) const ACCOUNT_TRIGGER_RADIUS: f32 = 12.0;
+pub(crate) const ACCOUNT_TRIGGER_INSET: f32 = 2.0;
+pub(crate) const ACCOUNT_AVATAR: f32 = 24.0;
+/// 官方 Menu 卡片外宽下限含 4px 内边距，圆角 16，和按钮隔 4px。
+pub(crate) const ACCOUNT_MENU_RADIUS: f32 = 16.0;
+pub(crate) const ACCOUNT_MENU_MIN_W: f32 = 144.0;
+pub(crate) const ACCOUNT_MENU_MAX_W: f32 = 360.0;
+pub(crate) const ACCOUNT_MENU_GUTTER: f32 = 4.0;
+pub(crate) const ACCOUNT_MENU_ROW_H: f32 = 34.0;
+pub(crate) const ACCOUNT_SETTINGS_SHORTCUT: &str = "Ctrl + ,";
+pub(crate) const ACCOUNT_FEEDBACK_URL: &str = "https://trtgsjkv6r.feishu.cn/share/base/form/shrcnlCoGElW7MQznGy9r3YYXcg?hide_uid=1&hide_device_info=1&hide_harness_version=1";
+
+/// 登录后账号菜单的三行，顺序跟官方一致。
+pub(crate) fn account_menu_labels(en: bool) -> [&'static str; 3] {
+    if en {
+        ["Settings", "Feedback", "Sign out"]
+    } else {
+        ["设置", "意见反馈", "退出登录"]
+    }
+}
+
+fn account_menu_row(
+    key: &'static str,
+    label: &'static str,
+    glyph: &'static rune::Icon,
+    shortcut: Option<&'static str>,
+    dark: bool,
+) -> El {
+    let d = dsw(dark);
+    let mut line = row()
+        .key(key)
+        .role("menuitem")
+        .label(label)
+        .w_full()
+        .min_h(ACCOUNT_MENU_ROW_H)
+        .px(8.0)
+        .py(6.0)
+        .gap(6.0)
+        .radius(12.0)
+        .center_y()
+        .hover_fill(d.hover)
+        .focusable(true)
+        .child(icon(glyph, 14.0).color(d.menu_icon))
+        .child(
+            text(label)
+                .font(type_xs13(400.0))
+                .color(d.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    if let Some(hint) = shortcut {
+        line = line.child(
+            text(hint)
+                .font(TextStyle {
+                    line_height: 16.0,
+                    ..type_t11(400.0)
+                })
+                .color(d.caption),
+        );
+    }
+    line
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DotState {
@@ -893,10 +965,10 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
             .as_ref()
             .filter(|i| i.is_ready() && i.size().is_some())
         {
-            el().w(24.0)
-                .h(24.0)
-                .radius(12.0)
-                .clip_rounded(12.0)
+            el().w(ACCOUNT_AVATAR)
+                .h(ACCOUNT_AVATAR)
+                .radius(ACCOUNT_AVATAR / 2.0)
+                .clip_rounded(ACCOUNT_AVATAR / 2.0)
                 .pixels_fit(img.pixels(), rune::SurfaceFit::Fill)
                 .into()
         } else {
@@ -906,9 +978,9 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 text(initial).font(type_t11(500.0)).color(d.secondary).into()
             };
             row()
-                .w(24.0)
-                .h(24.0)
-                .radius(12.0)
+                .w(ACCOUNT_AVATAR)
+                .h(ACCOUNT_AVATAR)
+                .radius(ACCOUNT_AVATAR / 2.0)
                 .center()
                 .fill(d.skeleton)
                 .child(fallback)
@@ -929,10 +1001,10 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
             row()
                 .key("account-footer-trigger")
                 .w_full()
-                .h(44.0)
-                .px(6.0)
-                .gap(8.0)
-                .radius(12.0)
+                .h(ACCOUNT_TRIGGER_H)
+                .px(ACCOUNT_TRIGGER_PAD)
+                .gap(ACCOUNT_TRIGGER_GAP)
+                .radius(ACCOUNT_TRIGGER_RADIUS)
                 .center_y()
                 .hover_fill(d.hover)
                 .child(account_avatar(initial))
@@ -979,43 +1051,71 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
         };
 
         let footer_btn: El = if signed_in {
-            Menu::new("account-menu")
-                .label(format!("{}{display}", crate::i18n::tr(&s.locale, "账号 ", "Account ")))
+            let labels = account_menu_labels(crate::i18n::is_en(&s.locale));
+            let menu_label = format!("{}{display}", crate::i18n::tr(&s.locale, "账号 ", "Account "));
+            Popover::new("account-menu")
+                .label(menu_label.clone())
                 .trigger(trigger)
                 .open(s.account_menu_open)
                 .placement(Placement::TopStart)
-                .min_width(184.0)
-                .item(
-                    MenuItem::new(crate::i18n::tr(&s.locale, "账号与余额", "Account & Balance"))
-                        .key("account-menu-account")
-                        .lead(icon(&icons::USER, 16.0).color(d.menu_icon))
-                        .on_select(|s: &mut State| {
-                            s.account_menu_open = false;
-                            s.open_settings("账号与余额");
-                        }),
-                )
-                .item(
-                    MenuItem::new(crate::i18n::tr(&s.locale, "设置", "Settings"))
-                        .key("account-menu-settings")
-                        .lead(icon(&icons::SETTINGS_REGULAR, 16.0).color(d.menu_icon))
-                        .shortcut("Ctrl+,")
-                        .on_select(|s: &mut State| {
-                            s.account_menu_open = false;
-                            s.open_settings("通用设置");
-                        }),
-                )
-                .separator_keyed("account-menu-sep")
-                .item(
-                    MenuItem::new(crate::i18n::tr(&s.locale, "退出登录", "Sign out"))
-                        .key("account-menu-signout")
-                        .lead(icon(&icons::POWER, 16.0).color(d.menu_icon))
-                        .on_select(|s: &mut State| {
-                            s.account_menu_open = false;
-                            s.open_sign_out_dialog();
-                        }),
+                .gutter(ACCOUNT_MENU_GUTTER)
+                .padding(4.0)
+                .child(
+                    col()
+                        .key("account-menu-rows")
+                        .role("menu")
+                        .label(menu_label.clone())
+                        .w_full()
+                        .child(
+                            account_menu_row(
+                                "account-menu-settings",
+                                labels[0],
+                                &icons::SETTINGS_MEDIUM,
+                                Some(ACCOUNT_SETTINGS_SHORTCUT),
+                                s.dark,
+                            )
+                            .on_press(|s: &mut State| {
+                                s.account_menu_open = false;
+                                s.open_settings("通用设置");
+                            }),
+                        )
+                        .child(
+                            account_menu_row(
+                                "account-menu-feedback",
+                                labels[1],
+                                &icons::PAPER_PLANE,
+                                None,
+                                s.dark,
+                            )
+                            .on_press(|s: &mut State| {
+                                s.account_menu_open = false;
+                                crate::open_in_browser(ACCOUNT_FEEDBACK_URL);
+                            }),
+                        )
+                        .child(
+                            account_menu_row(
+                                "account-menu-signout",
+                                labels[2],
+                                &icons::LOGOUT,
+                                None,
+                                s.dark,
+                            )
+                            .on_press(|s: &mut State| {
+                                s.account_menu_open = false;
+                                s.open_sign_out_dialog();
+                            }),
+                        ),
                 )
                 .on_close(|s: &mut State| s.account_menu_open = false)
-                .build(&kit, layers)
+                .build(
+                    &{
+                        let mut menu_kit =
+                            dsw_kit_popover(s.dark, ACCOUNT_MENU_MIN_W, ACCOUNT_MENU_MAX_W);
+                        menu_kit.radius.md = ACCOUNT_MENU_RADIUS;
+                        menu_kit
+                    },
+                    layers,
+                )
                 .role("button")
                 .label(format!("{}{display}", crate::i18n::tr(&s.locale, "账号 ", "Account ")))
                 .focusable(true)
@@ -1096,7 +1196,12 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .into()
         };
 
-        let mut bar = row().w_full().gap(6.0).center_y().child(el().grow(1.0).min_w(0.0).child(footer_btn));
+        let mut bar = row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .px(if signed_in { ACCOUNT_TRIGGER_INSET } else { 0.0 })
+            .child(el().grow(1.0).min_w(0.0).child(footer_btn));
         if let Some(pill) = conn_pill
             && !collapsed
         {
@@ -2543,6 +2648,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .checked(s.pin_plugins_nav)
                 .on_select(|s: &mut State| {
                     s.pin_plugins_nav = !s.pin_plugins_nav;
+                    crate::save_settings(s);
                 }),
         )
         .item(
@@ -2551,6 +2657,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .checked(s.pin_schedules_nav)
                 .on_select(|s: &mut State| {
                     s.pin_schedules_nav = !s.pin_schedules_nav;
+                    crate::save_settings(s);
                 }),
         )
         .separator_keyed("sidebar-more-sep")
@@ -2620,6 +2727,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .child(icon(&icons::PLUGIN_PINWHEEL, 16.0).color(d.text))
                 .child(text(crate::i18n::tr(&s.locale, "插件", "Plugins")).font(type_s14(400.0)).color(d.text))
                 .on_press(|s: &mut State| {
+                    s.dismiss_phone_drawer();
                     if s.view_plugins {
                         s.view_plugins = false;
                     } else {
@@ -2650,6 +2758,7 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
                 .child(icon(&icons::CLOCK, 16.0).color(d.text))
                 .child(text(crate::i18n::tr(&s.locale, "自动化任务", "Automations")).font(type_s14(400.0)).color(d.text))
                 .on_press(|s: &mut State| {
+                    s.dismiss_phone_drawer();
                     if s.view_schedules {
                         s.view_schedules = false;
                     } else {
@@ -2800,4 +2909,32 @@ pub(crate) fn sidebar(s: &State, layers: &mut Vec<El>) -> El {
     }
 
     root.child(footer_widget(layers)).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ACCOUNT_AVATAR, ACCOUNT_MENU_GUTTER, ACCOUNT_MENU_MAX_W, ACCOUNT_MENU_MIN_W,
+        ACCOUNT_MENU_RADIUS, ACCOUNT_MENU_ROW_H, ACCOUNT_SETTINGS_SHORTCUT, ACCOUNT_TRIGGER_GAP,
+        ACCOUNT_TRIGGER_H, ACCOUNT_TRIGGER_INSET, ACCOUNT_TRIGGER_PAD, ACCOUNT_TRIGGER_RADIUS,
+        account_menu_labels,
+    };
+
+    #[test]
+    fn signed_in_account_launcher_uses_the_official_size() {
+        assert_eq!(ACCOUNT_TRIGGER_H, 44.0);
+        assert_eq!(ACCOUNT_TRIGGER_PAD, 6.0);
+        assert_eq!(ACCOUNT_TRIGGER_GAP, 8.0);
+        assert_eq!(ACCOUNT_TRIGGER_RADIUS, 12.0);
+        assert_eq!(ACCOUNT_TRIGGER_INSET, 2.0);
+        assert_eq!(ACCOUNT_AVATAR, 24.0);
+        assert_eq!(ACCOUNT_MENU_MIN_W, 144.0);
+        assert_eq!(ACCOUNT_MENU_MAX_W, 360.0);
+        assert_eq!(ACCOUNT_MENU_GUTTER, 4.0);
+        assert_eq!(ACCOUNT_MENU_RADIUS, 16.0);
+        assert_eq!(ACCOUNT_MENU_ROW_H, 34.0);
+        assert_eq!(ACCOUNT_SETTINGS_SHORTCUT, "Ctrl + ,");
+        assert_eq!(account_menu_labels(false), ["设置", "意见反馈", "退出登录"]);
+        assert_eq!(account_menu_labels(true), ["Settings", "Feedback", "Sign out"]);
+    }
 }

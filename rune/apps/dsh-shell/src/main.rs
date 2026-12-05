@@ -35,7 +35,7 @@ use dsh_session::reduce;
 use dsh_session::reduce::{ApprovalInfo, RowKind, Timeline};
 use rune::tok::{self, type_};
 use rune::{
-    App, AppSpec, Cursor, Cx, Drag, El, Phase, TextEdit, Tx, Waker, col, el,
+    App, AppSpec, Cursor, Cx, Drag, El, Phase, SwipeEdge, TextEdit, Tx, Waker, col, el,
     icon, row, spacer, text, text_input,
 };
 use rune_kit::{Dialog, Markdown, Menu, MenuItem, Placement};
@@ -383,6 +383,7 @@ pub(crate) struct State {
     pub(crate) perm_risk_ack: bool,
     pub(crate) perm_catalog: Option<net::PermissionCatalog>,
     pub(crate) staged_agent_preset: Option<String>,
+    pub(crate) staged_model: Option<(String, String, Option<String>)>,
     pub(crate) agent_presets: Vec<net::AgentPresetInfo>,
     pub(crate) agent_presets_fetched: bool,
     /// 兼容层总开关（持久化 %APPDATA%/dsh-shell/settings.json）。
@@ -473,8 +474,15 @@ pub(crate) struct State {
     pub(crate) dark: bool,
     pub(crate) theme_mode: String,
     pub(crate) font_size: f32,
+    pub(crate) code_font_size: f32,
+    pub(crate) terminal_font_size: f32,
+    pub(crate) text_font_family: String,
+    pub(crate) code_font_family: String,
+    pub(crate) terminal_font_family: String,
     pub(crate) locale: String,
     pub(crate) transcript_view: String,
+    pub(crate) collapse_timing: String,
+    pub(crate) folded_replies: String,
     pub(crate) developer_tools: bool,
     pub(crate) link_opening: String,
     pub(crate) performance_usage: String,
@@ -482,6 +490,10 @@ pub(crate) struct State {
     pub(crate) settings_ui: settings_view::SettingsUiState,
     pub(crate) shortcuts_ui: settings_view::ShortcutsUiState,
     pub(crate) dir_picker: settings_view::DirPickerUiState,
+    /// 下一帧 `poll` 用系统文件夹对话框打开。`None` 表示没有待弹出的选择。
+    pub(crate) pending_folder_pick: Option<settings_view::DirPickerTarget>,
+    /// 系统文件夹对话框还没回来。这段时间再点加号不再开第二个。
+    pub(crate) folder_pick_inflight: bool,
     pub(crate) plugins_ui: pages::PluginsUiState,
     pub(crate) schedule_ui: pages::ScheduleUiState,
     pub(crate) sign_out_dialog_open: bool,
@@ -556,6 +568,10 @@ pub(crate) struct State {
     pub(crate) md_image_errors: std::collections::HashSet<String>,
     pub(crate) turn_nav_hovered: Option<usize>,
     pub(crate) turn_nav_active: Option<usize>,
+    /// 刻度尺内容的平移。滚动回调只许写 Live，视图不重建时靠它跟着走。
+    pub(crate) turn_nav_shift: rune::Live<[f32; 2]>,
+    /// 当前刻度在尺内的偏移，相对第一格。
+    pub(crate) turn_nav_thumb: rune::Live<[f32; 2]>,
     pub(crate) pending_traj_scroll: Option<u64>,
     pub(crate) traj_hover_entry: Option<u64>,
     pub(crate) traj_brush: Option<(f32, f32)>,
@@ -563,6 +579,19 @@ pub(crate) struct State {
     pub(crate) traj_timeline_w: f32,
     pub(crate) meter_quota: Option<net::MeterQuotaDto>,
     pub(crate) meter_quota_last_key: String,
+    /// 远程主机会话。Android 从 Idle 开始，桌面在本地认证成功后进入 Ready。
+    pub(crate) session: net::Session,
+    pub(crate) link_edit: TextEdit,
+    pub(crate) saved_link: Option<dsh_wire::Link>,
+    pub(crate) phone_left_open: bool,
+    pub(crate) phone_right_open: bool,
+    /// 手指还按着时的抽屉。松手后清空，开合落在上面两个布尔上。
+    pub(crate) phone_drag: Option<PhoneDrag>,
+    pub(crate) phone_left_settle: bool,
+    pub(crate) phone_right_settle: bool,
+    pub(crate) phone_settle_until: f64,
+    /// 短滑打开右侧栏失败后，弹回结束再把 dock 收起。已经打开的关闭不收。
+    pub(crate) phone_right_collapse_on_settle: bool,
 }
 
 fn smoke_enabled() -> bool {
@@ -708,6 +737,7 @@ impl State {
             perm_risk_ack: false,
             perm_catalog: None,
             staged_agent_preset: None,
+            staged_model: None,
             agent_presets: Vec::new(),
             agent_presets_fetched: false,
             compat_enabled: settings.compat_enabled,
@@ -750,8 +780,8 @@ impl State {
             session_menu_open_app_sub: false,
             workspace_menu_open_app_sub: false,
             tab_more_menu_open: false,
-            pin_plugins_nav: true,
-            pin_schedules_nav: true,
+            pin_plugins_nav: settings.pin_plugins_nav,
+            pin_schedules_nav: settings.pin_schedules_nav,
             expanded_workflow_phases: std::collections::BTreeSet::new(),
             traj_mode_sequence: false,
             traj_zoom: 1.0,
@@ -780,8 +810,15 @@ impl State {
             }),
             theme_mode: settings.theme_mode.clone(),
             font_size: settings.font_size,
+            code_font_size: settings.code_font_size,
+            terminal_font_size: settings.terminal_font_size,
+            text_font_family: settings.text_font_family.clone(),
+            code_font_family: settings.code_font_family.clone(),
+            terminal_font_family: settings.terminal_font_family.clone(),
             locale: settings.locale.clone(),
             transcript_view: settings.transcript_view.clone(),
+            collapse_timing: settings.collapse_timing.clone(),
+            folded_replies: settings.folded_replies.clone(),
             developer_tools: settings.developer_tools,
             link_opening: settings.link_opening.clone(),
             performance_usage: settings.performance_usage.clone(),
@@ -789,6 +826,8 @@ impl State {
             settings_ui: settings_view::SettingsUiState::new(),
             shortcuts_ui: settings_view::ShortcutsUiState::default(),
             dir_picker: settings_view::DirPickerUiState::default(),
+            pending_folder_pick: None,
+            folder_pick_inflight: false,
             plugins_ui: pages::PluginsUiState::default(),
             schedule_ui: pages::ScheduleUiState::default(),
             sign_out_dialog_open: false,
@@ -857,6 +896,8 @@ impl State {
             md_image_errors: std::collections::HashSet::new(),
             turn_nav_hovered: None,
             turn_nav_active: None,
+            turn_nav_shift: rune::Live::new([0.0, 0.0]),
+            turn_nav_thumb: rune::Live::new([0.0, 0.0]),
             pending_traj_scroll: None,
             traj_hover_entry: None,
             traj_brush: None,
@@ -864,6 +905,16 @@ impl State {
             traj_timeline_w: 0.0,
             meter_quota: None,
             meter_quota_last_key: String::new(),
+            session: net::Session::Idle,
+            link_edit: TextEdit::new(""),
+            saved_link: None,
+            phone_left_open: false,
+            phone_right_open: false,
+            phone_drag: None,
+            phone_left_settle: false,
+            phone_right_settle: false,
+            phone_settle_until: 0.0,
+            phone_right_collapse_on_settle: false,
         };
         if startup_cache_allowed() {
             load_startup_cache(&mut st);
@@ -876,13 +927,47 @@ impl State {
             || (self.window_width > 0.0 && self.window_width < 1024.0 && !self.narrow_sidebar_expanded)
     }
 
+    pub(crate) fn uses_phone_drawers(&self) -> bool {
+        phone_drawers(self.window_width)
+    }
+
+    /// 手机顶栏不再放侧栏按钮。这个开关和标题行右侧的按钮成对。
+    pub(crate) fn toggle_phone_left(&mut self) -> bool {
+        self.phone_drag = None;
+        self.phone_left_open = !self.phone_left_open;
+        if self.phone_left_open {
+            self.phone_right_open = false;
+            self.phone_right_settle = false;
+            self.phone_left_settle = false;
+            self.sidebar_collapsed = false;
+            self.narrow_sidebar_expanded = true;
+            false
+        } else {
+            self.narrow_sidebar_expanded = false;
+            self.phone_left_settle = true;
+            self.phone_settle_until = 0.0;
+            true
+        }
+    }
+
+    /// 手机上点了会换主页面的侧栏项。侧栏是盖层，不收起的话用户看不到新页面。
+    pub(crate) fn dismiss_phone_drawer(&mut self) {
+        if self.phone_drag.as_ref().is_some_and(|drag| drag.kind.is_left()) {
+            self.phone_drag = None;
+        }
+        self.phone_left_open = false;
+        self.phone_left_settle = false;
+        self.narrow_sidebar_expanded = false;
+    }
+
     pub(crate) fn center_column_width(&self) -> f32 {
         if self.center_width > 1.0 {
             return self.center_width;
         }
         if self.window_width > 1.0 {
-            let left = if self.is_sidebar_collapsed() { 0.0 } else { self.sidebar_width };
-            let right = if self.right_sidebar_expanded() && !self.right_sidebar_fullscreen() {
+            let cols = column_layout(self.window_width, self.is_sidebar_collapsed(), self.right_sidebar_expanded());
+            let left = if cols.show_sidebar { self.sidebar_width } else { 0.0 };
+            let right = if cols.show_right && !self.right_sidebar_fullscreen() {
                 self.effective_right_width()
             } else {
                 0.0
@@ -907,11 +992,8 @@ impl State {
         } else {
             right_sidebar::RIGHT_MIN_W
         };
-        let left_w = if self.is_sidebar_collapsed() {
-            0.0
-        } else {
-            self.sidebar_width
-        };
+        let cols = column_layout(self.window_width, self.is_sidebar_collapsed(), self.right_sidebar_expanded());
+        let left_w = if cols.show_sidebar { self.sidebar_width } else { 0.0 };
         compute_max_right_sidebar_width(self.window_width, left_w, min_w)
     }
 
@@ -971,6 +1053,42 @@ impl State {
         s_running || self.timeline.working.is_some()
     }
 
+    pub(crate) fn row_expand_key(r: &dsh_session::reduce::Row) -> u64 {
+        fn fnv1a_bytes(parts: &[&[u8]]) -> u64 {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for p in parts {
+                for &b in *p {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                h ^= 0xff;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h | 0x8000_0000_0000_0000
+        }
+        if let Some(ti) = &r.tool
+            && !ti.call_id.is_empty()
+        {
+            return fnv1a_bytes(&[b"tool", ti.call_id.as_bytes()]);
+        }
+        if r.kind == RowKind::Reasoning
+            && let (Some(turn), Some(step)) = (r.turn, r.step)
+        {
+            return fnv1a_bytes(&[b"reas", &turn.to_le_bytes(), &step.to_le_bytes()]);
+        }
+        if r.kind == RowKind::Compaction
+            && let Some(seq) = r.seq
+        {
+            return fnv1a_bytes(&[b"comp", &seq.to_le_bytes()]);
+        }
+        if r.kind == RowKind::Trigger
+            && let Some(seq) = r.seq
+        {
+            return fnv1a_bytes(&[b"trig", &seq.to_le_bytes()]);
+        }
+        r.id
+    }
+
     pub(crate) fn is_tool_expanded(&self, key: u64) -> bool {
         if self.transcript_view == "verbose" {
             !self.collapsed_tools.contains(&key)
@@ -1004,11 +1122,15 @@ impl State {
 
     pub(crate) fn send(&self, cmd: Cmd) {
         let _ = self.cmd_tx.send(cmd);
+        crate::net::wake_net();
     }
 
     /// messageFeedback toggle：未评→put；已评同档→delete；已评异档→put 带版本改评。
     /// 乐观并发键来自 feedback 表的 version（put 成功回写、list 恢复）。
     pub(crate) fn toggle_feedback(&mut self, message_id: String, rating: &str) {
+        if message_id.trim().is_empty() {
+            return;
+        }
         let sid = match self.selected.clone() {
             Some(s) => s,
             None => return,
@@ -1068,6 +1190,11 @@ impl State {
         self.pending_scroll_row = Some(rid);
         self.expanded_tools.insert(rid);
         self.collapsed_tools.remove(&rid);
+        if let Some(r) = self.timeline.rows.iter().find(|r| r.id == rid) {
+            let ek = Self::row_expand_key(r);
+            self.expanded_tools.insert(ek);
+            self.collapsed_tools.remove(&ek);
+        }
         // 同步展开包含该匹配行的已折叠回合过程抽屉（保证 scroll_into_view 目标可见）。
         let mut active_turn_key: Option<u64> = None;
         for r in &self.timeline.rows {
@@ -1092,6 +1219,8 @@ impl State {
     }
 
     pub(crate) fn select_session(&mut self, id: String) {
+        // 手机侧栏是盖在页面上的。选中会话就是要看这个会话，先把侧栏收掉。
+        self.dismiss_phone_drawer();
         // 选中即退出 schedule/插件全页（页面是 nav 上下文，选会话=回会话语义）。
         self.view_schedules = false;
         self.view_plugins = false;
@@ -1191,6 +1320,8 @@ impl State {
         self.md_image_errors.clear();
 
         self.selected = Some(id.clone());
+        self.staged_agent_preset = None;
+        self.staged_model = None;
         expand_current_group_once(self);
         self.jobs.clear();
         self.timeline.clear();
@@ -1209,7 +1340,55 @@ impl State {
             }
         });
         self.esc_stop_armed_at = None;
-        self.send(Cmd::Follow { id, parent_id });
+        self.send(Cmd::Follow { id: id.clone(), parent_id });
+        self.rebind_session_streams(&id);
+    }
+
+    pub(crate) fn rebind_session_streams(&self, sid: &str) {
+        if let Some(tree) = self.right_dock.files_by_session.get(sid)
+            && tree.auto_refresh
+        {
+            for dir in &tree.watching {
+                self.send(Cmd::WorkspaceFilesWatch {
+                    session_id: sid.to_string(),
+                    path: dir.clone(),
+                });
+            }
+        }
+        if let Some(dock) = self.right_dock.sessions.get(sid) {
+            for pane in &dock.panes {
+                for tab in &pane.tabs {
+                    match &tab.panel {
+                        right_sidebar::DockPanelKind::DocumentPreview(doc)
+                            if !doc.path.is_empty() =>
+                        {
+                            self.send(Cmd::WorkspaceFilesWatch {
+                                session_id: sid.to_string(),
+                                path: doc.path.clone(),
+                            });
+                        }
+                        right_sidebar::DockPanelKind::Terminal(term)
+                            if matches!(term.state.as_str(), "running" | "creating")
+                                && !term.id.is_empty() =>
+                        {
+                            self.send(Cmd::TerminalAttach {
+                                session_id: sid.to_string(),
+                                id: term.id.clone(),
+                            });
+                        }
+                        right_sidebar::DockPanelKind::Subagent(sub)
+                            if !sub.child_id.is_empty() =>
+                        {
+                            self.send(Cmd::FetchSubagentSnapshot {
+                                session_id: sub.child_id.clone(),
+                                parent_id: sid.to_string(),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn refresh_meter_quota(&mut self, force: bool) {
@@ -1241,6 +1420,7 @@ impl State {
         self.send(Cmd::FetchMeterQuota {
             provider: provider.to_string(),
             model: model.to_string(),
+            force,
         });
     }
 
@@ -1279,6 +1459,7 @@ impl State {
     }
 
     pub(crate) fn create_or_reuse_blank_session(&mut self, cwd: String) {
+        self.dismiss_phone_drawer();
         let fallback_cwd = self.current_cwd();
         let target = if cwd.trim().is_empty() {
             fallback_cwd.as_str()
@@ -1301,6 +1482,7 @@ impl State {
     }
 
     pub(crate) fn create_or_reuse_blank_in_workspace(&mut self, workspace_id: &str) {
+        self.dismiss_phone_drawer();
         if let Some(ws) = self.workspaces.iter().find(|w| w.id == workspace_id)
             && let Some(blank_id) = ws.session_ids.iter().take(5).find(|sid| {
                 !self.archived.contains(*sid)
@@ -1370,6 +1552,27 @@ impl State {
     }
 
     fn submit_prompt_with_mode(&mut self, mode: &str) {
+        if self.timeline.subagent_mode.as_deref() == Some("continuable")
+            && self
+                .selected
+                .as_deref()
+                .and_then(|id| self.sessions.iter().find(|x| x.id == id))
+                .is_some_and(|x| {
+                    x.is_subagent()
+                        && !x.parent_id.is_empty()
+                        && !self.sessions.iter().any(|p| p.id == x.parent_id)
+                })
+        {
+            show_toast(
+                self,
+                i18n::tr(
+                    &self.locale,
+                    "父会话已离线，无法继续发送",
+                    "Parent session is offline; cannot send more messages",
+                ),
+            );
+            return;
+        }
         let text = self.input.text.trim().to_string();
         if text.is_empty() && self.pending_images.is_empty() && self.pending_uploads.is_empty() {
             return;
@@ -1687,11 +1890,19 @@ impl State {
     }
 
     pub(crate) fn dismiss_questions(&mut self, event_id: &str) {
+        if self.question_cards.iter().any(|c| c.event_id == event_id && c.submitted) {
+            return;
+        }
+        let before = self.question_cards.len();
         self.question_cards.retain(|c| c.event_id != event_id);
-        self.send(Cmd::AnswerWaterfall {
-            event_id: event_id.to_string(),
-            value: serde_json::json!({"answers": []}),
-        });
+        if self.question_cards.len() < before {
+            self.send(Cmd::RejectWaterfall {
+                event_id: event_id.to_string(),
+                name: "UserQuestionError".to_string(),
+                code: "ASK_CANCELLED".to_string(),
+                message: "User cancelled the question.".to_string(),
+            });
+        }
     }
 
     pub(crate) fn retry_upload(&mut self, local_id: u64) {
@@ -1810,6 +2021,9 @@ pub(crate) fn close_all_popovers(s: &mut State) {
     s.schedule_ui.create_menu_open = false;
     s.schedule_ui.more_menu_open = false;
     s.cmd_popup = None;
+    if s.job_expanded.take().is_some() {
+        s.send(Cmd::UnfollowJob);
+    }
     s.right_dock.close_all_menus();
 }
 
@@ -1973,8 +2187,9 @@ fn setup(s: &mut State, waker: Waker) {
     ));
     let Some(cmd_rx) = s.cmd_rx.take() else { return };
     let ui_tx = s.ui_tx.clone();
+    let cmd_tx = s.cmd_tx.clone();
     let smoke = s.smoke;
-    thread::spawn(move || net::run(ui_tx, cmd_rx, waker, smoke));
+    thread::spawn(move || net::run(ui_tx, cmd_tx, cmd_rx, waker, smoke));
     s.send(Cmd::SetLocale(s.locale.clone()));
 }
 
@@ -2011,7 +2226,29 @@ fn parse_waterfall(v: &serde_json::Value, locale: &str) -> Option<Waterfall> {
 
 fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     s.last_clock = clock;
+    if let Some(target) = s.pending_folder_pick.take() {
+        settings_view::launch_native_folder_pick(s, tx, target);
+    }
     let mut changed = s.math.changed();
+    if s.phone_drag.is_none() && (s.phone_left_settle || s.phone_right_settle) {
+        if s.phone_settle_until <= 0.0 {
+            s.phone_settle_until = clock + PHONE_DRAWER_SETTLE_S;
+        }
+        if clock >= s.phone_settle_until {
+            let collapse_right = s.phone_right_collapse_on_settle && !s.phone_right_open;
+            s.phone_settle_until = 0.0;
+            s.phone_left_settle = false;
+            s.phone_right_settle = false;
+            s.phone_right_collapse_on_settle = false;
+            if collapse_right {
+                collapse_phone_right_dock(s);
+            }
+            changed = true;
+        } else {
+            let ms = ((s.phone_settle_until - clock) * 1000.0).ceil().clamp(16.0, 500.0) as u64;
+            tx.wake_after(std::time::Duration::from_millis(ms));
+        }
+    }
     if s.dark != s.last_browser_dark {
         s.last_browser_dark = s.dark;
         s.browser_engine
@@ -2095,19 +2332,35 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                         b.error = Some(message.clone());
                     }
                 });
+                s.right_dock.for_each_doc_mut(|_, doc| {
+                    if doc.html_tab_id == tab_id {
+                        doc.html_surface = None;
+                        doc.error = Some(message.clone());
+                    }
+                });
             }
         }
     }
     while let Ok(ev) = s.ui_rx.try_recv() {
         changed = true;
         match ev {
+            NetEvent::Session(session) => {
+                if let net::Session::Ready { origin, .. } = &session {
+                    s.right_dock.host_origin = Some(origin.clone());
+                }
+                s.session = session;
+            }
             NetEvent::Booted { port, host, web_url } => {
                 eprintln!("[dsh-shell] ui: web_url {web_url}");
                 eprintln!("[dsh-shell] ui: booted port={port}");
                 s.conn = Conn::Ready(port);
                 s.host = Some(host);
                 s.web_url = Some(web_url);
-                s.right_dock.host_origin = Some(format!("http://127.0.0.1:{port}"));
+                s.right_dock.host_origin = if let net::Session::Ready { origin, .. } = &s.session {
+                    Some(origin.clone())
+                } else {
+                    Some(format!("http://127.0.0.1:{port}"))
+                };
                 s.send(Cmd::SetLocale(s.locale.clone()));
                 s.send(Cmd::FetchPluginsAll);
             }
@@ -2144,36 +2397,12 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.conn = Conn::Failed(e);
             }
             NetEvent::MuxReady => {
-                // 重连成功：降级态回到 Ready，时间线留重连证据并重订活跃文件监听与终端流。
+                // 重连成功：降级态回到 Ready，时间线留重连证据并重订当前会话活跃流。
                 if let Conn::Reconnecting(port) = s.conn {
                     s.conn = Conn::Ready(port);
                     s.timeline.push(RowKind::Log, "已重连 — 会话按最新快照重同步");
-                    let mut watches = Vec::new();
-                    for (sid, tree) in &s.right_dock.files_by_session {
-                        if tree.auto_refresh {
-                            for dir in &tree.watching {
-                                watches.push((sid.clone(), dir.clone()));
-                            }
-                        }
-                    }
-                    for (sid, path) in watches {
-                        s.send(Cmd::WorkspaceFilesWatch { session_id: sid, path });
-                    }
-                    let mut attaches = Vec::new();
-                    for (sid, dock) in &s.right_dock.sessions {
-                        for pane in &dock.panes {
-                            for tab in &pane.tabs {
-                                if let right_sidebar::DockPanelKind::Terminal(term) = &tab.panel
-                                    && matches!(term.state.as_str(), "running" | "creating")
-                                    && !term.id.is_empty()
-                                {
-                                    attaches.push((sid.clone(), term.id.clone()));
-                                }
-                            }
-                        }
-                    }
-                    for (sid, id) in attaches {
-                        s.send(Cmd::TerminalAttach { session_id: sid, id });
+                    if let Some(sid) = s.selected.clone() {
+                        s.rebind_session_streams(&sid);
                     }
                 }
             }
@@ -2200,8 +2429,11 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 s.page_loading = false;
                 s.page_exhausted = false;
                 s.send(Cmd::RefreshSessions);
-                if let Some(preset) = s.staged_agent_preset.clone() {
+                if let Some(preset) = s.staged_agent_preset.take() {
                     s.send(Cmd::SelectAgentPreset { session_id: id.clone(), preset });
+                }
+                if let Some((provider, model, effort)) = s.staged_model.take() {
+                    s.send(Cmd::SelectModel { session_id: id.clone(), provider, model, effort });
                 }
                 if let Some((text, images, files, mode)) = s.pending_launch_prompt.take() {
                     if images.is_empty()
@@ -2226,6 +2458,20 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                         });
                     }
                 }
+            }
+            NetEvent::CreateSessionFailed(err) => {
+                eprintln!("[dsh-shell] ui: create session failed: {err}");
+                if let Some((text, _images, _files, _mode)) = s.pending_launch_prompt.take()
+                    && s.input.text.is_empty()
+                {
+                    s.input.insert(&text);
+                }
+                let msg = if i18n::is_en(&s.locale) {
+                    format!("Failed to create session: {err}")
+                } else {
+                    format!("创建会话失败：{err}")
+                };
+                show_toast(s, msg);
             }
             NetEvent::FollowItem { session_id, value } => {
                 if s.selected.as_deref() == Some(session_id.as_str()) {
@@ -2335,13 +2581,19 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             NetEvent::WaterfallAnswered { event_id, result } => {
                 if let Err(e) = result {
                     eprintln!("[dsh-shell] ui: waterfall answer failed: {e}");
+                    let mut shown = false;
                     if let Some(w) = s.waterfalls.iter_mut().find(|w| w.event_id == event_id) {
                         w.answer_error = Some(e.clone());
                         w.answered = None; // 失败则恢复可答状态，允许重试
+                        shown = true;
                     }
                     if let Some(c) = s.question_cards.iter_mut().find(|c| c.event_id == event_id) {
-                        c.answer_error = Some(e);
+                        c.answer_error = Some(e.clone());
                         c.submitted = false;
+                        shown = true;
+                    }
+                    if !shown {
+                        show_toast(s, &e);
                     }
                 }
             }
@@ -2471,12 +2723,11 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
             }
             NetEvent::WorkspaceFilesRead { session_id, path, append, result } => {
-                let mut scroll_target: Option<String> = None;
                 let mut version_mismatch_reload: Vec<String> = Vec::new();
                 let cur_sel = s.selected.clone();
                 if let Some(dock) = s.right_dock.sessions.get_mut(&session_id) {
-                    for (pi, pane) in dock.panes.iter_mut().enumerate() {
-                        for (ti, tab) in pane.tabs.iter_mut().enumerate() {
+                    for pane in &mut dock.panes {
+                        for tab in &mut pane.tabs {
                             if let right_sidebar::DockPanelKind::DocumentPreview(doc) = &mut tab.panel
                                 && doc.path == path
                             {
@@ -2516,7 +2767,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                                             && cur_sel.as_deref() == Some(session_id.as_str())
                                             && let Some(ln) = doc.target_line
                                         {
-                                            scroll_target = Some(format!("doc-line-{pi}-{ti}-{}", ln.saturating_sub(1)));
+                                            doc.pending_scroll_line = Some(ln);
                                         }
                                     }
                                     Err(e) => {
@@ -2526,9 +2777,6 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                             }
                         }
                     }
-                }
-                if let Some(st) = scroll_target {
-                    s.pending_scroll_right_tab = Some(st);
                 }
                 version_mismatch_reload.sort();
                 version_mismatch_reload.dedup();
@@ -2540,11 +2788,10 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 let cache = s.image_cache.as_ref();
                 let is_svg = files_panel::is_svg_path(&path);
                 let mut md_loaded_img = None;
-                let mut scroll_target: Option<String> = None;
                 let cur_sel = s.selected.clone();
                 if let Some(dock) = s.right_dock.sessions.get_mut(&session_id) {
-                    for (pi, pane) in dock.panes.iter_mut().enumerate() {
-                        for (ti, tab) in pane.tabs.iter_mut().enumerate() {
+                    for pane in &mut dock.panes {
+                        for tab in &mut pane.tabs {
                             if let right_sidebar::DockPanelKind::DocumentPreview(doc) = &mut tab.panel
                                 && doc.path == path
                             {
@@ -2574,6 +2821,9 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                                                 px.set(w, h, rgba);
                                                 doc.svg_pixels = Some((px, (w, h)));
                                             }
+                                        } else if doc.viewer == files_panel::DocViewerKind::CsvTable {
+                                            doc.image = None;
+                                            doc.eof = true;
                                         } else if doc.viewer == files_panel::DocViewerKind::Pdf {
                                             doc.image = None;
                                             let tmp = std::env::temp_dir().join(format!(
@@ -2597,7 +2847,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                                         if cur_sel.as_deref() == Some(session_id.as_str())
                                             && let Some(ln) = doc.target_line
                                         {
-                                            scroll_target = Some(format!("doc-line-{pi}-{ti}-{}", ln.saturating_sub(1)));
+                                            doc.pending_scroll_line = Some(ln);
                                         }
                                     }
                                     Err(e) => {
@@ -2607,9 +2857,6 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                             }
                         }
                     }
-                }
-                if let Some(st) = scroll_target {
-                    s.pending_scroll_right_tab = Some(st);
                 }
                 if s.md_image_loading.remove(&path) {
                     match &result {
@@ -2769,9 +3016,19 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
             NetEvent::TerminalEnvLoaded { session_id, env, shells, terminals } => {
                 let sid_sync = session_id.clone();
+                let pending_default = s.right_dock.pending_default_terminal.take().filter(|p| p.session_id == session_id);
                 s.right_dock
                     .terminal_env_by_session
                     .insert(session_id, (env, shells, terminals));
+                if let Some(pending) = pending_default
+                    && s.selected.as_deref() == Some(pending.session_id.as_str())
+                {
+                    let path = s
+                        .right_dock
+                        .terminal_env(&pending.session_id)
+                        .and_then(|(_, shs, _)| right_sidebar::preferred_user_shell(shs).map(|sh| sh.path.clone()));
+                    s.open_new_terminal_tab_ex(path, pending.replace_guide);
+                }
                 let mut term_coords = Vec::new();
                 if let Some(dock) = s.right_dock.sessions.get(&sid_sync) {
                     for (pi, pane) in dock.panes.iter().enumerate() {
@@ -2919,13 +3176,16 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
             NetEvent::HostRestarting => {
                 eprintln!("[dsh-shell] ui: host restarting");
+                if let Conn::Ready(p) = s.conn {
+                    s.conn = Conn::Reconnecting(p);
+                }
+                s.waterfalls.clear();
+                s.question_cards.clear();
                 s.timeline.push(RowKind::Log, "host 进程已退出 — 自动重启中…");
             }
             NetEvent::HostRestarted { port, web_url } => {
                 eprintln!("[dsh-shell] ui: host restarted port={port}");
-                if let Conn::Reconnecting(p) = &mut s.conn {
-                    *p = port;
-                }
+                s.conn = Conn::Reconnecting(port);
                 s.right_dock.host_origin = Some(format!("http://127.0.0.1:{port}"));
                 // 重生后 port/token 双变——旧 URL 已死，必须替换（浏览器里的旧页面会 401）。
                 s.web_url = Some(web_url);
@@ -3292,21 +3552,34 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                             s.developer_tools = enabled;
                         }
                         s.apply_mutated_namespace(view);
-                        s.settings_ui.status_notice = Some(if en {
+                        let ok_msg = if en {
                             format!("Saved {ns} settings")
                         } else {
                             format!("已保存 {ns} 配置")
-                        });
-                        if ns == "llm" || ns.starts_with("llm-") {
+                        };
+                        s.settings_ui.status_notice = Some(ok_msg.clone());
+                        if s.view_plugins {
+                            s.plugins_ui.notice = Some(Ok(ok_msg));
+                        }
+                        if ns == "llm" || ns.starts_with("llm-") || ns.contains("model") || ns.contains("provider") {
                             s.send(Cmd::ListConfigurableProviders);
+                            s.send(Cmd::RefreshCatalog);
+                        }
+                        if ns.contains("preset") || ns.contains("agent") {
+                            s.send(Cmd::FetchAgentPresets);
                         }
                     }
                     Err(e) => {
-                        s.settings_ui.status_notice = Some(if en {
+                        let err_msg = if en {
                             format!("Save failed ({ns}): {e}")
                         } else {
                             format!("保存失败（{ns}）：{e}")
-                        });
+                        };
+                        s.settings_ui.status_notice = Some(err_msg.clone());
+                        if s.view_plugins {
+                            s.plugins_ui.notice = Some(Err(err_msg));
+                        }
+                        s.send(Cmd::FetchSettings);
                     }
                 }
             }
@@ -3339,20 +3612,29 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 let en = i18n::is_en(&s.locale);
                 match result {
                     Ok(()) => {
-                        s.settings_ui.status_notice = Some(if en {
+                        let msg = if en {
                             format!("Updated credential: {cred_ref}")
                         } else {
                             format!("已更新密钥凭据：{cred_ref}")
-                        });
+                        };
+                        s.settings_ui.status_notice = Some(msg.clone());
+                        if s.view_plugins {
+                            s.plugins_ui.notice = Some(Ok(msg));
+                        }
                         s.send(Cmd::DescribeCredentials { refs: vec![cred_ref] });
                         s.send(Cmd::ListConfigurableProviders);
+                        s.send(Cmd::RefreshCatalog);
                     }
                     Err(e) => {
-                        s.settings_ui.status_notice = Some(if en {
+                        let msg = if en {
                             format!("Failed to update credential ({cred_ref}): {e}")
                         } else {
                             format!("更新密钥失败（{cred_ref}）：{e}")
-                        });
+                        };
+                        s.settings_ui.status_notice = Some(msg.clone());
+                        if s.view_plugins {
+                            s.plugins_ui.notice = Some(Err(msg));
+                        }
                     }
                 }
             }
@@ -3409,13 +3691,16 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                         .account_state
                         .as_ref()
                         .is_some_and(|p| p.status == "credential-stored");
-                    if was_signed_in && st.status != "credential-stored" {
+                    if st.status != "credential-stored" {
                         s.account_name.clear();
                         s.account_contact.clear();
                         s.account_balance.clear();
                         s.account_avatar_url.clear();
                         s.account_avatar_img = None;
                         s.account_avatar_landed = false;
+                    } else if !was_signed_in {
+                        s.send(Cmd::FetchAccountState);
+                        s.send(Cmd::RefreshCatalog);
                     }
                     let is_new_attempt = st.attempt_id.is_some()
                         && s.settings_ui.account_state.as_ref().and_then(|p| p.attempt_id.as_ref())
@@ -3438,7 +3723,11 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
             },
             NetEvent::PluginsLoaded { bundles, plugins, inventory, registries, desktop_extra } => {
+                let completed_seq = s.plugins_ui.plugins_fetch_seq;
                 s.plugins_ui.loading = false;
+                s.plugins_ui.plugins_fetching = false;
+                pages::settle_toggles(&mut s.plugins_ui.pending_bundles, completed_seq);
+                pages::settle_toggles(&mut s.plugins_ui.pending_plugins, completed_seq);
                 s.plugins_ui.desktop_extra = desktop_extra;
                 match bundles {
                     Ok(list) => {
@@ -3462,6 +3751,10 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
                 if let Ok(reg) = registries {
                     s.plugins_ui.registries = Some(reg);
+                }
+                if s.plugins_ui.plugins_fetch_queued {
+                    s.plugins_ui.plugins_fetch_queued = false;
+                    s.request_plugins_refresh();
                 }
             }
             NetEvent::MeterQuota(q) => {
@@ -3503,24 +3796,68 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                     .map(|m| localize_net_status(&s.locale, m))
                     .map_err(|e| localize_net_status(&s.locale, e));
                 s.plugins_ui.notice = Some(localized);
-                s.send(Cmd::FetchPluginsAll);
+                s.request_plugins_refresh();
+            }
+            NetEvent::PluginToggleDone { is_bundle, target, message } => {
+                let localized = message
+                    .map(|m| localize_net_status(&s.locale, m))
+                    .map_err(|e| localize_net_status(&s.locale, e));
+                match &localized {
+                    Ok(_) => {
+                        s.plugins_ui.notice = Some(localized);
+                        let seq = s.plugins_ui.plugins_fetch_seq;
+                        if is_bundle {
+                            pages::mark_toggle_confirming(&mut s.plugins_ui.pending_bundles, &target, seq);
+                        } else {
+                            pages::mark_toggle_confirming(&mut s.plugins_ui.pending_plugins, &target, seq);
+                        }
+                        s.request_plugins_refresh();
+                    }
+                    Err(err_msg) => {
+                        if is_bundle {
+                            s.plugins_ui.pending_bundles.remove(&target);
+                        } else {
+                            s.plugins_ui.pending_plugins.remove(&target);
+                        }
+                        show_toast(s, err_msg.clone());
+                        s.plugins_ui.notice = Some(localized);
+                    }
+                }
+            }
+            NetEvent::PluginBundleUpdated { name, message } => {
+                s.plugins_ui.updating_bundles.remove(&name);
+                if message.is_ok() {
+                    s.plugins_ui.bundle_versions.remove(&name);
+                }
+                let localized = message
+                    .map(|m| localize_net_status(&s.locale, m))
+                    .map_err(|e| localize_net_status(&s.locale, e));
+                s.plugins_ui.notice = Some(localized);
+                s.request_plugins_refresh();
             }
             NetEvent::PluginInspected(res) => {
                 s.plugins_ui.inspecting = false;
                 s.plugins_ui.inspect_result = Some(res);
             }
-            NetEvent::PluginInstallFinished(res) => {
+            NetEvent::PluginInstallFinished { request_id, result } => {
+                if !s.plugins_ui.install_req_id.is_empty() && s.plugins_ui.install_req_id != request_id {
+                    continue;
+                }
                 s.plugins_ui.installing = false;
-                let ok = res.is_ok();
-                s.plugins_ui.install_result = Some(res);
+                let ok = result.is_ok();
+                s.plugins_ui.install_result = Some(result);
                 if ok {
-                    s.send(Cmd::FetchPluginsAll);
+                    s.request_plugins_refresh();
                 }
             }
             NetEvent::PluginManagerChanged => {
-                if s.view_plugins || s.settings_open {
-                    s.send(Cmd::FetchPluginsAll);
+                let toggling = !s.plugins_ui.pending_bundles.is_empty() || !s.plugins_ui.pending_plugins.is_empty();
+                if !toggling && (s.view_plugins || s.settings_open) {
+                    s.request_plugins_refresh();
                 }
+            }
+            NetEvent::SettingsDocumentChanged => {
+                s.send(Cmd::FetchSettings);
             }
             NetEvent::BundleDetailLoaded { name, result } => {
                 s.plugins_ui.bundle_detail_loading.remove(&name);
@@ -3595,7 +3932,8 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                             && let Some(sel_id) = s.schedule_ui.selected_id.clone()
                             && let Some(it) = list.iter().find(|x| x.id == sel_id)
                         {
-                            s.schedule_ui.history_loading = true;
+                            s.schedule_ui.history_loading.insert(it.id.clone());
+                            s.schedule_ui.history_errors.remove(&it.id);
                             s.send(Cmd::FetchScheduleHistory {
                                 session_id: it.session_id.clone(),
                                 id: it.id.clone(),
@@ -3613,23 +3951,32 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 }
             }
             NetEvent::ScheduleHistoryLoaded { id, append, result } => {
-                s.schedule_ui.history_loading = false;
+                s.schedule_ui.history_loading.remove(&id);
                 match result {
                     Ok(page) => {
                         if append && let Some(prev) = s.schedule_ui.history.get_mut(&id) {
-                            prev.records.extend(page.records);
+                            for rec in page.records {
+                                let dup = prev.records.iter().any(|r| {
+                                    r.message_id == rec.message_id
+                                        && r.scheduled_at == rec.scheduled_at
+                                        && r.delivered_at == rec.delivered_at
+                                });
+                                if !dup {
+                                    prev.records.push(rec);
+                                }
+                            }
                             prev.earlier_unavailable = page.earlier_unavailable;
                             prev.earlier_pruned = page.earlier_pruned;
                             prev.retention_days = page.retention_days;
                             prev.retention_records = page.retention_records;
                             prev.next_before = page.next_before;
                         } else {
-                            s.schedule_ui.history.insert(id, page);
+                            s.schedule_ui.history.insert(id.clone(), page);
                         }
-                        s.schedule_ui.history_error = None;
+                        s.schedule_ui.history_errors.remove(&id);
                     }
                     Err(e) => {
-                        s.schedule_ui.history_error = Some(e);
+                        s.schedule_ui.history_errors.insert(id, e);
                     }
                 }
             }
@@ -3638,9 +3985,16 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 let localized = result
                     .map(|m| localize_net_status(&s.locale, m))
                     .map_err(|e| localize_net_status(&s.locale, e));
+                s.schedule_ui.edit_saving = false;
+                if let Err(err) = &localized
+                    && s.schedule_ui.editing
+                {
+                    s.schedule_ui.edit_error = Some(err.clone());
+                }
                 s.schedule_ui.notice = Some(localized);
                 if ok {
                     s.schedule_ui.editing = false;
+                    s.schedule_ui.edit_error = None;
                     s.schedule_ui.delete_confirm_id = None;
                     s.send(Cmd::FetchSchedules);
                     if s.schedule_ui.selected_id.as_deref() == Some(id.as_str())
@@ -4096,13 +4450,22 @@ struct AppSettings {
     busy_enter_mode: String,
     theme_mode: String,
     font_size: f32,
+    code_font_size: f32,
+    terminal_font_size: f32,
+    text_font_family: String,
+    code_font_family: String,
+    terminal_font_family: String,
     locale: String,
     transcript_view: String,
+    collapse_timing: String,
+    folded_replies: String,
     developer_tools: bool,
     link_opening: String,
     performance_usage: String,
     default_permission: String,
     custom_shortcuts: std::collections::HashMap<String, String>,
+    pin_plugins_nav: bool,
+    pin_schedules_nav: bool,
 }
 
 impl Default for AppSettings {
@@ -4125,13 +4488,22 @@ impl Default for AppSettings {
             busy_enter_mode: "queue".to_string(),
             theme_mode: "system".to_string(),
             font_size: 14.0,
+            code_font_size: 13.0,
+            terminal_font_size: 13.0,
+            text_font_family: String::new(),
+            code_font_family: String::new(),
+            terminal_font_family: String::new(),
             locale: "zh".to_string(),
             transcript_view: "standard".to_string(),
+            collapse_timing: "completion".to_string(),
+            folded_replies: "all".to_string(),
             developer_tools: true,
             link_opening: "sidebar".to_string(),
             performance_usage: "detailed".to_string(),
             default_permission: "workspace-write".to_string(),
             custom_shortcuts: Default::default(),
+            pin_plugins_nav: true,
+            pin_schedules_nav: true,
         }
     }
 }
@@ -4208,12 +4580,42 @@ fn parse_app_settings_json(v: &serde_json::Value) -> AppSettings {
             .and_then(serde_json::Value::as_f64)
             .map(|x| (x as f32).clamp(10.0, 22.0))
             .unwrap_or(14.0),
+        code_font_size: v
+            .get("code_font_size")
+            .and_then(serde_json::Value::as_f64)
+            .map(|x| (x as f32).clamp(10.0, 22.0))
+            .unwrap_or(13.0),
+        terminal_font_size: v
+            .get("terminal_font_size")
+            .and_then(serde_json::Value::as_f64)
+            .map(|x| (x as f32).clamp(10.0, 22.0))
+            .unwrap_or(13.0),
+        text_font_family: v
+            .get("text_font_family")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        code_font_family: v
+            .get("code_font_family")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        terminal_font_family: v
+            .get("terminal_font_family")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
         locale: pick_enum("locale", &["zh", "en"], "zh"),
         transcript_view: pick_enum(
             "transcript_view",
             &["compact", "standard", "detailed", "verbose"],
             "standard",
         ),
+        collapse_timing: pick_enum("collapse_timing", &["completion", "next-input"], "completion"),
+        folded_replies: pick_enum("folded_replies", &["all", "final"], "all"),
         developer_tools: v.get("developer_tools").and_then(serde_json::Value::as_bool).unwrap_or(true),
         link_opening: match v.get("link_opening").and_then(serde_json::Value::as_str) {
             Some("browser") | Some("new-tab") => "browser".to_string(),
@@ -4240,6 +4642,8 @@ fn parse_app_settings_json(v: &serde_json::Value) -> AppSettings {
                     .collect()
             })
             .unwrap_or_default(),
+        pin_plugins_nav: v.get("pin_plugins_nav").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        pin_schedules_nav: v.get("pin_schedules_nav").and_then(serde_json::Value::as_bool).unwrap_or(true),
     }
 }
 
@@ -4283,13 +4687,22 @@ pub(crate) fn save_settings(s: &State) {
         "busy_enter_mode": s.busy_enter_mode,
         "theme_mode": s.theme_mode,
         "font_size": s.font_size.clamp(10.0, 22.0),
+        "code_font_size": s.code_font_size.clamp(10.0, 22.0),
+        "terminal_font_size": s.terminal_font_size.clamp(10.0, 22.0),
+        "text_font_family": s.text_font_family,
+        "code_font_family": s.code_font_family,
+        "terminal_font_family": s.terminal_font_family,
         "locale": s.locale,
         "transcript_view": s.transcript_view,
+        "collapse_timing": s.collapse_timing,
+        "folded_replies": s.folded_replies,
         "developer_tools": s.developer_tools,
         "link_opening": s.link_opening,
         "performance_usage": s.performance_usage,
         "default_permission": s.default_permission,
         "custom_shortcuts": s.custom_shortcuts,
+        "pin_plugins_nav": s.pin_plugins_nav,
+        "pin_schedules_nav": s.pin_schedules_nav,
     });
     if let Err(e) = std::fs::write(&path, v.to_string()) {
         eprintln!("[dsh-shell] settings 写入失败: {e}");
@@ -4814,7 +5227,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let mut buf = [0u8; 4];
     let mut len = 0usize;
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
@@ -4982,13 +5395,16 @@ pub(crate) fn open_reveal_path(path: &str) {
 }
 
 pub(crate) fn open_in_app_dispatch(s: &mut State, app_id: &str, path: Option<String>) {
-    let target = path.unwrap_or_else(|| {
-        s.sessions
-            .iter()
-            .find(|x| Some(&x.id) == s.selected.as_ref())
-            .map(|x| x.cwd.clone())
-            .unwrap_or_default()
-    });
+    let target = path
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| {
+            let cwd = s.current_cwd();
+            if !cwd.is_empty() {
+                cwd
+            } else {
+                s.new_session_cwd.text.trim().to_string()
+            }
+        });
     if target.is_empty() {
         show_toast(s, "当前会话没有工作区目录");
         return;
@@ -5571,10 +5987,10 @@ pub(crate) fn fmt_tokens(n: u64) -> String {
     }
 }
 
-fn main_area(s: &State, layers: &mut Vec<El>) -> El {
+fn main_area(s: &State, layers: &mut Vec<El>, safe: [f32; 4]) -> El {
     let d = dsw(s.dark);
 
-    settings_view::settings_dialog(s, layers);
+    settings_view::settings_dialog(s, layers, safe);
     settings_view::shortcuts_dialog(s, layers);
     settings_view::dir_picker_dialog(s, layers);
     pages::install_plugin_dialog(s, layers);
@@ -5758,8 +6174,14 @@ fn desktop_titlebar(s: &State, insets: rune::ChromeInsets, layers: &mut Vec<El>)
                 .center()
                 .hover_fill(d.hover)
                 .child(icon(&icons::PANEL_LEFT, 16.0).color(d.secondary))
-                .on_press(|s: &mut State| {
+                .on_press_tx(|s: &mut State, tx: &mut Tx| {
                     close_all_popovers(s);
+                    if s.uses_phone_drawers() {
+                        if s.toggle_phone_left() {
+                            arm_phone_settle(tx);
+                        }
+                        return;
+                    }
                     let next = !s.is_sidebar_collapsed();
                     s.sidebar_collapsed = next;
                     s.narrow_sidebar_expanded = !next;
@@ -5957,13 +6379,121 @@ fn desktop_titlebar(s: &State, insets: rune::ChromeInsets, layers: &mut Vec<El>)
     bar.into()
 }
 
+fn remote_client() -> bool {
+    cfg!(target_os = "android")
+}
+
+fn submit_link(s: &mut State) {
+    match dsh_wire::parse_link(s.link_edit.text.trim()) {
+        Ok(link) => {
+            s.saved_link = Some(link.clone());
+            s.session = net::Session::Opening;
+            s.send(Cmd::Connect(link));
+        }
+        Err(message) => {
+            s.saved_link = None;
+            s.session = net::Session::Failed { message };
+        }
+    }
+}
+
+fn saved_link_line(link: &dsh_wire::Link) -> String {
+    match link {
+        dsh_wire::Link::Direct { origin, .. } => format!("已保存直连 {}", origin.authority()),
+        dsh_wire::Link::Frp { mode, server, control_port, name, .. } => {
+            let mode = match mode {
+                dsh_wire::FrpMode::Punch => "punch",
+                dsh_wire::FrpMode::Relay => "relay",
+            };
+            format!("已保存 FRP {mode} {name} @ {server}:{control_port}")
+        }
+    }
+}
+
+fn connect_view(s: &State, cx: &mut Cx<State>) -> El {
+    let d = dsw(s.dark);
+    let [top, right, bottom, left] = cx.safe_area();
+    let bottom = bottom.max(cx.keyboard_inset());
+    let status = match &s.session {
+        net::Session::Idle => "还没有连接".to_string(),
+        net::Session::Opening => "正在连接…".to_string(),
+        net::Session::Ready { origin, .. } => format!("已连接 {origin}"),
+        net::Session::Failed { message } => message.clone(),
+    };
+    let note = |line: &str| {
+        text(line.to_string())
+            .font(type_xs13(400.0))
+            .color(d.secondary)
+            .w_full()
+            .wrap()
+    };
+    let mut body = col()
+        .w_full()
+        .max_w(420.0)
+        .gap(12.0)
+        .child(text("连接你的 Node").font(type_s16(600.0)).color(d.text))
+        .child(note("粘贴电脑上 Node 启动时打印的整行地址，形如 http://127.0.0.1:端口/?token=…"))
+        .child(note(
+            "真机和那台电脑要在同一个 Wi-Fi。把 127.0.0.1 换成电脑的局域网地址，并让 Node 监听 0.0.0.0。手机上的 127.0.0.1 是手机自己。",
+        ))
+        .child(note("模拟器先把端口反向到电脑，adb reverse tcp:端口 tcp:端口，地址里的 127.0.0.1 不用改。"))
+        .child(note("不在同一网络时，粘贴 dsh-remote://visitor?… 这种访客链接。"))
+        .child(
+            text_input(&s.link_edit, type_s14(400.0))
+                .key("connect-link")
+                .label("连接地址")
+                .placeholder("http://电脑地址:端口/?token= 或 dsh-remote://visitor?…", d.tertiary)
+                .color(d.text)
+                .w_full()
+                .h(44.0)
+                .padding(12.0)
+                .radius(10.0)
+                .fill(d.elevated_fill)
+                .on_edit(|s: &mut State| &mut s.link_edit),
+        )
+        .child(
+            row()
+                .key("connect-submit")
+                .role("button")
+                .label("连接")
+                .focusable(true)
+                .w_full()
+                .h(44.0)
+                .px(16.0)
+                .radius(10.0)
+                .center()
+                .fill(d.blue)
+                .child(text("连接").font(type_s14(500.0)).color(d.text))
+                .on_press(|s: &mut State| submit_link(s)),
+        )
+        .child(text(status).key("connect-status").font(type_xs13(400.0)).color(d.secondary));
+    if let Some(link) = &s.saved_link {
+        body = body.child(text(saved_link_line(link)).font(type_xs13(400.0)).color(d.secondary));
+    }
+    col()
+        .key("connect-screen")
+        .w_full()
+        .h_full()
+        .pt(24.0 + top)
+        .pr(24.0 + right)
+        .pb(24.0 + bottom)
+        .pl(24.0 + left)
+        .center()
+        .fill(d.base)
+        .child(body)
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    if remote_client() && !matches!(s.session, net::Session::Ready { .. }) {
+        return connect_view(s, cx);
+    }
     let d = dsw(s.dark);
     cx.caption_color(d.text);
     let insets = cx.chrome_insets();
     let mut layers = Vec::new();
     let mut split = row().w_full().grow(1.0).min_h(0.0);
-    let left_collapsed = s.is_sidebar_collapsed();
+    let cols = column_layout(s.window_width, s.is_sidebar_collapsed(), s.right_sidebar_expanded());
+    let left_collapsed = !cols.show_sidebar;
     let left_shell_w = if left_collapsed { 0.0 } else { s.sidebar_width + 4.0 };
     let mut left_shell = col()
         .key("sidebar-shell")
@@ -6016,10 +6546,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     split = split.child(left_shell);
 
     let mut right_pane = row().grow(1.0).h_full().min_w(0.0);
-    let right_open = s.right_sidebar_expanded();
-    let right_fs = s.right_sidebar_fullscreen();
+    let right_open = cols.show_right && !s.right_sidebar_fullscreen();
+    let right_fs = cols.show_right && s.right_sidebar_fullscreen();
     if !right_fs {
-        right_pane = right_pane.child(main_area(s, &mut layers));
+        right_pane = right_pane.child(main_area(s, &mut layers, cx.safe_area()));
         let right_shell_w = if right_open { 4.0 + s.effective_right_width() } else { 0.0 };
         let mut right_shell = col()
             .key("right-sidebar-shell")
@@ -6232,8 +6762,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         layers.push(overlay.into());
     }
     about_dialog(s, &mut layers);
-    let titlebar = desktop_titlebar(s, insets, &mut layers);
     let base = col()
+        .key(if cols.drawers { "phone-drawers" } else { "tablet-columns" })
         .w_full()
         .h_full()
         .fill(d.sidebar)
@@ -6241,7 +6771,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             if w > 1.0 && (s.window_width - w).abs() > 1.0 {
                 let was_wide = s.window_width == 0.0 || s.window_width >= 1024.0;
                 s.window_width = w;
-                if was_wide && w < 1024.0 {
+                if was_wide && w < 1024.0 && !s.phone_left_open {
                     s.narrow_sidebar_expanded = false;
                 }
             }
@@ -6266,8 +6796,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             for path in paths {
                 attach_pending(s, path);
             }
-        })
-        .child(titlebar)
+        });
+    let base = if cols.drawers {
+        base
+    } else {
+        base.child(desktop_titlebar(s, insets, &mut layers))
+    };
+    let base = base
         .child(split)
         .on_key_preview(move |s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
             if tx.key_repeat() {
@@ -6279,6 +6814,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 if matches!(ev.key, rune::Key::Escape) {
                     s.shortcuts_ui.recording_id = None;
                     s.shortcuts_ui.conflict_msg = None;
+                    return true;
+                }
+                if matches!(ev.key, rune::Key::Backspace | rune::Key::Delete)
+                    && !ev.mods.ctrl
+                    && !ev.mods.alt
+                    && !ev.mods.cmd
+                    && !ev.mods.shift
+                {
+                    s.shortcuts_ui.conflict_msg = None;
+                    s.custom_shortcuts.insert(rec_id, "NONE".to_string());
+                    s.shortcuts_ui.recording_id = None;
+                    save_settings(s);
+                    let msg = i18n::tr(&s.locale, "已移除快捷键绑定", "Shortcut unbound");
+                    show_toast(s, msg);
                     return true;
                 }
                 if let Some(chord) = format_key_chord(ev) {
@@ -6406,6 +6955,32 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 return false;
             }
             if matches!(ev.key, rune::Key::Escape) {
+                if s.phone_left_open || s.phone_right_open || s.phone_drag.is_some() {
+                    let drag = s.phone_drag.take();
+                    let left_moving = s.phone_left_open || matches!(drag, Some(d) if d.kind.is_left());
+                    let right_moving = s.phone_right_open || matches!(drag, Some(d) if d.kind.is_right());
+                    if left_moving {
+                        s.phone_left_open = false;
+                        s.narrow_sidebar_expanded = false;
+                        if s.uses_phone_drawers() {
+                            s.phone_left_settle = true;
+                        }
+                    }
+                    if right_moving {
+                        s.phone_right_open = false;
+                        if s.uses_phone_drawers() {
+                            s.phone_right_settle = true;
+                            if matches!(drag, Some(d) if d.kind.is_right() && !d.right_was_expanded) {
+                                s.phone_right_collapse_on_settle = true;
+                            }
+                        }
+                    }
+                    if s.phone_left_settle || s.phone_right_settle {
+                        s.phone_settle_until = 0.0;
+                        arm_phone_settle(tx);
+                    }
+                    return true;
+                }
                 if s.cmd_popup.is_some() {
                     s.cmd_popup = None;
                     return true;
@@ -6444,6 +7019,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     || s.turn_nav_open
                 {
                     close_all_popovers(s);
+                    return true;
+                }
+                if s.right_dock.has_open_menu() {
+                    s.right_dock.close_all_menus();
                     return true;
                 }
                 if s.workspace_search_open {
@@ -6493,7 +7072,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     s.session_ref_candidates.clear();
                     return true;
                 }
-                if tx.focused().is_some_and(|k| k.starts_with("term-grid-") || k.starts_with("browser-surface-")) {
+                if tx
+                    .focused()
+                    .is_some_and(|k| {
+                        k.starts_with("term-grid-")
+                            || k.starts_with("browser-surface-")
+                            || k.starts_with("html-preview-surface-")
+                    })
+                {
                     return false;
                 }
                 let has_pending_interaction = s.waterfalls.iter().any(|w| w.answered.is_none())
@@ -6517,7 +7103,21 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
                 return false;
             }
-            match shortcut_of_with_overrides(ev, &s.custom_shortcuts) {
+            let matched = shortcut_of_with_overrides(ev, &s.custom_shortcuts).filter(|sc| {
+                if tx.focused().is_some_and(|k| k.starts_with("term-grid-")) {
+                    matches!(
+                        sc,
+                        Shortcut::NewTerminal
+                            | Shortcut::ToggleSettings
+                            | Shortcut::OpenShortcuts
+                            | Shortcut::ToggleRightSidebar
+                            | Shortcut::ToggleRightFullscreen
+                    )
+                } else {
+                    true
+                }
+            });
+            match matched {
                 Some(Shortcut::NewSession) => {
                     let cwd = s.new_session_cwd.text.trim().to_string();
                     s.create_or_reuse_blank_session(cwd);
@@ -6535,6 +7135,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
                 Some(Shortcut::ToggleRightSidebar) => {
                     s.toggle_right_sidebar();
+                    if s.phone_left_settle || s.phone_right_settle {
+                        arm_phone_settle(tx);
+                    }
                     true
                 }
                 Some(Shortcut::RenameSession) => {
@@ -6561,7 +7164,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
                 Some(Shortcut::ForkSession) => {
                     let Some(sid) = s.selected.clone() else { return false };
-                    if s.sessions.iter().any(|x| x.id == sid && x.blank) {
+                    if s.sessions.iter().any(|x| x.id == sid && x.blank) || s.timeline.rows.is_empty() {
                         return false;
                     }
                     s.send(Cmd::ForkSession { session_id: sid, at_seq: None });
@@ -6681,6 +7284,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 None => false,
             }
         });
+    let mut base = base;
+    if remote_client() {
+        let [t, r, b, l] = cx.safe_area();
+        base = base.pt(t).pr(r).pb(b.max(cx.keyboard_inset())).pl(l);
+    }
+    if cols.drawers {
+        base = phone_edge_drags(base);
+        let [t, r, b, l] = cx.safe_area();
+        push_phone_drawers(s, &mut layers, [t, r, b.max(cx.keyboard_inset()), l]);
+    }
     rune_kit::root(base, layers)
         .instant_changes()
         .motion(rune::Spring::NONE)
@@ -6826,6 +7439,34 @@ pub(crate) fn push_headless_modal<F>(
 ) where
     F: Fn(&mut State) + Clone + 'static,
 {
+    push_headless_modal_pad(
+        key,
+        label,
+        width,
+        radius,
+        click_outside,
+        panel_content,
+        on_close,
+        dark,
+        [24.0, 24.0, 24.0, 24.0],
+        layers,
+    );
+}
+
+pub(crate) fn push_headless_modal_pad<F>(
+    key: &str,
+    label: &str,
+    width: f32,
+    radius: f32,
+    click_outside: bool,
+    panel_content: El,
+    on_close: F,
+    dark: bool,
+    pad: [f32; 4],
+    layers: &mut Vec<El>,
+) where
+    F: Fn(&mut State) + Clone + 'static,
+{
     let d = dsw(dark);
     let kit = dsw_kit(dark);
     let panel = kit.elevate(
@@ -6870,7 +7511,10 @@ pub(crate) fn push_headless_modal<F>(
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .padding(24.0)
+            .pt(pad[0])
+            .pr(pad[1])
+            .pb(pad[2])
+            .pl(pad[3])
             .center()
             .child(panel),
     );
@@ -6898,14 +7542,14 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
         .and_then(|sn| sn.namespaces.get("permission"))
         .map(|v| v.revision);
     let title_copy = if is_auto {
-        i18n::tr(&s.locale, "确认启用 Auto review（实验）？", "Enable Auto review (Experimental)?")
+        i18n::tr(&s.locale, "确认启用自动审查（实验）？", "Enable Auto review (experimental)?")
     } else {
         i18n::tr(&s.locale, "确认启用完全权限？", "Enable Full access?")
     };
     let body_copy = if is_auto {
         i18n::tr(
             &s.locale,
-            "Auto review 不使用沙箱。每次原生工具调用和 PTC 内层调用前，都会由与当前 agent 相同的模型进行审查；审查拒绝的调用由你批准或拒绝。此功能仍属实验性，可能误放行或误拒绝，并会消耗额外 token。",
+            "自动审查不使用沙箱。每次原生工具调用和 PTC 内层调用前，都会由与当前 agent 相同的模型进行审查；审查拒绝的调用由你批准或拒绝。此功能仍属实验性，可能误放行或误拒绝，并会消耗额外 token。",
             "Auto review runs without a sandbox. Every native tool call and nested PTC call is reviewed by the same model as the current agent; denied calls wait for your approval or rejection. This feature is experimental, may allow or deny inaccurately, and consumes extra tokens.",
         )
     } else if from_default_preset && matches!(line_opt.as_deref(), None | Some("__default__")) {
@@ -6927,7 +7571,7 @@ fn perm_risk_dialog(s: &State, layers: &mut Vec<El>) {
         i18n::tr(&s.locale, "我已了解风险，并愿意继续", "I understand the risks and want to proceed")
     };
     let enable_copy = if is_auto {
-        i18n::tr(&s.locale, "启用 Auto review", "Enable Auto review")
+        i18n::tr(&s.locale, "启用自动审查", "Enable Auto review")
     } else {
         i18n::tr(&s.locale, "启用完全权限", "Enable Full access")
     };
@@ -7657,6 +8301,7 @@ pub(crate) fn model_nav_cell_in(key: String, label: &str, value: &str, dark: boo
         .gap(6.0)
         .radius(8.0)
         .center_y()
+        .hover_fill(d.hover)
         .focus_highlight(d.hover)
         .child(text(label.to_string()).font(type_xs13(400.0)).color(d.text))
         .child(spacer())
@@ -7680,6 +8325,7 @@ pub(crate) fn model_option_row(key: String, label: &str, checked: bool, dark: bo
         .gap(6.0)
         .radius(8.0)
         .center_y()
+        .hover_fill(d.hover)
         .focus_highlight(d.hover)
         .child(text(label.to_string()).font(type_xs13(400.0)).color(d.text).truncate().grow(1.0).min_w(0.0))
         .child(
@@ -8974,6 +9620,7 @@ fn plugins_scene(s: &mut State) {
             removable: false,
             update: None,
             availability: Some("available".into()),
+            install_target: None,
             read_only_reason: None,
             error_code: None,
             error_diagnostic: None,
@@ -8999,6 +9646,7 @@ fn plugins_scene(s: &mut State) {
             removable: true,
             update: Some("registry".into()),
             availability: Some("available".into()),
+            install_target: None,
             read_only_reason: None,
             error_code: None,
             error_diagnostic: None,
@@ -9024,6 +9672,7 @@ fn plugins_scene(s: &mut State) {
             removable: true,
             update: Some("registry".into()),
             availability: Some("available".into()),
+            install_target: None,
             read_only_reason: None,
             error_code: None,
             error_diagnostic: None,
@@ -9094,6 +9743,9 @@ fn schedules_scene(s: &mut State) {
             time_zone: "Asia/Shanghai".into(),
             weekdays: vec![],
             expression: String::new(),
+            rrule: String::new(),
+            target_kind: "session".into(),
+            updated_at: None,
             last_delivery: Some(d1.clone()),
             raw_record: json!({"id":"sch-daily-audit","revision":4}),
         },
@@ -9111,6 +9763,9 @@ fn schedules_scene(s: &mut State) {
             time_zone: "Asia/Shanghai".into(),
             weekdays: vec![],
             expression: String::new(),
+            rrule: String::new(),
+            target_kind: "session".into(),
+            updated_at: None,
             last_delivery: None,
             raw_record: json!({"id":"sch-pr-watch","revision":2}),
         },
@@ -9128,6 +9783,9 @@ fn schedules_scene(s: &mut State) {
             time_zone: "Asia/Shanghai".into(),
             weekdays: vec![],
             expression: String::new(),
+            rrule: String::new(),
+            target_kind: "session".into(),
+            updated_at: None,
             last_delivery: None,
             raw_record: json!({"id":"sch-weekly-cleanup","revision":1}),
         },
@@ -9360,12 +10018,26 @@ fn subagent_scene(s: &mut State) {
     }
 }
 
-fn main() {
+pub fn desktop_main() {
+    start_shell(false);
+}
+
+#[cfg(target_os = "android")]
+fn android_entry() {
+    start_shell(true);
+}
+
+#[cfg(target_os = "android")]
+rune::android_main!(android_entry);
+
+fn start_shell(android: bool) {
     env_logger_init();
-    // 设置跨平台应用图标（Window / Taskbar / Alt+Tab），Windows 优先使用 build.rs 嵌入的资源 ID 1。
-    let _ = rune::set_app_icon(include_bytes!("../../../../build/icon.png").to_vec());
-    #[cfg(target_os = "windows")]
-    rune::set_app_icon_resource(1);
+    if !android {
+        // 设置跨平台应用图标（Window / Taskbar / Alt+Tab），Windows 优先使用 build.rs 嵌入的资源 ID 1。
+        let _ = rune::set_app_icon(include_bytes!("../../../../build/icon.png").to_vec());
+        #[cfg(target_os = "windows")]
+        rune::set_app_icon_resource(1);
+    }
 
     let spec = AppSpec::<State> {
         setup: Some(setup),
@@ -9401,7 +10073,8 @@ fn main() {
         ],
         ..AppSpec::new("dsh — DeepSeek Harness", (1100.0, 760.0), State::new, view)
     };
-    let app = App::new(spec).titlebar(rune::Titlebar::new(40.0));
+    let app = App::new(spec);
+    let app = if android { app } else { app.titlebar(rune::Titlebar::new(40.0)) };
     // storybook 属内部开发仪器：仅 --playground 显式求取时接线——
     // 日常壳面不应挂着 stories 计数与 Playground 节（官方 GUI 无此物）。
     let app = if std::env::args().any(|a| a == "--playground" || a.starts_with("--playground=")) {
@@ -9428,7 +10101,10 @@ fn app_ime_dispatch(s: &mut State, ime: &rune::Ime, tx: &mut Tx) -> bool {
     }
     if let Some(tid) = tx
         .focused()
-        .and_then(|k| k.strip_prefix("browser-surface-"))
+        .and_then(|k| {
+            k.strip_prefix("browser-surface-")
+                .or_else(|| k.strip_prefix("html-preview-surface-"))
+        })
         .and_then(|num| num.parse::<u64>().ok())
     {
         match ime {
@@ -9460,6 +10136,331 @@ fn env_logger_init() {
     );
 }
 
+/// 手指走过这么远才算打开或关闭。更短的松手弹回原来的位置。
+pub(crate) const DRAWER_COMMIT_PX: f32 = 48.0;
+const PHONE_DRAWER_SETTLE_S: f64 = 0.5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhoneDragKind {
+    OpenLeft,
+    OpenRight,
+    CloseLeft,
+    CloseRight,
+}
+
+impl PhoneDragKind {
+    pub(crate) fn is_left(self) -> bool {
+        matches!(self, Self::OpenLeft | Self::CloseLeft)
+    }
+
+    pub(crate) fn is_right(self) -> bool {
+        matches!(self, Self::OpenRight | Self::CloseRight)
+    }
+
+    fn edge(self) -> SwipeEdge {
+        match self {
+            Self::OpenLeft | Self::CloseRight => SwipeEdge::Left,
+            Self::OpenRight | Self::CloseLeft => SwipeEdge::Right,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PhoneDrag {
+    pub(crate) kind: PhoneDragKind,
+    pub(crate) shown: f32,
+    pub(crate) right_was_expanded: bool,
+}
+
+pub(crate) fn phone_left_drawer_width(sidebar_width: f32) -> f32 {
+    sidebar_width.clamp(264.0, 420.0)
+}
+
+/// 这一侧现在该露出多少像素。拖动中跟手指，否则是开或关。
+pub(crate) fn phone_panel_shown(open: bool, drag: Option<PhoneDrag>, left: bool, span: f32) -> f32 {
+    let span = finite_span(span);
+    if let Some(drag) = drag {
+        let mine = if left { drag.kind.is_left() } else { drag.kind.is_right() };
+        if mine {
+            return drag.shown.clamp(0.0, span);
+        }
+    }
+    if open { span } else { 0.0 }
+}
+
+/// 左抽屉从左侧外滑入，偏移是 `shown - span`。右抽屉从右侧外滑入，偏移是 `span - shown`。
+pub(crate) fn drawer_offset(shown: f32, span: f32, from_left: bool) -> f32 {
+    let span = finite_span(span);
+    let shown = if shown.is_finite() { shown.clamp(0.0, span) } else { 0.0 };
+    if from_left { shown - span } else { span - shown }
+}
+
+pub(crate) fn drawer_shown(kind: PhoneDragKind, dx: f32, span: f32) -> f32 {
+    let span = finite_span(span);
+    let dx = if dx.is_finite() { dx } else { 0.0 };
+    match kind {
+        PhoneDragKind::OpenLeft => dx.clamp(0.0, span),
+        PhoneDragKind::CloseLeft => (span + dx.min(0.0)).clamp(0.0, span),
+        PhoneDragKind::OpenRight => (-dx).clamp(0.0, span),
+        PhoneDragKind::CloseRight => (span - dx.max(0.0)).clamp(0.0, span),
+    }
+}
+
+pub(crate) fn drawer_commits(travel_px: f32) -> bool {
+    travel_px.is_finite() && travel_px >= DRAWER_COMMIT_PX
+}
+
+/// 松手后这一侧是否停在打开。取消的手势回到按下之前。
+pub(crate) fn drawer_rest_open(kind: PhoneDragKind, dx: f32, cancelled: bool) -> bool {
+    if cancelled {
+        return matches!(kind, PhoneDragKind::CloseLeft | PhoneDragKind::CloseRight);
+    }
+    match kind {
+        PhoneDragKind::OpenLeft => drawer_commits(dx),
+        PhoneDragKind::OpenRight => drawer_commits(-dx),
+        PhoneDragKind::CloseLeft => !drawer_commits(-dx),
+        PhoneDragKind::CloseRight => !drawer_commits(dx),
+    }
+}
+
+pub(crate) fn phone_drag_kind(edge: SwipeEdge, left_open: bool, right_open: bool) -> Option<PhoneDragKind> {
+    match edge {
+        SwipeEdge::Left if right_open => Some(PhoneDragKind::CloseRight),
+        SwipeEdge::Left if !left_open => Some(PhoneDragKind::OpenLeft),
+        SwipeEdge::Right if left_open => Some(PhoneDragKind::CloseLeft),
+        SwipeEdge::Right if !right_open => Some(PhoneDragKind::OpenRight),
+        _ => None,
+    }
+}
+
+fn finite_span(span: f32) -> f32 {
+    if span.is_finite() { span.max(0.0) } else { 0.0 }
+}
+
+fn phone_drag_span(kind: PhoneDragKind, sidebar_width: f32, window_width: f32) -> f32 {
+    match kind {
+        PhoneDragKind::OpenLeft | PhoneDragKind::CloseLeft => phone_left_drawer_width(sidebar_width),
+        PhoneDragKind::OpenRight | PhoneDragKind::CloseRight => window_width.max(1.0),
+    }
+}
+
+pub(crate) fn arm_phone_settle(tx: &mut Tx) {
+    let ms = (PHONE_DRAWER_SETTLE_S * 1000.0).ceil() as u64;
+    tx.wake_after(std::time::Duration::from_millis(ms));
+}
+
+fn collapse_phone_right_dock(s: &mut State) {
+    let Some(sid) = s.selected.clone() else { return };
+    if let Some(st) = s.right_dock.sessions.get_mut(&sid) {
+        st.expanded = false;
+    }
+}
+
+fn phone_edge_drags(el: El) -> El {
+    el.on_edge_drag(SwipeEdge::Left, 24.0, phone_edge_drag)
+        .on_edge_drag(SwipeEdge::Right, 24.0, phone_edge_drag)
+}
+
+fn phone_edge_drag(s: &mut State, drag: &mut Drag, tx: &mut Tx) {
+    if !s.uses_phone_drawers() {
+        s.phone_drag = None;
+        return;
+    }
+    let Some(edge) = drag.edge() else { return };
+    if drag.phase == Phase::Up {
+        if s.phone_drag.as_ref().is_some_and(|active| active.kind.edge() != edge) {
+            return;
+        }
+        if s.phone_drag.is_none() {
+            begin_or_update_phone_drag(s, edge, drag.dx);
+        }
+        finish_phone_drag(s, drag.dx, drag.cancelled(), tx);
+        return;
+    }
+    begin_or_update_phone_drag(s, edge, drag.dx);
+}
+
+fn begin_or_update_phone_drag(s: &mut State, edge: SwipeEdge, dx: f32) -> bool {
+    if s.phone_drag.is_none() {
+        let Some(kind) = phone_drag_kind(edge, s.phone_left_open, s.phone_right_open) else {
+            return false;
+        };
+        if s.phone_right_collapse_on_settle && !kind.is_right() {
+            s.phone_right_collapse_on_settle = false;
+            collapse_phone_right_dock(s);
+        }
+        let right_was_expanded = if kind.is_right() {
+            s.phone_right_collapse_on_settle = false;
+            s.selected
+                .as_deref()
+                .and_then(|sid| s.right_dock.get(sid))
+                .is_some_and(|st| st.expanded)
+        } else {
+            false
+        };
+        if matches!(kind, PhoneDragKind::OpenRight) {
+            if let Some(sid) = s.selected.clone() {
+                s.right_dock.get_or_insert(&sid).expanded = true;
+            }
+        }
+        s.phone_left_settle = false;
+        s.phone_right_settle = false;
+        s.phone_settle_until = 0.0;
+        s.phone_drag = Some(PhoneDrag { kind, shown: 0.0, right_was_expanded });
+    }
+    let sidebar_width = s.sidebar_width;
+    let window_width = s.window_width;
+    let Some(active) = s.phone_drag.as_mut() else { return false };
+    if active.kind.edge() != edge {
+        return false;
+    }
+    let span = phone_drag_span(active.kind, sidebar_width, window_width);
+    active.shown = drawer_shown(active.kind, dx, span);
+    true
+}
+
+fn finish_phone_drag(s: &mut State, dx: f32, cancelled: bool, tx: &mut Tx) {
+    let Some(active) = s.phone_drag.take() else { return };
+    let stay_open = drawer_rest_open(active.kind, dx, cancelled);
+    if active.kind.is_left() {
+        s.phone_left_open = stay_open;
+        if stay_open {
+            s.phone_right_open = false;
+            s.sidebar_collapsed = false;
+            s.narrow_sidebar_expanded = true;
+            s.phone_left_settle = false;
+        } else {
+            s.narrow_sidebar_expanded = false;
+            s.phone_left_settle = true;
+            s.phone_settle_until = 0.0;
+            arm_phone_settle(tx);
+        }
+        return;
+    }
+    s.phone_right_open = stay_open;
+    if stay_open {
+        s.phone_left_open = false;
+        s.phone_left_settle = false;
+        s.phone_right_settle = false;
+        s.phone_right_collapse_on_settle = false;
+        if let Some(sid) = s.selected.clone() {
+            s.right_dock.get_or_insert(&sid).expanded = true;
+        }
+    } else {
+        s.phone_right_settle = true;
+        if !active.right_was_expanded {
+            s.phone_right_collapse_on_settle = true;
+        }
+        s.phone_settle_until = 0.0;
+        arm_phone_settle(tx);
+    }
+}
+
+fn push_phone_drawers(s: &State, layers: &mut Vec<El>, insets: [f32; 4]) {
+    let d = dsw(s.dark);
+    let left_span = phone_left_drawer_width(s.sidebar_width);
+    let right_span = s.window_width.max(1.0);
+    let left_shown = phone_panel_shown(s.phone_left_open, s.phone_drag, true, left_span);
+    let right_shown = phone_panel_shown(s.phone_right_open, s.phone_drag, false, right_span);
+    let left_live = s.phone_left_open || s.phone_left_settle || s.phone_drag.is_some_and(|drag| drag.kind.is_left());
+    let right_live = s.phone_right_open || s.phone_right_settle || s.phone_drag.is_some_and(|drag| drag.kind.is_right());
+    if left_live && (s.phone_left_open || left_shown > 0.0) {
+        let opacity = if left_span > 0.0 { (left_shown / left_span).clamp(0.0, 1.0) } else { 0.0 };
+        layers.push(
+            phone_edge_drags(
+                el()
+                    .key("phone-left-scrim")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .w_full()
+                    .h_full()
+                    .fill(d.mask_1)
+                    .opacity(opacity)
+                    .on_background_press_tx(|s: &mut State, tx: &mut Tx| {
+                        s.phone_drag = None;
+                        s.phone_left_open = false;
+                        s.narrow_sidebar_expanded = false;
+                        s.phone_left_settle = true;
+                        s.phone_settle_until = 0.0;
+                        arm_phone_settle(tx);
+                    }),
+            )
+            .into(),
+        );
+    }
+    if left_live {
+        let mut side_layers = Vec::new();
+        let side = sidebar::sidebar(s, &mut side_layers);
+        layers.push(
+            phone_edge_drags(
+                col()
+                    .key("phone-left-drawer")
+                    .pin(Some(0.0), Some(0.0), None, Some(0.0))
+                    .w(left_span)
+                    .h_full()
+                    .fill(d.sidebar)
+                    .animated_changes()
+                    .transition(rune::Transition::none())
+                    .offset(drawer_offset(left_shown, left_span, true), 0.0)
+                    .offset_motion(rune::Spring::interactive())
+                    .pt(insets[0])
+                    .pb(insets[2])
+                    .pl(insets[3])
+                    .child(side),
+            )
+            .into(),
+        );
+        layers.extend(side_layers);
+    }
+    if right_live {
+        let mut dock_layers = Vec::new();
+        let dock = right_sidebar::right_sidebar_view(s, &mut dock_layers);
+        layers.push(
+            phone_edge_drags(
+                col()
+                    .key("phone-right-cover")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .w_full()
+                    .h_full()
+                    .fill(d.base)
+                    .animated_changes()
+                    .transition(rune::Transition::none())
+                    .offset(drawer_offset(right_shown, right_span, false), 0.0)
+                    .offset_motion(rune::Spring::interactive())
+                    .pt(insets[0])
+                    .pr(insets[1])
+                    .pb(insets[2])
+                    .child(dock),
+            )
+            .into(),
+        );
+        layers.extend(dock_layers);
+    }
+}
+
+/// 宽度小于 768 dp 的是手机。0 表示还没量到窗口，按平板算，避免桌面首帧被收成抽屉。
+pub(crate) fn phone_drawers(width_dp: f32) -> bool {
+    width_dp > 0.0 && width_dp < 768.0
+}
+
+pub(crate) struct ColumnLayout {
+    pub drawers: bool,
+    pub show_sidebar: bool,
+    pub show_right: bool,
+}
+
+/// 手机把侧栏和右侧栏从列宽里拿掉，改由边缘滑动的浮层画同一套视图。
+pub(crate) fn column_layout(width_dp: f32, sidebar_collapsed: bool, right_expanded: bool) -> ColumnLayout {
+    if phone_drawers(width_dp) {
+        ColumnLayout { drawers: true, show_sidebar: false, show_right: false }
+    } else {
+        ColumnLayout {
+            drawers: false,
+            show_sidebar: !sidebar_collapsed,
+            show_right: right_expanded,
+        }
+    }
+}
+
 pub(crate) fn compute_effective_content_width(col_w: f32, user: Option<f32>) -> f32 {
     match user {
         Some(w) => w.clamp(640.0, (col_w - 176.0).max(640.0)),
@@ -9480,6 +10481,140 @@ pub(crate) fn compute_max_right_sidebar_width(window_width: f32, left_w: f32, mi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adding_a_workspace_asks_for_the_system_folder_dialog() {
+        let mut s = State::new();
+        s.open_dir_picker(settings_view::DirPickerTarget::AddWorkspace);
+        assert!(!s.dir_picker.open);
+        assert!(matches!(
+            s.pending_folder_pick,
+            Some(settings_view::DirPickerTarget::AddWorkspace)
+        ));
+        settings_view::adopt_picked_workspace(
+            &mut s,
+            settings_view::DirPickerTarget::SetNewSessionCwd,
+            r"C:\work\demo".into(),
+        );
+        assert_eq!(s.new_session_cwd.text, r"C:\work\demo");
+        let cmd = s.cmd_rx.as_ref().unwrap().try_recv().unwrap();
+        match cmd {
+            Cmd::CreateWorkspace { path } => assert_eq!(path, r"C:\work\demo"),
+            other => panic!("expected CreateWorkspace, got {other:?}"),
+        }
+        s.folder_pick_inflight = true;
+        s.pending_folder_pick = None;
+        s.open_dir_picker(settings_view::DirPickerTarget::AddWorkspace);
+        assert!(s.pending_folder_pick.is_none());
+        assert!(!s.dir_picker.open);
+    }
+
+    #[test]
+    fn phone_width_360_yields_drawers_and_1280_does_not() {
+        let phone = column_layout(360.0, false, true);
+        assert!(phone.drawers);
+        assert!(!phone.show_sidebar);
+        assert!(!phone.show_right);
+        let tablet = column_layout(1280.0, false, true);
+        assert!(!tablet.drawers);
+        assert!(tablet.show_sidebar);
+        assert!(tablet.show_right);
+    }
+
+    #[test]
+    fn the_phone_title_row_toggles_the_left_drawer() {
+        let mut s = State::new();
+        s.window_width = 360.0;
+        assert!(s.uses_phone_drawers());
+        assert!(!s.toggle_phone_left());
+        assert!(s.phone_left_open);
+        assert!(!s.phone_right_open);
+        assert!(s.toggle_phone_left());
+        assert!(!s.phone_left_open);
+        assert!(s.phone_left_settle);
+    }
+
+    #[test]
+    fn phone_settings_is_one_column() {
+        assert_eq!(settings_view::settings_chrome(false, true), "columns");
+        assert_eq!(settings_view::settings_chrome(true, false), "section");
+        assert_eq!(settings_view::settings_chrome(true, true), "section-list");
+    }
+
+    #[test]
+    fn phone_settings_clears_the_status_bar_and_hides_the_server_file() {
+        assert_eq!(
+            settings_view::settings_page_pad(true, [59.0, 0.0, 34.0, 0.0]),
+            [59.0, 0.0, 34.0, 0.0]
+        );
+        assert_eq!(
+            settings_view::settings_page_pad(false, [59.0, 0.0, 34.0, 0.0]),
+            [24.0, 24.0, 24.0, 24.0]
+        );
+        assert!(!settings_view::show_settings_document_button(true, true, true));
+        assert!(settings_view::show_settings_document_button(false, true, true));
+        assert!(settings_view::show_settings_document_button(false, false, false));
+        assert!(!settings_view::show_settings_document_button(false, false, true));
+    }
+
+    #[test]
+    fn settings_and_new_session_close_the_phone_drawer() {
+        let mut s = State::new();
+        s.phone_left_open = true;
+        s.narrow_sidebar_expanded = true;
+        s.open_settings("通用设置");
+        assert!(s.settings_open);
+        assert!(!s.phone_left_open);
+        assert!(!s.narrow_sidebar_expanded);
+
+        s.phone_left_open = true;
+        s.narrow_sidebar_expanded = true;
+        s.create_or_reuse_blank_session(String::new());
+        assert!(!s.phone_left_open, "新会话必须收起侧栏，即使新会话还在创建");
+
+        s.phone_left_open = true;
+        s.selected = Some("sess-drawer".into());
+        s.select_session("sess-drawer".into());
+        assert!(!s.phone_left_open, "再点当前会话也要收起侧栏");
+    }
+
+    #[test]
+    fn drawer_follows_the_finger_and_commits_at_48px() {
+        let span = 280.0;
+        assert_eq!(drawer_shown(PhoneDragKind::OpenLeft, 20.0, span), 20.0);
+        assert_eq!(drawer_shown(PhoneDragKind::OpenLeft, 400.0, span), span);
+        assert_eq!(drawer_shown(PhoneDragKind::OpenLeft, -8.0, span), 0.0);
+        assert_eq!(drawer_offset(20.0, span, true), -260.0);
+        assert_eq!(drawer_offset(span, span, true), 0.0);
+        assert!(!drawer_rest_open(PhoneDragKind::OpenLeft, 47.0, false));
+        assert!(drawer_rest_open(PhoneDragKind::OpenLeft, 48.0, false));
+        assert!(!drawer_rest_open(PhoneDragKind::OpenLeft, 200.0, true));
+
+        assert_eq!(drawer_shown(PhoneDragKind::OpenRight, -120.0, 400.0), 120.0);
+        assert_eq!(drawer_offset(120.0, 400.0, false), 280.0);
+        assert_eq!(drawer_offset(400.0, 400.0, false), 0.0);
+        assert!(!drawer_rest_open(PhoneDragKind::OpenRight, -47.0, false));
+        assert!(drawer_rest_open(PhoneDragKind::OpenRight, -48.0, false));
+
+        assert_eq!(drawer_shown(PhoneDragKind::CloseLeft, -60.0, span), span - 60.0);
+        assert!(!drawer_rest_open(PhoneDragKind::CloseLeft, -48.0, false));
+        assert!(drawer_rest_open(PhoneDragKind::CloseLeft, -47.0, false));
+        assert!(drawer_rest_open(PhoneDragKind::CloseRight, 80.0, true));
+        assert!(!drawer_rest_open(PhoneDragKind::CloseRight, 48.0, false));
+
+        assert_eq!(phone_drag_kind(rune::SwipeEdge::Left, false, true), Some(PhoneDragKind::CloseRight));
+        assert_eq!(phone_drag_kind(rune::SwipeEdge::Right, true, false), Some(PhoneDragKind::CloseLeft));
+        assert_eq!(phone_drag_kind(rune::SwipeEdge::Left, false, false), Some(PhoneDragKind::OpenLeft));
+        assert_eq!(phone_drag_kind(rune::SwipeEdge::Right, false, false), Some(PhoneDragKind::OpenRight));
+        assert_eq!(phone_drag_kind(rune::SwipeEdge::Left, true, false), None);
+
+        let drag = PhoneDrag { kind: PhoneDragKind::OpenLeft, shown: 40.0, right_was_expanded: false };
+        assert_eq!(phone_panel_shown(false, Some(drag), true, span), 40.0);
+        assert_eq!(phone_panel_shown(true, None, true, span), span);
+        assert_eq!(phone_panel_shown(false, None, false, 400.0), 0.0);
+        assert!(!phone_drawers(768.0));
+        assert!(phone_drawers(767.0));
+    }
 
     fn keyev(key: rune::Key, shift: bool, cmd: bool, alt: bool, ctrl: bool) -> rune::KeyEvent {
         rune::KeyEvent { key, mods: rune::Mods { shift, cmd, alt, ctrl, logo: false } }

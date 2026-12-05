@@ -4,7 +4,7 @@
 use crate::composer;
 use crate::icons;
 use crate::net::Cmd;
-use crate::theme::{dsw, dsw_kit, type_s14, type_xs13, type_xxs12};
+use crate::theme::{dsw, dsw_kit, dsw_kit_popover, type_s14, type_xs13, type_xxs12};
 use crate::{Conn, State, ViewTab, close_all_popovers, conn_label};
 use rune::tok;
 use rune::{Color, El, col, el, icon, row, spacer, text};
@@ -26,28 +26,22 @@ fn localized_preset_name(id: &str, name: &str, locale: &str) -> String {
     }
 }
 
-fn session_title_for(s: &State, id: &str) -> String {
-    if s.selected.as_deref() == Some(id) && !s.timeline.title.is_empty() {
-        return s.timeline.title.clone();
+/// 标题优先级：时间线投影，其次会话列表里已经有的标题，最后才是 id 前缀。
+pub(crate) fn session_heading(timeline_title: &str, list_title: &str, session_id: &str, en: bool) -> String {
+    if !timeline_title.is_empty() {
+        return timeline_title.to_string();
     }
-    let short_id = |raw: &str| {
-        if crate::i18n::is_en(&s.locale) {
-            format!("Chat {}", &raw[..raw.len().min(8)])
-        } else {
-            format!("会话 {}", &raw[..raw.len().min(8)])
-        }
-    };
-    s.sessions
-        .iter()
-        .find(|x| x.id == id)
-        .map(|x| {
-            if !x.title.is_empty() {
-                x.title.clone()
-            } else {
-                short_id(&x.id)
-            }
-        })
-        .unwrap_or_else(|| short_id(id))
+    if !list_title.is_empty() {
+        return list_title.to_string();
+    }
+    let short = &session_id[..session_id.len().min(8)];
+    if en { format!("Chat {short}") } else { format!("会话 {short}") }
+}
+
+fn session_title_for(s: &State, id: &str) -> String {
+    let timeline_title = if s.selected.as_deref() == Some(id) { s.timeline.title.as_str() } else { "" };
+    let list_title = s.sessions.iter().find(|x| x.id == id).map(|x| x.title.as_str()).unwrap_or("");
+    session_heading(timeline_title, list_title, id, crate::i18n::is_en(&s.locale))
 }
 
 fn ancestor_chain(s: &State, start_id: &str) -> Vec<(String, String)> {
@@ -555,7 +549,6 @@ fn format_job_duration_in(status: &str, detail: Option<&str>, locale: &str) -> S
 
 fn jobs_popover_action(s: &State, layers: &mut Vec<El>) -> El {
     let d = dsw(s.dark);
-    let kit = dsw_kit(s.dark);
 
     let live_jobs: Vec<&crate::net::JobInfo> = s
         .jobs
@@ -686,6 +679,7 @@ fn jobs_popover_action(s: &State, layers: &mut Vec<El>) -> El {
         }
     }
 
+    let kit_jobs = dsw_kit_popover(s.dark, 360.0, 496.0);
     Popover::new("header-jobs-pop")
         .label(crate::i18n::tr(&s.locale, "后台任务", "Background jobs"))
         .trigger(trigger)
@@ -694,8 +688,13 @@ fn jobs_popover_action(s: &State, layers: &mut Vec<El>) -> El {
         .gutter(6.0)
         .padding(6.0)
         .child(rune_kit::popover::fit_scroll(panel))
-        .on_close(|s: &mut State| s.jobs_popover_open = false)
-        .build(&kit, layers)
+        .on_close(|s: &mut State| {
+            s.jobs_popover_open = false;
+            if s.job_expanded.take().is_some() {
+                s.send(Cmd::UnfollowJob);
+            }
+        })
+        .build(&kit_jobs, layers)
         .role("button")
         .label(badge_text)
         .focusable(true)
@@ -866,25 +865,24 @@ fn render_job_row(s: &State, j: &crate::net::JobInfo) -> El {
             s.job_output.clone()
         };
         card = card.child(
-            col()
-                .w_full()
-                .ml(8.0)
-                .mr(8.0)
-                .mb(4.0)
-                .px(8.0)
-                .py(8.0)
-                .radius(6.0)
-                .fill(d.code_bg)
-                .border(0.5, d.border_l2)
-                .max_h(160.0)
-                .scroll(rune::ScrollSpec { stick_bottom: true })
-                .child(
-                    text(out_txt)
-                        .font(tok::TextStyle::new(11.5, 400.0).mono().lh(16.0))
-                        .color(d.secondary)
-                        .wrap()
-                        .selectable(true),
-                ),
+            col().w_full().px(8.0).pb(4.0).child(
+                col()
+                    .w_full()
+                    .px(8.0)
+                    .py(8.0)
+                    .radius(6.0)
+                    .fill(d.code_bg)
+                    .border(0.5, d.border_l2)
+                    .max_h(160.0)
+                    .scroll(rune::ScrollSpec { stick_bottom: true })
+                    .child(
+                        text(out_txt)
+                            .font(tok::TextStyle::new(11.5, 400.0).mono().lh(16.0))
+                            .color(d.secondary)
+                            .wrap()
+                            .selectable(true),
+                    ),
+            ),
         );
     }
     card.into()
@@ -971,15 +969,8 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
     let cur_tab = s.view_tab();
     let right_open = s.right_sidebar_expanded();
 
-    let title = if !s.timeline.title.is_empty() {
-        s.timeline.title.clone()
-    } else if let Some(id) = &s.selected {
-        let short = &id[..id.len().min(12)];
-        if crate::i18n::is_en(&s.locale) {
-            format!("Chat {short}")
-        } else {
-            format!("会话 {short}")
-        }
+    let title = if let Some(id) = &s.selected {
+        session_title_for(s, id)
     } else {
         crate::i18n::tr(&s.locale, "未选择会话", "No chat selected").to_string()
     };
@@ -1097,6 +1088,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                     format!("切换到子智能体 {clbl}")
                 };
                 let cid_jump = cid.clone();
+                let parent_jump = sid.clone();
                 let cid_side = cid.clone();
                 let clbl_side = clbl.clone();
                 let mode_side = mode.clone();
@@ -1126,7 +1118,7 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
                                 .child(text(mode_tag).font(type_xxs12(400.0)).color(d.caption))
                                 .on_press(move |s: &mut State| {
                                     s.subagent_popover_open = false;
-                                    s.select_session(cid_jump.clone());
+                                    s.select_session_with_parent(&cid_jump, Some(parent_jump.clone()));
                                 }),
                         )
                         .child(
@@ -1340,7 +1332,12 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
         .center()
         .hover_fill(d.hover)
         .child(icon(&icons::PANEL_RIGHT, 15.0).color(d.secondary))
-        .on_press(|s: &mut State| s.toggle_right_sidebar());
+        .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+            s.toggle_right_sidebar();
+            if s.phone_left_settle || s.phone_right_settle {
+                crate::arm_phone_settle(tx);
+            }
+        });
 
     let status_el = if matches!(s.conn, Conn::Ready(_)) {
         el().w(0.0).h(0.0).into()
@@ -1354,7 +1351,29 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
         .px(if right_open { 12.0 } else { 20.0 })
         .gap(if right_open { 6.0 } else { 8.0 })
         .center_y()
-        .clip_rounded(0.0)
+        .clip_rounded(0.0);
+    if s.uses_phone_drawers() {
+        top_row = top_row.child(
+            row()
+                .key("header-left-sidebar")
+                .role("button")
+                .label(crate::i18n::tr(&s.locale, "打开左侧栏", "Open left sidebar"))
+                .focusable(true)
+                .w(28.0)
+                .h(28.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(d.hover)
+                .child(icon(&icons::PANEL_LEFT, 15.0).color(d.secondary))
+                .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+                    close_all_popovers(s);
+                    if s.toggle_phone_left() {
+                        crate::arm_phone_settle(tx);
+                    }
+                }),
+        );
+    }
+    top_row = top_row
         .child(left)
         .child(status_el)
         .child(jobs_popover_action(s, layers))
@@ -1485,4 +1504,20 @@ pub(crate) fn session_header(s: &State, layers: &mut Vec<El>) -> El {
 fn save_and_launch(s: &mut State, app_id: &str, cwd: &str) {
     crate::save_settings(s);
     launch_open_in_app(s, app_id, cwd);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_heading;
+
+    #[test]
+    fn the_header_uses_the_list_title_before_the_snapshot_arrives() {
+        let id = "session-f3a15e01-cad3-439c-9537-92dd14eeaab0";
+        assert_eq!(
+            session_heading("", "服务端实现核查与令牌统计", id, false),
+            "服务端实现核查与令牌统计"
+        );
+        assert_eq!(session_heading("投影标题", "列表标题", id, false), "投影标题");
+        assert_eq!(session_heading("", "", id, false), "会话 session-");
+    }
 }

@@ -3,9 +3,11 @@
 
 #![allow(dead_code)]
 
-use rune::tok::type_;
+use rune::tok::{Family, type_};
 use rune::{Color, Curve, Easing, Spring, TextStyle};
 use rune_kit::{DialogMetrics, Kit, MenuMetrics, PopupBackdrop, PopupRowMetrics, Radius};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 /// 官方 DSH 动效曲线：`--ds-ease-in-out: cubic-bezier(0.4, 0, 0.2, 1)`，按物理时间驱动以自适应 30–360Hz 显示器。
 pub const DS_EASE: Easing = Easing::cubic(0.4, 0.0, 0.2, 1.0);
@@ -347,6 +349,13 @@ pub fn dsw_kit(dark: bool) -> Kit {
     k
 }
 
+/// 放宽 `Popover` 宽度的 `Kit`（默认 `Kit::neutral` 上限仅 320px）。
+pub fn dsw_kit_popover(dark: bool, min_width: f32, max_width: f32) -> Kit {
+    let mut k = dsw_kit(dark);
+    k.metrics.popover = Some(rune_kit::PopoverMetrics { min_width, max_width });
+    k
+}
+
 pub fn type_s24(weight: f32) -> TextStyle {
     TextStyle { size: 24.0, weight, line_height: 32.0, ..type_::BODY }
 }
@@ -393,6 +402,37 @@ pub fn scaled_text(base_size: f32, weight: f32, lh: f32, font_scale: f32) -> Tex
     }
 }
 
+static FONT_INTERN: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+
+pub fn intern_font_family(name: &str) -> Option<Family> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let map = FONT_INTERN.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().ok()?;
+    if let Some(&existing) = guard.get(trimmed) {
+        return Some(Family::Named(existing));
+    }
+    if guard.len() >= 64 {
+        return None;
+    }
+    let leaked: &'static str = Box::leak(trimmed.to_string().into_boxed_str());
+    guard.insert(trimmed.to_string(), leaked);
+    Some(Family::Named(leaked))
+}
+
+pub fn text_style_with_family(mut st: TextStyle, family: &str) -> TextStyle {
+    if let Some(f) = intern_font_family(family) {
+        st.family = f;
+    }
+    st
+}
+
 pub fn mono_style(size: f32, lh: f32) -> TextStyle {
     TextStyle::new(size, 400.0).mono().lh(lh)
+}
+
+pub fn mono_style_custom(size: f32, lh: f32, family: &str) -> TextStyle {
+    text_style_with_family(mono_style(size, lh), family)
 }

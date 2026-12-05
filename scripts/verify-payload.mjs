@@ -4,7 +4,7 @@
  * Usage: node scripts/verify-payload.mjs <win|linux> [payload-dir]
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { get as httpGet } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -24,6 +24,7 @@ if (hostTarget !== target) {
 const payloadDir = resolve(root, process.argv[3] ?? join('.work', `payload-${target}`))
 const node = target === 'win' ? join(payloadDir, 'node', 'node.exe') : join(payloadDir, 'node', 'bin', 'node')
 const dsh = join(payloadDir, 'app', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+const desktopBootEntry = join(payloadDir, 'app', 'boot-desktop-profile.mjs')
 
 function run(executable, args, label, options = {}) {
   console.log(`verify-payload: ${label}`)
@@ -220,7 +221,107 @@ async function smokeWeb() {
   }
 }
 
-if (!existsSync(node) || !existsSync(dsh)) throw new Error('verify-payload: staged Node or dsh entry is missing')
+if (!existsSync(node) || !existsSync(dsh) || !existsSync(desktopBootEntry)) {
+  throw new Error('verify-payload: staged Node, dsh entry or desktop boot entry is missing')
+}
+
+async function smokeDesktopBootEntry() {
+  const isolatedHome = mkdtempSync(join(tmpdir(), 'dsh-payload-desktop-'))
+  const profileDir = join(isolatedHome, 'profiles', 'desktop')
+  mkdirSync(profileDir, { recursive: true })
+  writeFileSync(
+    join(profileDir, 'package.json'),
+    `${JSON.stringify(
+      {
+        name: 'dsh-profile-desktop',
+        private: true,
+        dependencies: {},
+        dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } },
+      },
+      null,
+      2,
+    )}\n`,
+  )
+  writeFileSync(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  writeFileSync(join(profileDir, 'cordis.yml'), '[]\n')
+  let output = ''
+  const child = spawn(node, [
+    '--expose-internals', desktopBootEntry, '--profile', 'desktop', '--no-open', '--host', '127.0.0.1', '--port', '0',
+  ], {
+    cwd: join(payloadDir, 'app'),
+    env: {
+      ...process.env,
+      DSH_HOME: isolatedHome,
+      // desktop profile 会挂 telemetry / product-analytics 行：只允许指向本机死端口，不出网。
+      DSH_TELEMETRY_OTLP_URL: 'http://127.0.0.1:9/v1/logs',
+      DSH_PRODUCT_ANALYTICS_OTLP_URL: 'http://127.0.0.1:9/v1/logs',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  })
+  const capture = (chunk) => {
+    output = `${output}${chunk.toString()}`.slice(-64 * 1024)
+  }
+  child.stdout.on('data', capture)
+  child.stderr.on('data', capture)
+
+  try {
+    const deadline = Date.now() + 60_000
+    let url
+    while (Date.now() < deadline) {
+      const match = output.match(/dsh web:\s+(http:\/\/127\.0\.0\.1:\d+\/?\S*)/)
+      if (match !== null) {
+        url = match[1]
+        break
+      }
+      if (child.exitCode !== null) {
+        throw new Error(`verify-payload: desktop boot entry exited ${String(child.exitCode)} before readiness\n${output}`)
+      }
+      await delay(50)
+    }
+    if (url === undefined) throw new Error(`verify-payload: desktop boot entry URL timeout\n${output}`)
+
+    let lastFailure = 'no response'
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) {
+        throw new Error(`verify-payload: desktop boot entry exited ${String(child.exitCode)}\n${output}`)
+      }
+      const response = await probeIndex(url)
+      let passed = false
+      if (response !== null) {
+        if (response.status >= 200 && response.status < 300 && response.body.includes('__DSH_BOOT__')) {
+          passed = true
+        } else if (
+          response.status >= 300 && response.status < 400 &&
+          Array.isArray(response.setCookie) && response.setCookie.length > 0
+        ) {
+          const cookie = response.setCookie.map((value) => value.split(';')[0]).join('; ')
+          const followed = await probeIndex(new URL(response.location ?? '/', url).href, cookie)
+          if (followed !== null && followed.status >= 200 && followed.status < 300 && followed.body.includes('__DSH_BOOT__')) {
+            passed = true
+          } else if (followed !== null) {
+            lastFailure = `followed HTTP ${String(followed.status)}, boot manifest=${String(followed.body.includes('__DSH_BOOT__'))}`
+          } else {
+            lastFailure = 'followed request failed'
+          }
+        } else {
+          lastFailure = `HTTP ${String(response.status)}, boot manifest=${String(response.body.includes('__DSH_BOOT__'))}`
+        }
+      } else {
+        lastFailure = 'connection failed'
+      }
+      if (passed) {
+        console.log(`verify-payload: desktop boot entry smoke passed at ${url}`)
+        return
+      }
+      await delay(50)
+    }
+    throw new Error(`verify-payload: desktop boot entry readiness timeout (${lastFailure})\n${output}`)
+  } finally {
+    await stopProcess(child)
+    rmSync(isolatedHome, { recursive: true, force: true })
+  }
+}
 const manifest = verifyPayloadContract(payloadDir, target)
 console.log(
   `verify-payload: contract passed (${(manifest.bytes / 1024 / 1024).toFixed(1)} MiB, ` +
@@ -230,3 +331,4 @@ run(node, ['--version'], 'bundled Node')
 run(node, [dsh, '--version'], 'dsh --version')
 smokeNodePty()
 await smokeWeb()
+await smokeDesktopBootEntry()

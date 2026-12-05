@@ -4,7 +4,9 @@
 
 use crate::icons;
 use crate::net::{self, Cmd, GoalActionKind};
-use crate::theme::{dsw, dsw_kit, hexrgb, type_s14, type_t10, type_t11, type_xs13, type_xxs12};
+use crate::theme::{
+    dsw, dsw_kit, dsw_kit_popover, hexrgb, type_s14, type_t11, type_xs13, type_xxs12,
+};
 use crate::{
     CmdPopupKind, CmdPopupSelect, ModelMenuPane, QuestionCard, State, StatsPopover, UploadStatus,
     Waterfall, active_at_token, attach_image, attach_pending, close_all_popovers, fmt_tokens,
@@ -597,6 +599,7 @@ fn question_flow_panel(s: &State, card: &QuestionCard) -> El {
             Checkbox::new(selected)
                 .disabled(card.submitted)
                 .build(&kit)
+                .inert()
         } else {
             row()
                 .w(20.0)
@@ -825,6 +828,7 @@ fn question_flow_panel(s: &State, card: &QuestionCard) -> El {
                 .child(text(crate::i18n::tr(&s.locale, "下一题", "Next")).font(type_xs13(500.0)).color(d.inverted_fg))
                 .on_press(move |s: &mut State| {
                     if let Some(c) = s.question_cards.iter_mut().find(|c| c.event_id == eid_adv)
+                        && !c.submitted
                         && c.current_index + 1 < c.questions.len()
                     {
                         c.current_index += 1;
@@ -1234,6 +1238,21 @@ fn goal_bar(s: &State) -> Option<El> {
     Some(row().w_full().center().px(16.0).pb(6.0).child(bar).into())
 }
 
+/// 进度段之间才加间隔号。标题「任务」单独放，所以全完成时是「任务  5 已完成」，不是「任务 · 5 已完成」。
+pub(crate) fn todo_progress_label(en: bool, done: usize, active: usize, pending: usize) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if done > 0 {
+        parts.push(if en { format!("{done} completed") } else { format!("{done} 已完成") });
+    }
+    if active > 0 {
+        parts.push(if en { format!("{active} in progress") } else { format!("{active} 进行中") });
+    }
+    if pending > 0 {
+        parts.push(if en { format!("{pending} pending") } else { format!("{pending} 待处理") });
+    }
+    parts.join("\u{2002}·\u{2002}")
+}
+
 fn todo_panel(s: &State) -> Option<El> {
     if s.timeline.todos.is_empty() {
         return None;
@@ -1250,39 +1269,32 @@ fn todo_panel(s: &State) -> Option<El> {
             _ => pending += 1,
         }
     }
-    let mut parts: Vec<String> = Vec::new();
-    if done > 0 {
-        parts.push(if en { format!("{done} done") } else { format!("{done} 已完成") });
-    }
-    if active > 0 {
-        parts.push(if en { format!("{active} in progress") } else { format!("{active} 进行中") });
-    }
-    if pending > 0 {
-        parts.push(if en { format!("{pending} pending") } else { format!("{pending} 待处理") });
-    }
-    let summary = if parts.is_empty() {
-        crate::i18n::tr(&s.locale, "任务", "Tasks").to_string()
-    } else {
-        format!("{} · {}", crate::i18n::tr(&s.locale, "任务", "Tasks"), parts.join(" · "))
-    };
+    let title = crate::i18n::tr(&s.locale, "任务", "Tasks").to_string();
+    let progress = todo_progress_label(en, done, active, pending);
+    let summary = if progress.is_empty() { title.clone() } else { format!("{title} {progress}") };
     let head = row()
         .key("todo-panel-toggle")
         .role("button")
-        .label(summary.clone())
+        .label(summary)
         .focusable(true)
         .w_full()
-        .h(28.0)
-        .px(10.0)
-        .gap(6.0)
+        .gap(10.0)
         .center_y()
         .hover_fill(d.hover)
-        .child(icon(&icons::CHECKLIST, 13.0).color(d.secondary))
-        .child(text(summary).font(type_xxs12(500.0)).color(d.secondary))
-        .child(spacer())
+        .child(icon(&icons::CHECKLIST, 14.0).color(d.tertiary))
+        .child(text(title).font(type_xs13(500.0)).color(d.text))
+        .child(
+            text(progress)
+                .font(type_xs13(400.0))
+                .color(d.tertiary)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
         .child(
             icon(
                 if s.todo_collapsed { &icons::CHEVRON_UP } else { &icons::CHEVRON_DOWN },
-                11.0,
+                12.0,
             )
             .color(d.tertiary),
         )
@@ -1292,29 +1304,32 @@ fn todo_panel(s: &State) -> Option<El> {
         .key("todo-panel")
         .w_full()
         .max_w(s.effective_composer_width())
-        .radius(10.0)
-        .fill(d.module_platform)
-        .border(0.5, d.border_l2)
+        .radius(16.0)
+        .fill(d.input)
+        .shadow(8.0, 20.0, hexrgb(0x000000, if s.dark { 0.28 } else { 0.06 }))
+        .px(12.0)
+        .py(6.0)
+        .gap(8.0)
         .child(head);
 
     if !s.todo_collapsed {
-        let mut list = col().w_full().px(10.0).pb(8.0).gap(4.0);
+        let mut list = col().w_full().gap(8.0);
         for (i, (content, status)) in s.timeline.todos.iter().enumerate() {
             let dot_el: El = match status.as_str() {
-                "completed" => icon(&icons::CHECK, 12.0).color(d.success).into(),
-                "in_progress" => el().w(7.0).h(7.0).radius(3.5).fill(d.blue).into(),
-                _ => el().w(7.0).h(7.0).radius(3.5).border(1.2, d.tertiary).into(),
+                "completed" => el().w(8.0).h(8.0).radius(4.0).fill(d.success).into(),
+                "in_progress" => el().w(8.0).h(8.0).radius(4.0).fill(d.blue).into(),
+                _ => el().w(8.0).h(8.0).radius(4.0).border(1.2, d.tertiary).into(),
             };
             list = list.child(
                 row()
                     .key(format!("todo-{i}"))
-                    .gap(8.0)
+                    .gap(10.0)
                     .center_y()
-                    .child(row().w(14.0).h(14.0).center().child(dot_el))
+                    .child(row().w(16.0).h(16.0).center().child(dot_el))
                     .child(
                         text(content.clone())
-                            .font(type_xxs12(400.0))
-                            .color(if status == "completed" { d.caption } else { d.text })
+                            .font(type_xs13(400.0))
+                            .color(d.secondary)
                             .truncate()
                             .grow(1.0)
                             .min_w(0.0),
@@ -1926,31 +1941,77 @@ fn trigger_menu_panel(s: &State, cands: &[TriggerCandidate]) -> Option<El> {
 
 fn permission_mode_icon(val: &str) -> &'static rune::Icon {
     match val {
-        "read-only" => &icons::EYE,
-        "workspace-write" => &icons::EDIT,
-        "auto" => &icons::SPARKLE,
-        "danger-full-access" => &icons::WARNING_TRIANGLE,
-        _ => &icons::SHIELD,
+        "read-only" => &icons::PERM_READ,
+        "workspace-write" => &icons::PERM_WRITE,
+        "auto" => &icons::PERM_AUTO,
+        "danger-full-access" => &icons::PERM_FULL,
+        _ => &icons::PERM_FULL,
+    }
+}
+
+/// 内置权限名。`auto` 永远走语言包。其余三项只在宿主名是机器值或英文默认名时改写。
+pub(crate) fn permission_builtin_label(en: bool, val: &str) -> Option<&'static str> {
+    Some(match val {
+        "read-only" => {
+            if en {
+                "Read Only"
+            } else {
+                "仅可查看"
+            }
+        }
+        "workspace-write" => {
+            if en {
+                "Workspace Write"
+            } else {
+                "工作区内修改"
+            }
+        }
+        "danger-full-access" => {
+            if en {
+                "Full access"
+            } else {
+                "完全权限"
+            }
+        }
+        "auto" => {
+            if en {
+                "Auto review"
+            } else {
+                "自动审查"
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn permission_english_default(val: &str) -> Option<&'static str> {
+    match val {
+        "read-only" => Some("Read Only"),
+        "workspace-write" => Some("Workspace Write"),
+        "danger-full-access" => Some("Full access"),
+        _ => None,
     }
 }
 
 fn permission_display_name(s: &State, val: &str) -> String {
-    let translated = match val {
-        "read-only" => Some(crate::i18n::tr(&s.locale, "仅可查看", "Read Only")),
-        "workspace-write" => Some(crate::i18n::tr(&s.locale, "工作区内修改", "Workspace Write")),
-        "danger-full-access" => Some(crate::i18n::tr(&s.locale, "完全权限", "Full Access")),
-        "auto" => Some("Auto review"),
-        _ => None,
-    };
-    if let Some(lbl) = translated {
-        return lbl.to_string();
+    let en = crate::i18n::is_en(&s.locale);
+    if val == "auto" {
+        return permission_builtin_label(en, val).unwrap_or(val).to_string();
     }
     if let Some(cat) = &s.perm_catalog
         && let Some(opt) = cat.options.iter().find(|o| o.value == val)
     {
-        return opt.name.clone();
+        let name = opt.name.as_str();
+        if let Some(label) = permission_builtin_label(en, val)
+            && (name == val || permission_english_default(val) == Some(name))
+        {
+            return label.to_string();
+        }
+        if !name.is_empty() {
+            return opt.name.clone();
+        }
     }
-    val.to_string()
+    permission_builtin_label(en, val).unwrap_or(val).to_string()
 }
 
 fn permission_items(s: &State) -> Vec<(String, String, Option<String>, bool, bool)> {
@@ -1994,8 +2055,15 @@ fn permission_items(s: &State) -> Vec<(String, String, Option<String>, bool, boo
                 false,
             ),
             (
+                "danger-full-access".into(),
+                crate::i18n::tr(&s.locale, "完全权限", "Full access").into(),
+                Some(crate::i18n::tr(&s.locale, "减少确认步骤，允许跨区修改与外部命令", "Fewer confirmations; allows external writes and commands").into()),
+                true,
+                false,
+            ),
+            (
                 "auto".into(),
-                "Auto review".into(),
+                permission_display_name(s, "auto"),
                 Some(
                     crate::i18n::tr(
                         &s.locale,
@@ -2006,13 +2074,6 @@ fn permission_items(s: &State) -> Vec<(String, String, Option<String>, bool, boo
                 ),
                 true,
                 true,
-            ),
-            (
-                "danger-full-access".into(),
-                crate::i18n::tr(&s.locale, "完全权限", "Full Access").into(),
-                Some(crate::i18n::tr(&s.locale, "减少确认步骤，允许跨区修改与外部命令", "Fewer confirmations; allows external writes and commands").into()),
-                true,
-                false,
             ),
         ]
     }
@@ -2054,15 +2115,65 @@ fn select_permission_preset(s: &mut State, val: &str, danger: bool, is_auto: boo
     }
 }
 
-fn exp_badge(d: crate::theme::Dsw) -> El {
-    row()
-        .px(4.0)
-        .h(15.0)
-        .radius(4.0)
-        .center()
-        .fill(d.warn_bg)
-        .child(text("EXP").font(type_t10(600.0)).color(d.warn_label))
+fn exp_mark(d: crate::theme::Dsw) -> El {
+    text("EXP")
+        .font(rune::TextStyle {
+            size: 8.0,
+            weight: 500.0,
+            line_height: 10.0,
+            tracking: 0.2,
+            ..tok::type_::LABEL
+        })
+        .color(d.tertiary)
         .into()
+}
+
+/// 官方 Menu 行：14px 图标、13/400 主色、右侧 14px 对勾。说明不进菜单。
+fn permission_option_row(
+    key: String,
+    aria: String,
+    val: &str,
+    label: &str,
+    is_auto: bool,
+    checked: bool,
+    hot: bool,
+    dark: bool,
+) -> El {
+    let d = dsw(dark);
+    let mut title = row().gap(4.0).center_y().min_w(0.0).grow(1.0).child(
+        text(label.to_string())
+            .font(type_xs13(400.0))
+            .color(d.text)
+            .truncate(),
+    );
+    if is_auto {
+        title = title.child(exp_mark(d));
+    }
+    row()
+        .key(key)
+        .role("menuitemradio")
+        .label(aria)
+        .focusable(true)
+        .checked(checked)
+        .w_full()
+        .min_h(34.0)
+        .px(8.0)
+        .py(6.0)
+        .gap(6.0)
+        .radius(12.0)
+        .center_y()
+        .hover_fill(d.hover)
+        .focus_highlight(d.hover)
+        .fill(if hot { d.hover } else { Color::TRANSPARENT })
+        .child(icon(permission_mode_icon(val), 14.0).color(d.menu_icon))
+        .child(title)
+        .child(
+            el()
+                .w(14.0)
+                .h(14.0)
+                .center()
+                .child(icon(&icons::CHECK, 14.0).color(d.text).opacity(if checked { 1.0 } else { 0.0 })),
+        )
 }
 
 fn permission_chip(s: &State, layers: &mut Vec<El>) -> El {
@@ -2081,26 +2192,27 @@ fn permission_chip(s: &State, layers: &mut Vec<El>) -> El {
 
     let compact_chip = s.center_width > 0.0 && s.center_width <= 460.0;
     let cur_label = permission_display_name(s, &cur);
-    let cur_danger = cur == "danger-full-access" || cur == "auto";
-    let cur_icon_tint = if locked {
-        d.caption
-    } else if cur_danger {
-        d.warn_label
-    } else {
-        d.secondary
-    };
+    let items = permission_items(s);
+    let cur_help = items
+        .iter()
+        .find(|(val, _, _, _, _)| val == &cur)
+        .and_then(|(_, _, desc, _, _)| desc.clone())
+        .filter(|ds| !ds.is_empty())
+        .unwrap_or_else(|| cur_label.clone());
+    let cur_icon_tint = if locked { d.caption } else { d.secondary };
     let mut trigger = row()
         .key("perm-chip-vis")
         .h(28.0)
-        .px(if compact_chip { 6.0 } else { 8.0 })
-        .gap(if compact_chip { 3.0 } else { 5.0 })
+        .pl(8.0)
+        .pr(4.0)
+        .gap(4.0)
         .radius(8.0)
         .center_y()
         .shrink()
         .hover_fill(if locked { Color::TRANSPARENT } else { d.hover })
         .fill(if s.perm_menu_open && !locked { d.hover } else { Color::TRANSPARENT })
-        .help(cur_label.clone())
-        .child(icon(permission_mode_icon(&cur), 13.0).color(cur_icon_tint));
+        .help(cur_help)
+        .child(icon(permission_mode_icon(&cur), 14.0).color(cur_icon_tint));
     if !compact_chip {
         trigger = trigger.child(
             text(cur_label.clone())
@@ -2108,73 +2220,43 @@ fn permission_chip(s: &State, layers: &mut Vec<El>) -> El {
                 .color(if locked { d.caption } else { d.secondary })
                 .truncate(),
         );
-        if cur == "auto" {
-            trigger = trigger.child(exp_badge(d));
-        }
     }
     if !locked {
-        trigger = trigger.child(icon(&icons::CHEVRON_DOWN, 11.0).color(d.tertiary));
+        trigger = trigger.child(
+            icon(&icons::CHEVRON_DOWN, 12.0)
+                .color(d.caption)
+                .rotate(if s.perm_menu_open { std::f32::consts::PI } else { 0.0 }),
+        );
     }
 
-    let items = permission_items(s);
-    let mut menu = col().w(268.0).py(4.0).gap(2.0);
-    for (val, label, desc, danger, is_auto) in items {
+    let mut menu = col().min_w(144.0);
+    for (val, label, _desc, danger, is_auto) in items {
         let on = cur == val;
         let val_c = val.clone();
-        let mut title_row = row().gap(5.0).center_y().child(
-            text(label.clone())
-                .font(type_xs13(500.0))
-                .color(if danger { d.warn_label } else { d.text }),
-        );
-        if is_auto {
-            title_row = title_row.child(exp_badge(d));
-        }
         let opt_aria = if crate::i18n::is_en(&s.locale) {
             format!("{label} (permission mode)")
         } else {
             format!("{label}（权限模式）")
         };
-        let mut item = row()
-            .key(format!("perm-opt-{val}"))
-            .role("button")
-            .label(opt_aria)
-            .focusable(true)
-            .w_full()
-            .px(10.0)
-            .py(6.0)
-            .gap(8.0)
-            .radius(6.0)
-            .center_y()
-            .hover_fill(d.floating_hover)
-            .fill(if on { d.floating_hover } else { Color::TRANSPARENT })
-            .child(
-                icon(
-                    permission_mode_icon(&val),
-                    13.0,
-                )
-                .color(if danger { d.warn_label } else { d.secondary }),
+        menu = menu.child(
+            permission_option_row(
+                format!("perm-opt-{val}"),
+                opt_aria,
+                &val,
+                &label,
+                is_auto,
+                on,
+                false,
+                s.dark,
             )
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(1.0)
-                    .child(title_row)
-                    .child(match desc {
-                        Some(ds) if !ds.is_empty() => text(ds).font(type_xxs12(400.0)).color(d.caption).wrap(),
-                        _ => el().w(0.0).h(0.0).into(),
-                    }),
-            );
-        if on {
-            item = item.child(icon(&icons::CHECK, 13.0).color(d.blue));
-        }
-        menu = menu.child(item.on_press(move |s: &mut State| {
-            s.perm_menu_open = false;
-            if on {
-                return;
-            }
-            select_permission_preset(s, &val_c, danger, is_auto);
-        }));
+            .on_press(move |s: &mut State| {
+                s.perm_menu_open = false;
+                if on {
+                    return;
+                }
+                select_permission_preset(s, &val_c, danger, is_auto);
+            }),
+        );
     }
 
     Popover::new("perm-menu-pop")
@@ -2182,11 +2264,11 @@ fn permission_chip(s: &State, layers: &mut Vec<El>) -> El {
         .trigger(trigger)
         .open(s.perm_menu_open && !locked)
         .placement(Placement::TopStart)
-        .gutter(8.0)
+        .gutter(4.0)
         .padding(4.0)
         .child(
             col()
-                .w(268.0)
+                .min_w(144.0)
                 .max_h(320.0)
                 .shrink()
                 .min_h(0.0)
@@ -3183,7 +3265,6 @@ fn cmd_popup_panel(s: &State) -> Option<El> {
         Permission {
             val: String,
             label: String,
-            desc: Option<String>,
             danger: bool,
             is_auto: bool,
             checked: bool,
@@ -3259,7 +3340,6 @@ fn cmd_popup_panel(s: &State) -> Option<El> {
                     checked: cur == val,
                     val,
                     label,
-                    desc,
                     danger,
                     is_auto,
                 });
@@ -3445,7 +3525,6 @@ fn cmd_popup_panel(s: &State) -> Option<El> {
                 PopupAction::Permission {
                     val,
                     label,
-                    desc,
                     danger,
                     is_auto,
                     checked,
@@ -3455,48 +3534,21 @@ fn cmd_popup_panel(s: &State) -> Option<El> {
                     } else {
                         format!("{label}（权限模式）")
                     };
-                    let mut title_row = row().gap(5.0).center_y().child(
-                        text(label)
-                            .font(type_xs13(500.0))
-                            .color(if danger { d.warn_label } else { d.text }),
-                    );
-                    if is_auto {
-                        title_row = title_row.child(exp_badge(d));
-                    }
-                    let mut r = row()
-                        .key(format!("cmd-pop-perm-{val}"))
-                        .role("button")
-                        .label(aria)
-                        .focusable(true)
-                        .w_full()
-                        .px(8.0)
-                        .py(6.0)
-                        .gap(8.0)
-                        .radius(7.0)
-                        .center_y()
-                        .hover_fill(d.floating_hover)
-                        .fill(if active { d.floating_hover } else { Color::TRANSPARENT })
-                        .child(
-                            icon(permission_mode_icon(&val), 13.0)
-                                .color(if danger { d.warn_label } else { d.secondary }),
+                    list = list.child(
+                        permission_option_row(
+                            format!("cmd-pop-perm-{val}"),
+                            aria,
+                            &val,
+                            &label,
+                            is_auto,
+                            checked,
+                            active,
+                            s.dark,
                         )
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(1.0)
-                                .child(title_row)
-                                .child(match desc {
-                                    Some(ds) if !ds.is_empty() => text(ds).font(type_xxs12(400.0)).color(d.caption).wrap(),
-                                    _ => el().w(0.0).h(0.0).into(),
-                                }),
-                        );
-                    if checked {
-                        r = r.child(icon(&icons::CHECK, 13.0).color(d.blue));
-                    }
-                    list = list.child(r.on_press(move |s: &mut State| {
-                        apply_cmd_popup_permission(s, &val, danger, is_auto);
-                    }));
+                        .on_press(move |s: &mut State| {
+                            apply_cmd_popup_permission(s, &val, danger, is_auto);
+                        }),
+                    );
                 }
             }
         }
@@ -4101,7 +4153,6 @@ pub(crate) fn composer_area(s: &State, layers: &mut Vec<El>, hero_mode: bool) ->
         .child(plus_menu)
         .on_close(|s: &mut State| s.plus_menu_open = false)
         .build(&kit, layers)
-        .key("attach-file")
         .role("button")
         .label(if en { "Add or run command" } else { "添加内容或执行指令" })
         .focusable(!plus_disabled)
@@ -4300,10 +4351,16 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
         }
         return el().w(0.0).h(0.0).into();
     };
-    let current_spec = s
-        .timeline
-        .model_spec
+    let staged_spec = if s.selected.is_none() {
+        s.staged_model
+            .as_ref()
+            .map(|(p, m, _)| format!("{p}/{m}"))
+    } else {
+        None
+    };
+    let current_spec = staged_spec
         .as_deref()
+        .or(s.timeline.model_spec.as_deref())
         .or(cat.default_spec.as_deref())
         .unwrap_or("");
     let mut current_idx: Option<(usize, usize)> = None;
@@ -4329,11 +4386,19 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                     .to_string()
             }
         });
-    let effective_effort = current.and_then(|(_, m)| {
-        s.timeline
-            .model_effort
-            .clone()
-            .or_else(|| m.default_effort.clone())
+    let effective_effort = current.and_then(|(g, m)| {
+        if s.selected.is_none()
+            && let Some((sp, sm, se)) = s.staged_model.as_ref()
+            && sp == &g.id
+            && sm == &m.id
+        {
+            se.clone().or_else(|| m.default_effort.clone())
+        } else {
+            s.timeline
+                .model_effort
+                .clone()
+                .or_else(|| m.default_effort.clone())
+        }
     });
     let effort_label = current.and_then(|(_, m)| {
         if m.efforts.is_empty() && m.default_effort.is_none() {
@@ -4351,7 +4416,7 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
         }
     });
     let has_current = current.is_some() || !current_spec.is_empty();
-    let has_session = s.selected.is_some();
+    let has_session = s.selected.is_some() || s.is_hero_mode();
     let d = dsw(s.dark);
     let ultra_narrow = s.center_width > 0.0 && s.center_width <= 380.0;
     let narrow_model = s.center_width > 0.0 && s.center_width <= 460.0;
@@ -4466,7 +4531,12 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                     .enumerate()
                     .filter_map(|(mi, m)| {
                         let name = if m.name.is_empty() { &m.id } else { &m.name };
-                        model_query_rank(name, &query).map(|rk| (mi, rk))
+                        let best = [name, m.id.as_str(), g.name.as_str(), g.id.as_str()]
+                            .into_iter()
+                            .filter(|cand| !cand.is_empty())
+                            .filter_map(|cand| model_query_rank(cand, &query))
+                            .min();
+                        best.map(|rk| (mi, rk))
                     })
                     .collect();
                 if matched.is_empty() {
@@ -4547,6 +4617,12 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                                                         model: model.clone(),
                                                         effort: effort.clone(),
                                                     });
+                                                } else {
+                                                    s.staged_model = Some((
+                                                        provider.clone(),
+                                                        model.clone(),
+                                                        effort.clone(),
+                                                    ));
                                                 }
                                                 s.model_open = false;
                                                 s.model_menu_pane = ModelMenuPane::Root;
@@ -4582,13 +4658,35 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                     )
                     .child(el().w_full().h(1.0).mb(2.0).fill(d.border_l1));
             }
+            let mut hdr_row = row()
+                .w_full()
+                .px(8.0)
+                .pt(4.0)
+                .pb(2.0)
+                .gap(4.0)
+                .center_y();
+            if has_current {
+                hdr_row = hdr_row.child(
+                    row()
+                        .key("model-pane-back")
+                        .role("button")
+                        .label(crate::i18n::tr(&s.locale, "返回", "Back"))
+                        .focusable(true)
+                        .w(20.0)
+                        .h(20.0)
+                        .radius(5.0)
+                        .center()
+                        .hover_fill(d.hover)
+                        .child(icon(&icons::CHEVRON_LEFT, 12.0).color(d.secondary))
+                        .on_press(|s: &mut State| {
+                            s.model_menu_pane = ModelMenuPane::Root;
+                            s.model_search_edit = TextEdit::default();
+                            s.model_highlight = 0;
+                        }),
+                );
+            }
             let mut groups_el = col().w_full().min_w(0.0).child(
-                row()
-                    .w_full()
-                    .px(8.0)
-                    .pt(4.0)
-                    .pb(2.0)
-                    .center_y()
+                hdr_row
                     .child(
                         text(crate::i18n::tr(&s.locale, "选择模型", "Select model"))
                             .font(type_t11(500.0))
@@ -4654,6 +4752,12 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                                     model: model.clone(),
                                     effort: effort.clone(),
                                 });
+                            } else {
+                                s.staged_model = Some((
+                                    provider.clone(),
+                                    model.clone(),
+                                    effort.clone(),
+                                ));
                             }
                             s.model_open = false;
                             s.model_menu_pane = ModelMenuPane::Root;
@@ -4680,7 +4784,36 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
         }
         ModelMenuPane::Effort => {
             if let Some((g, m)) = current {
-                let mut rows = col().w_full().min_w(0.0);
+                let mut rows = col().w_full().min_w(0.0).child(
+                    row()
+                        .w_full()
+                        .px(8.0)
+                        .pt(4.0)
+                        .pb(2.0)
+                        .gap(4.0)
+                        .center_y()
+                        .child(
+                            row()
+                                .key("effort-pane-back")
+                                .role("button")
+                                .label(crate::i18n::tr(&s.locale, "返回", "Back"))
+                                .focusable(true)
+                                .w(20.0)
+                                .h(20.0)
+                                .radius(5.0)
+                                .center()
+                                .hover_fill(d.hover)
+                                .child(icon(&icons::CHEVRON_LEFT, 12.0).color(d.secondary))
+                                .on_press(|s: &mut State| {
+                                    s.model_menu_pane = ModelMenuPane::Root;
+                                }),
+                        )
+                        .child(
+                            text(crate::i18n::tr(&s.locale, "推理等级", "Reasoning effort"))
+                                .font(type_t11(500.0))
+                                .color(d.secondary),
+                        ),
+                );
                 let mut count = 0usize;
                 if m.default_effort.is_none() {
                     count += 1;
@@ -4690,13 +4823,17 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                     rows = rows.child(
                         model_option_row("effort-provider-default".into(), "Default", checked, s.dark)
                             .on_press(move |s: &mut State| {
-                                if !checked && let Some(session_id) = s.selected.clone() {
-                                    s.send(Cmd::SelectModel {
-                                        session_id,
-                                        provider: provider.clone(),
-                                        model: model.clone(),
-                                        effort: None,
-                                    });
+                                if !checked {
+                                    if let Some(session_id) = s.selected.clone() {
+                                        s.send(Cmd::SelectModel {
+                                            session_id,
+                                            provider: provider.clone(),
+                                            model: model.clone(),
+                                            effort: None,
+                                        });
+                                    } else {
+                                        s.staged_model = Some((provider.clone(), model.clone(), None));
+                                    }
                                 }
                                 s.model_open = false;
                                 s.model_menu_pane = ModelMenuPane::Root;
@@ -4712,13 +4849,21 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
                     rows = rows.child(
                         model_option_row(format!("effort-option-{ei}"), ename, checked, s.dark).on_press(
                             move |s: &mut State| {
-                                if !checked && let Some(session_id) = s.selected.clone() {
-                                    s.send(Cmd::SelectModel {
-                                        session_id,
-                                        provider: provider.clone(),
-                                        model: model.clone(),
-                                        effort: Some(effort.clone()),
-                                    });
+                                if !checked {
+                                    if let Some(session_id) = s.selected.clone() {
+                                        s.send(Cmd::SelectModel {
+                                            session_id,
+                                            provider: provider.clone(),
+                                            model: model.clone(),
+                                            effort: Some(effort.clone()),
+                                        });
+                                    } else {
+                                        s.staged_model = Some((
+                                            provider.clone(),
+                                            model.clone(),
+                                            Some(effort.clone()),
+                                        ));
+                                    }
                                 }
                                 s.model_open = false;
                                 s.model_menu_pane = ModelMenuPane::Root;
@@ -4757,7 +4902,7 @@ pub(crate) fn model_select(s: &State, layers: &mut Vec<El>) -> El {
             s.model_menu_pane = ModelMenuPane::Root;
             s.model_search_edit = TextEdit::default();
         })
-        .build(&dsw_kit(s.dark), layers)
+        .build(&dsw_kit_popover(s.dark, 280.0, 432.0), layers)
         .role("button")
         .label(trigger_label)
         .focusable(has_session)
@@ -4816,5 +4961,25 @@ mod tests {
         let (rem, k) = meter_primary_remaining(&dto).unwrap();
         assert_eq!(k, "5h");
         assert_eq!(rem, 97);
+    }
+
+    #[test]
+    fn permission_labels_follow_the_official_copy() {
+        assert_eq!(permission_builtin_label(false, "auto"), Some("自动审查"));
+        assert_eq!(permission_builtin_label(true, "auto"), Some("Auto review"));
+        assert_eq!(permission_builtin_label(false, "danger-full-access"), Some("完全权限"));
+        assert_eq!(permission_builtin_label(true, "danger-full-access"), Some("Full access"));
+        assert_eq!(permission_builtin_label(false, "read-only"), Some("仅可查看"));
+        assert_eq!(permission_builtin_label(false, "workspace-write"), Some("工作区内修改"));
+    }
+
+    #[test]
+    fn todo_progress_keeps_the_title_separate() {
+        assert_eq!(todo_progress_label(false, 5, 0, 0), "5 已完成");
+        assert_eq!(
+            todo_progress_label(false, 3, 1, 1),
+            "3 已完成\u{2002}·\u{2002}1 进行中\u{2002}·\u{2002}1 待处理"
+        );
+        assert_eq!(todo_progress_label(true, 5, 0, 0), "5 completed");
     }
 }

@@ -29,7 +29,7 @@
 use crate::{Result, WireError};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
@@ -71,6 +71,20 @@ pub struct ConnectConfig {
 
 static STREAM_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// 读线程每收到一帧就调用一次。shell 用来叫醒停在 `park` 上的网络线程，
+/// 这样命令和帧不必等 `recv_timeout` 走完。
+static FRAME_WAKE: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+pub fn set_frame_wake(wake: impl Fn() + Send + Sync + 'static) {
+    let _ = FRAME_WAKE.set(Arc::new(wake));
+}
+
+fn poke_frame_wake() {
+    if let Some(wake) = FRAME_WAKE.get() {
+        wake();
+    }
+}
+
 fn debug_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("DSH_WIRE_DEBUG").ok().as_deref() == Some("1"))
@@ -93,11 +107,12 @@ impl Mux {
     }
 
     pub fn connect_with_config(port: u16, cookie: &str, config: &ConnectConfig) -> Result<Mux> {
-        let url = format!("ws://127.0.0.1:{port}/api/remote.mux");
+        let origin = crate::http::origin_for_port(port);
+        let scheme = if origin.tls { "wss" } else { "ws" };
+        let url = format!("{scheme}://{}:{port}/api/remote.mux", origin.host);
         let mut request = url.into_client_request().map_err(|e| WireError::Auth(format!("ws request: {e}")))?;
         request.headers_mut().insert("cookie", cookie.parse().map_err(|_| WireError::Auth("bad cookie header".into()))?);
-        let stream = std::net::TcpStream::connect(("127.0.0.1", port))?;
-        stream.set_nodelay(true).ok();
+        let stream = crate::http::connect_stream(&origin)?;
         let (mut reader_ws, _resp) = tungstenite::client(request, stream).map_err(|e| WireError::Auth(format!("ws handshake: {e}")))?;
 
         let (write_tx, write_rx) = mpsc::channel::<String>();
@@ -164,6 +179,7 @@ impl Mux {
                             if event_tx.send(MuxEvent { stream_id, kind, value }).is_err() {
                                 break None;
                             }
+                            poke_frame_wake();
                         }
                     }
                     Ok(Message::Ping(_) | Message::Pong(_)) => {}
@@ -188,6 +204,7 @@ impl Mux {
             let _ = reader_ws.get_ref().shutdown(std::net::Shutdown::Both);
             if let Some(ev) = terminal {
                 let _ = event_tx.send(ev);
+                poke_frame_wake();
             }
         });
 
@@ -265,6 +282,17 @@ pub fn decode_frame(text: &str) -> Option<(String, StreamKind, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn frame_wake_hook_runs_when_poked() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&flag);
+        set_frame_wake(move || seen.store(true, Ordering::Relaxed));
+        poke_frame_wake();
+        assert!(flag.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn decodes_item() {

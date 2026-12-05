@@ -64,7 +64,7 @@ fn main() {
             profile: None,
             boot_timeout: Duration::from_secs(25),
         },
-        &SpawnExtras { env: vec![], launcher_args: vec!["--patch", "C:/nonexistent-overlay.yml"], args: vec![] },
+        &SpawnExtras { env: vec![], node_args: vec![], launcher_args: vec!["--patch", "C:/nonexistent-overlay.yml"], args: vec![] },
     );
     match bad {
         Ok(_) => println!("unexpected boot success"),

@@ -210,6 +210,24 @@ function assertResolutionCache(nodeModulesDir) {
   }
 }
 
+function assertDesktopBootEntry(payloadDir) {
+  const entry = join(payloadDir, 'app', 'boot-desktop-profile.mjs')
+  if (!existsSync(entry)) throw new Error('payload contract: app/boot-desktop-profile.mjs is missing')
+  const source = readFileSync(entry, 'utf8')
+  // The anchor must stay inside @deepseek-ai/dsh: resolving from the app root would load the
+  // unpatched dsh-app-boot and silently lose the installation resolution cache.
+  const anchored = /createRequire\([\s\S]{0,240}?"node_modules"[\s\S]{0,60}?"@deepseek-ai"[\s\S]{0,60}?"dsh"[\s\S]{0,60}?"package\.json"[\s\S]{0,60}?\)/.test(source)
+  if (!anchored) {
+    throw new Error('payload contract: desktop boot entry must anchor resolution inside @deepseek-ai/dsh')
+  }
+  for (const specifier of ['@deepseek-ai/dsh/profile-boot', '@deepseek-ai/dsh-app-boot']) {
+    if (!source.includes(specifier)) {
+      throw new Error(`payload contract: desktop boot entry does not resolve ${specifier}`)
+    }
+  }
+  return portablePath(relative(payloadDir, entry))
+}
+
 function collectFacts(payloadDir, target) {
   const nodeModulesDir = join(payloadDir, 'app', 'node_modules')
   if (!existsSync(nodeModulesDir)) throw new Error('payload contract: app/node_modules is missing')
@@ -220,6 +238,7 @@ function collectFacts(payloadDir, target) {
   return {
     frontend: resolveFrontend(nodeModulesDir),
     nativeModules: collectNativeModules(payloadDir),
+    desktopBootEntry: assertDesktopBootEntry(payloadDir),
   }
 }
 
@@ -264,6 +283,9 @@ export function verifyPayloadContract(payloadDir, target, { enforceLimits = true
   }
   if (JSON.stringify(manifest.nativeModules) !== JSON.stringify(facts.nativeModules)) {
     throw new Error('payload contract: native module list changed after staging')
+  }
+  if (JSON.stringify(manifest.desktopBootEntry) !== JSON.stringify(facts.desktopBootEntry)) {
+    throw new Error('payload contract: desktop boot entry changed after staging')
   }
   if (enforceLimits && (stats.bytes > PAYLOAD_LIMITS.bytes || stats.files > PAYLOAD_LIMITS.files)) {
     throw new Error(

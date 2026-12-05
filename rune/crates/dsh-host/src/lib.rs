@@ -68,12 +68,15 @@ pub struct SpawnOptions<'a> {
 ///
 /// 参数位置语义（bin.js launcher 规则：launcher 只解析自己的 flag，
 /// 第一个不认识的 token 起全部内透给 app）：
+/// - `node_args` 排在 `bin_js` **之前**——node 自己的 flag（如 `--expose-internals`）必须在这里；
 /// - `launcher_args` 插在 `--profile X` 之后、app 参数之前——`--patch` 必须走这里；
 /// - `args` 追加在末尾，进 app 自己的 flag 族（web-startup 的 `--no-open/--host/--port` 同族）。
 #[derive(Default)]
 pub struct SpawnExtras<'a> {
     /// 额外环境变量（覆盖同名宿主变量）。
     pub env: Vec<(&'a str, &'a str)>,
+    /// node 可执行文件自身的参数，位置敏感见上。
+    pub node_args: Vec<&'a str>,
     /// launcher 级参数（`--patch <yml>` 等），位置敏感见上。
     pub launcher_args: Vec<&'a str>,
     /// app 级参数，追加在标准启动参数之后（按序）。
@@ -87,13 +90,14 @@ impl HostProcess {
 
     /// 同 `spawn`，额外透传环境变量（如 `DSH_*` 调试开关）。后者覆盖前者重复键。
     pub fn spawn_with_env(opts: &SpawnOptions, env: &[(&str, &str)]) -> std::io::Result<HostProcess> {
-        Self::spawn_ext(opts, &SpawnExtras { env: env.to_vec(), launcher_args: Vec::new(), args: Vec::new() })
+        Self::spawn_ext(opts, &SpawnExtras { env: env.to_vec(), node_args: Vec::new(), launcher_args: Vec::new(), args: Vec::new() })
     }
 
     /// 全量控制：环境变量 + 额外 CLI 参数（`--patch` 等）。
     pub fn spawn_ext(opts: &SpawnOptions, extras: &SpawnExtras) -> std::io::Result<HostProcess> {
         let mut cmd = Command::new(opts.node);
-        cmd.arg(opts.bin_js)
+        cmd.args(&extras.node_args)
+            .arg(opts.bin_js)
             .args(["--profile", opts.profile.unwrap_or("web")])
             .args(&extras.launcher_args)
             .args(["--no-open", "--host", "127.0.0.1", "--port", "0"])
@@ -126,26 +130,39 @@ impl HostProcess {
         let stderr_buf = Arc::new(Mutex::new(RingBuffer::default()));
         {
             let buf = Arc::clone(&stderr_buf);
-            thread::spawn(move || {
-                for line in BufReader::new(stderr).lines() {
-                    let Ok(line) = line else { break };
-                    if let Ok(mut b) = buf.lock() {
-                        b.push(line, STDERR_CAP_BYTES);
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            loop {
+                match next_text_line(&mut reader) {
+                    Ok(Some(line)) => {
+                        if let Ok(mut b) = buf.lock() {
+                            b.push(line, STDERR_CAP_BYTES);
+                        }
                     }
+                    Ok(None) => break,
+                    Err(_) => break,
                 }
-            });
+            }
+        });
         }
 
         // stdout：boot 期间逐行推入 channel；之后继续 drain 但丢弃——
         // 若直接退出线程，host 写满 pipe 会阻塞，写 broken pipe 甚至可能让 node 进程崩溃。
         let (tx, rx) = mpsc::channel::<String>();
         thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
             let mut draining_only = false;
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if !draining_only && tx.send(line).is_err() {
-                    // boot 已结束（成功或超时）：转 drain-and-discard，保持 pipe 畅通。
-                    draining_only = true;
+            loop {
+                // 非法 UTF-8 按替换字符保留。`lines()` 遇非法字节会结束迭代，
+                // 线程退出会关掉 stdout，node 接着以 EPIPE 退出，所有连接一起复位。
+                match next_text_line(&mut reader) {
+                    Ok(Some(line)) => {
+                        if !draining_only && tx.send(line).is_err() {
+                            draining_only = true;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
                 }
             }
         });
@@ -225,6 +242,23 @@ fn resolve_node_compile_cache_dir() -> Option<std::path::PathBuf> {
     }
 }
 
+/// 读到下一行。非法 UTF-8 用替换字符留下，不把这次读取变成错误。
+/// `Ok(None)` 是对端关闭。错误只留给真正的读失败。
+fn next_text_line(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = reader.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 /// 解析 `dsh web: http://127.0.0.1:<port>/?token=<token>` 行。
 pub fn parse_banner(line: &str) -> Option<(u16, String)> {
     let idx = line.find("http://127.0.0.1:")?;
@@ -251,7 +285,17 @@ impl Drop for HostProcess {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_banner, RingBuffer};
+    use super::{next_text_line, parse_banner, RingBuffer};
+
+    #[test]
+    fn a_bad_byte_stays_in_the_log_line() {
+        let mut input: &[u8] = b"ready \xff now\r\n";
+        let line = next_text_line(&mut input).unwrap().unwrap();
+        assert!(line.starts_with("ready "));
+        assert!(line.contains('\u{FFFD}'));
+        assert!(line.ends_with("now"));
+        assert!(next_text_line(&mut input).unwrap().is_none());
+    }
 
     #[test]
     fn parses_banner() {

@@ -397,6 +397,9 @@ pub struct Timeline {
     /// log cut，分页游标走 beforeSeq；throughSeq 超过当前日志 cursor 会被拒绝）。
     pub cut: Option<u64>,
     pub title: String,
+    /// opening snapshot 已经折叠过。`clear` 之后回到 false，视图用它区分
+    /// 「快照还在路上」和「快照确认这个会话没有消息」。
+    pub history_loaded: bool,
     /// 会话当前模型 "provider/model"：snapshot 的 projections.values.modelSelection
     ///（next ?? lastUsed，host 投影定义）与增量 model/selection 事件维护；
     /// None = 未选择（新会话继承 host catalog default）。
@@ -762,6 +765,7 @@ impl Timeline {
         self.has_more = false;
         self.cut = None;
         self.title.clear();
+        self.history_loaded = false;
         self.inbox_next_turn.clear();
         self.inbox_next_step.clear();
         self.todos.clear();
@@ -993,7 +997,12 @@ impl Timeline {
                 }
             }
             "permissions" => {
-                if let Some(p) = v.get("preset").and_then(Value::as_str) {
+                // 官方芯片读的是投影 view.currentValue，不是事件里的 preset 字段。
+                if let Some(p) = v
+                    .get("currentValue")
+                    .or_else(|| v.get("preset"))
+                    .and_then(Value::as_str)
+                {
                     self.last_permission_preset =
                         if p.is_empty() { None } else { Some(p.to_string()) };
                 }
@@ -1234,6 +1243,7 @@ impl Timeline {
     }
 
     fn fold_snapshot(&mut self, value: &Value) {
+        self.history_loaded = true;
         // 标题在 projections.values.title。
         if let Some(t) = value
             .get("projections")
@@ -1284,12 +1294,14 @@ impl Timeline {
             self.fold_record(r);
         }
         // tail records 里的 turn/end·step/end 不得把整日志权威 sessionStats 累加偏大：重涂一次投影值。
-        if let Some(ss) = value
-            .get("projections")
-            .and_then(|p| p.get("values"))
-            .and_then(|v| v.get("sessionStats"))
-        {
-            self.apply_projection_value("sessionStats", ss);
+        // 权限芯片同样以投影 currentValue 为准。页内旧的 permission/preset 不能盖过它。
+        if let Some(values) = value.get("projections").and_then(|p| p.get("values")) {
+            if let Some(ss) = values.get("sessionStats") {
+                self.apply_projection_value("sessionStats", ss);
+            }
+            if let Some(perms) = values.get("permissions") {
+                self.apply_projection_value("permissions", perms);
+            }
         }
         // 重连实时流基线恢复：assistantStream.activeAttempt 携带进行中 attempt 的紧凑前缀。
         if let Some(opening) = value
@@ -2273,6 +2285,7 @@ impl Timeline {
             }
             "turn/end" => {
                 self.close_step();
+                self.clear_live_stream();
                 self.working = None;
                 self.turn_count += 1;
                 let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
@@ -2384,6 +2397,23 @@ impl Timeline {
                         row.turn = Some(turn);
                         row.turn_dur = dur;
                         row.boundary = Some(boundary_info);
+                    }
+                }
+                for r in self.rows.iter_mut().rev() {
+                    if r.turn.is_some_and(|t| t < turn) {
+                        break;
+                    }
+                    if r.turn.is_none_or(|t| t == turn) {
+                        r.streaming = false;
+                        if let Some(ti) = r.tool.as_mut()
+                            && matches!(ti.stage, ToolStage::Preparing | ToolStage::Running)
+                        {
+                            ti.stage = if matches!(reason, "aborted" | "error") {
+                                ToolStage::Error
+                            } else {
+                                ToolStage::Done
+                            };
+                        }
                     }
                 }
                 self.active_turn = None;
@@ -3392,9 +3422,14 @@ mod tests {
             ],
         }));
         assert_eq!(tl.title, "Ocean essay");
+        assert!(tl.history_loaded, "a snapshot is the session's history");
         assert!(kinds(&tl).contains(&RowKind::User));
         // turn/start 不落行（官方无开始标记）——仅 turn/end 完成徽章一行。
         assert_eq!(kinds(&tl).iter().filter(|k| **k == RowKind::Boundary).count(), 1);
+        tl.clear();
+        assert!(!tl.history_loaded, "clearing for another session waits for that snapshot");
+        assert!(tl.rows.is_empty());
+        assert!(tl.title.is_empty());
     }
 
     #[test]
@@ -3936,6 +3971,20 @@ mod tests {
         tl.fold(&ev("command/done", serde_json::json!({"commandId": "c2", "kind": "error", "text": "unknown preset \"yolo\""})));
         let row = tl.rows.last().expect("error row");
         assert!(row.text.contains("unknown preset"), "got: {}", row.text);
+    }
+
+    #[test]
+    fn permissions_projection_current_value_wins_over_an_older_preset_event() {
+        let mut tl = Timeline::default();
+        tl.fold(&serde_json::json!({
+            "type": "snapshot",
+            "projections": {"values": {"permissions": {"currentValue": "danger-full-access"}}},
+            "records": [{
+                "type": "event",
+                "event": {"type": "permission/preset", "seq": 1, "time": 0, "data": {"preset": "workspace-write"}}
+            }]
+        }));
+        assert_eq!(tl.permission_preset(), Some("danger-full-access"));
     }
 
     #[test]
@@ -4674,5 +4723,51 @@ mod tests {
         assert_eq!(tl.rows[0].text, "文件变更（5 个文件）");
         tl.fold(&event_at("workspace/changes", 300, json!({ "turn": 4, "total": 1 })));
         assert_eq!(tl.rows.len(), 2, "different turn pushes a second ChangedFiles row");
+    }
+
+    #[test]
+    fn turn_end_aborted_clears_streaming_and_settles_running_tools() {
+        let mut tl = Timeline::default();
+        tl.fold(&event_at("turn/start", 100, json!({ "turn": 1 })));
+        tl.fold(&event_at("step/start", 105, json!({ "turn": 1, "step": 1 })));
+        tl.fold(&json!({
+            "type": "assistant-stream",
+            "frame": { "type": "start", "attemptId": "att-1", "turn": 1, "step": 1 }
+        }));
+        tl.fold(&json!({
+            "type": "assistant-stream",
+            "frame": {
+                "type": "chunk",
+                "attemptId": "att-1",
+                "time": 110,
+                "chunk": { "type": "reasoning-delta", "index": 0, "text": "Think" }
+            }
+        }));
+        tl.fold(&event_at(
+            "tool/call",
+            120,
+            json!({
+                "turn": 1,
+                "step": 1,
+                "callId": "call-1",
+                "name": "bash",
+                "arguments": "{\"command\":\"sleep 10\"}"
+            }),
+        ));
+        assert!(tl.rows.iter().any(|r| r.streaming));
+        assert!(tl
+            .rows
+            .iter()
+            .any(|r| r.tool.as_ref().is_some_and(|t| t.stage == ToolStage::Running)));
+
+        tl.fold(&event_at(
+            "turn/end",
+            150,
+            json!({ "turn": 1, "reason": { "kind": "aborted" } }),
+        ));
+        assert!(tl.active_turn.is_none());
+        assert!(tl.rows.iter().all(|r| !r.streaming));
+        let tool_row = tl.rows.iter().find(|r| r.tool.is_some()).unwrap();
+        assert_eq!(tool_row.tool.as_ref().unwrap().stage, ToolStage::Error);
     }
 }

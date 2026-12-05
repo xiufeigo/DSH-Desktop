@@ -2,7 +2,7 @@
 //! 变更文件摘要/Diff、交付物网格、单回合页脚 & 用量 Popover、TurnNavigator、消息差评弹窗。
 
 use crate::net::Cmd;
-use crate::theme::{dsw, dsw_kit, hexrgb, mono_style, scaled_text, type_t11, type_xs13, type_xxs12};
+use crate::theme::{dsw, dsw_kit, hexrgb, mono_style, scaled_text, type_t10, type_t11, type_xs13, type_xxs12};
 use crate::{State, abs_time, close_all_popovers, fmt_tokens, icons, open_in_browser, open_in_app_dispatch, tools, waterfall_for};
 use dsh_session::reduce::{ApprovalInfo, Row, RowKind, TurnBoundaryInfo};
 use rune::tok;
@@ -21,10 +21,32 @@ const FEEDBACK_CATEGORIES: [(&str, &str); 7] = [
     ("other", "其他"),
 ];
 
+pub(crate) fn md_style_for_state(s: &State, max_w: f32) -> MarkdownStyle {
+    md_style_scaled_w_custom(
+        s.dark,
+        s.font_size,
+        s.code_font_size,
+        &s.text_font_family,
+        &s.code_font_family,
+        max_w,
+    )
+}
+
 pub(crate) fn md_style_scaled_w(dark: bool, font_size: f32, max_w: f32) -> MarkdownStyle {
+    md_style_scaled_w_custom(dark, font_size, 13.0, "", "", max_w)
+}
+
+fn md_style_scaled_w_custom(
+    dark: bool,
+    font_size: f32,
+    code_font_size: f32,
+    text_ff: &str,
+    code_ff: &str,
+    max_w: f32,
+) -> MarkdownStyle {
     let d = dsw(dark);
     let kit = dsw_kit(dark);
-    let scale = (font_size / 14.0).clamp(10.0 / 14.0, 22.0 / 14.0);
+    let code_px = code_font_size.clamp(10.0, 22.0);
     MarkdownStyle::from_kit(&kit)
         .text(d.text)
         .muted(d.secondary)
@@ -33,12 +55,16 @@ pub(crate) fn md_style_scaled_w(dark: bool, font_size: f32, max_w: f32) -> Markd
         .inline_code_bg(d.inline_code)
         .code_block(d.code_bg, Color::TRANSPARENT)
         .code_block_radius(16.0)
-        .body_font(scaled_text(14.0, 400.0, 24.0, font_size))
-        .heading_font(1, scaled_text(22.0, 600.0, 30.0, font_size))
-        .heading_font(2, scaled_text(18.0, 600.0, 26.0, font_size))
-        .heading_font(3, scaled_text(16.0, 600.0, 24.0, font_size))
-        .heading_font(4, scaled_text(14.5, 600.0, 22.0, font_size))
-        .code_block_font(crate::theme::mono_style((12.5 * scale * 2.0).round() / 2.0, (18.5 * scale * 2.0).round() / 2.0))
+        .body_font(crate::theme::text_style_with_family(scaled_text(14.0, 400.0, 24.0, font_size), text_ff))
+        .heading_font(1, crate::theme::text_style_with_family(scaled_text(22.0, 600.0, 30.0, font_size), text_ff))
+        .heading_font(2, crate::theme::text_style_with_family(scaled_text(18.0, 600.0, 26.0, font_size), text_ff))
+        .heading_font(3, crate::theme::text_style_with_family(scaled_text(16.0, 600.0, 24.0, font_size), text_ff))
+        .heading_font(4, crate::theme::text_style_with_family(scaled_text(14.5, 600.0, 22.0, font_size), text_ff))
+        .code_block_font(crate::theme::mono_style_custom(
+            code_px,
+            (code_px * 1.45).round(),
+            code_ff,
+        ))
         .syntax(Syntax::Keyword, if dark { hexrgb(0xfaa2c1, 1.0) } else { hexrgb(0xd6336c, 1.0) })
         .syntax(Syntax::String, if dark { hexrgb(0x69db7c, 1.0) } else { hexrgb(0x2f9e44, 1.0) })
         .syntax(Syntax::Number, if dark { hexrgb(0xffa94d, 1.0) } else { hexrgb(0xe8590c, 1.0) })
@@ -86,7 +112,7 @@ pub(crate) fn assistant_md(s: &State, key_id: u64, src: &str, streaming: bool) -
 pub(crate) fn assistant_md_w(s: &State, key_id: u64, src: &str, streaming: bool, max_w: f32) -> El {
     let dark = s.dark;
     let d = dsw(dark);
-    let style = md_style_scaled_w(dark, s.font_size, max_w);
+    let style = md_style_for_state(s, max_w);
     let copied_key_match = s.copied_feedback.as_ref().map(|(k, _)| k.clone());
     let wrapped_set = s.wrapped_code_blocks.clone();
     let wrapped_for_frame = wrapped_set.clone();
@@ -1105,7 +1131,8 @@ fn trigger_node(s: &State, r: &Row) -> El {
     let d = dsw(s.dark);
     let en = crate::i18n::is_en(&s.locale);
     let rid = r.id;
-    let expanded = s.is_tool_expanded(rid);
+    let exp_key = State::row_expand_key(r);
+    let expanded = s.is_tool_expanded(exp_key);
     let badge = match r.source_kind.as_str() {
         "agent-message" => crate::i18n::tr(&s.locale, "收到任务消息", "Task message received"),
         "team-message" | "team" => crate::i18n::tr(&s.locale, "收到团队消息", "Team message received"),
@@ -1157,7 +1184,7 @@ fn trigger_node(s: &State, r: &Row) -> El {
     hdr = hdr
         .child(icon(if expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 11.5).color(d.tertiary))
         .on_press(move |s: &mut State| {
-            s.toggle_tool_expanded(rid);
+            s.toggle_tool_expanded(exp_key);
         });
 
     let mut card = col()
@@ -1225,7 +1252,8 @@ fn latest_completed_paragraph_first_line(raw: &str, streaming: bool) -> String {
 fn reasoning_row(s: &State, r: &Row) -> El {
     let d = dsw(s.dark);
     let rid = r.id;
-    let expanded = s.is_tool_expanded(rid);
+    let exp_key = State::row_expand_key(r);
+    let expanded = s.is_tool_expanded(exp_key);
     let policy = transcript_policy(&s.transcript_view);
     let is_streaming = r.streaming || s.timeline.working.is_some();
     let preview = latest_completed_paragraph_first_line(&r.text, is_streaming);
@@ -1250,7 +1278,7 @@ fn reasoning_row(s: &State, r: &Row) -> El {
         hdr = hdr.child(text(preview).font(type_t11(400.0)).color(d.caption).truncate().grow(1.0).min_w(0.0));
     }
     let hdr = hdr.on_press(move |s: &mut State| {
-        s.toggle_tool_expanded(rid);
+        s.toggle_tool_expanded(exp_key);
     });
 
     let mut box_el = col().key(format!("reasoning-{rid}")).w_full().child(hdr);
@@ -1271,7 +1299,8 @@ fn reasoning_row(s: &State, r: &Row) -> El {
 fn compaction_item(s: &State, r: &Row) -> El {
     let d = dsw(s.dark);
     let rid = r.id;
-    let expanded = s.is_tool_expanded(rid);
+    let exp_key = State::row_expand_key(r);
+    let expanded = s.is_tool_expanded(exp_key);
     let cmp = r.compaction.as_ref();
     let en = crate::i18n::is_en(&s.locale);
     let title = if cmp.is_some_and(|c| c.active) {
@@ -1313,7 +1342,7 @@ fn compaction_item(s: &State, r: &Row) -> El {
         .child(text(if expanded { "" } else { crate::i18n::tr(&s.locale, "点击查看压缩摘要", "View summary") }).font(type_t11(400.0)).color(d.caption))
         .child(icon(if expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 11.0).color(d.tertiary))
         .on_press(move |s: &mut State| {
-            s.toggle_tool_expanded(rid);
+            s.toggle_tool_expanded(exp_key);
         });
 
     let mut out = col().key(format!("compact-{rid}")).w_full().py(2.0).gap(4.0).child(hdr);
@@ -1718,6 +1747,11 @@ fn render_process_item(s: &State, r: &Row, streaming: bool) -> El {
         }
         return msg_col.into();
     }
+    if r.kind == RowKind::Approval {
+        if let Some(info) = &r.approval {
+            return approval_card(s, r, info);
+        }
+    }
     if r.kind == RowKind::Error {
         return row()
             .key(format!("proc-err-{}", r.id))
@@ -1755,51 +1789,99 @@ fn resolve_deliverable_path(s: &State, raw: &str) -> String {
     }
 }
 
-fn deliverable_file_icon_tile(path: &str, dark: bool) -> El {
-    let ext = path
+/// 官方 `classifyFileType` 里交付物卡片会画到的那几类。
+pub(crate) fn presented_file_kind(path: &str) -> &'static str {
+    let name = path
         .replace('\\', "/")
         .rsplit('/')
         .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    match ext {
+        "md" | "mdx" | "markdown" => "markdown",
+        "csv" | "tsv" | "xls" | "xlsx" | "xlsm" | "xlsb" | "xlt" | "xltx" | "xltm" | "ods" | "ots"
+        | "fods" | "numbers" => "excel",
+        "doc" | "docx" | "rtf" | "odt" | "pages" => "word",
+        "pdf" => "pdf",
+        "ppt" | "pptx" | "key" => "ppt",
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "avif" | "bmp" | "ico" | "tif" | "tiff"
+        | "heic" | "heif" => "image",
+        "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "go" | "java" | "kt" | "c" | "h"
+        | "cpp" | "cc" | "cs" | "rb" | "php" | "swift" | "json" | "yml" | "yaml" | "toml" | "css"
+        | "scss" | "sass" | "less" | "vue" | "svelte" | "sh" | "bash" | "ps1" | "sql" | "html"
+        | "htm" | "bat" | "cmd" => "code",
+        _ => {
+            if matches!(name.as_str(), "readme" | "changelog" | "contributing") {
+                "markdown"
+            } else {
+                "other"
+            }
+        }
+    }
+}
+
+/// 官方 `cardDescription`：去掉末尾的（说明）或 (note)，空了才退回扩展名。
+pub(crate) fn presented_file_description(description: &str, path: &str) -> String {
+    let stripped = strip_trailing_note(description.trim());
+    if !stripped.is_empty() {
+        return stripped.to_string();
+    }
+    let kind_ext = path
+        .rsplit(['/', '\\'])
+        .next()
         .and_then(|n| n.rsplit_once('.'))
-        .map(|(_, e)| e.to_ascii_uppercase())
-        .filter(|e| !e.is_empty())
-        .unwrap_or_else(|| "FILE".to_string());
-    let short: String = ext.chars().take(4).collect();
-    let (bg, fg) = match short.as_str() {
-        "MD" | "DOC" | "DOCX" | "TXT" => (
-            hexrgb(0x4176e6, if dark { 0.22 } else { 0.14 }),
-            hexrgb(if dark { 0x7aaaff } else { 0x3b6ee0 }, 1.0),
-        ),
-        "CSV" | "XLS" | "XLSX" => (
-            hexrgb(0x16a34a, if dark { 0.22 } else { 0.14 }),
-            hexrgb(if dark { 0x4ade80 } else { 0x15803d }, 1.0),
-        ),
-        "PDF" => (
-            hexrgb(0xef4444, if dark { 0.22 } else { 0.14 }),
-            hexrgb(if dark { 0xf87171 } else { 0xdc2626 }, 1.0),
-        ),
-        "PPT" | "PPTX" | "HTML" | "HTM" => (
-            hexrgb(0xea580c, if dark { 0.22 } else { 0.14 }),
-            hexrgb(if dark { 0xfb923c } else { 0xc2410c }, 1.0),
-        ),
-        "PNG" | "JPG" | "JPEG" | "WEBP" | "GIF" | "SVG" => (
-            hexrgb(0x0d9488, if dark { 0.22 } else { 0.14 }),
-            hexrgb(if dark { 0x2dd4bf } else { 0x0f766e }, 1.0),
-        ),
-        _ => (
-            hexrgb(0x8b5cf6, if dark { 0.22 } else { 0.14 }),
-            hexrgb(if dark { 0xa78bfa } else { 0x6d28d9 }, 1.0),
-        ),
-    };
+        .map(|(_, e)| e)
+        .filter(|e| !e.is_empty());
+    kind_ext.map(|e| e.to_ascii_uppercase()).unwrap_or_else(|| "FILE".to_string())
+}
+
+fn strip_trailing_note(value: &str) -> &str {
+    let t = value.trim_end();
+    if let Some(rest) = t.strip_suffix('）')
+        && let Some(i) = rest.rfind('（')
+    {
+        let inner = &rest[i + '（'.len_utf8()..];
+        if !inner.contains('（') && !inner.contains('）') {
+            return rest[..i].trim_end();
+        }
+    }
+    if let Some(rest) = t.strip_suffix(')')
+        && let Some(i) = rest.rfind('(')
+    {
+        let inner = &rest[i + 1..];
+        if !inner.contains('(') && !inner.contains(')') {
+            return rest[..i].trim_end();
+        }
+    }
+    t.trim()
+}
+
+fn deliverable_file_icon_tile(s: &State, path: &str) -> El {
+    let d = dsw(s.dark);
     row()
         .w(40.0)
         .h(40.0)
         .radius(10.0)
         .shrink()
         .center()
-        .fill(bg)
-        .child(text(short).font(type_t11(700.0)).color(fg))
+        .fill(d.card_tile_fill)
+        .border(0.5, d.border_l1)
+        .child(icon(icons::file_type_glyph(presented_file_kind(path)), 20.0))
         .into()
+}
+
+fn remember_path_apps(s: &State, path: &str) {
+    if path.is_empty() || s.path_apps.contains_key(path) {
+        return;
+    }
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let set = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    if set.lock().unwrap().insert(path.to_string()) {
+        s.send(Cmd::FetchPathApps { path: path.to_string() });
+    }
 }
 
 fn changed_files_card(
@@ -2169,6 +2251,7 @@ fn deliverables_grid_for(
         let menu_id = format!("{key_prefix}-{i}");
         let menu_open = s.open_deliverable_menu.as_deref() == Some(menu_id.as_str());
 
+        remember_path_apps(s, &resolved_abs);
         let cached_apps = s.path_apps.get(&resolved_abs);
         let mut open_menu = col().min_w(196.0).py(4.0).gap(1.0);
         {
@@ -2268,12 +2351,11 @@ fn deliverables_grid_for(
         let fetch_target = resolved_abs.clone();
         let chev_trigger = row()
             .key(format!("{key_prefix}-ext-chev-{i}"))
-            .w(16.0)
+            .w(18.0)
             .h(24.0)
-            .radius(5.0)
             .center()
             .hover_fill(d.hover)
-            .child(icon(&icons::CHEVRON_DOWN, 9.5).color(d.tertiary));
+            .child(icon(&icons::CHEVRON_DOWN, 10.0).color(d.secondary));
         let open_pop = Popover::new(format!("{key_prefix}-ext-pop-{i}"))
             .label(crate::i18n::tr(&s.locale, "选择应用打开交付物", "Open deliverable with app"))
             .trigger(chev_trigger)
@@ -2303,11 +2385,26 @@ fn deliverables_grid_for(
             });
 
         let default_target = resolved_abs.clone();
+        let preferred = cached_apps.and_then(|apps| {
+            apps.iter().find(|a| a.is_default).or_else(|| apps.first())
+        });
+        let app_px = preferred.and_then(|app| {
+            app.icon_data_url
+                .as_deref()
+                .and_then(|url| icons::cached_data_url_icon(&app.id, url))
+        });
+        let apps_known = cached_apps.is_some();
+        let open_glyph: El = if let Some(px) = app_px {
+            el().w(13.0).h(13.0).pixels(&px).into()
+        } else if apps_known {
+            icon(&icons::FOLDER_OPEN, 13.0).color(d.text)
+        } else {
+            el().w(13.0).h(13.0).radius(4.0).fill(d.hover).into()
+        };
         let split_btn = row()
             .h(24.0)
-            .radius(6.0)
-            .fill(d.card_tile_fill)
-            .border(0.5, d.border_l2)
+            .radius(8.0)
+            .border(0.5, d.border_l4)
             .center_y()
             .child(
                 row()
@@ -2315,12 +2412,11 @@ fn deliverables_grid_for(
                     .role("button")
                     .label(crate::i18n::tr(&s.locale, "使用默认应用打开", "Open with default app"))
                     .focusable(true)
-                    .w(20.0)
+                    .w(22.0)
                     .h(24.0)
-                    .radius(5.0)
                     .center()
                     .hover_fill(d.hover)
-                    .child(icon(&icons::RIGHT_UP, 11.0).color(d.secondary))
+                    .child(open_glyph)
                     .on_press(move |s: &mut State| {
                         let app_id = s
                             .path_apps
@@ -2334,7 +2430,7 @@ fn deliverables_grid_for(
                         });
                     }),
             )
-            .child(el().w(0.5).h(12.0).fill(d.border_l2))
+            .child(el().w(0.5).h(24.0).fill(d.border_l4))
             .child(open_pop);
 
         row()
@@ -2355,8 +2451,8 @@ fn deliverables_grid_for(
             .center_y()
             .fill(d.card_fill)
             .hover_fill(d.card_fill_hover)
-            .border(0.5, d.border_l2)
-            .child(deliverable_file_icon_tile(path, s.dark))
+            .border(0.5, d.border_l1)
+            .child(deliverable_file_icon_tile(s, path))
             .child(
                 col()
                     .grow(1.0)
@@ -2364,8 +2460,8 @@ fn deliverables_grid_for(
                     .gap(2.0)
                     .child(text(name).font(type_xs13(500.0)).color(d.text).truncate())
                     .child(
-                        text(if desc.is_empty() { path.clone() } else { desc.clone() })
-                            .font(type_t11(400.0))
+                        text(presented_file_description(desc, path))
+                            .font(type_t10(400.0))
                             .color(d.tertiary)
                             .truncate(),
                     ),
@@ -2377,14 +2473,14 @@ fn deliverables_grid_for(
             .into()
     };
 
-    let mut grid = col().w_full().gap(8.0);
+    let mut grid = col().w_full().gap(10.0);
     if one_col {
         for (i, (path, desc)) in items[..visible_len].iter().enumerate() {
             grid = grid.child(make_card(layers, i, path, desc));
         }
     } else {
         for (pair_idx, pair) in items[..visible_len].chunks(2).enumerate() {
-            let mut r = row().w_full().gap(8.0);
+            let mut r = row().w_full().gap(10.0);
             for (j, (path, desc)) in pair.iter().enumerate() {
                 r = r.child(make_card(layers, pair_idx * 2 + j, path, desc));
             }
@@ -2806,15 +2902,21 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             .count()
             > 1;
         let force_open = has_interleaved || matches!(reason_kind, Some("aborted" | "interrupted" | "error"));
+        let timing_fold = if s.collapse_timing == "next-input" {
+            completed && !is_last_seg
+        } else {
+            completed
+        };
         let grouped = match policy.step_grouping {
             "collapsed" => true,
-            "history" => completed,
+            "history" => timing_fold,
             _ => false,
         };
         let auto_fold = grouped
             && policy.fold_completed_turns
-            && completed
+            && timing_fold
             && !force_open;
+        let fold_intermediate_replies = s.folded_replies == "final";
 
         // 提取第一句用户输入标题供 TurnNavigator 使用。
         let disp_turn = seg.turn_num.unwrap_or((seg_idx + 1) as u64);
@@ -2886,11 +2988,16 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
         for &idx in &seg.indices {
             let r = &s.timeline.rows[idx];
             let streaming = r.streaming || open_range.is_some_and(|(st, en)| idx >= st && idx < en);
+            let decided_permission = r.kind == RowKind::Approval
+                && r.approval.as_ref().is_some_and(|info| info.outcome.is_some());
             let is_process = Some(idx) != closing_asst_idx
-                && (matches!(
-                    r.kind,
-                    RowKind::Reasoning | RowKind::Tool | RowKind::WorkflowRun | RowKind::Retry | RowKind::Assistant
-                ) || (r.kind == RowKind::Error && r.tool.is_some() && r.boundary.is_none()));
+                && (decided_permission_stays_in_turn(grouped, decided_permission)
+                    || matches!(
+                        r.kind,
+                        RowKind::Reasoning | RowKind::Tool | RowKind::WorkflowRun | RowKind::Retry
+                    )
+                    || (r.kind == RowKind::Assistant && fold_intermediate_replies)
+                    || (r.kind == RowKind::Error && r.tool.is_some() && r.boundary.is_none()));
             if is_process {
                 cur_run.push(idx);
                 continue;
@@ -2925,6 +3032,15 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             }
 
             match r.kind {
+                RowKind::Assistant => {
+                    if !r.text.is_empty() {
+                        turn_col = turn_col.child(wrap_tl_row(
+                            s,
+                            r.id,
+                            assistant_md(s, r.id, &r.text, streaming),
+                        ));
+                    }
+                }
                 RowKind::User => turn_col = turn_col.child(wrap_tl_row(s, r.id, user_bubble(s, r))),
                 RowKind::Trigger => turn_col = turn_col.child(wrap_tl_row(s, r.id, trigger_node(s, r))),
                 RowKind::Approval => {
@@ -3189,7 +3305,7 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                 .pt(80.0)
                 .center()
                 .child(
-                    text(crate::i18n::tr(&s.locale, "本会话尚无消息", "No messages in this session"))
+                    text(empty_timeline_copy(s.timeline.history_loaded, crate::i18n::is_en(&s.locale)))
                         .font(type_xs13(400.0))
                         .color(d.tertiary),
                 ),
@@ -3200,6 +3316,10 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
 
     let off = Rc::clone(&s.scroll_off);
     let max = Rc::clone(&s.scroll_max);
+    let nav_turns = Rc::new(std::cell::Cell::new(0usize));
+    let nav_turns_scroll = Rc::clone(&nav_turns);
+    let nav_shift = s.turn_nav_shift.clone();
+    let nav_thumb = s.turn_nav_thumb.clone();
     let scroller = col()
         .key("timeline-scroll")
         .w_full()
@@ -3219,6 +3339,15 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
         .on_scroll_offset(move |pos: rune::ScrollPos| {
             off.set(pos.offset[1]);
             max.set(pos.max[1]);
+            // 滚动不重建视图。刻度位置写进 Live，这一帧就画到对应回合。
+            let (shift_y, thumb_y) = turn_nav_follow(
+                nav_turns_scroll.get(),
+                pos.offset[1],
+                pos.max[1],
+                nav_shift.get()[1],
+            );
+            nav_shift.set([0.0, shift_y]);
+            nav_thumb.set([0.0, thumb_y]);
         })
         .child(column);
 
@@ -3418,43 +3547,30 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
     if has_turn_nav {
         let is_busy = s.timeline.working.is_some();
         let total_turns = outline_entries.len();
-        let scroll_off = s.scroll_off.get();
-        let scroll_max = s.scroll_max.get();
-        let active_idx = s
-            .turn_nav_active
-            .filter(|&i| i < total_turns)
-            .unwrap_or_else(|| {
-                if scroll_max <= 1.0 || scroll_max - scroll_off <= 24.0 || total_turns <= 1 {
-                    total_turns.saturating_sub(1)
-                } else {
-                    let frac = (scroll_off / scroll_max).clamp(0.0, 1.0);
-                    ((frac * (total_turns.saturating_sub(1) as f32)).round() as usize)
-                        .min(total_turns.saturating_sub(1))
-                }
-            });
+        nav_turns.set(total_turns);
+        let (shift_y, _thumb_y) = turn_nav_follow(
+            total_turns,
+            s.scroll_off.get(),
+            s.scroll_max.get(),
+            s.turn_nav_shift.get()[1],
+        );
+        s.turn_nav_shift.set([0.0, shift_y]);
+        s.turn_nav_thumb.set([0.0, _thumb_y]);
+        let at_tail = s.scroll_max.get() <= 1.0 || s.scroll_max.get() - s.scroll_off.get() <= 24.0;
+        let thumb_color = if at_tail && is_busy { d.warn_label } else { d.text };
 
-        // 右侧垂直居中透明刻度尺：10px 间距 / 2px 刻线，滚动渐隐与无边框。
+        // 右侧垂直居中透明刻度尺：10px 间距 / 2px 刻线。当前刻是叠在上面的长线，位置由滚动 Live 驱动。
         let mut tick_items = col().gap(0.0).items_end();
         for (idx, (tturn, tseq, _summary, _resp, loaded_key)) in outline_entries.iter().enumerate() {
-            let is_last = idx + 1 == total_turns;
-            let is_active = idx == active_idx;
             let is_hovered = s.turn_nav_hovered == Some(idx);
-            let tick_w = if is_active {
-                20.0
-            } else if is_hovered {
+            let tick_w = if is_hovered {
                 18.0
             } else if loaded_key.is_some() {
                 12.0
             } else {
                 8.0
             };
-            let tick_col = if is_active {
-                if is_last && is_busy {
-                    d.warn_label
-                } else {
-                    d.text
-                }
-            } else if is_hovered {
+            let tick_col = if is_hovered {
                 d.tertiary
             } else if loaded_key.is_some() {
                 d.caption.alpha(0.75)
@@ -3502,15 +3618,34 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
             }
             tick_items = tick_items.child(tick_btn);
         }
+        let rail_h = turn_nav_rail_height(total_turns);
         let tick_rail = col()
             .key("turn-nav-rail")
-            .py(6.0)
-            .px(4.0)
-            .max_h(360.0)
+            .w(28.0)
+            .h(rail_h)
+            .clip_rounded(0.0)
             .items_end()
-            .scroll(ScrollSpec { stick_bottom: false })
-            .scroll_edge_fade(20.0)
-            .child(tick_items);
+            .child(
+                col()
+                    .key("turn-nav-ladder")
+                    .pt(TURN_NAV_INSET)
+                    .pb(TURN_NAV_INSET)
+                    .items_end()
+                    .live_offset(&s.turn_nav_shift)
+                    .child(tick_items)
+                    .child(
+                        row()
+                            .key("turn-nav-thumb")
+                            .pin(None, Some(TURN_NAV_INSET), Some(0.0), None)
+                            .w(24.0)
+                            .h(TURN_NAV_PITCH)
+                            .justify_end()
+                            .center_y()
+                            .inert()
+                            .live_offset(&s.turn_nav_thumb)
+                            .child(el().w(20.0).h(2.0).radius(1.0).fill(thumb_color)),
+                    ),
+            );
 
         // 悬停卡片独立置于不响应指针的 overlay 层，按 hovered tick 索引垂直跟随定位。
         if let Some(hidx) = s.turn_nav_hovered
@@ -3539,8 +3674,9 @@ pub(crate) fn conversation_view(s: &State, layers: &mut Vec<El>) -> El {
                         .color(d.caption),
                 );
             }
-            let rail_h = ((total_turns as f32 * 10.0) + 12.0).min(360.0);
-            let tick_y = (6.0 + (hidx as f32 + 0.5) * 10.0).min(rail_h - 6.0);
+            let rail_h = turn_nav_rail_height(total_turns);
+            let tick_y = (TURN_NAV_INSET + (hidx as f32 + 0.5) * TURN_NAV_PITCH + s.turn_nav_shift.get()[1])
+                .clamp(0.0, rail_h);
             let y_shift = tick_y - rail_h * 0.5;
             container = container.child(
                 col()
@@ -3747,37 +3883,14 @@ fn render_process_drawer(
     };
     let policy = transcript_policy(&s.transcript_view);
     let en = crate::i18n::is_en(&s.locale);
-    let dur_text = turn_dur
-        .map(|ms| {
-            let secs = ms / 1000;
-            if en {
-                if secs >= 60 {
-                    format!("{}m {}s", secs / 60, secs % 60)
-                } else {
-                    format!("{}s", secs.max(1))
-                }
-            } else if secs >= 60 {
-                format!("{}分{}秒", secs / 60, secs % 60)
-            } else {
-                format!("{}秒", secs.max(1))
-            }
-        })
-        .unwrap_or_default();
     let title = match reason_kind {
-        Some("aborted" | "interrupted") => crate::i18n::tr(&s.locale, "已停止", "Stopped").to_string(),
-        Some("error") => crate::i18n::tr(&s.locale, "处理失败", "Failed").to_string(),
+        Some(reason) => settled_process_header(reason, turn_dur, en),
         None => crate::i18n::tr(&s.locale, "正在处理", "Working").to_string(),
-        Some(_) => {
-            if dur_text.is_empty() {
-                crate::i18n::tr(&s.locale, "已完成", "Completed").to_string()
-            } else if en {
-                format!("Completed in {dur_text}")
-            } else {
-                format!("已完成，用时 {dur_text}")
-            }
-        }
     };
-    let subtitle = if reason_kind.is_none() && policy.live_process_detail {
+    // 已结束的回合按钮只有「已完成，用时 …」。活动摘要是展开后的内容，不写在按钮上。
+    let subtitle = if reason_kind.is_some() {
+        String::new()
+    } else if policy.live_process_detail {
         process_indices
             .iter()
             .rev()
@@ -3801,7 +3914,7 @@ fn render_process_drawer(
     let mut hdr = row()
         .key(format!("process-toggle-{turn_key}"))
         .role("button")
-        .label(format!("{title} {subtitle}"))
+        .label(if subtitle.is_empty() { title.clone() } else { format!("{title} {subtitle}") })
         .focusable(true)
         .h(24.0)
         .px(6.0)
@@ -4010,9 +4123,172 @@ pub(crate) fn message_feedback_dialog(s: &State, layers: &mut Vec<El>) {
         .build(&kit, layers);
 }
 
+const TURN_NAV_PITCH: f32 = 10.0;
+const TURN_NAV_INSET: f32 = 6.0;
+const TURN_NAV_VIEW: f32 = 360.0;
+const TURN_NAV_BAND: f32 = 24.0;
+
+fn turn_nav_content_height(n: usize) -> f32 {
+    TURN_NAV_INSET * 2.0 + n as f32 * TURN_NAV_PITCH
+}
+
+fn turn_nav_rail_height(n: usize) -> f32 {
+    turn_nav_content_height(n).min(TURN_NAV_VIEW)
+}
+
+/// 对话滚动位置对应的刻度尺平移和当前刻偏移。
+/// 当前刻已经落在可见带内时保持原来的平移，避免尺子在每一格都跳动。
+/// 滚到顶时第一格可见，贴底时最后一格可见。
+pub(crate) fn turn_nav_follow(n: usize, off: f32, max: f32, shift_y: f32) -> (f32, f32) {
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let frac = if max <= 1.0 || max - off <= 24.0 || n <= 1 {
+        1.0
+    } else {
+        (off / max).clamp(0.0, 1.0)
+    };
+    let thumb_y = frac * (n - 1) as f32 * TURN_NAV_PITCH;
+    let content_h = turn_nav_content_height(n);
+    let view_h = turn_nav_rail_height(n);
+    let center = TURN_NAV_INSET + thumb_y + TURN_NAV_PITCH * 0.5;
+    let top = -shift_y;
+    let bottom = top + view_h;
+    let pad = TURN_NAV_BAND.min(view_h * 0.5);
+    let shift = if center >= top + pad && center <= bottom - pad {
+        shift_y
+    } else {
+        (view_h * 0.5 - center).clamp(view_h - content_h, 0.0)
+    };
+    (shift, thumb_y)
+}
+
+/// 已结束回合的按钮文案。官方只有这一句，活动摘要不写在按钮上。
+pub(crate) fn settled_process_header(reason: &str, duration_ms: Option<u64>, en: bool) -> String {
+    if matches!(reason, "aborted" | "interrupted") {
+        return if en { "Stopped".to_string() } else { "已停止".to_string() };
+    }
+    if reason == "error" {
+        return if en { "Failed".to_string() } else { "处理失败".to_string() };
+    }
+    let Some(ms) = duration_ms.filter(|ms| *ms > 0) else {
+        return if en { "Completed".to_string() } else { "已完成".to_string() };
+    };
+    let secs = ms / 1000;
+    let dur = if en {
+        if secs >= 60 {
+            format!("{}m {}s", secs / 60, secs % 60)
+        } else {
+            format!("{}s", secs.max(1))
+        }
+    } else if secs >= 60 {
+        format!("{}分{}秒", secs / 60, secs % 60)
+    } else {
+        format!("{}秒", secs.max(1))
+    };
+    if en {
+        format!("Completed in {dur}")
+    } else {
+        format!("已完成，用时 {dur}")
+    }
+}
+
+/// 已经允许或拒绝的权限请求收进回合折叠。还没回答的留在外面。
+pub(crate) fn decided_permission_stays_in_turn(grouped: bool, decided: bool) -> bool {
+    grouped && decided
+}
+
+/// 快照还没到时，空时间线不是「没有消息」。
+pub(crate) fn empty_timeline_copy(history_loaded: bool, en: bool) -> &'static str {
+    if history_loaded {
+        if en { "No messages in this session" } else { "本会话尚无消息" }
+    } else if en {
+        "Opening this session…"
+    } else {
+        "正在打开会话…"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_presented_file_drops_the_trailing_note() {
+        let raw = "Devin Token 用量统计报告（按模型/按日期×模型 / Top 会话 + 数据来源与覆盖说明）";
+        assert_eq!(
+            presented_file_description(raw, "Devin-Token用量统计-20261101-20261202.md"),
+            "Devin Token 用量统计报告"
+        );
+        assert_eq!(
+            presented_file_description("Devin 按模型汇总的 CSV 明细", "a.csv"),
+            "Devin 按模型汇总的 CSV 明细"
+        );
+        assert_eq!(presented_file_description("", "notes.md"), "MD");
+        assert_eq!(presented_file_kind("report.md"), "markdown");
+        assert_eq!(presented_file_kind("sheet.CSV"), "excel");
+    }
+
+    #[test]
+    fn a_completed_turn_header_is_the_elapsed_time() {
+        // session-ef8b1970 回合 1：结束 1796289440327 − 开始 1796288375554 = 1064773ms。
+        let label = settled_process_header("completed", Some(1_064_773), false);
+        assert_eq!(label, "已完成，用时 17分44秒");
+        assert!(!label.contains('·'));
+        assert_eq!(settled_process_header("completed", None, false), "已完成");
+        assert_eq!(settled_process_header("error", Some(1_064_773), false), "处理失败");
+        assert_eq!(settled_process_header("aborted", Some(1_064_773), false), "已停止");
+    }
+
+    #[test]
+    fn a_decided_permission_stays_inside_the_completed_turn() {
+        assert!(decided_permission_stays_in_turn(true, true));
+        assert!(!decided_permission_stays_in_turn(true, false));
+        assert!(!decided_permission_stays_in_turn(false, true));
+    }
+
+    #[test]
+    fn an_unloaded_session_is_not_described_as_empty() {
+        assert_eq!(empty_timeline_copy(false, false), "正在打开会话…");
+        assert_eq!(empty_timeline_copy(true, false), "本会话尚无消息");
+        assert_eq!(empty_timeline_copy(false, true), "Opening this session…");
+        assert_eq!(empty_timeline_copy(true, true), "No messages in this session");
+    }
+
+    #[test]
+    fn turn_nav_at_the_top_shows_the_first_tick() {
+        let tail = turn_nav_follow(40, 4800.0, 5000.0, 0.0).0;
+        assert!(tail < 0.0, "a long rail parked at the bottom shift {tail}");
+        let (shift, thumb) = turn_nav_follow(40, 0.0, 5000.0, tail);
+        assert_eq!(thumb, 0.0, "top of the transcript is the first tick");
+        assert_eq!(shift, 0.0, "the first tick has to sit inside the rail");
+        let (short_shift, short_thumb) = turn_nav_follow(4, 0.0, 800.0, 0.0);
+        assert_eq!(short_shift, 0.0);
+        assert_eq!(short_thumb, 0.0);
+    }
+
+    #[test]
+    fn turn_nav_at_the_bottom_keeps_the_last_tick_visible() {
+        let (shift, thumb) = turn_nav_follow(40, 4980.0, 5000.0, 0.0);
+        let content = turn_nav_content_height(40);
+        let view = turn_nav_rail_height(40);
+        let center = TURN_NAV_INSET + thumb + TURN_NAV_PITCH * 0.5;
+        assert!(center > content - TURN_NAV_INSET - TURN_NAV_PITCH, "thumb {thumb} is not the last tick");
+        let visible_top = -shift;
+        let visible_bottom = visible_top + view;
+        assert!(
+            center >= visible_top && center <= visible_bottom,
+            "last tick center {center} outside {visible_top}..{visible_bottom}"
+        );
+    }
+
+    #[test]
+    fn turn_nav_holds_still_while_the_active_tick_stays_in_view() {
+        let (shift, _) = turn_nav_follow(40, 200.0, 5000.0, 0.0);
+        assert_eq!(shift, 0.0);
+        let again = turn_nav_follow(40, 400.0, 5000.0, shift).0;
+        assert_eq!(again, 0.0);
+    }
 
     #[test]
     fn transcript_policy_matches_all_upstream_modes() {
