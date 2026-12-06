@@ -1,6 +1,6 @@
 [package]
 name = "dsh-gui"
-version = "0.2.2-rc.5.1"
+version = "0.2.2-rc.5.2"
 edition = "2021"
 description = "DSH Desktop GUI — Tauri shell for the DeepSeek Harness web UI"
 license = "MIT"
