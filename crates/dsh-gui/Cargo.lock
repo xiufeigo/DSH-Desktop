@@ -1003,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "dsh-gui"
-version = "0.2.2-rc.5.1"
+version = "0.2.2-rc.5.2"
 dependencies = [
  "serde",
  "serde_json",
